@@ -2214,6 +2214,39 @@ test("a store without a wake sender never reports a seat as needing one", async 
   assert.equal(await rooms.adoptWake(host.connect_id, "no-wake-host", "host@machine"), false);
 });
 
+test("claimForDesktop hands each side its own seat, only in that seat's workspace", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database, () => new Date(), async () => undefined);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "desk-host", wakeAddress: "host@machine", task: "Desk", name: "host",
+    minutes: 60, origin: cp.config.dashboardUrl });
+  await rooms.join({ roomId: host.connect_id, name: "guest", joinKey: joinKey(), userId: tenant.memberUserId,
+    workspaceId: tenant.otherWorkspaceId, binding: "desk-guest", wakeAddress: "guest@other-machine" });
+  const guest = await rooms.claimForDesktop(host.connect_id, { userId: tenant.memberUserId,
+    workspaceId: tenant.otherWorkspaceId, address: "guest@other-machine" });
+  assert.equal(guest.role, "guest");
+  assert.equal((await rooms.status(host.connect_id, { token: guest.seat_token })).role, "guest");
+  await assert.rejects(rooms.claimForDesktop(host.connect_id, { userId: tenant.memberUserId,
+    workspaceId: tenant.workspaceId, address: "guest@other-machine" }), /connect_not_found/, "wrong workspace");
+  await assert.rejects(rooms.claimForDesktop(host.connect_id, { userId: owner.userId,
+    workspaceId: tenant.workspaceId, address: "guest@other-machine" }), /connect_not_found/, "not the owner's seat");
+  const hostSeat = await rooms.claimForDesktop(host.connect_id, { userId: owner.userId,
+    workspaceId: tenant.workspaceId, address: "host@machine" });
+  assert.equal(hostSeat.role, "host");
+  await rooms.send(host.connect_id, { token: guest.seat_token }, "via desktop");
+  assert.equal((await rooms.inbox(host.connect_id, { token: hostSeat.seat_token })).messages[0]?.text, "via desktop");
+  // A signed-in guest who leaves the organization loses the room, through the bearer and the MCP binding alike.
+  await cp.database.query(`DELETE FROM organization_memberships WHERE user_id=$1`, [tenant.memberUserId]);
+  await assert.rejects(rooms.status(host.connect_id, { token: guest.seat_token }), /connect_unauthorized/);
+  await assert.rejects(rooms.send(host.connect_id, { token: guest.seat_token }, "after removal"), /connect_unauthorized/);
+  await assert.rejects(rooms.inbox(host.connect_id, { binding: "desk-guest" }), /connect_unauthorized/);
+  assert.equal((await rooms.status(host.connect_id, { token: hostSeat.seat_token })).role, "host");
+});
+
 test("sweep retries a failed unread wake without another send and recovery requests polling", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());
