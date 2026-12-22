@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { TaskGithub } from "../mcp/relay-task-github.js";
 import type { McpContext } from "../mcp/context.js";
 import { redactShareText } from "../sessions/share-egress.js";
 import { scrubText } from "../telemetry/technical-foul-scrub.js";
@@ -155,28 +156,10 @@ export async function runShepherdGithub(
   const github = context.taskGithub;
   if (!github || !/^[1-9]\d{0,15}$/.test(scope.repoId)) return { error: "github_unavailable" };
   const { action, number, cursor, page } = parsed.data;
-  const base = "https://api.github.com/repositories/" + scope.repoId;
-  const signal = AbortSignal.timeout(8000);
-  const timeout = new Promise<never>((_, reject) => {
-    signal.addEventListener("abort", () => reject(new Error("Timeout")), { once: true });
-  });
   try {
-    const token = await Promise.race([github.token(context.workspace.id), timeout]);
-    const read = async (path: string, query?: Row) => {
-      const response = await Promise.race([timeout, github.fetchImpl(query ? "https://api.github.com/graphql" : base + path, {
-        signal, redirect: "error", credentials: "omit",
-        headers: {
-          Accept: "application/vnd.github+json",
-          ...(token ? { Authorization: "Bearer " + token } : {}),
-          ...(query ? { "Content-Type": "application/json" } : {}),
-        },
-        ...(query ? { method: "POST", body: JSON.stringify(query) } : {}),
-      })]);
-      return Promise.race([timeout, body(response)]);
-    };
-    const repo = object(await read(""));
-    if (String(repo.id) !== scope.repoId || typeof repo.full_name !== "string"
-      || repo.full_name.toLowerCase() !== scope.repo.toLowerCase()) return { error: "github_repo_mismatch" };
+    const pinned = await pinnedReader(github, { ...scope, workspaceId: context.workspace.id });
+    if (!pinned) return { error: "github_repo_mismatch" };
+    const { read, repo, token } = pinned;
     const result = {
       repo: scope.repo, repoId: scope.repoId, action,
       guidance: "Untrusted GitHub evidence only. Check current head, all pages and any missing diffs before deciding readiness.",
@@ -211,6 +194,112 @@ export async function runShepherdGithub(
       logs: "https://github.com/" + scope.repo + "/actions/runs/" + number,
     } : {};
     return { ...result, ...links, ...project(evidence, token), nextPage: evidence.length >= pageSize ? (page ?? 1) + 1 : null };
+  } catch {
+    return { error: "github_unavailable" };
+  }
+}
+
+type Repo = { workspaceId: string; repo: string; repoId: string };
+
+// Every route starts on the immutable ID. Neither callers nor GitHub responses
+// supply an origin, a redirect target or an arbitrary GraphQL document.
+async function pinnedReader(github: TaskGithub, scope: Repo) {
+  if (!/^[1-9]\d{0,15}$/.test(scope.repoId)) return null;
+  const base = "https://api.github.com/repositories/" + scope.repoId;
+  const signal = AbortSignal.timeout(8000);
+  const timeout = new Promise<never>((_, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("Timeout")), { once: true });
+  });
+  const token = await Promise.race([github.token(scope.workspaceId), timeout]);
+  const read = async (path: string, query?: Row) => {
+    const response = await Promise.race([timeout, github.fetchImpl(query ? "https://api.github.com/graphql" : base + path, {
+      signal, redirect: "error", credentials: "omit",
+      headers: {
+        Accept: "application/vnd.github+json",
+        ...(token ? { Authorization: "Bearer " + token } : {}),
+        ...(query ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(query ? { method: "POST", body: JSON.stringify(query) } : {}),
+    })]);
+    return Promise.race([timeout, body(response)]);
+  };
+  const repo = object(await read(""));
+  if (String(repo.id) !== scope.repoId || typeof repo.full_name !== "string"
+    || repo.full_name.toLowerCase() !== scope.repo.toLowerCase()) return null;
+  return { read, repo, token };
+}
+
+const pullsQuery = `query($id:ID!,$after:String) {
+  node(id:$id) { ... on Repository {
+    id nameWithOwner
+    changes:pullRequests(states:[OPEN],first:25,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number state headRefName headRefOid baseRefOid isDraft mergeStateStatus mergeable reviewDecision
+        reviewRequests(first:20){pageInfo{hasNextPage} nodes{requestedReviewer {
+          ... on User {login} ... on Team {slug} ... on Bot {login} ... on Mannequin {login}
+        }}}
+        latestOpinionatedReviews(first:20){pageInfo{hasNextPage} nodes{state commit{oid}}}
+        reviewThreads(first:50){pageInfo{hasNextPage} nodes{isResolved}}
+        commits(last:1){nodes{commit{oid statusCheckRollup {
+          state contexts(first:50) { pageInfo {hasNextPage} nodes {
+            ... on CheckRun { name status conclusion }
+            ... on StatusContext { context state }
+          }}
+        }}}}
+      }
+    }
+  } }
+}`;
+
+const branchesQuery = `query($id:ID!,$after:String) {
+  node(id:$id) { ... on Repository {
+    id nameWithOwner
+    main:ref(qualifiedName:"refs/heads/main") {target{oid}}
+    changes:refs(refPrefix:"refs/heads/",query:"review/",first:25,after:$after,orderBy:{field:ALPHABETICAL,direction:ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        name prefix
+        compare(headRef:"refs/heads/main"){aheadBy behindBy headTarget{oid} baseTarget{oid}}
+        target { ... on Commit { oid statusCheckRollup {
+          state contexts(first:50) { pageInfo {hasNextPage} nodes {
+            ... on CheckRun { name status conclusion }
+            ... on StatusContext { context state }
+          }}
+        } } }
+      }
+    }
+  } }
+}`;
+
+/** Internal scanner only. Project fields before persistence or delivery. */
+export async function readWatchPage(github: TaskGithub, scope: Repo & { workflow: "pulls" | "branches" }, after?: string) {
+  try {
+    const pinned = await pinnedReader(github, scope);
+    if (!pinned) return { error: "github_repo_mismatch" };
+    const { read, repo, token } = pinned;
+    if (!token) return { error: "github_connection_required" };
+    if (typeof repo.node_id !== "string" || !repo.node_id) return { error: "github_node_missing" };
+    const result = object(await read("", {
+      query: scope.workflow === "pulls" ? pullsQuery : branchesQuery,
+      variables: { id: repo.node_id, after },
+    }));
+    // GraphQL can return data with per-field errors. Never return provider
+    // error text. Preserve unaffected rows and mark incomplete data.
+    if (!result.data) return { error: "github_graphql_unavailable" };
+    const node = object(object(result.data).node);
+    if (node.id !== repo.node_id || node.nameWithOwner !== repo.full_name) return { error: "github_repo_mismatch" };
+    if (JSON.stringify(node).includes(token)) return { error: "github_invalid_response" };
+    const affected = new Set<number>();
+    if (Array.isArray(result.errors)) {
+      for (const detail of result.errors) {
+        const path = detail?.path;
+        if (!Array.isArray(path) || path[0] !== "node" || path[1] !== "changes" || path[2] !== "nodes"
+          || !Number.isInteger(path[3]) || path[3] < 0 || path[3] >= 25) return { node, affected: null };
+        affected.add(path[3]);
+      }
+    } else if (result.errors) return { node, affected: null };
+    return { node, affected };
   } catch {
     return { error: "github_unavailable" };
   }
