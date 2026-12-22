@@ -1,3 +1,4 @@
+import { GithubAppTokenError } from "../admin/github-app.js";
 import { z } from "zod";
 import type { TaskGithub } from "../mcp/relay-task-github.js";
 import type { McpContext } from "../mcp/context.js";
@@ -154,6 +155,7 @@ export async function runShepherdGithub(
   const request = route(parsed.data);
   if (!request) return { error: "invalid_github_request" };
   const scoped = context.shepherdGithub?.({ ...scope, workspaceId: context.workspace.id });
+  if (scoped && !scoped.allowed) return { error: "shepherd_repo_denied" };
   if (scoped && ["run", "runs", "jobs"].includes(parsed.data.action) && !scoped.optionalReads.includes("actions")) {
     return { error: "github_actions_unavailable" };
   }
@@ -201,9 +203,15 @@ export async function runShepherdGithub(
       logs: "https://github.com/" + scope.repo + "/actions/runs/" + number,
     } : {};
     return { ...result, ...links, ...project(evidence, token), nextPage: evidence.length >= pageSize ? (page ?? 1) + 1 : null };
-  } catch {
-    return { error: "github_unavailable" };
+  } catch (error) {
+    return { error: readFailureCode(error) };
   }
+}
+
+function readFailureCode(error: unknown) {
+  // Only this local, pre-network policy decision may escape verbatim.
+  return error instanceof GithubAppTokenError && error.code === "shepherd_repo_denied"
+    ? "shepherd_repo_denied" : "github_unavailable";
 }
 
 type Repo = { workspaceId: string; repo: string; repoId: string };
@@ -307,7 +315,7 @@ export async function readWatchPage(github: TaskGithub, scope: Repo & { workflow
       }
     } else if (result.errors) return { node, affected: null };
     return { node, affected };
-  } catch {
-    return { error: "github_unavailable" };
+  } catch (error) {
+    return { error: readFailureCode(error) };
   }
 }

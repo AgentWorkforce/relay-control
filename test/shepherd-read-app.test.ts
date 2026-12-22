@@ -109,6 +109,14 @@ test("denial, a missing optional permission and upstream failure never use the d
   for (const override of [{ workspaceId: randomUUID() }, { repoId: "13" }, { repo: "acme/other" }]) {
     await assert.rejects(provider({ ...pin, ...override }).token(pin.workspaceId), /shepherd_repo_denied/);
   }
+  const excluded = { ...pin, repoId: "13" };
+  for (const action of ["repo", "runs", "deployments"]) {
+    assert.deepEqual(await runShepherdGithub(ctx, excluded, { action }), { error: "shepherd_repo_denied" });
+  }
+  const scan = await scanGithub(provider(excluded), { ...excluded, workflow: "pulls" });
+  assert.deepEqual(scan.errors, ["shepherd_repo_denied"]);
+  assert.deepEqual(scan.items, []);
+  assert.equal(scan.wrapped, false);
   for (const [action, expected] of [["runs", "github_actions_unavailable"], ["deployments", "github_deployments_unavailable"]]) {
     assert.deepEqual(await runShepherdGithub(ctx, pin, { action }), { error: expected });
   }

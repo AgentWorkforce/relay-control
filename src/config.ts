@@ -677,7 +677,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     ...loadAdminConfig(env, serviceUrl(env, "SELFHOST_PUBLIC_URL")),
     factory: loadFactoryConfig(env, introspection),
     mcpOAuth,
-    shepherdReadApp: loadShepherdReadApp(env, mcpOAuth.shepherds),
+    shepherdReadApp: mcpOAuth.enabled && mcpOAuth.eventsEnabled ? loadShepherdReadApp(env, mcpOAuth.shepherds) : null,
     cursorCloud: loadCursorCloudConfig(env),
     historyUpload: loadHistoryUploadConfig(env),
     capturePolicyUploads: loadCapturePolicyUploads(env),

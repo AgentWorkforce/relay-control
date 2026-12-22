@@ -36,18 +36,22 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   const keys=scope(b);
   await tx.query(`INSERT INTO shepherd_watch(workspace_id,user_id,repo_id,workflow)
     VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,keys);
+  const denied=scan.errors.includes("shepherd_repo_denied");
   const failed=scan.errors.length>0 || scan.items.some(i=>i.errors.length);
   // Item errors must not starve subsequent pages. Carry partial coverage
   // through the end of that rotation, and clear only on a clean full pass.
   const incomplete=failed || Boolean(prior?.cursor.after && prior.cursor.partial);
-  const fault=incomplete?"incomplete_github_read":(!scan.wrapped?prior?.fault??null:null);
+  const fault=denied?"shepherd_repo_denied":incomplete?"incomplete_github_read":(!scan.wrapped?prior?.fault??null:null);
+  // Discard any pre-denial cursor. Restoring access starts a fresh pass
+  // and retains the policy fault through the last successful page.
+  const cursor=!denied && scan.next.after ? {after:scan.next.after,partial:incomplete} : {};
   const advance=await tx.query(`UPDATE shepherd_watch SET generation=generation+1, checked_at=$5,
     cursor=$6, fault=$7, completed_at=CASE WHEN $8 THEN $5 ELSE completed_at END
     WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4 AND generation=$9 RETURNING generation`,
-    [...keys,now,JSON.stringify(scan.next.after ? {after:scan.next.after,partial:incomplete} : {}),fault,!incomplete&&scan.wrapped,prior?.generation??"0"]);
+    [...keys,now,JSON.stringify(cursor),fault,!incomplete&&scan.wrapped,prior?.generation??"0"]);
   if(!advance.rows.length) return;
   const changed:string[]=[];
-  const valid=scan.items.filter(i=>!i.errors.length);
+  const valid=denied?[]:scan.items.filter(i=>!i.errors.length);
   if(valid.length){
     const records=valid.map(({base,...facts})=>({ref_key:facts.key, fingerprint:hashSecret(JSON.stringify(facts)),evidence:{...facts,base}}));
     const rows=await tx.query<{ref_key:string;changed:boolean}>(`INSERT INTO shepherd_observations AS o

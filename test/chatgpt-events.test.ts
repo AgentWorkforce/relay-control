@@ -202,7 +202,9 @@ test("a configured observation chat uses only its pinned installation token, inc
   const repo = { repo: "example/repo", repoId: "12", workspaceId: f.owner.workspaceId };
   f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, ...repo }])));
   const request = { name: "shepherd_github", arguments: { action: "repo" } };
-  assert.equal((await f.rpc("tools/call", request, "lead")).isError, true);
+  const denied = await f.rpc("tools/call", request, "lead");
+  assert.equal(denied.isError, true);
+  assert.equal(denied.structuredContent.error, "shepherd_repo_denied");
   allowlist.push(repo);
   assert.equal((await f.rpc("tools/call", request, "other")).isError, true);
   assert.deepEqual(calls, []);

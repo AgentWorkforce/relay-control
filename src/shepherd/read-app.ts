@@ -13,7 +13,7 @@ export type ShepherdReadApp = GithubAppConfig & {
   allowlist: readonly Repo[];
   optionalReads: readonly OptionalRead[];
 };
-export type ShepherdGithub = (scope: Repo) => TaskGithub & { optionalReads: readonly OptionalRead[] };
+export type ShepherdGithub = (scope: Repo) => TaskGithub & { allowed: boolean; optionalReads: readonly OptionalRead[] };
 const prefix = "SELFHOST_SHEPHERD_GITHUB_APP_";
 const settings = new Set(["ID", "INSTALLATION_ID", "PRIVATE_KEY_FILE", "ALLOWLIST", "OPTIONAL_READS"]);
 const numericId = /^[1-9]\d{0,19}$/;
@@ -60,6 +60,7 @@ export function loadShepherdReadApp(
 export function shepherdGithub(app: ShepherdReadApp, fetchImpl: typeof fetch): ShepherdGithub {
   return scope => ({
     fetchImpl,
+    allowed: app.allowlist.some(row => matches(row, scope)),
     optionalReads: app.optionalReads,
     token: async workspaceId => {
       if (workspaceId !== scope.workspaceId || !app.allowlist.some(row => matches(row, scope))) {

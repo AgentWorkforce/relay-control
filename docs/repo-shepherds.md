@@ -97,11 +97,16 @@ Example allowlist with synthetic identifiers
 [{"workspaceId":"12345678-1234-4234-8234-123456789abc","repoId":"12","repo":"example/repo"}]
 ```
 
-Each entry must match a configured `SELFHOST_REPO_SHEPHERDS` binding.
+Disabling OAuth or Events leaves these settings dormant, including the
+signing key file. With both enabled, each entry must match a configured
+`SELFHOST_REPO_SHEPHERDS` binding.
 Missing inputs, malformed keys, duplicate rows and unmatched allowlist
 entries stop startup. In App mode a binding omitted from the allowlist
 cannot read GitHub. A denied or failed mint never retries with the
-workspace credential or public API.
+workspace credential or public API. An excluded repository returns
+`shepherd_repo_denied` in the tool and the watch checkpoint. Check the
+allowlist and pinned identity. After access is restored, a complete
+successful sweep clears the fault. Historical observations remain visible.
 
 Install the App with read access to contents, issues, pull requests,
 checks and commit statuses. Metadata read is implicit. Enable optional
