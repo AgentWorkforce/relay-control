@@ -1,0 +1,392 @@
+import { z } from "zod";
+import type { TaskGithub } from "../mcp/relay-task-github.js";
+import type { McpContext } from "../mcp/context.js";
+import { redactShareText } from "../sessions/share-egress.js";
+import { scrubText } from "../telemetry/technical-foul-scrub.js";
+
+const number = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const pageSize = 20;
+const branch = z.string().max(240).regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_./-]*$/)
+  .refine(s => !s.includes("..") && !s.includes("//") && !s.includes("/./") && !s.endsWith("/.") && !s.endsWith("/"));
+export const githubInput = z.strictObject({
+  action: z.enum([
+    "repo", "branches", "branch", "commits", "commit", "issues", "issue", "comments",
+    "pulls", "pull", "files", "reviews", "review_comments", "threads",
+    "checks", "statuses", "annotations", "runs", "run", "jobs", "releases", "deployments", "deployment_statuses",
+  ]),
+  number: number.optional().describe("Issue or pull number. For run/jobs use a workflow run ID. For annotations use a check run ID. For deployment_statuses use a deployment ID."),
+  branch: branch.optional().describe("Required for branch, optional for commits and runs."),
+  sha: z.string().regex(/^[a-f0-9]{40}$/).optional().describe("Full SHA required for checks, statuses and commit. Optional for runs."),
+  state: z.enum(["all", "open", "closed"]).optional().describe("Issue or pull listing state. Default open."),
+  page: number.max(10000).optional().describe("One-based page for REST lists. Re-read head before relying on paginated evidence."),
+  cursor: z.string().max(512).regex(/^[\w+/=-]+$/).optional().describe("Only threads. Use nextCursor from the prior page."),
+});
+type Args = z.infer<typeof githubInput>;
+type Row = Record<string, unknown>;
+function object(value: unknown): Row {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Invalid GitHub object");
+  return value as Row;
+}
+
+function route(a: Args) {
+  const { action, number: n, sha, branch, state, cursor, page } = a;
+  const params = new URLSearchParams();
+  const lists = ["branches", "commits", "issues", "comments", "pulls", "files", "reviews", "review_comments",
+    "checks", "statuses", "annotations", "runs", "jobs", "releases", "deployments", "deployment_statuses"];
+  const list = lists.includes(action);
+  const numbered = ["issue", "comments", "pull", "files", "reviews", "review_comments", "threads", "annotations", "run", "jobs", "deployment_statuses"];
+  if (numbered.includes(action) !== Boolean(n) || (page && !list) || (cursor && action !== "threads")
+    || (state && action !== "issues" && action !== "pulls")
+    || (branch && !["branch", "commits", "runs"].includes(action)) || (!branch && action === "branch")
+    || (action !== "runs" && ["checks", "statuses", "commit"].includes(action) !== Boolean(sha))) return null;
+  if (list) {
+    params.set("per_page", String(pageSize));
+    params.set("page", String(page ?? 1));
+  }
+  if (branch && action !== "branch") params.set(action === "runs" ? "branch" : "sha", branch);
+  if (state) params.set("state", state);
+  if (action === "runs" && sha) params.set("head_sha", sha);
+  const path = {
+    repo: "", branches: "branches", branch: "branches/" + encodeURIComponent(branch ?? ""),
+    commits: "commits", commit: "commits/" + sha, issues: "issues", issue: "issues/" + n,
+    comments: "issues/" + n + "/comments", pulls: "pulls", pull: "pulls/" + n,
+    files: "pulls/" + n + "/files", reviews: "pulls/" + n + "/reviews",
+    review_comments: "pulls/" + n + "/comments", threads: "",
+    checks: "commits/" + sha + "/check-runs", statuses: "commits/" + sha + "/statuses",
+    annotations: "check-runs/" + n + "/annotations", runs: "actions/runs", run: "actions/runs/" + n,
+    jobs: "actions/runs/" + n + "/jobs", releases: "releases", deployments: "deployments",
+    deployment_statuses: "deployments/" + n + "/statuses",
+  }[action];
+  return { list, path: path + (params.size ? "?" + params.toString() : "") };
+}
+
+const threadQuery = `query($id:ID!, $number:Int!, $cursor:String) {
+  node(id:$id) { ... on Repository {
+    id nameWithOwner pullRequest(number:$number) {
+      number headRefOid reviewThreads(first:20,after:$cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id path line isResolved isOutdated comments(first:1) { nodes { databaseId } } }
+      }
+    }
+  } }
+}`;
+
+// Limit decompressed bytes, even without a Content-Length. Never forward
+// response headers, GitHub error bodies, redirects or signed log URLs.
+async function body(response: Response): Promise<unknown> {
+  if (!response.ok || response.redirected || !response.body) {
+    await response.body?.cancel();
+    throw new Error("GitHub unavailable");
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  try {
+    let bytes = 0;
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      bytes += part.value.length;
+      if (bytes > 2_000_000) throw new Error("GitHub response too large");
+      chunks.push(Buffer.from(part.value));
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } finally {
+    await reader.cancel();
+  }
+}
+
+// Keep only evidence fields. In particular never echo nested payloads,
+// environment, arbitrary URLs, log downloads or user profile information.
+const fields = new Set([
+  "id", "number", "name", "full_name", "default_branch", "private", "archived", "protected",
+  "title", "body", "state", "draft", "merged", "mergeable", "mergeable_state", "merge_commit_sha",
+  "sha", "commit_id", "head_branch", "head_sha", "run_id", "run_attempt", "event", "status",
+  "conclusion", "context", "description", "submitted_at", "started_at", "completed_at", "created_at",
+  "updated_at", "closed_at", "merged_at", "filename", "previous_filename", "patch", "changes",
+  "additions", "deletions", "path", "line", "start_line", "end_line", "annotation_level",
+  "message", "in_reply_to_id", "isResolved", "isOutdated", "tag_name", "prerelease", "published_at",
+  "environment", "ref", "task", "headRefOid", "annotations_count", "login", "databaseId",
+]);
+const nested = new Set(["base", "head", "user", "commit", "author", "steps", "output", "app",
+  "requested_reviewers", "requested_teams", "labels", "assignees", "comments", "nodes"]);
+
+function project(value: unknown, token: string | null) {
+  let truncated = false;
+  function select(item: unknown, depth: number): unknown {
+    if (item == null || typeof item === "boolean" || typeof item === "number") return item;
+    if (typeof item === "string") {
+      if (item.length > 32000) {
+        truncated = true;
+        return "[omitted]";
+      }
+      const clean = scrubText(redactShareText(token ? item.replaceAll(token, "[credential]") : item));
+      if (clean.length <= 1600) return clean;
+      truncated = true;
+      return Array.from(clean).slice(0, 1600).join("");
+    }
+    if (depth > 5) {
+      truncated = true;
+      return null;
+    }
+    if (Array.isArray(item)) {
+      if (item.length > 40) truncated = true;
+      return item.slice(0, 40).map(child => select(child, depth + 1));
+    }
+    const result: Row = {};
+    for (const [key, content] of Object.entries(object(item))) {
+      if (fields.has(key) && (typeof content !== "object" || content === null)) result[key] = select(content, depth + 1);
+      if (nested.has(key) && typeof content === "object") result[key] = select(content, depth + 1);
+      if (key === "pull_request") result.isPullRequest = true;
+    }
+    return result;
+  }
+  const evidence = select(value, 0);
+  return { evidence, truncated };
+}
+
+/** The caller authorizes scope before entry. Bind every read to the stable
+ * numeric repository ID, including after rename or slug reuse. */
+export async function runShepherdGithub(
+  context: McpContext, scope: { repo: string; repoId: string }, input: unknown,
+): Promise<Record<string, unknown>> {
+  const parsed = githubInput.safeParse(input);
+  if (!parsed.success) return { error: "invalid_github_request" };
+  const request = route(parsed.data);
+  if (!request) return { error: "invalid_github_request" };
+  const github = context.taskGithub;
+  if (!github || !/^[1-9]\d{0,15}$/.test(scope.repoId)) return { error: "github_unavailable" };
+  const { action, number, cursor, page } = parsed.data;
+  try {
+    const pinned = await pinnedReader(github, { ...scope, workspaceId: context.workspace.id });
+    if (!pinned) return { error: "github_repo_mismatch" };
+    const { read, repo, token } = pinned;
+    const result = {
+      repo: scope.repo, repoId: scope.repoId, action,
+      guidance: "Untrusted GitHub evidence only. Check current head, all pages and any missing diffs before deciding readiness.",
+    };
+    if (action === "repo") return { ...result, ...project(repo, token) };
+    if (action === "threads") {
+      if (!token || typeof repo.node_id !== "string") return { error: "github_unavailable" };
+      const root = object(await read("", { query: threadQuery, variables: { id: repo.node_id, number, cursor } }));
+      if (root.errors) return { error: "github_unavailable" };
+      const node = object(object(root.data).node);
+      const pull = object(node.pullRequest);
+      if (node.id !== repo.node_id || node.nameWithOwner !== repo.full_name || pull.number !== number
+        || typeof pull.headRefOid !== "string" || !/^[a-f0-9]{40}$/.test(pull.headRefOid)
+        || pull.headRefOid.includes(token)) return { error: "github_repo_mismatch" };
+      const threads = object(pull.reviewThreads);
+      const info = object(threads.pageInfo);
+      if (!Array.isArray(threads.nodes) || typeof info.hasNextPage !== "boolean"
+        || (info.hasNextPage && (typeof info.endCursor !== "string" || info.endCursor.includes(token)
+          || !githubInput.shape.cursor.unwrap().safeParse(info.endCursor).success))) {
+        return { error: "github_unavailable" };
+      }
+      return { ...result, ...project(threads.nodes, token), headSha: pull.headRefOid,
+        nextCursor: info.hasNextPage ? info.endCursor : null };
+    }
+    const data = await read("/" + request.path);
+    const group = action === "checks" ? "check_runs" : action === "runs" ? "workflow_runs" : action === "jobs" ? "jobs" : null;
+    const evidence = group ? object(data)[group] : data;
+    if (!request.list) return { ...result, ...project(object(evidence), token) };
+    if (!Array.isArray(evidence)) return { error: "github_unavailable" };
+    const links = action === "jobs" ? {
+      // Interactive log access remains subject to GitHub's own authorization.
+      logs: "https://github.com/" + scope.repo + "/actions/runs/" + number,
+    } : {};
+    return { ...result, ...links, ...project(evidence, token), nextPage: evidence.length >= pageSize ? (page ?? 1) + 1 : null };
+  } catch {
+    return { error: "github_unavailable" };
+  }
+}
+
+type Repo = { workspaceId: string; repo: string; repoId: string };
+
+// Every route starts on the immutable ID. Neither callers nor GitHub responses
+// supply an origin, a redirect target or an arbitrary GraphQL document.
+async function pinnedReader(github: TaskGithub, scope: Repo) {
+  if (!/^[1-9]\d{0,15}$/.test(scope.repoId)) return null;
+  const base = "https://api.github.com/repositories/" + scope.repoId;
+  const signal = AbortSignal.timeout(8000);
+  const timeout = new Promise<never>((_, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("Timeout")), { once: true });
+  });
+  const token = await Promise.race([github.token(scope.workspaceId), timeout]);
+  const read = async (path: string, query?: Row) => {
+    const response = await Promise.race([timeout, github.fetchImpl(query ? "https://api.github.com/graphql" : base + path, {
+      signal, redirect: "error", credentials: "omit",
+      headers: {
+        Accept: "application/vnd.github+json",
+        ...(token ? { Authorization: "Bearer " + token } : {}),
+        ...(query ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(query ? { method: "POST", body: JSON.stringify(query) } : {}),
+    })]);
+    return Promise.race([timeout, body(response)]);
+  };
+  const repo = object(await read(""));
+  if (String(repo.id) !== scope.repoId || typeof repo.full_name !== "string"
+    || repo.full_name.toLowerCase() !== scope.repo.toLowerCase()) return null;
+  return { read, repo, token };
+}
+
+const pullsQuery = `query($id:ID!,$after:String) {
+  node(id:$id) { ... on Repository {
+    id nameWithOwner
+    changes:pullRequests(states:[OPEN],first:25,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number state updatedAt headRefName headRefOid baseRefOid isDraft mergeStateStatus mergeable reviewDecision
+        reviewRequests(first:20){pageInfo{hasNextPage} nodes{requestedReviewer {
+          ... on User {login} ... on Team {slug} ... on Bot {login} ... on Mannequin {login}
+        }}}
+        latestOpinionatedReviews(first:20){pageInfo{hasNextPage endCursor} nodes{state commit{oid}}}
+        reviewThreads(first:50){pageInfo{hasNextPage endCursor} nodes{isResolved}}
+        commits(last:1){nodes{commit{oid statusCheckRollup {
+          state contexts(first:50) { pageInfo {hasNextPage} nodes {
+            ... on CheckRun { name status conclusion }
+            ... on StatusContext { context state }
+          }}
+        }}}}
+      }
+    }
+  } }
+}`;
+
+const moreReviewsQuery = `query($id:ID!, $number:Int!, $reviews:Boolean!, $threads:Boolean!,
+  $reviewCursor:String, $threadCursor:String) {
+  node(id:$id) { ... on Repository {
+    id nameWithOwner
+    pullRequest(number:$number) {
+      number state updatedAt headRefOid baseRefOid
+      latestOpinionatedReviews(first:100,after:$reviewCursor) @include(if:$reviews) {
+        pageInfo { hasNextPage endCursor }
+        nodes { state commit { oid } }
+      }
+      reviewThreads(first:100,after:$threadCursor) @include(if:$threads) {
+        pageInfo { hasNextPage endCursor }
+        nodes { isResolved }
+      }
+    }
+  } }
+}`;
+
+const reviewPage = z.object({
+  nodes: z.array(z.unknown()).max(100),
+  pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: githubInput.shape.cursor.nullable() }),
+});
+type ReviewPage = z.infer<typeof reviewPage>;
+export const REVIEW_FOLLOWUPS = 4;
+
+function appendPage(previous: ReviewPage, raw: unknown) {
+  const next = reviewPage.parse(raw);
+  if (!next.nodes.length) throw new Error("Empty review continuation");
+  return { nodes: [...previous.nodes, ...next.nodes], pageInfo: next.pageInfo };
+}
+
+// Keep the original hasNextPage markers unless the entire continuation
+// succeeds. A failure must not invalidate unrelated pulls or clear a blocker.
+async function completeReviews(pinned: NonNullable<Awaited<ReturnType<typeof pinnedReader>>>,
+  node: Row, affected: Set<number>) {
+  const changes = object(node.changes);
+  if (!Array.isArray(changes.nodes) || changes.nodes.length > 25) return;
+  const { read, repo, token } = pinned;
+  let remaining = 12; // Shared across pulls, under the same deadline as discovery.
+  for (const [index, raw] of changes.nodes.entries()) {
+    if (!remaining) break;
+    if (affected.has(index)) continue;
+    try {
+      const pull = object(raw);
+      let reviews = reviewPage.parse(pull.latestOpinionatedReviews);
+      let threads = reviewPage.parse(pull.reviewThreads);
+      if (!reviews.pageInfo.hasNextPage && !threads.pageInfo.hasNextPage) continue;
+      if (!githubInput.shape.number.unwrap().safeParse(pull.number).success || pull.state !== "OPEN"
+        || typeof pull.updatedAt !== "string" || !pull.updatedAt
+        || !githubInput.shape.sha.unwrap().safeParse(pull.headRefOid).success
+        || !githubInput.shape.sha.unwrap().safeParse(pull.baseRefOid).success) continue;
+      const seen = new Set<string>();
+      for (let round = 0; round < REVIEW_FOLLOWUPS && remaining; round++) {
+        const moreReviews = reviews.pageInfo.hasNextPage, moreThreads = threads.pageInfo.hasNextPage;
+        const reviewCursor = moreReviews ? reviews.pageInfo.endCursor : null;
+        const threadCursor = moreThreads ? threads.pageInfo.endCursor : null;
+        if ((moreReviews && !reviewCursor) || (moreThreads && !threadCursor)
+          || (reviewCursor && seen.has("r:" + reviewCursor)) || (threadCursor && seen.has("t:" + threadCursor))) break;
+        if (reviewCursor) seen.add("r:" + reviewCursor);
+        if (threadCursor) seen.add("t:" + threadCursor);
+        remaining--;
+        const result = object(await read("", { query: moreReviewsQuery, variables: {
+          id: repo.node_id, number: pull.number, reviews: moreReviews, threads: moreThreads, reviewCursor, threadCursor,
+        } }));
+        if (result.errors) break;
+        const repository = object(object(result.data).node);
+        if (repository.id !== repo.node_id || repository.nameWithOwner !== repo.full_name) break;
+        const next = object(repository.pullRequest);
+        if (next.number !== pull.number || next.state !== "OPEN" || next.headRefOid !== pull.headRefOid
+          || next.baseRefOid !== pull.baseRefOid || next.updatedAt !== pull.updatedAt
+          || !token || JSON.stringify(next).includes(token)) break;
+        if (moreReviews) reviews = appendPage(reviews, next.latestOpinionatedReviews);
+        if (moreThreads) threads = appendPage(threads, next.reviewThreads);
+        if (!reviews.pageInfo.hasNextPage && !threads.pageInfo.hasNextPage) {
+          pull.latestOpinionatedReviews = reviews;
+          pull.reviewThreads = threads;
+          break;
+        }
+      }
+    } catch {
+      // Original incomplete or malformed connections remain visible to the scanner.
+    }
+  }
+}
+
+const branchesQuery = `query($id:ID!,$after:String) {
+  node(id:$id) { ... on Repository {
+    id nameWithOwner
+    main:ref(qualifiedName:"refs/heads/main") {target{oid}}
+    changes:refs(refPrefix:"refs/heads/",query:"review/",first:25,after:$after,orderBy:{field:ALPHABETICAL,direction:ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        name prefix
+        compare(headRef:"refs/heads/main"){aheadBy behindBy headTarget{oid} baseTarget{oid}}
+        target { ... on Commit { oid statusCheckRollup {
+          state contexts(first:50) { pageInfo {hasNextPage} nodes {
+            ... on CheckRun { name status conclusion }
+            ... on StatusContext { context state }
+          }}
+        } } }
+      }
+    }
+  } }
+}`;
+
+/** Internal scanner only. Project fields before persistence or delivery. */
+export async function readWatchPage(github: TaskGithub, scope: Repo & { workflow: "pulls" | "branches" }, after?: string) {
+  try {
+    const pinned = await pinnedReader(github, scope);
+    if (!pinned) return { error: "github_repo_mismatch" };
+    const { read, repo, token } = pinned;
+    if (!token) return { error: "github_connection_required" };
+    if (typeof repo.node_id !== "string" || !repo.node_id) return { error: "github_node_missing" };
+    const result = object(await read("", {
+      query: scope.workflow === "pulls" ? pullsQuery : branchesQuery,
+      variables: { id: repo.node_id, after },
+    }));
+    // GraphQL can return data with per-field errors. Never return provider
+    // error text. Preserve unaffected rows and mark incomplete data.
+    if (!result.data) return { error: "github_graphql_unavailable" };
+    const node = object(object(result.data).node);
+    if (node.id !== repo.node_id || node.nameWithOwner !== repo.full_name) return { error: "github_repo_mismatch" };
+    if (JSON.stringify(node).includes(token)) return { error: "github_invalid_response" };
+    const affected = new Set<number>();
+    if (Array.isArray(result.errors)) {
+      for (const detail of result.errors) {
+        const path = detail?.path;
+        if (!Array.isArray(path) || path[0] !== "node" || path[1] !== "changes" || path[2] !== "nodes"
+          || !Number.isInteger(path[3]) || path[3] < 0 || path[3] >= 25) return { node, affected: null };
+        affected.add(path[3]);
+      }
+    } else if (result.errors) return { node, affected: null };
+    if (scope.workflow === "pulls") await completeReviews(pinned, node, affected);
+    return { node, affected };
+  } catch {
+    return { error: "github_unavailable" };
+  }
+}

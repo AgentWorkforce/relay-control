@@ -1,3 +1,4 @@
+import { parseShepherds, type ShepherdBinding } from "../src/shepherd/bindings.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHmac, randomUUID } from "node:crypto";
@@ -5,10 +6,12 @@ import { createServer } from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
-import { encryptSecret } from "../src/crypto.js";
+import { encryptSecret, hashSecret } from "../src/crypto.js";
 import { deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS } from "../src/mcp/chatgpt-events/protocol.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
-import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
+import { acceptProviderEnvelope, PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
+import { githubPullRequestEventFrom } from "../src/mcp/chatgpt-events/github-pull-request.js";
+import { slackMessageCreatedEventFrom } from "../src/mcp/chatgpt-events/slack-message.js";
 import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
@@ -32,7 +35,7 @@ type Subscription = { id: string; agent_name: string; status: string; chat_ident
 type Check = { id: string; subscription_id: string; check_trigger: string };
 type Callback = { subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
-async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"]) {
+async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch) {
   const database = new PGliteDatabase();
   t.after(() => database.close());
   await migrate(database);
@@ -83,7 +86,8 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const cast = createRelaycastClient({ internalOrigin: "http://fake-relay.test", fetchImpl: relayFetch });
   const callbacks: Callback[] = [];
   const callback = { status: 202, onSend: async (_event: Callback) => {} };
-  const worker = new ChatEventsWorker({ database, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
+  const shepherds: ShepherdBinding[] = [];
+  const worker = new ChatEventsWorker({ database, shepherds, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
     const path = new URL(String(input)).pathname;
     const headers = new Headers(init?.headers);
     const body = String(init?.body);
@@ -103,10 +107,10 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     sessionReadApi: { url: "http://unused-history.test", publicUrl: "https://history.example.test", secret: "session-read-secret-".repeat(2) },
     internalServiceToken: null, bootstrapToken: BOOTSTRAP_TOKEN, encryptionKeyring: KEYRING,
     oauthRedirectUrl: ORIGIN + "/unused", host: "127.0.0.1", port: 3000,
-    mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: PROVIDER_TOKEN, oidc: null },
+    mcpOAuth: { shepherds, enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: PROVIDER_TOKEN, oidc: null },
   };
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
-  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, now: () => now }));
+  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, taskGithubFetch, now: () => now }));
   const base = await listen(server);
   t.after(() => close(server));
   const requestRpc = async (method: string, params: Record<string, unknown> = {}, session?: string) => {
@@ -146,9 +150,122 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
-  return { verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
+  return { shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
+
+test("observation chats read scoped GitHub evidence with launch disabled", async t => {
+  const calls: string[] = [];
+  const f = await fixture(t, undefined, async (url, init) => {
+    calls.push(String(url));
+    assert.equal(init?.redirect, "error");
+    assert.equal(new Headers(init?.headers).has("authorization"), false);
+    return Response.json({ id: 12, full_name: "example/repo", default_branch: "main" });
+  });
+  await f.name("lead", "gpt-repo-example");
+  const tools = async () => (await f.rpc("tools/list", {}, "lead")).tools.map((tool: { name: string }) => tool.name);
+  assert.ok(!(await tools()).includes("shepherd_github"));
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, repo: "example/repo", repoId: "12" }])));
+  const names = await tools();
+  assert.ok(names.includes("shepherd_github"));
+  for (const name of ["shepherd_worker", "spawn_relay_agent", "list_relay_tasks"]) assert.ok(!names.includes(name));
+  const request = { name: "shepherd_github", arguments: { action: "repo" } };
+  assert.equal((await f.rpc("tools/call", request, "other")).isError, true);
+  assert.deepEqual(calls, []);
+  assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.default_branch, "main");
+  assert.deepEqual(calls, ["https://api.github.com/repositories/12"]);
+});
+
+test("shepherd access requires an operator-pinned chat even when two chats have the same grant and Relay name",async t=>{
+  const f = await fixture(t);
+  await f.name("control");
+  const {rows:[pin]} = await f.database.query<{identityId:string;participantId:string;agentId:string}>(`SELECT i.id AS "identityId",
+    i.participant_id AS "participantId",p.agent_remote_id AS "agentId" FROM mcp_chat_identities i
+    JOIN hosted_relay_participants p ON p.id=i.participant_id WHERE i.grant_id=$1`,[f.owner.grantId]);
+  await f.name("other");
+  const row={...pin,grantId:f.owner.grantId,userId:f.owner.userId,workspaceId:f.owner.workspaceId,
+    agentName:NAMED,repo:"AgentWorkforce/relay-control",repoId:"1450141592"};
+  assert.throws(()=>parseShepherds(JSON.stringify([row,row])));
+  f.shepherds.push(...parseShepherds(JSON.stringify([row])));
+  const status=await f.tool("shepherd_status",{},"control");
+  assert.equal(status.repo,row.repo);
+  assert.equal(status.mode,"observe");
+  const input={action:"create",workKey:"test-1",source:"test",title:"Verify persistence",doneWhen:"Read by id",nextStep:"Get"};
+  const created=await f.tool("shepherd_ledger",input,"control");
+  assert.equal(created.created,true);
+  assert.equal((await f.tool("shepherd_ledger",input,"control")).created,false);
+  assert.equal((await f.tool("shepherd_ledger",{action:"get",taskId:created.task.id},"control")).task.id,created.task.id);
+  const saved=await f.tool("shepherd_memory",{action:"remember",key:"run",summary:"Check test run",category:"fact",sourceRef:"test"},"control");
+  assert.equal(saved.remembered.key,"run");
+  for(const [name,args,session] of [
+    ["shepherd_memory",{action:"brief"},"other"],["get_recent_events",{},"other"],
+    ["shepherd_ledger",{action:"list"},"other"],["send_relay_message",{as:NAMED},"third"],
+    ["use_relay_identity",{name:NAMED},"third"],["release_relay_identity",{name:NAMED},"control"],
+  ] as const) {
+    const out=await f.requestRpc("tools/call",{name,arguments:args},session);
+    assert.equal(out.error.code,-32003);
+  }
+  assert.equal((await f.rpc("tools/call",{name:"shepherd_status",arguments:{}},"third")).isError,true);
+  f.shepherds[0]!.agentId="replaced";
+  assert.equal((await f.requestRpc("tools/call",{name:"shepherd_status",arguments:{}},"control")).error.code,-32003);
+});
+
+test("shepherd verifies a stored worker DM, rejects duplicate progress and hides private session attribution",async t=>{
+  const f=await fixture(t);
+  const name="gpt-repo-example";
+  await f.name("lead",name);
+  await f.name("worker","test-worker");
+  const {enrollment}=await f.tool("relay_events_status",{},"lead");
+  f.shepherds.push(...parseShepherds(JSON.stringify([{...enrollment,repo:"example/repo",repoId:"12"}])));
+  await f.subscribe("assigned",{},"lead");
+  const id=(await f.database.query<{agent_remote_id:string}>("SELECT agent_remote_id FROM hosted_relay_participants WHERE agent_name='test-worker'")).rows[0]!.agent_remote_id;
+  const {task}=await f.tool("shepherd_ledger",{action:"create",workKey:"receipt",title:"Progress",source:"request",
+    doneWhen:"Evidence",nextStep:"Verify",owner:{id,name:"test-worker"}},"lead");
+  const report={taskId:task.id,generation:1,sequence:1,status:"done",note:"Build done"};
+  await f.tool("send_relay_message",{to:name,text:JSON.stringify(report)},"worker");
+  await f.worker.runOnce();
+  const eventId=f.callbacks.find(c=>c.path==="/assigned" && !c.data.identityCheck)!.eventId;
+  const receipt=await f.tool("shepherd_report",{eventId},"lead");
+  assert.equal(receipt.state,"review");
+  assert.equal((await f.rpc("tools/call",{name:"shepherd_report",arguments:{eventId}},"lead")).isError,true);
+  const evidence=await f.tool("shepherd_evidence",{kind:"report",taskId:task.id},"lead");
+  assert.equal(evidence.items[0].note,report.note);
+  await f.database.query("UPDATE relay_tasks SET session_id='private-session' WHERE id=$1",[task.id]);
+  const read=await f.tool("shepherd_ledger",{action:"get",taskId:task.id},"lead");
+  assert.equal(read.task.owner_agent_id,null);
+  assert.equal(read.task.owner_agent_name,null);
+  assert.ok(!JSON.stringify(read).includes("private-session"));
+});
+
+test("an assigned ready launch can report without gaining workspace reply consent", async t=>{
+  const f=await fixture(t);
+  const name="gpt-repo-launch";
+  await f.name("lead",name);
+  const {enrollment}=await f.tool("relay_events_status",{},"lead");
+  f.shepherds.push(...parseShepherds(JSON.stringify([{...enrollment,repo:"example/repo",repoId:"12"}])));
+  await f.subscribe("launch",{},"lead");
+  const {task}=await f.tool("shepherd_ledger",{action:"create",workKey:"launch",title:"Check worker",source:"test",
+    doneWhen:"Verification",nextStep:"Check"},"lead");
+  const launchId=randomUUID();
+  const worker=f.world.addAgent("native-worker",{});
+  await f.database.query(`INSERT INTO relay_spawns(id,workspace_id,user_id,authority_hash,relaycast_workspace_id,
+    actor_id,idempotency_hash,request_hash,agent_name,cli,node_id,state,audit)
+    VALUES ($1,$2,$3,'test','fake-workspace','leader','once','request','native-worker','codex','node','reserved','[]')`,
+    [launchId,f.owner.workspaceId,f.owner.userId]);
+  await f.database.query("UPDATE relay_tasks SET spawn_id=$1,owner_spawn_id=$1 WHERE id=$2",[launchId,task.id]);
+  await f.database.query(`UPDATE shepherd_tasks SET details=jsonb_set(details,'{dispatch}',$1) WHERE task_id=$2`,
+    [JSON.stringify({kind:"spawn",id:randomUUID(),state:"sent"}),task.id]);
+  const report={taskId:task.id,generation:1,sequence:1,status:"active",note:"Starting"};
+  await f.dm(name,JSON.stringify(report),"native-worker");
+  await f.worker.runOnce();
+  const eventId=f.callbacks.find(c=>c.path==="/launch" && !c.data.identityCheck)!.eventId;
+  const send=()=>f.rpc("tools/call",{name:"shepherd_report",arguments:{eventId}},"lead");
+  assert.equal((await send()).structuredContent.error,"unverified_report");
+  await f.database.query("UPDATE relay_spawns SET state='ready',worker_id=$1 WHERE id=$2",[worker.id,launchId]);
+  assert.equal((await send()).structuredContent.state,"active");
+  assert.equal((await f.get(eventId,"lead")).trustedSender,false);
+});
 
 test("the ChatGPT Events group works with Events consent while messaging still requires its own scope", async t => {
   const f = await fixture(t, ["relay:events"]);
@@ -416,6 +533,52 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   assert.deepEqual(summaries.map(result => result.data.addressed).sort(), ["bot-thread", "mention"]);
 });
 
+test("enrollment and source narrowing fence stored subscriptions at ingest and before callback delivery", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const {rows: [pin]} = await f.database.query<{identityId:string;participantId:string;agentId:string}>(`SELECT i.id AS "identityId",
+    i.participant_id AS "participantId",p.agent_remote_id AS "agentId" FROM mcp_chat_identities i
+    JOIN hosted_relay_participants p ON p.id=i.participant_id WHERE i.grant_id=$1`,[f.owner.grantId]);
+  const github = "github.pull_request", slack = "slack.message.created", channel = "C0123456789";
+  const delivery = (path: string) => ({url:"https://connectors.api.openai.com/" + path,secret:WEBHOOK_SECRET});
+  await f.rpc("events/subscribe", {name:github, arguments:{repo:"acme/repo"}, delivery:delivery("primary")}, "work");
+  await f.rpc("events/subscribe", {name:slack, arguments:{channel}, delivery:delivery("slack")}, "work");
+  await f.name("other");
+  await f.rpc("events/subscribe", {name:github, arguments:{repo:"acme/repo"}, delivery:delivery("other")}, "other");
+  async function post(body: object) {
+    const response = await fetch(f.base + PROVIDER_EVENTS_PATH, {
+      method:"POST", headers:{"content-type":"application/json", authorization:"Bearer " + PROVIDER_TOKEN},
+      body:JSON.stringify({workspaceId:f.owner.workspaceId,...body}),
+    });
+    assert.equal(response.status,202);
+    return (await response.json()).queued;
+  }
+  const pr = (number: number) => post({name:github, eventType:"pull_request", deliveryId:"pr-" + number,
+    payload:{action:"opened",repository:{full_name:"acme/repo"},number,pull_request:{number,title:"Change"}}});
+  const message = (offset: number) => post({name:slack,connectionId:"slack-A",
+    record:{_webhook:{eventType:"message.created"},channel,text:"private",ts:(f.clock().getTime()/1000+offset).toFixed(6)}});
+  assert.equal(await pr(1),2);
+  assert.equal(await message(1),1);
+  const [binding] = parseShepherds(JSON.stringify([{...pin,grantId:f.owner.grantId,userId:f.owner.userId,
+    workspaceId:f.owner.workspaceId,agentName:NAMED,repo:"acme/repo",repoId:"42"}]));
+  f.shepherds.push(binding!);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(c=>c.path),["/primary"]);
+  assert.equal(await message(2),0);
+  assert.equal(await pr(2),1);
+  binding!.repo = "acme/other";
+  assert.equal(await pr(3),0);
+  binding!.slackChannelIds.push(channel);
+  assert.equal(await message(3),1);
+  binding!.slackChannelIds.length = 0;
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(c=>c.path),["/primary"]);
+  assert.equal((await f.database.query("SELECT * FROM mcp_chat_event_deliveries WHERE status='failed'")).rows.length,4);
+  binding!.repo = "acme/repo";
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET chat_identity_id=NULL");
+  assert.equal(await pr(4),0);
+});
+
 test("verified provider envelopes deliver filtered GitHub and Slack events to the named inbox", async t => {
   const f = await fixture(t);
   await f.name("work");
@@ -425,7 +588,7 @@ test("verified provider envelopes deliver filtered GitHub and Slack events to th
   const github = "github.pull_request";
   const slack = "slack.message.created";
   await f.rpc("events/subscribe", { name: github, arguments: { repo: "ACME/Repo", actions: ["opened", "dismissed"] }, delivery }, "work");
-  await f.rpc("events/subscribe", { name: slack, arguments: { channel: "#support" }, delivery }, "work");
+  await f.rpc("events/subscribe", { name: slack, arguments: { channelId: "C0123456789" }, delivery }, "work");
   const githubEnvelope = { name: github, workspaceId: f.owner.workspaceId, eventType: "pull_request", deliveryId: "github-1",
     payload: { action: "opened", repository: { full_name: "acme/repo" }, number: 10,
       pull_request: { number: 10, title: "Change", body: "full PR body" }, sender: { login: "developer" } } };
@@ -436,7 +599,9 @@ test("verified provider envelopes deliver filtered GitHub and Slack events to th
     method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body),
   });
   assert.equal((await post(githubEnvelope, "untrusted")).status, 401);
-  assert.deepEqual(await (await post({ ...githubEnvelope, workspaceId: randomUUID() })).json(), { queued: 0 });
+  const unknown = await post({ ...githubEnvelope, workspaceId: randomUUID() });
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(await unknown.json(), { error: "workspace_not_found" });
   assert.deepEqual(await (await post({ ...githubEnvelope, payload: { ...githubEnvelope.payload, action: "closed" } })).json(), { queued: 0 });
   assert.deepEqual(await (await post(githubEnvelope)).json(), { queued: 1 });
   assert.deepEqual(await (await post(githubEnvelope)).json(), { queued: 0 });
@@ -458,6 +623,374 @@ test("verified provider envelopes deliver filtered GitHub and Slack events to th
   assert.deepEqual(Object.fromEntries(githubDetails), { opened: "full PR body", dismissed: "old review dismissed" });
 });
 
+test("a provider event names its workspace by the publisher's rw_ id and is refused unless exactly one matches", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  await f.rpc("events/subscribe", { name: "github.pull_request", arguments: { repo: "acme/repo" },
+    delivery: { url: "https://connectors.api.openai.com/rw", secret: WEBHOOK_SECRET } }, "work");
+  let delivery = 0;
+  const post = async (workspaceId: string) => {
+    const response = await fetch(f.base + PROVIDER_EVENTS_PATH, { method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` },
+      body: JSON.stringify({ name: "github.pull_request", workspaceId, eventType: "pull_request", deliveryId: `rw-${++delivery}`,
+        payload: { action: "opened", repository: { full_name: "acme/repo" }, number: 1,
+          pull_request: { number: 1, title: "Change" }, sender: { login: "developer" } } }) });
+    return [response.status, await response.json()];
+  };
+  const missing = [404, { error: "workspace_not_found" }];
+  assert.deepEqual(await post("rw_0a1b2c3d"), missing);
+  await f.database.query("UPDATE workspaces SET cloud_relay_workspace_id = 'rw_0a1b2c3d' WHERE id = $1", [f.owner.workspaceId]);
+  assert.deepEqual(await post("rw_0a1b2c3d"), [202, { queued: 1 }]);
+  assert.deepEqual(await post("fake-workspace"), [202, { queued: 1 }], "the Relaycast id also names it");
+  assert.deepEqual(await post(f.owner.workspaceId), [202, { queued: 1 }]);
+  assert.deepEqual(await post(`rw_${f.owner.workspaceId}`), [202, { queued: 1 }], "a workspace created here has no Cloud id");
+  assert.deepEqual(await post(`rw_${randomUUID()}`), missing);
+  assert.deepEqual(await post(""), [400, { error: "invalid_request" }]);
+  // Another workspace answering to the same id makes it ambiguous: deliver to neither.
+  const other = { workspace: randomUUID(), organization: randomUUID() };
+  await f.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [other.organization]);
+  await f.database.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
+    VALUES ($1, $2, 'Other', 'rw_0a1b2c3d', 'unused')`, [other.workspace, other.organization]);
+  assert.deepEqual(await post("rw_0a1b2c3d"), missing);
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.filter(row => row.name === "github.pull_request").length, 4);
+});
+
+const eventEnvelope = (workspaceId: string, over: Record<string, unknown> = {}) => ({
+  version: 2, catalogVersion: "test-publisher", name: "github.pull_request", provider: "github", eventType: "pull_request.opened",
+  workspaceId, sourceId: "github:delivery-1", deliveryId: "delivery-1", occurredAt: null,
+  fields: { repo: "Acme/Repo", pullNumber: 10, event: "pull_request", action: "opened", actor: "developer", title: "Change", url: null },
+  summary: 'developer opened pull request Acme/Repo#10 "Change"', ...over,
+});
+
+async function providerFixture(t: test.TestContext) {
+  const f = await fixture(t);
+  const sub = (name: string, args: Record<string, unknown>, path: string, session: string) => f.rpc("events/subscribe",
+    { name, arguments: args, delivery: { url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET } }, session);
+  const post = async (body: object): Promise<[number, unknown]> => {
+    const response = await fetch(f.base + PROVIDER_EVENTS_PATH, { method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` }, body: JSON.stringify(body) });
+    return [response.status, await response.json()];
+  };
+  return { ...f, sub, post };
+}
+
+test("both envelope versions give one event the same id, wake payload and detail", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  await f.sub("github.pull_request", { repo: "ACME/Repo" }, "github", "work");
+  await f.sub("slack.message.created", { channelId: "C0123456789" }, "slack", "work");
+  const workspaceId = f.owner.workspaceId;
+  const github = { workspaceId, eventType: "pull_request.opened", deliveryId: "delivery-1",
+    payload: { action: "opened", repository: { full_name: "Acme/Repo" }, number: 10,
+      pull_request: { number: 10, title: "Change", body: "full body" }, sender: { login: "developer" } } };
+  const slack = { workspaceId, connectionId: "slack-A", record: { _webhook: { eventType: "message.created" }, channel: "C0123456789",
+    channelName: "support", ts: (f.clock().getTime() / 1000 + 2).toFixed(6), text: "hello", user: "U1" } };
+  const pairs = [["github.pull_request", "github", github, githubPullRequestEventFrom(github)!],
+    ["slack.message.created", "slack", slack, slackMessageCreatedEventFrom(slack)!]] as const;
+  for (const [name, provider, old, event] of pairs) {
+    const { summary, ...fields } = event.data;
+    const next = eventEnvelope(workspaceId, { name, provider, sourceId: event.sourceId, fields, summary, detail: event.detail,
+      occurredAt: event.occurredAt?.toISOString() ?? null, recordRef: { path: `/${provider}/record` } });
+    assert.deepEqual(await f.post(next), [202, { queued: 1 }], name);
+    assert.deepEqual(await f.post(next), [202, { queued: 0 }], "a retry");
+    assert.deepEqual(await f.post({ ...next, deliveryId: "another-route" }), [202, { queued: 0 }], "a second ingress route");
+    assert.deepEqual(await f.post({ name, ...old }), [202, { queued: 0 }], "the old shape of the same event");
+    await f.worker.deliver();
+    const wake = f.callbacks.at(-1)!;
+    assert.deepEqual(wake.data, { ...event.data, agent: NAMED });
+    assert.ok(!("detail" in wake) && !("recordRef" in wake));
+    const read = await f.get(wake.eventId, "work");
+    assert.deepEqual(read.detail, event.detail);
+    assert.deepEqual(read.recordRef, { path: `/${provider}/record` });
+  }
+  assert.equal(f.callbacks.length, 2);
+});
+
+test("provider events stay with the chat subscribed to their repository and with their workspace", async t => {
+  const f = await providerFixture(t);
+  await f.name("one", "ChatOne");
+  await f.name("two", "ChatTwo");
+  await f.sub("github.pull_request", { repo: "acme/one" }, "one", "one");
+  await f.sub("github.pull_request", { repo: "acme/two" }, "two", "two");
+  const other = { workspace: randomUUID(), organization: randomUUID() };
+  await f.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [other.organization]);
+  await f.database.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
+    VALUES ($1, $2, 'Other', 'other-workspace', 'unused')`, [other.workspace, other.organization]);
+  const event = (repo: string, workspaceId = f.owner.workspaceId) => eventEnvelope(workspaceId, {
+    sourceId: `github:${repo}`, fields: { ...eventEnvelope("").fields, repo } });
+  assert.deepEqual(await f.post(event("acme/one", other.workspace)), [202, { queued: 0 }]);
+  assert.deepEqual(await f.post(event("Acme/One")), [202, { queued: 1 }]);
+  assert.deepEqual(await f.post(event("acme/three")), [202, { queued: 0 }]);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => row.path), ["/one"]);
+  assert.equal((await f.get(f.callbacks[0]!.eventId, "two")).data, undefined, "the other chat cannot read it");
+  assert.deepEqual(await f.post(event("acme/two")), [202, { queued: 1 }]);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => row.path), ["/one", "/two"]);
+});
+
+test("a version 2 event names its workspace by any id that matches exactly one", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  await f.sub("github.pull_request", { repo: "acme/repo" }, "github", "work");
+  const post = (workspaceId: string) => f.post(eventEnvelope(workspaceId, { sourceId: `github:${workspaceId}` }));
+  const missing = [404, { error: "workspace_not_found" }];
+  assert.deepEqual(await post("rw_0a1b2c3d"), missing);
+  assert.deepEqual(await post(randomUUID()), missing);
+  await f.database.query("UPDATE workspaces SET cloud_relay_workspace_id = 'rw_0a1b2c3d' WHERE id = $1", [f.owner.workspaceId]);
+  const own = f.owner.workspaceId;
+  for (const id of ["rw_0a1b2c3d", "fake-workspace", own, own.toUpperCase(), `rw_${own}`]) assert.deepEqual(await post(id), [202, { queued: 1 }], id);
+  assert.deepEqual(await post(`rw_${randomUUID()}`), missing);
+  const same = (workspaceId: string) => f.post(eventEnvelope(workspaceId, { sourceId: "github:same" }));
+  assert.deepEqual([await same("rw_0a1b2c3d"), await same(own)], [[202, { queued: 1 }], [202, { queued: 0 }]], "one event under either id");
+  const organization = randomUUID();
+  await f.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [organization]);
+  await f.database.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
+    VALUES ($1, $2, 'Other', 'rw_0a1b2c3d', 'unused')`, [randomUUID(), organization]);
+  assert.deepEqual(await post("rw_0a1b2c3d"), missing, "an ambiguous id reaches neither workspace");
+});
+
+test("version 2 refuses unknown events with their own code, and bad envelopes, but not another catalogue version", async t => {
+  const f = await providerFixture(t);
+  const id = f.owner.workspaceId;
+  assert.deepEqual(await f.post(eventEnvelope(id, { name: "acme.widget", provider: "acme" })), [409, { error: "unknown_event" }]);
+  assert.deepEqual(await f.post(eventEnvelope(id, { catalogVersion: "newer", addedLater: true })), [202, { queued: 0 }]);
+  assert.deepEqual(await f.post(eventEnvelope(id, { name: "github.branch" })), [202, { queued: 0 }]);
+  const fields = eventEnvelope(id).fields;
+  for (const over of [{ version: 3 }, { version: null }, { provider: "slack" }, { sourceId: "" }, { occurredAt: "yesterday" }, { occurredAt: undefined },
+    { catalogVersion: undefined }, { summary: undefined }, { workspaceId: "a\0b" }, { fields: { ...fields, agent: "someone" } },
+    { fields: { ...fields, summary: "x" } }, { fields: { ...fields, text: "x" } }, { fields: { ...fields, nested: { a: 1 } } }, { fields: { ...fields, list: ["a", 1] } }, { fields: { ...fields, list: [["a"]] } }]) {
+    assert.deepEqual(await f.post(eventEnvelope(id, over)), [400, { error: "invalid_request" }], JSON.stringify(over));
+  }
+  const deep = JSON.stringify(eventEnvelope(id, { detail: { nested: 0 } })).replace('"nested":0', `"nested":${"[".repeat(100_000)}${"]".repeat(100_000)}`);
+  assert.equal((await acceptProviderEnvelope(f.database, deep, f.clock())).status, 400, "nesting that would overflow the stack");
+  const keys = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`f${index}`, 1]));
+  const strings = (count: number, value: string) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`f${index}`, value]));
+  assert.equal((await f.post(eventEnvelope(id, { fields: keys(32) })))[0], 202);
+  assert.equal((await f.post(eventEnvelope(id, { fields: strings(7, "é".repeat(512)) })))[0], 202);
+  assert.equal((await f.post(eventEnvelope(id, { fields: { list: Array(64).fill("x") }, detail: { text: "x".repeat(65_000) } })))[0], 202);
+  for (const [over, limit] of [[{ fields: { list: Array(65).fill("x") } }, "fields: 64 items per list"],
+    [{ fields: { list: ["é".repeat(129)] } }, "fields: 256 bytes per list item"], [{ fields: keys(33) }, "fields: 32 keys"], [{ fields: { a: "é".repeat(513) } }, "fields: 1024 bytes per string"],
+    [{ fields: strings(8, "x".repeat(1024)) }, "fields: 8192 bytes"], [{ detail: { text: "x".repeat(64 * 1024) } }, "detail: 65536 bytes"]] as const) {
+    assert.deepEqual(await f.post(eventEnvelope(id, over)), [413, { error: "event_too_large", limit }]);
+  }
+});
+
+test("issue events carry their labels as a list", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  const { id } = await f.sub("github.pull_request", { repo: "acme/repo" }, "issues", "work");
+  // Subscribe parsing does not offer github.issue yet, so store what it would.
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET event_name = 'github.issue', arguments = $2 WHERE id = $1",
+    [id, { repo: "acme/repo", labels: ["bug", "urgent"] }]);
+  const post = (source: string, labels: string[], label: string | null = null) => f.post(eventEnvelope(f.owner.workspaceId, { name: "github.issue",
+    sourceId: source, fields: { repo: "Acme/Repo", issueNumber: 4, event: "issues", action: "labeled", labels, label } }));
+  assert.deepEqual(await post("other", ["docs"]), [202, { queued: 0 }]);
+  assert.deepEqual(await post("any", ["docs", "Bug"]), [202, { queued: 1 }]);
+  assert.deepEqual(await post("removed", [], "Urgent"), [202, { queued: 1 }]);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => (row.data as unknown as { labels: string[] }).labels).sort(), [[], ["docs", "Bug"]]);
+});
+
+test("a provider this server has no code for is delivered from catalogue data alone", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  const sub = await f.sub("github.pull_request", { repo: "acme/repo" }, "widget", "work");
+  // Subscribe parsing is not catalogue-driven yet, so store what it would.
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET event_name = 'acme.widget', arguments = $2 WHERE id = $1",
+    [sub.id, { shelf: "top" }]);
+  const catalog = { version: "test", events: [{ name: "acme.widget", providerId: "acme",
+    filters: [{ argument: "shelf", fields: ["shelf"], normalize: ["lowercase" as const], required: true as const }] }] };
+  const post = (shelf: string) => acceptProviderEnvelope(f.database, JSON.stringify(eventEnvelope(f.owner.workspaceId,
+    { name: "acme.widget", provider: "acme", sourceId: `acme:${shelf}`, fields: { shelf }, summary: "Moved\0",
+      detail: { "Shelf\0 name": "a\0b" } })), f.clock(), f.shepherds, catalog);
+  assert.deepEqual(await post("bottom"), { status: 202, body: { queued: 0 } });
+  assert.deepEqual(await post("Top"), { status: 202, body: { queued: 1 } });
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => [row.name, row.data]), [["acme.widget", { shelf: "Top", summary: "Moved\uFFFD", agent: NAMED }]]);
+  assert.deepEqual((await f.get(f.callbacks[0]!.eventId, "work")).detail, { "Shelf\uFFFD name": "a\uFFFDb" });
+});
+
+test("a version 2 event cannot get round a shepherd assignment", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  await f.sub("github.pull_request", { repo: "acme/repo" }, "repo", "work");
+  await f.sub("github.pull_request", { repo: "acme/other" }, "other", "work");
+  await f.sub("slack.message.created", { channelId: "C0123456789" }, "slack", "work");
+  await f.name("free", "OtherChat");
+  await f.sub("github.pull_request", { repo: "acme/other" }, "free", "free");
+  const pr = (repo: string, source: string, more: Record<string, unknown> = {}) => f.post(eventEnvelope(f.owner.workspaceId,
+    { sourceId: source, fields: { repo, pullNumber: 7, event: "pull_request", action: "opened", messageId: source, ...more } }));
+  const slack = (source: string) => f.post(eventEnvelope(f.owner.workspaceId, { name: "slack.message.created", provider: "slack", sourceId: source,
+    fields: { channel: "C0123456789", messageId: source } }));
+  const queued = (count: number) => [202, { queued: count }];
+  assert.deepEqual([await pr("acme/other", "before"), await slack("slack-before")], [queued(2), queued(1)]);
+  const { rows: [pin] } = await f.database.query<{ identityId: string; participantId: string; agentId: string }>(`SELECT i.id AS "identityId",
+    i.participant_id AS "participantId", p.agent_remote_id AS "agentId" FROM mcp_chat_identities i
+    JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1 AND p.agent_name = $2`, [f.owner.grantId, NAMED]);
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...pin, grantId: f.owner.grantId, userId: f.owner.userId,
+    workspaceId: f.owner.workspaceId, agentName: NAMED, repo: "acme/repo", repoId: "42" }])));
+  assert.deepEqual(await pr("Acme/Repo", "mine"), queued(1));
+  assert.deepEqual([await pr("acme/other", "after"), await slack("slack-after")], [queued(1), queued(0)], "only the unassigned chat gets the other repository");
+  assert.deepEqual(await pr("acme/other", "mine", { leaked: "other repository" }), queued(1), "another repository's repeat reaches only the unassigned chat");
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => `${row.path} ${row.data.messageId}`).sort(), ["/free after", "/free before", "/free mine", "/repo mine"],
+    "events queued before the assignment are not sent either");
+  assert.ok(!("leaked" in f.callbacks.find(row => row.path === "/repo")!.data), "nor merged into the event it has");
+});
+
+test("an assigned chat in an rw_ workspace gets only its repository and approved Slack channels", async t => {
+  const f = await providerFixture(t);
+  const [listed, unlisted] = ["C0123456789", "C9999999999"];
+  await f.database.query("UPDATE workspaces SET cloud_relay_workspace_id = 'rw_0a1b2c3d' WHERE id = $1", [f.owner.workspaceId]);
+  await f.name("work");
+  // Subscribed before the assignment, so ingest has to refuse them itself.
+  for (const repo of ["acme/repo", "acme/other"]) await f.sub("github.pull_request", { repo }, repo.slice(5), "work");
+  for (const channelId of [listed, unlisted]) await f.sub("slack.message.created", { channelId }, channelId, "work");
+  const { rows: [pin] } = await f.database.query<{ identityId: string; participantId: string; agentId: string }>(`SELECT i.id AS "identityId",
+    i.participant_id AS "participantId", p.agent_remote_id AS "agentId" FROM mcp_chat_identities i
+    JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1`, [f.owner.grantId]);
+  const [binding] = parseShepherds(JSON.stringify([{ ...pin, grantId: f.owner.grantId, userId: f.owner.userId,
+    workspaceId: f.owner.workspaceId, agentName: NAMED, repo: "acme/repo", repoId: "42" }]));
+  f.shepherds.push(binding!);
+
+  const pr = (repo: string, source: string) => f.post(eventEnvelope("rw_0a1b2c3d",
+    { sourceId: source, fields: { repo, pullNumber: 7, event: "pull_request", action: "opened", messageId: source } }));
+  const slack = (channel: string, source: string) => f.post(eventEnvelope("rw_0a1b2c3d", { name: "slack.message.created", provider: "slack",
+    sourceId: source, fields: { channel, messageId: source } }));
+  const subscribe = async (name: string, args: Record<string, unknown>) => (await f.requestRpc("events/subscribe",
+    { name, arguments: args, delivery: { url: "https://connectors.api.openai.com/new", secret: WEBHOOK_SECRET } }, "work")).error?.message;
+  const queued = (count: number) => [202, { queued: count }];
+  const outside = "This source is outside this shepherd assignment.";
+
+  assert.deepEqual([await pr("acme/repo", "repo"), await pr("acme/other", "other-repo")], [queued(1), queued(0)]);
+  assert.deepEqual(await slack(listed, "no-channels"), queued(0), "an empty allowlist allows no channel");
+  assert.equal(await subscribe("slack.message.created", { channelId: listed }), outside);
+  assert.equal(await subscribe("github.pull_request", { repo: "acme/other" }), outside);
+  assert.equal(await subscribe("github.pull_request", { repo: "acme/repo" }), undefined);
+
+  binding!.slackChannelIds.push(listed);
+  assert.deepEqual([await slack(listed, "listed"), await slack(unlisted, "unlisted")], [queued(1), queued(0)]);
+  assert.equal(await subscribe("slack.message.created", { channelId: listed }), undefined);
+  assert.equal(await subscribe("slack.message.created", { channelId: unlisted }), outside);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => row.data.messageId).sort(), ["listed", "repo"]);
+
+  // Narrowing the assignment also stops what is already queued.
+  f.callbacks.length = 0;
+  f.advance();
+  assert.deepEqual([await pr("acme/repo", "repo-late"), await slack(listed, "slack-late")], [queued(2), queued(2)]);
+  binding!.repo = "acme/other";
+  binding!.slackChannelIds.length = 0;
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks, []);
+
+  assert.equal((await f.post({ ...eventEnvelope("rw_0a1b2c3d"), fields: "no" }))[0], 400);
+  assert.deepEqual(await f.post(eventEnvelope("rw_ffffffff")), [404, { error: "workspace_not_found" }]);
+});
+
+test("a repeat merges into the stored event, and a Slack mention wakes each subscription once in either order", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  await f.sub("slack.message.created", { channelId: "C0123456789" }, "all", "work");
+  // Subscribe parsing does not take the mention filter yet, so store what it would.
+  const mentionSub = async (path: string, session: string) => {
+    const { id } = await f.sub("slack.message.created", { channelId: "C0123456789" }, path, session);
+    await f.database.query("UPDATE mcp_chat_event_subscriptions SET arguments = $2 WHERE id = $1", [id, { channel: "c0123456789", mention: true }]);
+  };
+  await mentionSub("mention", "work");
+  await f.name("other", "OtherChat");
+  await mentionSub("only", "other");
+  const copy = (post: string, mention: boolean, more: Record<string, unknown> = {}) => f.post(eventEnvelope(f.owner.workspaceId, {
+    name: "slack.message.created", provider: "slack", sourceId: `slack:${post}`, deliveryId: `${post}-${mention}`, summary: `copy ${mention}`,
+    fields: { channel: "C0123456789", messageId: post, mention, ...more } }));
+  const queued = (count: number) => [202, { queued: count }];
+  assert.deepEqual([await copy("a", false), await copy("a", true, { messageId: "changed", added: 1 }), await copy("a", true), await copy("a", false)],
+    [queued(1), queued(2), queued(0), queued(0)]);
+  assert.deepEqual([await copy("b", true), await copy("b", false)], [queued(3), queued(0)]);
+  const full = Object.fromEntries(Array.from({ length: 29 }, (_, index) => [`f${index}`, 1]));
+  assert.deepEqual([await copy("c", false, full), await copy("c", true, { extra: 1 })], [queued(1), queued(2)], "a full event can still be raised");
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => `${row.data.messageId} ${row.path}`).sort(),
+    ["a /all", "a /mention", "b /all", "b /mention", "b /only", "c /all", "c /mention", "c /only", "changed /only"], "a chat that stored no earlier copy keeps the one it matched");
+  const data = f.callbacks.filter(row => row.path === "/mention").map(row => row.data as unknown as Record<string, unknown>)
+    .sort((left, right) => String(left.messageId).localeCompare(String(right.messageId)));
+  assert.deepEqual(data, [
+    { channel: "C0123456789", messageId: "a", mention: true, added: 1, summary: "copy false", agent: NAMED },
+    { channel: "C0123456789", messageId: "b", mention: true, summary: "copy true", agent: NAMED },
+    { channel: "C0123456789", messageId: "c", mention: true, ...full, summary: "copy false", agent: NAMED },
+  ], "new keys are added up to the field limit and mention is raised, never lowered; nothing else changes");
+});
+
+test("a connection filter uses this server's connection, found by the provider's account", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  const connection = randomUUID();
+  await f.database.query(`INSERT INTO integration_connections (id, workspace_id, provider, auth_mode, status, credentials_ciphertext, account_id)
+    VALUES ($1, $2, 'slack', 'oauth2', 'ready', 'v2.unused', 'T0123456')`, [connection, f.owner.workspaceId]);
+  const args = { channelId: "C0123456789" };
+  await f.sub("slack.message.created", args, "any", "work");
+  await f.sub("slack.message.created", { ...args, connectionId: connection }, "mine", "work");
+  for (const connectionId of [randomUUID(), "publisher-id"]) {
+    const refused = await f.requestRpc("events/subscribe", { name: "slack.message.created", arguments: { ...args, connectionId },
+      delivery: { url: "https://connectors.api.openai.com/unknown", secret: WEBHOOK_SECRET } }, "work");
+    assert.equal(refused.error?.message, "arguments.connectionId is not a connected account in this workspace.");
+  }
+  const post = (source: string, over: Record<string, unknown>) => f.post(eventEnvelope(f.owner.workspaceId, { name: "slack.message.created", provider: "slack",
+    sourceId: source, connectionId: connection, fields: { channel: "C0123456789", messageId: source, connectionId: connection }, ...over }));
+  assert.deepEqual(await post("none", {}), [202, { queued: 1 }], "the envelope's own connection id is never compared");
+  assert.deepEqual(await post("other", { providerAccountId: "T9999999" }), [202, { queued: 1 }]);
+  assert.deepEqual(await post("mine", { providerAccountId: "T0123456", connectionId: "publisher-id" }), [202, { queued: 2 }]);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => [row.data.messageId, row.path, (row.data as unknown as { connectionId: string | null }).connectionId]).sort(),
+    [["mine", "/any", connection], ["mine", "/mine", connection], ["none", "/any", null], ["other", "/any", null]]);
+});
+
+test("a Slack subscription takes a channel ID and refuses a name, but one stored by name can be cancelled", async t => {
+  const f = await providerFixture(t);
+  const subscribe = async (args: Record<string, unknown>) => (await f.requestRpc("events/subscribe", { name: "slack.message.created", arguments: args,
+    delivery: { url: "https://connectors.api.openai.com/slack", secret: WEBHOOK_SECRET } })).error?.message;
+  for (const args of [{ channel: "#support" }, { channelId: "general" }, { channel: "cat-pictures" }, { channelId: "general1" }, { channel: "design2024" }, { channelId: "c0123456789" }]) assert.match(await subscribe(args), /channel names are not supported/);
+  assert.match(await subscribe({}), /channelId is required/);
+  assert.match(await subscribe({ channelId: "C0123456789", channel: "C9999999999" }), /different channels/);
+  for (const args of [{ channelId: "CABCDEFGH" }, { channel: "#C0123456789" }]) assert.equal(await subscribe(args), undefined);
+  const { id } = (await f.rpc("events/subscribe", { name: "slack.message.created", arguments: { channelId: "C0000000001" },
+    delivery: { url: "https://connectors.api.openai.com/slack", secret: WEBHOOK_SECRET } }));
+  const url = "https://connectors.api.openai.com/slack";
+  const byName = `sub_${hashSecret(JSON.stringify([f.owner.grantId, hashSecret(url), "slack.message.created", { channel: "support" }])).slice(0, 32)}`;
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET id = $2, arguments = $3 WHERE id = $1", [id, byName, { channel: "support" }]);
+  const mine = async () => (await f.tool("relay_events_status")).subscriptions.map((sub: { id: string; status?: string }) => [sub.id, sub.status]);
+  const letters = (await f.rpc("events/subscribe", { name: "slack.message.created", arguments: { channelId: "CABCDEFGH" },
+    delivery: { url, secret: WEBHOOK_SECRET } })).id;
+  const listed = Object.fromEntries(await mine());
+  assert.equal(listed[byName], "needs_renewal");
+  assert.ok(letters in listed && listed[letters] === undefined, "an ID without digits is not taken for a name");
+  const warned: unknown[] = [];
+  t.mock.method(console, "warn", (_message: string, data: unknown) => warned.push(data));
+  await f.worker.reportNameSubscriptions();
+  assert.deepEqual(warned, [{ subscription: byName }]);
+  const post = (source: string) => f.post(eventEnvelope(f.owner.workspaceId, { name: "slack.message.created", provider: "slack", sourceId: source,
+    fields: { channel: "C7777777777", channelName: "support", messageId: source } }));
+  assert.deepEqual(await post("before"), [202, { queued: 0 }]);
+  assert.equal(await subscribe({ channelId: "C7777777777" }), undefined);
+  assert.deepEqual(await post("after"), [202, { queued: 1 }], "subscribing again by ID wakes");
+  await f.rpc("events/unsubscribe", { name: "slack.message.created", arguments: { channel: "#Support" }, delivery: { url } });
+  assert.equal((await f.status(byName)).status, "cancelled");
+});
+
+test("provider subscription ids still hash the same normalized filters", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  const url = "https://connectors.api.openai.com/ids";
+  const expected = (name: string, filters: object) => `sub_${hashSecret(JSON.stringify([f.owner.grantId, hashSecret(url), name, filters])).slice(0, 32)}`;
+  assert.equal((await f.sub("slack.message.created", { channel: "C0123456789" }, "ids", "work")).id, expected("slack.message.created", { channel: "c0123456789" }));
+  assert.equal((await f.sub("slack.message.created", { channelId: "C0123456789" }, "ids", "work")).id, expected("slack.message.created", { channel: "c0123456789" }), "one subscription however the channel is given");
+  assert.equal((await f.sub("slack.message.created", { channelId: "CABCDEFGH" }, "ids", "work")).id, expected("slack.message.created", { channel: "cabcdefgh" }), "an ID without digits too");
+  assert.equal((await f.sub("github.pull_request", { actions: ["Opened", "closed"], repo: "ACME/Repo", pullNumber: "7" }, "ids", "work")).id,
+    expected("github.pull_request", { repo: "acme/repo", pullNumber: 7, actions: ["closed", "opened"] }));
+});
+
 test("the newest provider subscription cannot intercept Relay identity checks or provider retries", async t => {
   const f = await fixture(t);
   const relay = await f.subscribe("relay");
@@ -469,7 +1002,7 @@ test("the newest provider subscription cannot intercept Relay identity checks or
   });
   f.advance();
   const slack = await f.rpc("events/subscribe", {
-    name: "slack.message.created", arguments: { channel: "support" }, delivery: provider("slack"),
+    name: "slack.message.created", arguments: { channel: "C0123456789" }, delivery: provider("slack"),
   });
   await f.name("work");
   assert.deepEqual((await f.checks()).map(row => row.subscription_id), [relay.id]);

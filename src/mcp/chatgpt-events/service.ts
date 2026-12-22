@@ -1,14 +1,16 @@
+import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { CallbackVerifier } from "./callback.js";
 import { randomUUID } from "node:crypto";
 import { encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
-import { ChatEventsError, MCP_EVENTS_ERRORS, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter, type ChatEventName } from "./protocol.js";
+import { ChatEventsError, MCP_EVENTS_ERRORS, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
-import { SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS } from "./slack-message.js";
+import { SLACK_CHANNEL_NAME_REASON, SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS, storedBySlackChannelName } from "./slack-message.js";
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
 import { messageSteps, replyPreference, type ReplyChoice } from "./replies.js";
+import { catalogEvent } from "./event-catalog.js";
 import { jsonbEventFields } from "./event-text.js";
 import { retireChatCallbacks } from "./retire.js";
 
@@ -21,6 +23,7 @@ type Subscription = {
   agent_name: string;
   sender_filter: string | null;
   event_name: string;
+  arguments: Record<string, unknown>;
   retired: boolean;
   status: "active" | "superseded" | "cancelled";
   refresh_before: string | Date;
@@ -29,11 +32,13 @@ type Subscription = {
 
 export type RelayEvent = {
   eventId: string;
-  name: ChatEventName;
+  name: string;
   timestamp: string;
   cursor: string;
   data: Record<string, unknown>;
   detail?: Record<string, unknown>;
+  /** Where the full provider record is. Like detail, only get_event returns it. */
+  recordRef?: { id?: string; url?: string; path?: string };
 };
 
 type EventRow = {
@@ -51,21 +56,29 @@ const MAX_CALLBACKS_PER_GRANT = 50;
 const RELEASED_CALLBACK = "This subscription's Relay chat identity was removed. Set up a new subscription for the chat you want to receive messages.";
 const CHECK_TEXT = "Agent Relay identity check. Fetch this event so Agent Relay can identify the chat. Do not reply or leave a note.";
 
-export function relayEvent(id: string, now: Date, data: Record<string, unknown>, name: ChatEventName = RELAY_MESSAGE_EVENT,
-  detail?: Record<string, unknown>): RelayEvent {
+export function relayEvent(id: string, now: Date, data: Record<string, unknown>, name: string = RELAY_MESSAGE_EVENT,
+  detail?: Record<string, unknown>, recordRef?: RelayEvent["recordRef"]): RelayEvent {
   return { eventId: id, name, timestamp: now.toISOString(), cursor: id, data: jsonbEventFields(data),
-    ...(detail ? { detail: jsonbEventFields(detail) } : {}) };
+    ...(detail ? { detail: jsonbEventFields(detail) } : {}), ...(recordRef ? { recordRef: jsonbEventFields(recordRef) } : {}) };
 }
 
 function subscriptionKey(grant: string, args: ReturnType<typeof parseSubscription>) {
   const callbackHash = hashSecret(args.url);
-  const scope = args.name === RELAY_MESSAGE_EVENT ? [grant, callbackHash] : [grant, callbackHash, args.name, args.filters];
+  // Slack's channelId only marks channel as an id, so it stays out of the hash and existing ids do not change.
+  const scope = args.name === RELAY_MESSAGE_EVENT ? [grant, callbackHash]
+    : [grant, callbackHash, args.name, { ...args.filters, channelId: undefined }];
   return { id: `sub_${hashSecret(JSON.stringify(scope)).slice(0, 32)}`, callbackHash };
+}
+
+export function providerAllowed(b: ShepherdBinding, name: string, data: Record<string,unknown>) {
+  if (name.startsWith("github.")) return typeof data.repo === "string" && b.repo.toLowerCase() === data.repo.toLowerCase();
+  if (name.startsWith("slack.")) return typeof data.channel === "string" && b.slackChannelIds.includes(data.channel.toUpperCase());
+  return name.startsWith("relay.");
 }
 
 export class ChatEvents {
   constructor(readonly database: Database, readonly keyring: EncryptionKeyring, readonly clock = () => new Date(),
-    readonly providerEventsEnabled = false, transport?: typeof fetch) { this.verifier = new CallbackVerifier(transport); }
+    readonly providerEventsEnabled = false, transport?: typeof fetch, readonly shepherds: readonly ShepherdBinding[] = []) { this.verifier = new CallbackVerifier(transport); }
   private readonly verifier: CallbackVerifier;
 
   async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>) {
@@ -121,6 +134,12 @@ export class ChatEvents {
     if (args.name !== RELAY_MESSAGE_EVENT && !this.providerEventsEnabled) {
       throw new ChatEventsError("No event by that name. events/list returns the events this server offers.", MCP_EVENTS_ERRORS.notFound, { kind: "event", name: args.name });
     }
+    if (args.filters.connectionId !== undefined) {
+      // A filter on a connection this workspace does not have could never match.
+      const known = await this.database.query("SELECT 1 FROM integration_connections WHERE id::text = $1 AND workspace_id = $2 AND provider = $3",
+        [args.filters.connectionId, oauth.access.principal.workspaceId, catalogEvent(args.name)?.providerId]);
+      if (!known.rows.length) throw new ChatEventsError("arguments.connectionId is not a connected account in this workspace.");
+    }
     const { id, callbackHash } = subscriptionKey(oauth.access.grantId, args);
     await this.verifier.verify(oauth.access.grantId, id, args.url, args.secret);
     const relayWake = args.name === RELAY_MESSAGE_EVENT;
@@ -136,6 +155,13 @@ export class ChatEvents {
         if (prior?.retired) throw new ChatEventsError(RELEASED_CALLBACK, MCP_EVENTS_ERRORS.forbidden);
         const requestIdentity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
         const identity = await resolveStickyChatIdentity(tx, grant, relay, prior, requestIdentity, session, args.chat, this.keyring);
+        const protectedInbox = this.shepherds.find(b => b.participantId === identity?.participant_id || b.participantId === prior?.participant_id);
+        if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox || identity?.id !== protectedInbox.identityId)) {
+          throw new ChatEventsError("Only the assigned chat can bind this subscription.", -32003);
+        }
+        if (protectedInbox && !providerAllowed(protectedInbox,args.name,args.filters)) {
+          throw new ChatEventsError("This source is outside this shepherd assignment.", -32003);
+        }
         if (identity && !await chatIdentityStillBound(tx, grant, identity)) throw new Error("Chat identity changed.");
         const inbox = identity ? { id: identity.participant_id, name: identity.agent_name } : defaultInbox;
         if (!inbox) return null;
@@ -241,6 +267,8 @@ export class ChatEvents {
         id: row.id, name: row.event_name, agent: row.agent_name, active: row.status === "active",
         arguments: withoutSelfSenderFilter(row.sender_filter, row.agent_name) ? { from: row.sender_filter } : {},
         refreshBefore: row.refresh_before,
+        ...(row.event_name === SLACK_MESSAGE_CREATED_EVENT && storedBySlackChannelName(row.arguments)
+          ? { status: "needs_renewal", reason: SLACK_CHANNEL_NAME_REASON } : {}),
       })));
   }
 
@@ -387,6 +415,7 @@ export class ChatEvents {
     const prior = (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions
       WHERE id = $1 AND grant_id = $2 AND status <> 'cancelled' AND refresh_before > $3`, [subId, grant, now])).rows[0];
     if (!prior) return "not_a_live_chat";
+    if (this.shepherds.some(b => b.participantId === identity.participant_id || b.participantId === prior.participant_id)) return "already_bound_elsewhere";
     if (prior.chat_identity_id && prior.participant_id === identity.participant_id) return "already_bound";
     if (prior.chat_identity_id) return "already_bound_elsewhere";
     await this.moveSubscription(tx, prior, identity.id, { id: identity.participant_id, name: identity.agent_name }, now);
@@ -433,6 +462,9 @@ export class ChatEvents {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
       const event = (await tx.query<EventRow>("SELECT * FROM mcp_chat_events WHERE id = $1 AND grant_id = $2", [eventId, grant])).rows[0];
       if (!event) return null;
+      const protectedInbox = this.shepherds.find(b => b.participantId === event.participant_id);
+      if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox ||
+        !providerAllowed(protectedInbox, event.payload.name, event.payload.data))) return null;
       if (event.check_subscription_id) {
         if (forReply) return null;
         const done = (outcome: string) => ({ eventId, identity_check: outcome, next_steps: ["Do nothing else for this identity check."] });
@@ -448,6 +480,12 @@ export class ChatEvents {
       const own = identity ? event.participant_id === identity.participant_id : await this.isDefaultEvent(tx, grant, event.participant_id);
       if (own) {
         if (event.payload.name === RELAY_MESSAGE_EVENT) {
+          if ("shepherdWake" in event.payload.data && event.payload.data.shepherdWake === true) {
+            const scope = assigned(this.shepherds,oauth,identity);
+            if (forReply || !scope || scope.repoId !== event.payload.detail?.repoId) return null;
+            return { ...event.payload, trustedSender: false, replyMode: "never" as const,
+              nextSteps: "Reconciliation alert. Read shepherd_ledger and verify current evidence. Never reply to this event." };
+          }
           const steps = await messageSteps(tx, grant, event.participant_id, {
             userId: oauth.access.principal.userId, workspaceId: oauth.access.principal.workspaceId, relaycastWorkspaceId: relay,
           }, event.payload.data, oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE));
@@ -479,10 +517,13 @@ export class ChatEvents {
           AND p.workspace_id = g.workspace_id AND p.user_id = g.user_id
         WHERE g.id = $1 AND p.relaycast_workspace_id = $2 AND p.chat_grant_id IS NULL`, [grant, relay])).rows[0]?.id;
       if (!participant) return [];
+      const protectedInbox = this.shepherds.find(b => b.participantId === participant);
+      if (protectedInbox && assigned(this.shepherds,oauth,identity)!==protectedInbox) return [];
       return (await tx.query<{ payload: RelayEvent }>(`SELECT payload FROM mcp_chat_events
         WHERE grant_id = $1 AND participant_id = $2 AND check_subscription_id IS NULL
-        ORDER BY created_at DESC, id DESC LIMIT $3`, [grant, participant, limit])).rows.map(row => {
-        const { detail: _detail, ...event } = row.payload;
+        ORDER BY created_at DESC, id DESC LIMIT $3`, [grant, participant, limit])).rows.filter(({payload}) =>
+          !protectedInbox || providerAllowed(protectedInbox,payload.name,payload.data)).map(row => {
+        const { detail: _detail, recordRef: _recordRef, ...event } = row.payload;
         return event;
       });
     });
