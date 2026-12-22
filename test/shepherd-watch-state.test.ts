@@ -527,3 +527,25 @@ test("a landed tip behind main still requires independent verification against t
   await run({ ...close, revision: 3 });
   assert.equal((await get()).state, "done");
 });
+
+test("a skipped CI failure needs passing evidence and retires approvals before review", async t => {
+  for (const workflow of ["pulls", "branches"] as const) {
+    const { now, apply, run, get, proof, refresh, check, close } = await readinessFixture(t, workflow);
+    const live = workflow === "pulls" ? proof : undefined;
+    await apply();
+    await run({ ...refresh, revision: 0, approvalRef: "before" }, live);
+    const started = now();
+    await run({ ...check, revision: 1 });
+    await apply({ ci: "failing", ready: false }, started);
+    for (let i = 0; i < 2; i++) {
+      await apply({ ci: "unknown", ready: false });
+      await assert.rejects(run({ ...refresh, revision: 2 }, live), /verification_blocked/);
+      await assert.rejects(run({ ...close, revision: 2 }), /verification_blocked/);
+    }
+    await apply();
+    await run({ ...refresh, revision: 2 }, live);
+    assert.equal((await get()).details.approvalRef, undefined);
+    await run({ ...close, revision: 3 });
+    assert.equal((await get()).state, "done");
+  }
+});

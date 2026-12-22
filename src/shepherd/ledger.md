@@ -105,7 +105,9 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   landed and main has advanced. A subsequent main change still requires
   a fresh check. Existing tasks need this check before completion.
   After a CI failure or pending check, verify passing CI before clearing
-  the watch block. Watched PRs require passing CI and zero unresolved
+  the watch block. An unknown rollup for that head preserves the CI
+  requirement. A fresh check after a skipped regression retires the
+  previous approval reference. Watched PRs require passing CI and zero unresolved
   feedback. An open PR's clean review cannot contradict the observed
   blockers on its head. A newer open-PR observation after a terminal
   review or on another head requires a fresh review, including when a

@@ -90,6 +90,10 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
             OR ($4='branches' AND o.evidence->>'base' IS DISTINCT FROM EXCLUDED.evidence->>'base')
             THEN jsonb_build_object('lastBlockedAt', GREATEST($7::bigint,(o.evidence->>'lastBlockedAt')::bigint))
           WHEN o.evidence ? 'lastBlockedAt' THEN jsonb_build_object('lastBlockedAt',o.evidence->'lastBlockedAt')
+          ELSE '{}'::jsonb END || CASE
+          WHEN EXCLUDED.evidence->>'ci'='unknown' AND o.evidence->>'head'=EXCLUDED.evidence->>'head'
+            AND (o.evidence->>'ci' IN ('pending','failing') OR o.evidence ? 'requiresPassingCi')
+            THEN '{"requiresPassingCi":true}'::jsonb
           ELSE '{}'::jsonb END
       RETURNING ref_key,changed_at=$5 AS changed`,[...keys,now,JSON.stringify(records),+now]);
     for(const row of rows.rows) if(row.changed) changed.push(row.ref_key);
