@@ -140,6 +140,7 @@ import { createMessagingHandler, credentialJsonWriter, MessagingHttpError } from
 import { createDelegationHandler } from "./delegation/routes.js";
 import { ConnectionError } from "./admin/connections.js";
 import { GithubUnavailable } from "./delegation/gates.js";
+import { createGithubReader } from "./delegation/github.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { DelegationSigner } from "./delegation/jws.js";
 import { GITHUB_ACTIONS_OIDC_ISSUER, workflowOidcVerifier } from "./delegation/oidc.js";
@@ -717,6 +718,21 @@ export function createApp(input: {
     browserOrigins,
   });
   const customerSupportNotice = createCustomerSupportNoticeHandler(config, store, messagingDeps);
+  // The workspace's GitHub connection (App installation or OAuth), when it has one, as Cloud's installation reader.
+  // No connection (404 connection_not_found) is "not installed": registration may fall back to the public API.
+  // Any other failure is an outage: no fallback (registration answers 503).
+  const delegationGithubToken = async (workspaceId: string, userId: string | null) => {
+    if (!admin) return null;
+    try {
+      return (await admin.connections.runtimeToken({ workspaceId, provider: "github",
+        actor: userId ? { kind: "user", userId } : { kind: "service", subject: "delegation-gate-redeem" } })).accessToken;
+    } catch (error) {
+      if (error instanceof ConnectionError && error.status === 404) return null;
+      throw new GithubUnavailable();
+    }
+  };
+  const delegationGithub = (workspaceId: string) => createGithubReader({
+    fetchImpl: input.delegationGithubFetch ?? globalThis.fetch, token: () => delegationGithubToken(workspaceId, null) });
   // Owner-named trusted delegates (docs/owner-delegates.md). Off per
   // workspace until an admin turns delegation_enabled on.
   const delegation = createDelegationHandler({
@@ -742,19 +758,8 @@ export function createApp(input: {
     }),
     oidcIssuers: [GITHUB_ACTIONS_OIDC_ISSUER, ...(config.delegationOidcIssuers ?? [])],
     githubFetch: input.delegationGithubFetch ?? globalThis.fetch,
-    // The workspace's GitHub connection (App installation or OAuth), when it has one, as Cloud's installation reader.
-    // No connection (404 connection_not_found) is "not installed": registration may fall back to the public API.
-    // Any other failure is an outage: no fallback (registration answers 503).
-    githubToken: async (workspaceId, userId) => {
-      if (!admin) return null;
-      try {
-        return (await admin.connections.runtimeToken({ workspaceId, provider: "github",
-          actor: userId ? { kind: "user", userId } : { kind: "service", subject: "delegation-gate-redeem" } })).accessToken;
-      } catch (error) {
-        if (error instanceof ConnectionError && error.status === 404) return null;
-        throw new GithubUnavailable();
-      }
-    },
+    githubToken: delegationGithubToken,
+    github: delegationGithub,
     // Never provisions: these lookups can run before any caller is proven.
     relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
     rateLimit: (res, key, rule) => rateLimit(res, key, rule, "rate_limited", "Too many delegation requests; retry later"),
@@ -961,6 +966,7 @@ export function createApp(input: {
   } : null;
   const mcp = createMcpHandler({
     config, store, browserOrigins, siteBaseUrl, fetchImpl: input.messagingFetch, providerProbes,
+    delegationGithub,
     onError: (error, context) => telemetry?.observeError(error, context),
     ...(agentLinks ? { webhookInbox: agentLinks } : {}),
     ...(amp ? { amp: amp.deps } : {}),
