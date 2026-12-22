@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { verifyWebhook } from "../src/amp/webhook.js";
+import { draftRequest } from "../src/assistants/draft-request.js";
 import { assistantSetup, deadline, WEBHOOK_ORIGIN } from "./support/assistants.js";
 import { copilotDesktopSetup } from "./support/copilot-desktop.js";
 import { testFeatures } from "./support/features.js";
@@ -38,6 +39,15 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot an
     const question = { text: "Did James book a demo?", idempotencyKey: provider, expiresAt: deadline() };
     const asked = await call(`${base}/connections/${connection.id}/requests`, { token: app.apiKey, body: question });
     assert.deepEqual(await call(`${base}/connections/${connection.id}/requests`, { token: app.apiKey, body: question }), asked);
+    // The assistant's own event reader recognizes the message this service really sent.
+    const recognized = async (id: string) => {
+      const sent = [...env.world.messages.values()].find(message => message.text.includes(id) && message.agent_name !== bot.peer.name)!;
+      const participant = (await env.database.query<{ id: string }>("SELECT id FROM hosted_relay_participants WHERE agent_name=$1", [provider])).rows[0]!.id;
+      return draftRequest(env.database, { workspaceId: env.workspaceId, userId: env.ownerId, relaycastWorkspaceId: "rw_primary" },
+        { grantId: bot.grantId, ...(provider === "dot" ? { participantId: participant } : {}) },
+        { senderAgentId: env.world.agents.get(sent.agent_name)!.id, text: sent.text });
+    };
+    assert.deepEqual(await recognized(asked.id), { id: asked.id, live: true });
     draft(bot.peer, asked.id, "PRIVATE Thursday 10am");
     const links = `/assistant-links/${claimed.linkId}/v1/me`;
     const shown = (await call(`${links}/requests/${asked.id}/preview`, { cookie })).draft;
@@ -53,6 +63,8 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot an
     const next = await call(`${base}/threads/${asked.threadId}/requests`, { token: app.apiKey,
       body: { ...question, text: "Send the deck?", idempotencyKey: provider + "-2" } });
     assert.equal(next.threadId, asked.threadId);
+    assert.deepEqual(await recognized(next.id), { id: next.id, live: true });
+    assert.deepEqual(await recognized(asked.id), { id: asked.id, live: false }, "an answered question is not drafted again");
     draft(bot.peer, next.id, "SECRET no");
     assert.equal((await call(`${links}/requests/${next.id}/preview`, { cookie })).draft.text, "SECRET no");
     await env.database.query("UPDATE assistant_requests SET expires_at=now()-interval '1 second' WHERE id=$1", [next.id]);

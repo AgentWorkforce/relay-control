@@ -591,7 +591,8 @@ export class ChatEventsWorker {
               const steps = await messageSteps(tx, sub.grant_id, row.id, {
                 userId: binding.userId, workspaceId: binding.workspaceId, relaycastWorkspaceId: row.relaycast_workspace_id,
               }, full.data, true);
-              if (steps.trustedSender) {
+              // An app's question is not the person's coordination history.
+              if (steps.trustedSender && !("draftRequestId" in steps)) {
                 const record = eventRecord({ ...binding, organizationId: row.organization_id }, { ...full, trustedSender: true, timestamp: delivery.created_at ?? full.timestamp });
                 if (record) await enqueueHistory(tx, binding, [record], now, this.options.keyring, this.options.historyOrigin, row.relaycast_workspace_id);
               }

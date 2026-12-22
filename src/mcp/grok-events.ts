@@ -1,5 +1,6 @@
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
+import { draftRequest, draftSteps, ENDED_DRAFT_STEPS } from "../assistants/draft-request.js";
 import type { HostedDelivery } from "../messaging/relaycast.js";
 import { isChannelDelivery } from "./relay-participants.js";
 import {
@@ -163,7 +164,10 @@ export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, gran
   const settings = grantEventsSettings(replyMode);
   // Trust is decided now, from current rows: a retired binding or a removed participant is no longer "your agent".
   const senderAgentId = typeof event.detail.senderAgentId === "string" ? event.detail.senderAgentId : null;
-  const trust: SenderTrust = senderAgentId && (await ownedSenders(tx, owner, [senderAgentId])).owned.has(senderAgentId)
+  // A question from the owner's private assistant inbox. Only an answering routine can be connected for one.
+  const draft = event.name === RELAY_MESSAGE_EVENT && replyMode === "answer"
+    ? await draftRequest(tx, owner, { grantId: grant.id }, { senderAgentId, text: event.detail.text }) : null;
+  const trust: SenderTrust = draft ? draft.live ? { trusted: true, reason: "your private assistant inbox" } : UNTRUSTED : senderAgentId && (await ownedSenders(tx, owner, [senderAgentId])).owned.has(senderAgentId)
     ? { trusted: true, reason: "your agent" } : UNTRUSTED;
   // Earlier messages of the same DM conversation (Cloud keeps five, 500 characters each).
   const conversationId = typeof event.data.conversationId === "string" ? event.data.conversationId : null;
@@ -180,8 +184,9 @@ export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, gran
     trustedSender: trust.trusted, trustedSenderReason: trust.reason,
     nextSteps: alreadyAnswered
       ? "This message already has a reply from this inbox (another chat or an earlier run). Stop: do not reply or post another note for it."
+      : draft ? draft.live ? draftSteps(draft.id, "to=data.from, as=data.agent and reply_to=data.messageId") : ENDED_DRAFT_STEPS
       : eventSteps(settings, { fetched: true, trust, channel: event.name === RELAY_CHANNEL_MESSAGE_EVENT }),
-    ...(alreadyAnswered ? {} : replyCall(event, settings, trust)) };
+    ...(alreadyAnswered || draft ? {} : replyCall(event, settings, trust)) };
 }
 
 /** Cloud's getRecentEvents contract: since is this grant's cursor or an ISO timestamp; oldest first; retained events only. */

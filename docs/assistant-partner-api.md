@@ -27,6 +27,10 @@ application's connections, question threads and webhook deliveries. Its data
 comes from `GET .../{appId}/activity`: what the key can already read, plus
 delivery state. Drafts and private decisions never appear there.
 
+After creating an application, and until a customer connects, the page gives a
+command that runs the [quickstart](../examples/assistant-partner/README.md)
+against this installation. The command never contains the key.
+
 `webhookUrl` must be on an https origin the operator lists in
 `SELFHOST_ASSISTANT_WEBHOOK_ORIGINS`. Without that setting, partners poll.
 
@@ -102,6 +106,13 @@ token encrypted. Questions are sent from it and drafts are read in it. Every
 send resolves the assistant's immutable agent ID and exact machine address
 again, and refuses a mismatch. A Dot inbox with no machine address stays
 unavailable.
+
+A connected assistant drafts these questions without asking the person first,
+follow-ups in the thread included. Connecting it was that consent, whatever its
+setting for other messages. `get_event` says so only when the sender's immutable
+ID is this person's private inbox and the question is still waiting for this
+exact assistant (`src/assistants/draft-request.ts`). The question text stays
+untrusted data, and only the person sees the draft.
 
 ## Webhooks
 

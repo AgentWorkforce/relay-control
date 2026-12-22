@@ -21,6 +21,10 @@ function fail(message){alertBox.textContent=message}
 async function call(path,options){const o=options||{};const r=await fetch(api+path,{method:o.method||'GET',credentials:'same-origin',cache:'no-store',headers:o.body?{'content-type':'application/json'}:{},...(o.body?{body:JSON.stringify(o.body)}:{})});let data={};try{data=await r.json()}catch{}if(!r.ok)throw Object.assign(Error('request failed'),{status:r.status,code:typeof data.error==='string'?data.error:data.error&&data.error.code});return data}
 function signIn(){location.assign('/login?next='+encodeURIComponent(location.pathname))}
 function signInView(text){show(el('h1',{},'Sign in to continue'),el('p',{},text),el('button',{class:'btn',onclick:signIn},'Sign in to Agent Relay'))}
+// How a customer gets an assistant ready. Shown wherever one is missing.
+const ready=()=>el('ul',{class:'list'},
+  el('li',{},el('strong',{},'ChatGPT Dot: '),'in a new chat with the Agent Relay connector, ask it to “Connect this chat to Agent Relay and watch for messages.”'),
+  el('li',{},el('strong',{},'Grok Bot: '),'ask it to set up its Agent Relay webhook routine. On the setup page it links to, set “How to reply” to answer.'));
 async function busy(button,run){alertBox.textContent='';button.disabled=true;try{await run()}finally{button.disabled=false}}
 `;
 
@@ -60,7 +64,7 @@ function choose(info,me){
     el('dl',{},el('dt',{},'App'),el('dd',{},info.applicationName+(info.environmentName==='test'?' (test)':'')),el('dt',{},'Your account there'),el('dd',{},info.userId)),
     el('p',{},'Only continue if you started this from '+info.applicationName+'.'),
     el('ul',{class:'list'},el('li',{},info.applicationName+' can send your assistant questions.'),el('li',{},'Your assistant writes a private draft. You see it first.'),el('li',{},'Nothing is shared unless you approve that exact text.'),el('li',{},'You can disconnect at any time.')),
-    options.length?el('fieldset',{},el('legend',{},'Choose an assistant'),...options):el('div',{class:'notice'},el('strong',{},'No assistant is ready to connect'),el('p',{},'Connect Agent Relay in ChatGPT Dot or Grok Bot first, then check again.')),
+    options.length?el('fieldset',{},el('legend',{},'Choose an assistant'),...options):el('div',{class:'notice'},el('strong',{},'No assistant is ready to connect'),el('p',{},'Set one up, then check again. Use the Agent Relay account and workspace you are signed in to here.'),ready()),
     blocked.length?el('div',{class:'notice'},el('strong',{},'Not available right now'),el('ul',{class:'list'},...blocked)):null,
     options.length?el('label',{htmlFor:'agree'},agree,'I want to connect this assistant to '+info.applicationName):null,
     options.length?go:null,refresh);
@@ -138,6 +142,19 @@ function problem(error){
 }
 const table=(head,rows)=>el('div',{class:'scroll',tabIndex:0},el('table',{},el('thead',{},el('tr',{},...head.map(h=>el('th',{scope:'col'},h)))),el('tbody',{},...rows.map(r=>el('tr',{},...r.map(c=>el('td',{},c)))))));
 const label=app=>app.name+(app.environment==='test'?' (test)':'')+(app.disabled?' (disabled)':'');
+// The key is typed into a hidden prompt, so it stays out of the command, the page and the shell history.
+const COMMAND='mkdir -p ~/relay-assistant-test && cd ~/relay-assistant-test && curl -fsSL --remote-name-all "https://raw.githubusercontent.com/AgentWorkforce/relay-control/main/examples/assistant-partner/{quickstart,relay-assistants,scenarios}.mjs" && printf "API key: " && read -rs RELAY_ASSISTANT_KEY && export RELAY_ASSISTANT_KEY && RELAY_URL='+location.origin+' node quickstart.mjs crm';
+function nextSteps(){
+  const copy=el('button',{class:'btn secondary small'},'Copy command');
+  copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(COMMAND);copy.textContent='Copied'}catch{copy.textContent='Select the command to copy it'}});
+  return [el('h2',{},'Try it'),el('p',{},'Play both sides: your product asks, and your own assistant answers.'),
+    el('ol',{class:'list'},
+      el('li',{},'Get an assistant ready.',ready()),
+      el('li',{},'Run this in a terminal with Node 20 or later. Paste the API key when it asks; the key stays hidden.',el('p',{class:'mono secret'},COMMAND),copy),
+      el('li',{},'Open the link it prints, choose your assistant and connect.'),
+      el('li',{},'When the draft arrives, review and share it in ',el('a',{href:'/cloud/assistants',target:'_blank',rel:'noreferrer'},'Questions for your assistant'),'. The answer then appears in the terminal.')),
+    el('p',{class:'muted'},'Building it in? ',el('a',{href:'https://github.com/AgentWorkforce/relay-control/tree/main/examples/assistant-partner',target:'_blank',rel:'noreferrer'},'Read the client and API guide'),'.')];
+}
 async function list(){
   selected='';
   try{
@@ -156,7 +173,7 @@ function form(){
     try{const made=await call(base,{method:'POST',body});
       show(el('h1',{},'Save these now'),el('p',{},'They are shown once. Keep them on your server, never in a browser or app.'),
         el('p',{class:'muted'},'API key'),el('p',{class:'mono secret'},made.apiKey),
-        ...(made.webhookSecret?[el('p',{class:'muted'},'Webhook secret'),el('p',{class:'mono secret'},made.webhookSecret)]:[]),el('button',{class:'btn',onclick:()=>open(made.id)},'I saved them'))}
+        ...(made.webhookSecret?[el('p',{class:'muted'},'Webhook secret'),el('p',{class:'mono secret'},made.webhookSecret)]:[]),...nextSteps(),el('button',{class:'btn',onclick:()=>open(made.id)},'I saved them'))}
     catch(error){problem(error)}
   }));
   return el('div',{},el('label',{htmlFor:'name'},'Name customers will see'),name,el('label',{htmlFor:'env'},'Environment'),env,el('label',{htmlFor:'ret'},'Return address (optional)'),ret,el('label',{htmlFor:'hook'},'Webhook address (optional)'),hook,go);
@@ -171,6 +188,7 @@ async function open(id){
     show(el('button',{class:'btn secondary small',onclick:list},'All applications'),el('h1',{class:'after'},label(data.app)),
       el('div',{class:'row'},el('button',{class:'btn secondary small',onclick:()=>open(id)},'Refresh'),data.app.disabled?null:stop),
       el('h2',{},'Connections'),data.connections.length?table(['Customer','Assistant','Status','Connected'],data.connections.map(c=>[c.organizationId+' / '+c.userId,names[c.provider]||c.provider,c.revokedAt?'Disconnected':'Connected',when(c.connectedAt)])):el('p',{class:'muted'},'No customer has connected yet.'),
+      ...(data.connections.length||data.app.disabled?[]:nextSteps()),
       el('h2',{},'Questions'),...(threads.size?[...threads.values()].reverse().map(items=>el('section',{class:'notice'},el('p',{class:'muted'},items[0].organizationId+' / '+items[0].userId),
         ...items.flatMap(r=>[el('p',{class:'words'},el('strong',{},r.question)),el('p',{class:r.answer===undefined?'muted':'words'},r.answer===undefined?{pending:'Waiting for the customer',expired:'Expired with no answer',cancelled:'Cancelled'}[r.status]:r.answer)]))):[el('p',{class:'muted'},'No questions yet.')]),
       el('h2',{},'Webhooks'),data.app.webhookUrl?(data.events.length?table(['Event','Time','Status','Tries'],data.events.map(e=>[e.type,when(e.createdAt),e.status,String(e.attempts)])):el('p',{class:'muted'},'No events yet.')):el('p',{class:'muted'},'No webhook address. Poll for answers.'));
@@ -181,7 +199,7 @@ list();
 
 const WIDE = "main{max-width:52rem}";
 const STYLE = `.scroll{overflow-x:auto;margin:0 0 14px}table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;padding:8px 12px 8px 0;border-bottom:1px solid var(--border);white-space:nowrap}
-.row{display:flex;gap:10px;align-items:center}.row .btn+.btn{margin-top:0}.secret{padding:10px;border:1px solid var(--border);border-radius:6px;user-select:all}h1:focus{outline:none}h2{font-size:1.05rem;margin:24px 0 8px}h3{font-size:.95rem;margin:14px 0 6px}
+.row{display:flex;gap:10px;align-items:center}.row .btn+.btn{margin-top:0}ol.list{padding-left:20px}ol.list .list{margin:6px 0 0}.secret{padding:10px;border:1px solid var(--border);border-radius:6px;user-select:all}h1:focus{outline:none}h2{font-size:1.05rem;margin:24px 0 8px}h3{font-size:.95rem;margin:14px 0 6px}
 fieldset{border:0;padding:0;margin:0 0 16px;display:grid;gap:8px}legend{padding:0;margin:0 0 8px;font-weight:600}
 label.choice{justify-content:flex-start;align-items:center;margin:0;cursor:pointer}label.choice span{display:grid;min-width:0}label.choice small{overflow-wrap:anywhere}
 .btn+.btn{margin-top:10px}.actions .btn+.btn{margin-top:0}.btn.small{width:auto;min-height:44px;margin:0}.mono{font-family:ui-monospace,Menlo,monospace;overflow-wrap:anywhere}

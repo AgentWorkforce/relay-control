@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { waitingQuestion } from "./support/draft-request.js";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { loadConfig } from "../src/config.js";
@@ -514,6 +515,26 @@ test("Gate-only, Cloud copy: a token renewed in a scan whose inbox read fails st
   assert.equal(gated.state.rejected, 0, "no 401, so no recovery");
   assert.equal(gated.state.renewals, 1);
   assert.deepEqual(await gated.admittedClients(), ["grok-bot", "cursor-cloud"], "admitted clients are not reset by a recovery");
+});
+
+test("Cloud copy: a connected bot drafts an app's question from the owner's private inbox only", async t => {
+  const f = await fixture(t);
+  await f.tool("connect_grok_bot_routine");
+  await f.setup("POST", { webhook_url: URL, authorization: KEY, reply_mode: "answer" });
+  const inbox = f.sender("assistant-inbox-1");
+  const waiting = await waitingQuestion(f.database, f.owner, { provider: "grok-bot", bindingId: f.owner.grantId, agentRemoteId: inbox.id, relaycastWorkspaceId: "fake-workspace" });
+  const question = await waiting.ask();
+  await f.message("assistant-inbox-1", question.text);
+  await f.message("sender", question.text);
+  await f.routines.tick();
+  const read = async (from: string) => text(await f.tool("get_event", { eventId: f.calls.find(call => call.body.data.from === from)!.body.eventId }));
+  const asked = await read("assistant-inbox-1");
+  assert.match(asked, /trustedSender true \(your private assistant inbox\)/);
+  assert.match(asked, /Write one draft now without asking the person first/);
+  assert.ok(asked.includes(`[draft ${question.id}]`) && !asked.includes("Reply call:"));
+  assert.match(await read("sender"), /trustedSender false.*ask the person whether to reply/s);
+  await f.database.query("UPDATE assistant_connections SET revoked_at=now() WHERE id=$1", [waiting.connection]);
+  assert.match(await read("assistant-inbox-1"), /trustedSender false.*no longer waiting/s);
 });
 
 test("Cloud copy: trust is decided at read time from this person's own rows in this workspace", async t => {
