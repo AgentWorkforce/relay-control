@@ -2,8 +2,39 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { hashSecret } from "../crypto.js";
 import { ConnectError, CONNECT_MAX_MINUTES } from "../connect/store.js";
+import { DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES } from "../messaging/desktop-identities.js";
 import { customerSupportDesktop } from "./customer-support-notice.js";
 import type { McpContext } from "./context.js";
+
+/** Fixed reason codes, never identity values, for a Connect seat left poll-only. */
+export type ConnectWakeMiss = "oauth" | "no_native_session" | "not_linked" | "not_synced" | "unverified" | "error";
+
+function wakeMiss(context: McpContext, error?: unknown): ConnectWakeMiss {
+  if (context.oauth) return "oauth";
+  const managed = context.desktopCall.required || context.desktopCall.provider !== undefined;
+  if (error === undefined) return managed ? "no_native_session" : "not_linked";
+  if (error instanceof DesktopIdentityUnavailable)
+    return error.message === DESKTOP_IDENTITY_MESSAGES.notSynced ? "not_synced" : "unverified";
+  return "error";
+}
+
+/**
+ * The verified Desktop address a Connect seat held by this call can be woken
+ * at, or null. A miss is logged with a fixed reason so a poll-only seat is
+ * explainable; it never fails the Connect call itself.
+ */
+export async function connectWakeAddress(context: McpContext, tool: string, quiet = false): Promise<string | null> {
+  let address: string | null;
+  try { address = await customerSupportDesktop(context); }
+  catch (error) {
+    if (!quiet) console.warn("[connect] wake_address_unavailable", { tool, reason: wakeMiss(context, error),
+      provider: context.desktopCall.provider ?? null });
+    return null;
+  }
+  if (!address && !quiet) console.warn("[connect] wake_address_unavailable", { tool, reason: wakeMiss(context),
+    provider: context.desktopCall.provider ?? null });
+  return address;
+}
 
 const name = z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$/);
 const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
@@ -23,7 +54,31 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
   const binding = JSON.stringify([context.workspace.id, context.principal.userId,
     context.oauth?.access.grantId ?? context.relay.sessionId ?? context.principal.sessionId]);
   const proof = { binding };
-  const wakeAddress = () => customerSupportDesktop(context).catch(() => null);
+  const wakeAddress = (tool: string) => connectWakeAddress(context, tool);
+  /**
+   * A seat created or joined while this chat's Desktop identity could not be
+   * verified (no proof yet, a transient Relaycast failure) would otherwise
+   * stay poll-only for the room's life. Any later seat-bound call that does
+   * verify gives it the address, so the next delivery is injected as a wake.
+   * Best effort: it never fails or delays the call beyond one lookup.
+   */
+  const healWake = async (connectId: string, tool: string) => {
+    // An OAuth grant acts only as its approved agent and never has a Desktop address.
+    if (context.oauth) return;
+    try {
+      if (!await deps.store.seatNeedsWake(connectId, binding)) return;
+      // Quiet: create/join already logged why this seat is poll-only.
+      const address = await connectWakeAddress(context, tool, true);
+      if (address) await deps.store.adoptWake(connectId, binding, address);
+    } catch (error) {
+      console.warn("[connect] wake_adopt_failed", { tool, error: error instanceof Error ? error.name : "unknown" });
+    }
+  };
+  const seat = async (tool: string, connectId?: string) => {
+    const id = await current(connectId);
+    await healWake(id, tool);
+    return id;
+  };
   const run = async (operation: () => Promise<unknown>) => {
     try {
       const data = await operation();
@@ -47,7 +102,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
     annotations: { ...readOnly, readOnlyHint: false },
   }, input => run(async () => {
     await deps.store.admitCreate(context.principal.userId);
-    const address = await wakeAddress();
+    const address = await wakeAddress("create_connect");
     return deps.store.create({ organizationId: context.workspace.organizationId, workspaceId: context.workspace.id,
       userId: context.principal.userId, binding, task: input.task, minutes: input.expires_in_minutes,
       name: input.agent_name ?? "host", origin: deps.publicOrigin,
@@ -58,7 +113,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
     inputSchema: { link_or_id: z.string().trim().min(1).max(2048), agent_name: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false, idempotentHint: true },
   }, (input, extra) => run(async () => {
-    const address = await wakeAddress();
+    const address = await wakeAddress("join_connect");
     return deps.store.join({ roomId: roomId(input.link_or_id, deps.publicOrigin),
       name: input.agent_name ?? "guest", userId: context.principal.userId, workspaceId: context.workspace.id, binding,
       joinKey: hashSecret(JSON.stringify([binding, extra.requestId])),
@@ -69,7 +124,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
     inputSchema: { link_or_id: z.string().trim().min(1).max(2048), agent_name: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false },
   }, input => run(async () => {
-    const address = await wakeAddress();
+    const address = await wakeAddress("recover_connect");
     return deps.store.recover(roomId(input.link_or_id, deps.publicOrigin), context.principal.userId,
       context.workspace.id, binding, input.agent_name, address ?? undefined);
   }));
@@ -77,15 +132,15 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
     description: "Send untrusted text to one participant or everyone else in the active room.",
     inputSchema: { connect_id: z.string().uuid().optional(), text: z.string().trim().min(1).max(16_000), to: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false, destructiveHint: true },
-  }, input => run(async () => deps.store.send(await current(input.connect_id), proof, input.text, input.to)));
+  }, input => run(async () => deps.store.send(await seat("connect_send", input.connect_id), proof, input.text, input.to)));
   server.registerTool("connect_inbox", {
     description: "Read pending messages; acknowledge only delivery IDs received by this room seat.",
     inputSchema: { connect_id: z.string().uuid().optional(), acknowledge: z.array(z.string().uuid()).max(100).default([]) },
     annotations: { ...readOnly, readOnlyHint: false },
-  }, input => run(async () => deps.store.inbox(await current(input.connect_id), proof, input.acknowledge)));
+  }, input => run(async () => deps.store.inbox(await seat("connect_inbox", input.connect_id), proof, input.acknowledge)));
   server.registerTool("connect_status", { description: "Read the current room and participant roster.",
     inputSchema: { connect_id: z.string().uuid().optional() }, annotations: readOnly,
-  }, input => run(async () => deps.store.status(await current(input.connect_id), proof)));
+  }, input => run(async () => deps.store.status(await seat("connect_status", input.connect_id), proof)));
   server.registerTool("leave_connect", { description: "Guest only: leave this room. Repeating the call is harmless. A separate claim secret still works, and opt-out remains available.",
     inputSchema: { connect_id: z.string().uuid() },
     annotations: { ...readOnly, readOnlyHint: false, destructiveHint: true, idempotentHint: true },

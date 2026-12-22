@@ -1297,6 +1297,39 @@ export class ConnectStore {
     }), address);
   }
 
+  /**
+   * Whether this MCP-bound seat has no wake address yet. A seat joined while
+   * its chat's Desktop identity could not be verified stays poll-only until a
+   * later verified call adopts one. Read-only and lock-free; adoption rechecks.
+   */
+  async seatNeedsWake(roomId: string, binding: string): Promise<boolean> {
+    if (!this.wake) return false;
+    const rows = await this.db.query(`SELECT 1 FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
+      WHERE s.room_id=$1 AND s.binding_hash=$2 AND s.left_at IS NULL AND s.wake_address IS NULL
+        AND s.user_id IS NOT NULL AND r.state='active' AND r.expires_at>$3 LIMIT 1`,
+    [roomId, hashSecret(binding), this.now()]);
+    return rows.rows.length > 0;
+  }
+
+  /**
+   * Gives a poll-only MCP seat the verified Desktop address of the chat that
+   * holds it, so later deliveries wake that chat. Only a seat with no address
+   * takes one; an existing address is never replaced here. Messages already
+   * waiting are not re-announced: the caller is using the room right now.
+   */
+  async adoptWake(roomId: string, binding: string, address: string): Promise<boolean> {
+    if (!this.wake) return false;
+    return this.roomTransaction(async tx => {
+      const room = await roomFor(tx, roomId, "share");
+      if (room.state !== "active" || room.expires_at <= this.now()) return false;
+      const updated = await tx.query(`UPDATE relay_connect_seats SET wake_address=$3,wake_pending=false,
+          wake_started_at=NULL,wake_attempts=0,wake_retry_at=NULL,wake_delivered_at=NULL
+        WHERE room_id=$1 AND binding_hash=$2 AND left_at IS NULL AND wake_address IS NULL AND user_id IS NOT NULL
+        RETURNING id`, [roomId, hashSecret(binding), address]);
+      return updated.rows.length > 0;
+    });
+  }
+
   /** Retry a bounded set of unread, undelivered room-only notices. No network call holds a room lock. */
   async retryWakes(limit = 20): Promise<number> {
     if (!this.wake) return 0;
