@@ -2,7 +2,7 @@ import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { enqueueHistory } from "../../shepherd/history.js";
 import { eventRecord } from "../../shepherd/history-records.js";
 import { messageSteps } from "./replies.js";
-import { postCallback } from "./callback.js";
+import { callbackWasNotSent, postCallback } from "./callback.js";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import { isChannelDelivery, ownerHash, HOSTED_SOURCE } from "../relay-participants.js";
@@ -65,14 +65,21 @@ const AVAILABLE_INBOX = `
       SELECT 1 FROM mcp_chat_identities i WHERE i.id = s.chat_identity_id AND i.grant_id = g.id AND i.participant_id = p.id))
 `;
 
+// A participant can be rebound in place. Its current name/id cannot readdress
+// a provider fact that was originally queued in a different Relay workspace.
+const EVENT_ORIGIN_ALLOWED = `AND EXISTS (SELECT 1 FROM mcp_chat_events origin
+  WHERE origin.id = d.event_id AND (origin.provider_relay_workspace_id IS NULL
+    OR origin.provider_relay_workspace_id = p.relaycast_workspace_id))`;
+
 type CallbackScope = {
   grant_id: string; participant_id: string; agent_name: string; chat_identity_id: string | null;
   user_id: string; workspace_id: string; agent_remote_id: string; chat_grant_id: string | null;
+  relaycast_workspace_id: string;
   arguments: Record<string, unknown>; event_name: string;
 };
 
 const CALLBACK_SCOPE = `s.grant_id, s.participant_id, s.agent_name, s.chat_identity_id, g.user_id, g.workspace_id,
-  p.agent_remote_id, p.chat_grant_id, s.arguments, s.event_name`;
+  p.agent_remote_id, p.chat_grant_id, p.relaycast_workspace_id, s.arguments, s.event_name`;
 
 // Saved subscriptions can predate enrollment or a narrowed source policy.
 // Only the primary chat can own a callback. Automation identities may read
@@ -153,7 +160,11 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
       const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, sub.participant_id, name, event.sourceId])).slice(0, 32)}`;
       let copy = copies.get(id);
       if (!copy) {
-        const stored = (await tx.query<{ payload: StoredRelayEvent }>("SELECT payload FROM mcp_chat_events WHERE id = $1", [id])).rows[0]?.payload;
+        const prior = (await tx.query<{ payload: StoredRelayEvent; provider_relay_workspace_id: string | null }>(
+          "SELECT payload, provider_relay_workspace_id FROM mcp_chat_events WHERE id = $1", [id])).rows[0];
+        // A participant can be rebound in place. A repeat cannot re-address its older fact to the new Relay workspace.
+        if (prior?.provider_relay_workspace_id && prior.provider_relay_workspace_id !== sub.relaycast_workspace_id) continue;
+        const stored = prior?.payload;
         // A repeat may supply a previously unresolved account, but cannot rebind an existing fact.
         if (stored?.providerConnectionId && connectionId && stored.providerConnectionId !== connectionId) continue;
         copy = { data: stored?.data ?? data, stored: Boolean(stored), connectionId: stored?.providerConnectionId ?? connectionId };
@@ -171,8 +182,8 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
       if (!copy.stored) {
         const payload: StoredRelayEvent = { ...relayEvent(id, event.occurredAt ?? now, { ...data, agent: sub.agent_name }, name, event.detail, event.recordRef),
           ...(copy.connectionId ? { providerConnectionId: copy.connectionId } : {}) };
-        await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
-          VALUES ($1, $2, $3, $4, $5, $6)`, [id, sub.grant_id, sub.participant_id, sub.agent_name, now, payload]);
+        await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, provider_relay_workspace_id)
+          VALUES ($1, $2, $3, $4, $5, $6, $7)`, [id, sub.grant_id, sub.participant_id, sub.agent_name, now, payload, sub.relaycast_workspace_id]);
         copy.stored = true;
       }
       const added = await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at)
@@ -564,6 +575,7 @@ export class ChatEventsWorker {
       JOIN mcp_chat_event_positions positions ON positions.event_id = e.id
       JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id AND s.grant_id = e.grant_id
       ${AVAILABLE_INBOX}
+      ${EVENT_ORIGIN_ALLOWED}
       AND e.participant_id = p.id AND d.status IN ('pending', 'sending') AND d.next_attempt_at <= $1 AND d.attempts < CASE WHEN e.payload->>'name' = 'relay.message'
         AND e.payload->'data'->'shepherdWake' = 'true'::jsonb THEN $6::int ELSE $3::int END
       AND (e.check_subscription_id IS NULL OR (e.check_subscription_id = s.id AND e.created_at >= s.created_at AND e.created_at > $4))
@@ -607,10 +619,19 @@ export class ChatEventsWorker {
       let attempted = false;
       let lastError: string | null = null;
       let deliveryFailed = false;
+      let dispatchAt: Date | undefined;
+      let stampedOwnReceipt = false;
+      const clearUnsentReceipt = async () => {
+        if (!stampedOwnReceipt) return;
+        await database.query(`UPDATE mcp_chat_event_deliveries SET send_started_at = NULL
+          WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND send_started_at = $4`,
+        [row.event_id, row.subscription_id, row.attempts, dispatchAt]);
+      };
       try {
         // Release can retire a claimed callback before any network write.
-        const current = await database.query<CallbackScope>(`SELECT ${CALLBACK_SCOPE} FROM mcp_chat_event_deliveries d
+        const current = await database.query<CallbackScope & { send_started_at: Date | null }>(`SELECT ${CALLBACK_SCOPE}, d.send_started_at FROM mcp_chat_event_deliveries d
           JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id ${AVAILABLE_INBOX}
+          ${EVENT_ORIGIN_ALLOWED}
           AND d.event_id = $2 AND d.subscription_id = $3 AND d.attempts = $4
           AND d.status = 'sending' AND NOT s.retired AND s.destination_ciphertext = $5 AND p.id = $6
           AND s.chat_identity_id IS NOT DISTINCT FROM $7::uuid`,
@@ -633,6 +654,25 @@ export class ChatEventsWorker {
           deliveryFailed = true;
           return;
         }
+        // Record this row's own dispatch, before the callback can read the event.
+        // Handover copies inherit attempts, but never this nullable receipt.
+        dispatchAt = this.now();
+        const started = await database.query<CallbackScope>(`UPDATE mcp_chat_event_deliveries d
+          SET send_started_at = COALESCE(d.send_started_at, $1)
+          FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX}
+          ${EVENT_ORIGIN_ALLOWED}
+          AND s.id = d.subscription_id AND d.event_id = $2 AND d.subscription_id = $3 AND d.attempts = $4
+          AND d.status = 'sending' AND NOT s.retired AND s.destination_ciphertext = $5 AND p.id = $6
+          AND s.chat_identity_id IS NOT DISTINCT FROM $7::uuid RETURNING ${CALLBACK_SCOPE}`,
+        [dispatchAt, row.event_id, row.subscription_id, row.attempts, row.destination_ciphertext, row.participant_id, row.chat_identity_id]);
+        if (!started.rows.length) return;
+        // COALESCE may retain an older real send, even at this same timestamp.
+        stampedOwnReceipt = sub.send_started_at === null;
+        if (!callbackAllowed(this.events.shepherds, started.rows[0]!, row.payload)) {
+          status = "failed";
+          await clearUnsentReceipt();
+          return;
+        }
         attempted = true;
         const response = await postCallback(destination.url,
           { ...destinationHeaders(destination, row.event_id, now, body),
@@ -652,6 +692,7 @@ export class ChatEventsWorker {
         }
         await response.body?.cancel();
       } catch (error) {
+        if (callbackWasNotSent(error)) await clearUnsentReceipt();
         lastError = "connection_refused";
         deliveryFailed = true;
         throw error;

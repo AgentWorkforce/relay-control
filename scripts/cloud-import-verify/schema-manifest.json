@@ -153,7 +153,9 @@
     {"name":"0154_mcp_chat_event_replay_state.sql","sha256":"0d13ddfc3beddea52a9d80ca471e77573d273f1cf662a8797e36a969278a9baf"},
     {"name":"0155_shepherd_watch.sql","sha256":"01ff09f3141ecc6667b02f0b14321808d1c719e296971cd5f67f6b352ef723b6"},
     {"name":"0156_mcp_chat_event_failure_age.sql","sha256":"acc4f90b51782393515693656b38cb14392e3937fd7e4590c0db2f172265fec2"},
-    {"name":"0158_shepherd_history_outbox.sql","sha256":"11b1f2dfc05f7d8a9f7391a837e968bd747d6361232740b65d99bb80f3a7b150"}
+    {"name":"0157_mcp_chat_delivery_send_proof.sql","sha256":"52fd2f661090eb6a5a18f669b964a7769c7ca624b3414e953d62ac901aaaaf6c"},
+    {"name":"0158_shepherd_history_outbox.sql","sha256":"11b1f2dfc05f7d8a9f7391a837e968bd747d6361232740b65d99bb80f3a7b150"},
+    {"name":"0159_mcp_chat_provider_origin.sql","sha256":"f04a7aa350fac38bd7a3762280e19251e1d0ac747cfe71df054b969e203fbab1"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1238,6 +1240,7 @@
     {"kind":"column","name":"public.mcp_chat_event_deliveries.disposition","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":6,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_event_deliveries.event_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_event_deliveries.next_attempt_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.mcp_chat_event_deliveries.send_started_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":7,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.mcp_chat_event_deliveries.status","definition":{"collation":"pg_catalog.default","default":"'pending'::text","generated":"","identity":"","not_null":true,"position":3,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_event_deliveries.subscription_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_event_failures.event_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
@@ -1278,6 +1281,7 @@
     {"kind":"column","name":"public.mcp_chat_events.id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_events.participant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_chat_events.payload","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"jsonb"}},
+    {"kind":"column","name":"public.mcp_chat_events.provider_relay_workspace_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_identities.created_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.mcp_chat_identities.grant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_chat_identities.id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
@@ -4068,5 +4072,5 @@
   "optional":{
 
   },
-  "sha256":"131691063af5cd67762041ded339fef2c5742999f3af1841a7414b694c69998e"
+  "sha256":"35988a12c2e583c9ed0bdbcf5ce2cc03ddd8972e2650555dbff04826d8395433"
 }

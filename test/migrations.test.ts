@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
+import type { Client } from "pg";
+import { schemaCatalog } from "../scripts/cloud-import-verify/schema.js";
 import { CONTROL_SEQUENCES, CONTROL_TABLES, OWNER_ONLY_TABLES } from "../src/control-tables.js";
 import type { Database, SqlExecutor, SqlResult } from "../src/database.js";
 import { defaultMigrationsDirectory, grantRuntimeDatabaseRole, migrate } from "../src/migrations.js";
@@ -289,6 +292,61 @@ test("the upgraded and freshly migrated schemas have identical object names", as
   t.after(() => fresh.close());
   await migrate(fresh);
   assert.deepEqual(await schemaObjects(fresh), await schemaObjects(upgraded));
+});
+
+test("main at 0158 upgrades with the later-added 0157 and matches a fresh head schema", async t => {
+  // Pin the actual main baseline so future migrations cannot silently enter it.
+  // Checksums also prevent a changed historical file from weakening this test.
+  const baseline = JSON.parse(await readFile(new URL("./fixtures/migrations/main-59d157f2.json", import.meta.url), "utf8")) as {
+    commit: string; migrations: { name: string; sha256: string }[];
+  };
+  assert.equal(baseline.commit, "59d157f2f77055db4a90e8c23cf43d30b47e90f9");
+  assert.equal(baseline.migrations.at(-1)?.name, "0158_shepherd_history_outbox.sql");
+  const additions = ["0157_mcp_chat_delivery_send_proof.sql", "0159_mcp_chat_provider_origin.sql"];
+  const baselineNames = new Set(baseline.migrations.map(m => m.name));
+  for (const name of additions) assert.ok(!baselineNames.has(name));
+  const headDirectory = defaultMigrationsDirectory();
+  const headNames = (await readdir(headDirectory)).filter(name => /^\d+.*\.sql$/.test(name)).sort();
+  const mainDirectory = await mkdtemp(join(tmpdir(), "mcp-main-0158-"));
+  t.after(() => rm(mainDirectory, { recursive: true, force: true }));
+  for (const migration of baseline.migrations) {
+    const sql = await readFile(join(headDirectory, migration.name));
+    assert.equal(createHash("sha256").update(sql).digest("hex"), migration.sha256, migration.name);
+    await writeFile(join(mainDirectory, migration.name), sql);
+  }
+  const catalog = (database: PGliteDatabase) => database.transaction(async tx => {
+    await tx.query("SET TRANSACTION READ ONLY");
+    // The canonical verifier only uses query; no pg connection state is needed.
+    return schemaCatalog(tx as unknown as Client);
+  });
+  const upgraded = new PGliteDatabase();
+  t.after(() => upgraded.close());
+  assert.deepEqual(await migrate(upgraded, mainDirectory), baseline.migrations.map(m => m.name));
+  const before = await catalog(upgraded);
+  assert.ok(before.some(e => e.kind === "table" && e.name === "public.shepherd_history_outbox"));
+  const newColumns = ["public.mcp_chat_event_deliveries.send_started_at", "public.mcp_chat_events.provider_relay_workspace_id"];
+  for (const name of newColumns) assert.ok(!before.some(e => e.kind === "column" && e.name === name));
+
+  const missing = headNames.filter(name => !baselineNames.has(name));
+  for (const name of additions) assert.ok(missing.includes(name));
+  assert.deepEqual(await migrate(upgraded), missing, "the lower-numbered missing file still applies after 0158");
+  assert.deepEqual(await migrate(upgraded), [], "a second startup applies nothing");
+  const upgradedCatalog = await catalog(upgraded);
+  for (const name of newColumns) assert.ok(upgradedCatalog.some(e => e.kind === "column" && e.name === name));
+  const ledger = "SELECT name, checksum FROM control_schema_migrations ORDER BY name";
+  const upgradedLedger = (await upgraded.query(ledger)).rows;
+  await upgraded.close();
+
+  const fresh = new PGliteDatabase();
+  t.after(() => fresh.close());
+  const freshApplied = await migrate(fresh);
+  assert.deepEqual(freshApplied, headNames);
+  assert.ok(freshApplied.indexOf(additions[0]!) < freshApplied.indexOf("0158_shepherd_history_outbox.sql"));
+  assert.deepEqual(await migrate(fresh), []);
+  // Compare full column/index/constraint definitions, as well as every other
+  // canonical schema object; ledger timestamps deliberately do not participate.
+  assert.deepEqual(await catalog(fresh), upgradedCatalog);
+  assert.deepEqual((await fresh.query(ledger)).rows, upgradedLedger);
 });
 
 test("a table already using a target name aborts the rename without a partial move", async (t) => {

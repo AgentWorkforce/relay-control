@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { postCallback, CallbackError, CallbackVerifier } from "../src/mcp/chatgpt-events/callback.js";
+import https from "node:https";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { postCallback, callbackWasNotSent, CallbackError, CallbackVerifier } from "../src/mcp/chatgpt-events/callback.js";
 import { ChatEventsError } from "../src/mcp/chatgpt-events/protocol.js";
 import type { LookupOptions } from "node:dns";
 import { assertPublicCallbackUrl, chatGptCallbackHost, isPublicIpAddress, validatingCallbackLookup } from "../src/mcp/chatgpt-events/callback-policy.js";
@@ -53,6 +56,29 @@ test("private literal and local hosts are refused before any network transport",
   assert.equal(called, false);
   assert.equal(assertPublicCallbackUrl("https://1.1.1.1/callback").hostname, "1.1.1.1");
 });
+
+for (const connected of [false, true]) {
+  test(`native callback failure retains dispatch evidence only after secure connection=${connected}`, async t => {
+    const failure = Object.assign(new Error("fixture connection failure"), { code: connected ? "ETIMEDOUT" : "CERT_HAS_EXPIRED" });
+    t.mock.method(https, "request", (() => {
+      const req = Object.assign(new EventEmitter(), { end: () => queueMicrotask(() => {
+        const socket = new EventEmitter();
+        req.emit("socket", socket);
+        if (connected) socket.emit("secureConnect");
+        req.emit("error", failure);
+      }) });
+      return req;
+    }) as unknown as typeof https.request);
+    syncBuiltinESMExports();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+    await assert.rejects(postCallback("https://connectors.api.openai.com/fixture", {}, "{}",
+      new AbortController().signal, false), error => {
+      assert.equal(error, failure, "verification keeps the original error and code");
+      assert.equal(callbackWasNotSent(error), !connected);
+      return true;
+    });
+  });
+}
 
 test("verification refusals use Cloud retryability categories without leaking transport errors", async () => {
   const secret = "whsec_" + Buffer.alloc(32, 7).toString("base64");

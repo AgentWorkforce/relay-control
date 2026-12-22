@@ -639,3 +639,30 @@ another endpoint replica. A receiver-stopped subscription stays visible with
 `lastError: "http_410"`; explicit unsubscribe hides it. Unexpected MCP failures
 log only the known method, stage and static error class, never callback paths,
 secrets, request bodies or database error messages.
+
+
+#### Named-chat provider reads
+
+A named chat may fetch a provider fact sent on the same connection only when
+that fact originally addressed the connection's approved default agent. A
+private sibling bot's fact stays private after its subscription moves to the
+default agent. The reader's repository/channel assignment still applies.
+Relay messages and recent-event listings retain their per-agent boundary.
+
+The stored provider fact pins its original Relay workspace. Refreshing a
+same-name subscription in another Relay workspace cannot open its older facts
+to a named chat, even if the participant row was rebound in place. The origin
+is a private event-row column, outside callback payloads, and a repeat cannot change it.
+Known-origin queued facts cannot dispatch after the participant moves to a different Relay workspace.
+Older facts without
+this metadata stay readable by their original agent; the named-chat fallback
+refuses them rather than inferring an origin from the current binding.
+
+The fallback requires this delivery row's own dispatch receipt or a legacy
+`delivered` status; a queued row or an unsent handover copy does not qualify.
+A refusal before the HTTPS connection clears only this attempt's newly written
+receipt; an earlier actual send remains evidence even if a later retry cannot connect.
+An ended subscription retains its own attempted facts only if the delivery has
+not been handed over. Older rows without
+either proof remain readable by their original agent; no receipt is inferred
+from an inherited attempt count.
