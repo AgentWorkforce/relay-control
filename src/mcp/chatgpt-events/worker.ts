@@ -15,6 +15,12 @@ import { retireChatCallbacks } from "./retire.js";
 
 import { destinationHeaders, type CallbackDestination } from "./destination.js";
 
+import type { McpOAuthConnection } from "../oauth/admission.js";
+import { chatIdentityForSession } from "./identities.js";
+import { ChatEventsError, MCP_EVENTS_ERRORS } from "./protocol.js";
+
+type PullScope = { oauth: McpOAuthConnection; session: string | null; relay: string };
+
 type InboxRow = {
   id: string;
   grant_id: string;
@@ -223,7 +229,32 @@ export class ChatEventsWorker {
     } else await this.inBatches(rows, release);
   }
 
-  private async ingest(row: InboxRow) {
+  async refresh(oauth: McpOAuthConnection, session: string | null, relay: string, participant: string) {
+    const pull: PullScope = { oauth, session, relay };
+    const row = await this.options.database.transaction(async tx => {
+      await oauth.lock(tx);
+      const selected = (await tx.query<InboxRow>(`SELECT p.*, g.organization_id FROM hosted_relay_participants p
+        JOIN mcp_oauth_grants g ON g.id = $1 AND p.workspace_id = g.workspace_id AND p.user_id = g.user_id
+        JOIN workspaces w ON w.id = g.workspace_id AND w.organization_id = g.organization_id
+        WHERE p.id = $2 AND p.relaycast_workspace_id = $3 AND w.relaycast_workspace_id = $3
+          AND (p.chat_grant_id = g.id OR (p.chat_grant_id IS NULL AND p.agent_remote_id = g.agent_remote_id))`,
+      [oauth.access.grantId, participant, relay])).rows[0];
+      if (!selected || !await this.pullStillBound(tx, pull, selected)) throw new ChatEventsError("Stream authorization changed. Reconnect.", MCP_EVENTS_ERRORS.forbidden);
+      return selected;
+    });
+    await this.ingest(row, pull);
+  }
+
+  private async pullStillBound(tx: SqlExecutor, pull: PullScope, row: InboxRow) {
+    const identity = pull.session ? await chatIdentityForSession(tx, pull.oauth.access.grantId, pull.session, pull.relay, this.now()) : null;
+    if (identity) return identity.participant_id === row.id;
+    return row.chat_grant_id === null && (await tx.query(`SELECT 1 FROM mcp_oauth_grants g
+      JOIN hosted_relay_participants p ON p.agent_remote_id = g.agent_remote_id AND p.workspace_id = g.workspace_id AND p.user_id = g.user_id
+      WHERE g.id = $1 AND p.id = $2 AND p.chat_grant_id IS NULL AND p.relaycast_workspace_id = $3`,
+    [pull.oauth.access.grantId, row.id, pull.relay])).rows.length > 0;
+  }
+
+  private async ingest(row: InboxRow, pull?: PullScope) {
     const { client, gate, database, keyring } = this.options;
     const via = row.relaygate_agent_id ? gate : client;
     if (!via) return;
@@ -256,7 +287,9 @@ export class ChatEventsWorker {
       || remote.metadata.cloud_workspace_id !== row.workspace_id
       || (remote.metadata.chat_grant_id ?? null) !== row.chat_grant_id) return;
     if (via === client) await via.heartbeat(token, signal);
-    const cursor = Number(row.chat_event_cursor ?? 0);
+    const cursor = pull && !row.chat_grant_id
+      ? Number((await database.query<{ last_seq: string | number }>("SELECT last_seq FROM mcp_chat_event_pull_positions WHERE grant_id = $1 AND participant_id = $2", [pull.oauth.access.grantId, row.id])).rows[0]?.last_seq ?? 0)
+      : Number(row.chat_event_cursor ?? 0);
     const messages = await via.readHostedInbox(token, signal, cursor);
     if (!messages.length) return;
     const channelData = new Map<string, { channel: string; channelId: string; addressed: "mention" | "bot-thread"; senderKind: string | null; replyThreadId: string }>();
@@ -300,13 +333,23 @@ export class ChatEventsWorker {
       // grant's event before acknowledging the shared Relaycast delivery.
       const grants = (await tx.query<{ id: string }>(`SELECT id FROM mcp_oauth_grants WHERE id IN (
         SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2 AND p.agent_remote_id = $3 AND s.event_name = 'relay.message')
-        ORDER BY id FOR UPDATE`, [now, row.id, row.agent_remote_id])).rows.map(grant => grant.id);
+        OR id = $4::uuid ORDER BY id FOR UPDATE`, [now, row.id, row.agent_remote_id, pull?.oauth.access.grantId ?? null])).rows.map(grant => grant.id);
+      if (pull) {
+        // All participating grants were locked in sorted order above. Recheck
+        // the exact bearer and chat binding after the upstream read, before
+        // journaling or acknowledging anything.
+        await pull.oauth.lock(tx);
+        if (!await this.pullStillBound(tx, pull, row)) throw new ChatEventsError("Stream authorization changed. Reconnect.", MCP_EVENTS_ERRORS.forbidden);
+      }
       if (!grants.length) return null;
-      const subscriptions = (await tx.query<{ id: string; grant_id: string; sender_filter: string | null }>(`SELECT DISTINCT ON (g.id)
+      const subscriptions = (await tx.query<{ id: string | null; grant_id: string; sender_filter: string | null }>(`SELECT DISTINCT ON (g.id)
         s.id, g.id AS grant_id, s.sender_filter FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
         AND p.agent_remote_id = $3 AND g.id = ANY($4::uuid[]) AND s.event_name = 'relay.message'
         ORDER BY g.id, s.created_at DESC, s.id DESC`,
       [now, row.id, row.agent_remote_id, grants])).rows;
+      if (pull && !subscriptions.some(sub => sub.grant_id === pull.oauth.access.grantId)) {
+        subscriptions.push({ id: null, grant_id: pull.oauth.access.grantId, sender_filter: null });
+      }
       if (!subscriptions.length) return null;
       const acknowledged: string[] = [];
       for (const delivery of messages) {
@@ -316,14 +359,15 @@ export class ChatEventsWorker {
         if (delivery.sender_id === remote.id || (delivery.sender && senderFilterKey(delivery.sender) === senderFilterKey(remote.name))) continue;
         for (const sub of subscriptions) {
           const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, row.id, delivery.message_id])).slice(0, 32)}`;
-          const full = relayEvent(id, now, {
+          const sourceTime = delivery.created_at ? new Date(delivery.created_at) : now;
+          const full = relayEvent(id, Number.isNaN(sourceTime.getTime()) ? now : sourceTime, {
             messageId: delivery.message_id, from: delivery.sender, senderAgentId: delivery.sender_id, agent: remote.name, text: delivery.text,
             summary: truncateEventText(delivery.text, 200), conversationId: delivery.conversation_id, threadId: delivery.thread_id,
             ...channel,
           }, channel ? RELAY_CHANNEL_MESSAGE_EVENT : undefined);
           const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING id`, [id, sub.grant_id, row.id, remote.name, now, full]);
-          if (inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
+          if (sub.id && inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
             && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
             || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
             await tx.query("INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at) VALUES ($1, $2, $3)", [id, sub.id, now]);
@@ -332,7 +376,12 @@ export class ChatEventsWorker {
       }
       // The default participant can have a native inbox reader. Keep its
       // deliveries unread and advance only this worker's independent cursor.
-      if (!row.chat_grant_id) await this.advanceCursor(tx, row, position);
+      if (!row.chat_grant_id) {
+        await this.advanceCursor(tx, row, position);
+        if (pull) await tx.query(`INSERT INTO mcp_chat_event_pull_positions (grant_id, participant_id, last_seq) VALUES ($1, $2, $3)
+          ON CONFLICT (grant_id, participant_id) DO UPDATE SET last_seq = GREATEST(mcp_chat_event_pull_positions.last_seq, EXCLUDED.last_seq)`,
+        [pull.oauth.access.grantId, row.id, position]);
+      }
       return acknowledged;
     });
     if (!stored || !row.chat_grant_id) return;

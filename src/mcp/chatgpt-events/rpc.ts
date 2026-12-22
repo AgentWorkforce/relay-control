@@ -267,7 +267,17 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         agent: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).optional() },
       annotations: { readOnlyHint: true },
     }, async input => {
-      try { return toolResult(await service.recent(oauth, session, relay, input)); }
+      try {
+        if (!input.scheduled) {
+          const identity = session ? await service.resolveSession(oauth, session, relay) : null;
+          const inbox = identity ? { id: identity.participant_id, name: identity.agent_name } : await openDefault();
+          if (input.agent !== undefined && input.agent !== inbox.name) throw new ChatEventsError("This connection can read only its own Relay identity.", MCP_EVENTS_ERRORS.forbidden);
+          const worker = new ChatEventsWorker({ database: context.relay.database, keyring: context.relay.keyring,
+            client: context.relay.client, gate: context.relay.gateClient, now: service.clock });
+          await worker.refresh(oauth, session, relay, inbox.id);
+        }
+        return toolResult(await service.recent(oauth, session, relay, input));
+      }
       catch (error) { return identityError(error instanceof ChatEventsError ? error.message : "Could not list events."); }
     });
 

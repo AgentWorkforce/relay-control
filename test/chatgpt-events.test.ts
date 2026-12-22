@@ -148,7 +148,16 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
-  return { signing, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
+  const anotherConnection = async () => {
+    const grantId = randomUUID();
+    const tokenFamilyId = randomUUID();
+    await database.query(`INSERT INTO mcp_oauth_grants (id, client_id, user_id, organization_id, workspace_id, agent_name, scopes, resource, token_family_id, chatgpt_events)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true)`, [grantId, clientId, owner.userId, owner.organizationId,
+      owner.workspaceId, DEFAULT_AGENT, scopes, protocol.mcpResourceUrl(PATH), tokenFamilyId]);
+    const pair = await database.transaction(tx => sessions.issue(tx, { ...owner, grantId, tokenFamilyId, scopes }));
+    return { grantId, token: pair.accessToken };
+  };
+  return { anotherConnection, signing, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -1196,4 +1205,26 @@ test("replay reports retention gaps even after every event has been deleted", as
   assert.equal((await f.status(sub.id)).status, "active");
   await f.database.query("DELETE FROM mcp_oauth_grants WHERE id = $1", [f.owner.grantId]);
   assert.deepEqual((await f.database.query("SELECT * FROM mcp_chat_event_retention")).rows, [], "grant revocation/deletion removes retained metadata");
+});
+
+test("manual event reads ingest without a webhook and keep independent connection progress", async t => {
+  const f = await fixture(t);
+  await f.tool("relay_events_status");
+  await f.dm(DEFAULT_AGENT, "first pull");
+  await f.dm(DEFAULT_AGENT, "second pull");
+  const first = await f.tool("get_recent_events");
+  assert.deepEqual(first.events.map((event: { text: string }) => event.text), ["first pull", "second pull"]);
+  assert.equal(f.callbacks.length, 0);
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_subscriptions")).rows[0]?.count, 0);
+  const second = await f.anotherConnection();
+  const response = await fetch(f.base + "/cloud" + PATH, { method: "POST", headers: {
+    authorization: `Bearer ${second.token}`, "content-type": "application/json", "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call",
+  }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_recent_events", arguments: {} } }) });
+  const result = await response.json();
+  assert.equal(result.error, undefined);
+  assert.equal(result.result.isError, undefined);
+  assert.deepEqual(result.result.structuredContent.events.map((event: { text: string }) => event.text), ["first pull", "second pull"]);
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_pull_positions")).rows[0]?.count, 2);
+  const actor = f.world.agents.get(DEFAULT_AGENT)!;
+  assert.equal((await f.cast.readHostedInbox(actor.token)).length, 2, "manual reads leave the shared native inbox unacknowledged");
 });
