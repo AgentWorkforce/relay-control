@@ -3,6 +3,7 @@ import { ownerInbox } from "./human-inbox/requests.js";
 import { ConnectStore } from "./connect/store.js";
 import { connectMaintenanceTasks } from "./connect/maintenance.js";
 import { createConnectWake } from "./connect/wake.js";
+import { assistantMaintenance, createHostedAssistants } from "./assistants/setup.js";
 import { createInboxAlertJob } from "./human-inbox/alert-job.js";
 import { createInboxMaintenance } from "./human-inbox/maintenance.js";
 import { decryptSecret } from "./crypto.js";
@@ -234,6 +235,7 @@ const providerCleanupAbort=new AbortController();
 let directoryRenewalTimer: ReturnType<typeof setInterval> | null = null;
 let connectExpiryTimer: ReturnType<typeof setInterval> | null = null;
 let connectWakeTimer: ReturnType<typeof setInterval> | null = null;
+let assistantTimer: ReturnType<typeof setInterval> | null = null;
 const connectStore = features.connect ? new ConnectStore(database, () => new Date(), createConnectWake(store, {
   database, keyring: config.encryptionKeyring, relaycastUrl: config.relaycastUrl,
   relaygatePublicUrl: config.relaygatePublicUrl,
@@ -341,6 +343,12 @@ async function start(): Promise<void> {
     connectExpiryTimer.unref();
     connectWakeTimer = setInterval(sweeps.wake, 60_000);
     connectWakeTimer.unref();
+  }
+  if (features.assistants) {
+    const sweep = assistantMaintenance(createHostedAssistants(store, config), () =>
+      console.error("[assistants] webhook sweep failed"));
+    assistantTimer = setInterval(() => void sweep(), 5_000);
+    assistantTimer.unref();
   }
   inboxMaintenance.start();
   console.log("[selfhost-api] listening", {
@@ -463,6 +471,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   if (audienceRecoveryTimer) clearInterval(audienceRecoveryTimer);
   if (connectExpiryTimer) clearInterval(connectExpiryTimer);
   if (connectWakeTimer) clearInterval(connectWakeTimer);
+  if (assistantTimer) clearInterval(assistantTimer);
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
   if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);

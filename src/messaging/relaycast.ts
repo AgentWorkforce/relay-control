@@ -132,11 +132,47 @@ export type RelaySpawnTarget = {
   approvalProfilesSupported?: boolean;
   /** True only when the node advertises RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY. */
   modelOptionsSupported?: boolean;
+  invalidModelOptions?: string[];
+  modelOptionsByHarness?: Record<string, { reasoning_efforts: string[] }>;
   /** The node resolves an omitted profile as `RELAY_APPROVAL_DEFAULT_CAPABILITY` says. */
   approvalDefaultSupported?: boolean;
 };
 
 export const RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY = "relay:spawn-model-options:v1";
+export const RELAY_EFFORTS = ["none", "off", "dynamic", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
+
+// Only expose validated effort names. Ignore duplicate harness declarations.
+function modelDeclarations(capabilities: unknown[]) {
+  const declarations = new Map<string, { reasoning_efforts: string[] }>();
+  const seen = new Set<string>();
+  const invalid = new Set<string>();
+  for (const entry of capabilities) {
+    const capability = record(entry);
+    const name = typeof entry === "string" ? entry : capability?.name;
+    if (typeof name !== "string" || !isRelayHarnessCapability(name)) continue;
+    const cli = name.slice("spawn:".length);
+    if (seen.has(cli)) {
+      declarations.delete(cli);
+      invalid.add(cli);
+      continue;
+    }
+    seen.add(cli);
+    const configured = record(record(capability?.metadata)?.configured);
+    if (!configured || !Object.hasOwn(configured, "model_options")) continue;
+    const options = record(configured.model_options);
+    const efforts = options?.reasoning_efforts;
+    if (options?.version !== 1 || !Array.isArray(efforts) || efforts.length > RELAY_EFFORTS.length ||
+        !efforts.every(value => RELAY_EFFORTS.includes(value))) {
+      invalid.add(cli);
+      continue;
+    }
+    declarations.set(cli, { reasoning_efforts: [...new Set<string>(efforts)] });
+  }
+  return {
+    ...(declarations.size ? { modelOptionsByHarness: Object.fromEntries(declarations) } : {}),
+    ...(invalid.size ? { invalidModelOptions: [...invalid] } : {}),
+  };
+}
 export const RELAY_APPROVAL_PROFILE_CAPABILITY = "relay:spawn-approval-profile:v1";
 /**
  * The node resolves an omitted approval_profile itself: full access where its
@@ -332,6 +368,7 @@ function spawnTargetFrom(value: unknown): RelaySpawnTarget[] {
     maxAgents: node.max_agents as number,
     stale: node.live !== true || node.active_agents_stale === true || !reservedValid,
     raw: node,
+    ...modelDeclarations(node.capabilities),
     ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY)
       ? { modelOptionsSupported: true } : {}),
     ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_APPROVAL_PROFILE_CAPABILITY)

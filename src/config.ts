@@ -209,6 +209,12 @@ export type SelfhostConfig = {
    */
   agentWakeCallbackOrigins?: string[] | null;
   /**
+   * SELFHOST_ASSISTANT_WEBHOOK_ORIGINS (docs/assistant-partner-api.md): the
+   * https origins a partner application may receive webhooks on. Null or
+   * absent: webhooks cannot be configured, and partners poll.
+   */
+  assistantWebhookOrigins?: string[] | null;
+  /**
    * SELFHOST_RELAYGATE_PUBLIC_URL: the public https origin of relaygate, the
    * governance gateway that is the only public way into Relaycast on a
    * gate-only install. Set: GET /api/v1/workspaces/{id}/resolve answers
@@ -675,6 +681,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     ...optionalField("sharingModeOverrideRoles", loadSharingModeOverrideRoles(env)),
     eventsShimRelayOrigins: loadEventsShimRelayOrigins(env),
     agentWakeCallbackOrigins: loadHttpsOrigins(env, "SELFHOST_AGENT_WAKE_CALLBACK_ORIGINS"),
+    assistantWebhookOrigins: loadHttpsOrigins(env, "SELFHOST_ASSISTANT_WEBHOOK_ORIGINS"),
     relaygatePublicUrl,
     relayNodeSelfMint: loadRelayNodeSelfMint(env),
     spawnMemoryPolicy: loadSpawnMemoryPolicy(env),

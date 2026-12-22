@@ -1208,15 +1208,15 @@ test("conditions: not_before is checked at redeem without consuming; GitHub cond
   assert.deepEqual((await env.redeem(recipient, approvalId, action)).body, { ok: true, consumed: true, environment: "production" });
   assert.deepEqual((await env.redeem(recipient, approvalId, action)).body, { ok: false, reason: "consumed" });
 
-  // GitHub conditions cannot be evaluated by relay-control: fail closed, not consumed.
+  // GitHub cannot be read (it is down here): fail closed, not consumed.
   const merge = { class: "merge", target: "AgentWorkforce/relay#2250",
     conditions: [{ type: "ci_green" }, { type: "head_sha", sha: "3f2a1c9e".padEnd(40, "0") }] };
   const gh = await env.attest(recipient, send(env, bot, recipient, env.approval([merge])));
   assert.equal(gh.body.verdict, "delegate", gh.raw);
   const ghRedeem = await env.redeem(recipient, gh.body.claims.approval_id, { class: "merge", target: merge.target });
-  assert.deepEqual(ghRedeem.body, { ok: false, reason: "condition_unavailable" });
+  assert.deepEqual(ghRedeem.body, { ok: false, reason: "github_unavailable" });
   const refused = new Set((await env.events("redeem.refused")).map(row => row.reason));
-  assert.ok(refused.has("condition_unmet") && refused.has("condition_unavailable"));
+  assert.ok(refused.has("condition_unmet") && refused.has("github_unavailable"));
 
   // Tier O: minted conditions must equal the message's.
   const minted = await env.browser("/delegates/approvals", "POST", { actions: [release] });

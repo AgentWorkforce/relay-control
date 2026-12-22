@@ -5470,7 +5470,7 @@ paths:
           description: >-
             A redeem (`ok: true`), or any dry run (report-only), with its verdict. Status codes fail closed for a
             plain `curl -f` step, as Cloud: a refusal is 401 (`oidc_invalid`), 503 (`unavailable`,
-            `condition_unavailable`: retry) or 403 (every other reason: final), with the same body.
+            `condition_unavailable`, `github_unavailable`: retry) or 403 (every other reason: final), with the same body.
           content:
             application/json:
               schema:
@@ -5498,7 +5498,7 @@ paths:
         "401": { description: "`unauthorized`: no bearer; or a refusal `{ok:false, reason:\"oidc_invalid\"}`" }
         "403": { description: "A final refusal `{ok:false, reason}` (not a dry run)" }
         "429": { description: "`rate_limited`" }
-        "503": { description: "`unavailable`, or a retryable refusal `{ok:false, reason}` (`unavailable`, `condition_unavailable`)" }
+        "503": { description: "`unavailable`, or a retryable refusal `{ok:false, reason}` (`unavailable`, `condition_unavailable`, `github_unavailable`)" }
   /api/v1/workspaces/{workspaceId}/delegates/audit:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -5850,14 +5850,15 @@ paths:
         `target_environment` receives `wrong_environment`; omitting it means
         the issuing control plane's environment.
         Re-checks revocation, binding, scope and expiry, then evaluates the
-        action's conditions: `not_before` here; GitHub conditions (`ci_green`,
-        `head_sha`, `reviews_approved`, `mergeable`) are
-        `condition_unavailable` on relay-control. An unmet condition answers
+        action's conditions. GitHub conditions (`ci_green`, `head_sha`,
+        `reviews_approved`, `mergeable`) are read live through the workspace's
+        GitHub connection, else the public API. One that could not be read
+        does not consume: `github_no_access` (GitHub refused; fix the
+        connection), `github_unavailable` (retry) or `condition_unavailable`
+        (the PR moved meanwhile; retry). An unmet condition answers
         `condition_unmet` with `unmet` and does not consume. A single-use
         action is consumed atomically; a second redeem of it is `consumed`.
-        `checked.head_sha` (the PR head Cloud checked) is never returned by
-        relay-control: it does not read GitHub, so a PR-condition redeem is
-        `condition_unavailable` instead.
+        `checked.head_sha` is the PR head the GitHub conditions were judged on.
       security:
         - bearerAuth: []
       requestBody:
@@ -5895,7 +5896,7 @@ paths:
                       environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                       checked:
                         type: object
-                        description: Cloud only, for PR targets. relay-control never returns it.
+                        description: Present when a GitHub condition was checked.
                         properties:
                           head_sha: { type: string, pattern: "^[0-9a-f]{40}$" }
                   - type: object
@@ -14250,7 +14251,7 @@ components:
     DelegationReason:
       type: string
       enum: [not_enabled, not_delegate, no_approval, out_of_scope, wrong_environment, expired, revoked, recipient_policy, tier_o_required,
-        consumed, not_pending, unavailable, condition_unmet, condition_unavailable, predates_grant, gate_unknown, oidc_invalid,
+        consumed, not_pending, unavailable, condition_unmet, condition_unavailable, predates_grant, github_no_access, github_unavailable, gate_unknown, oidc_invalid,
         gate_mismatch, target_prefix, sha_mismatch, repository_mismatch, gate_owner_unqualified, identity_mismatch,
         protected_path, self_approval, unattributed_commit, unattributable_target]
     DelegationCondition:

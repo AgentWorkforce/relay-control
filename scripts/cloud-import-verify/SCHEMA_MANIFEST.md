@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 141 checked-in
+`schema-manifest.json` is a committed reference built from all 144 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,13 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 198 tables and 3,649 logical catalogue objects.
+The mandatory inventory has 204 tables and 3,751 logical catalogue objects.
+
+0149 adds the hosted personal assistant partner API (docs/assistant-partner-api.md):
+the `assistant_apps`, `assistant_links`, `assistant_connect_sessions`,
+`assistant_inboxes` and `assistant_events` tables with their constraints and
+indexes, 85 objects in all. The PostgreSQL 15 candidate changes nothing else;
+every prior object and migration hash is unchanged.
 
 0148 adds the structured owner question columns: nullable `choices`, `source`
 and `choice_ids` jsonb, nullable `answer_other` text, and `multi_select` and

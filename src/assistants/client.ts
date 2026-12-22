@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { z } from "zod";
-import type { Database } from "../database.js";
+import type { Database, SqlExecutor } from "../database.js";
 
 export type Actor = { organizationId: string; userId: string };
 export type Provider = "dot" | "grok-bot";
@@ -10,6 +10,12 @@ export type Binding = { provider: Provider; bindingId: string; address: string }
 // Supplied by the trusted host. Re-check grant ownership, revocation, provider,
 // exact machine address and the dedicated sending identity on every resolution.
 export type ResolveAssistant = (actor: Actor, binding: Binding) => Promise<Pick<Client, "callTool">>;
+/** Runs in the same transaction as the state change it reports; a throw rolls that change back. */
+export type AssistantChange = { type: "connection.created" | "connection.updated"; connectionId: string; provider: Provider }
+  | { type: "request.answered"; requestId: string; threadId: string; connectionId: string }
+  | { type: "request.created"; requestId: string; threadId: string; connectionId: string; expiresAt: string }
+  | { type: "request.cancelled"; requestIds: string[] };
+export type OnAssistantChange = (tx: SqlExecutor, actor: Actor, change: AssistantChange) => Promise<void>;
 type Connection = { id: string; provider: Provider; binding_id: string; address: string };
 type Turn = {
   id: string; thread_id: string; connection_id: string; fingerprint: string; expires_at: Date;
@@ -50,7 +56,8 @@ async function tool(client: Pick<Client, "callTool">, name: string, args: Record
 /** Internal server API. Give the application only user(), never owner() or the underlying MCP client. */
 export class AssistantRelay {
   constructor(private readonly db: Database, private readonly application: string,
-    private readonly environment: string, private readonly resolve: ResolveAssistant) {}
+    private readonly environment: string, private readonly resolve: ResolveAssistant,
+    private readonly changed: OnAssistantChange = async () => {}) {}
 
   private scoped(input: Actor) {
     const actor = Object.freeze({ organizationId: input.organizationId, userId: input.userId });
@@ -77,7 +84,7 @@ export class AssistantRelay {
   }
 
   user(actor: Actor) {
-    const { scope, connection, turn, client } = this.scoped(actor);
+    const { actor: bound, scope, connection, turn, client } = this.scoped(actor);
     const ask = async (connectionId: string, question: Question, root?: Turn) => {
       const text = z.string().trim().min(1).max(8000).parse(question.text);
       const key = nonempty.parse(question.idempotencyKey);
@@ -92,13 +99,16 @@ export class AssistantRelay {
         ].join("\n");
       if (envelope(id).length > 16_000) throw new Error("Question exceeds the Relay message limit");
       await connection(connectionId);
-      await this.db.query(`INSERT INTO assistant_requests
+      await this.db.transaction(async tx => {
+        const made = (await tx.query(`INSERT INTO assistant_requests
         (scope,id,connection_id,thread_id,request_key,fingerprint,expires_at,question)
         SELECT scope,$2,id,$4,$5,$6,$7,$8 FROM (
           SELECT scope,id FROM assistant_connections WHERE scope=$1 AND id=$3
             AND revoked_at IS NULL AND $7::timestamptz > now() FOR UPDATE
         ) AS active
-        ON CONFLICT (scope,request_key) DO NOTHING`, [scope,id,connectionId,root?.id ?? id,key,fingerprint,expires,text]);
+        ON CONFLICT (scope,request_key) DO NOTHING RETURNING id`, [scope,id,connectionId,root?.id ?? id,key,fingerprint,expires,text])).rows[0];
+        if (made) await this.changed(tx, bound, { type: "request.created", requestId: id, threadId: root?.id ?? id, connectionId, expiresAt: expires });
+      });
       const row = required((await this.db.query<Turn>(
         "SELECT * FROM assistant_requests WHERE scope=$1 AND request_key=$2", [scope,key])).rows[0]);
       if (row.fingerprint !== fingerprint) throw new Error("Idempotency key reused for a different question");
@@ -151,8 +161,11 @@ export class AssistantRelay {
       requests: {
         get: async (id: string) => result(await turn(id)),
         cancel: async (id: string) => {
-          await this.db.query(`UPDATE assistant_requests SET cancelled_at=now() WHERE scope=$1 AND id=$2
-            AND approved_at IS NULL AND cancelled_at IS NULL AND expires_at>now()`, [scope,id]);
+          await this.db.transaction(async tx => {
+            const ended = (await tx.query(`UPDATE assistant_requests SET cancelled_at=now() WHERE scope=$1 AND id=$2
+              AND approved_at IS NULL AND cancelled_at IS NULL AND expires_at>now() RETURNING id`, [scope,id])).rows[0];
+            if (ended) await this.changed(tx, bound, { type: "request.cancelled", requestIds: [id] });
+          });
           return result(await turn(id));
         },
       },
@@ -196,23 +209,33 @@ export class AssistantRelay {
           address: nonempty.regex(/^[^@\s]+@[^@\s]+$/) }).parse(binding);
         await this.resolve(actor, selected);
         const id = randomUUID();
-        await this.db.query(`INSERT INTO assistant_connections(scope,id,provider,binding_id,address)
-          VALUES ($1,$2,$3,$4,$5)`, [scope,id,selected.provider,selected.bindingId,selected.address]);
+        await this.db.transaction(async tx => {
+          await tx.query(`INSERT INTO assistant_connections(scope,id,provider,binding_id,address)
+            VALUES ($1,$2,$3,$4,$5)`, [scope,id,selected.provider,selected.bindingId,selected.address]);
+          await this.changed(tx, actor, { type: "connection.created", connectionId: id, provider: selected.provider });
+        });
         return { id, provider: selected.provider };
       },
       revoke: async (id: string) => this.db.transaction(async tx => {
-        await tx.query("UPDATE assistant_connections SET revoked_at=now() WHERE scope=$1 AND id=$2", [scope,id]);
-        await tx.query(`UPDATE assistant_requests SET cancelled_at=now() WHERE scope=$1 AND connection_id=$2
-          AND approved_at IS NULL AND cancelled_at IS NULL AND expires_at>now()`, [scope,id]);
+        const revoked = (await tx.query<{ provider: Provider }>(`UPDATE assistant_connections SET revoked_at=now()
+          WHERE scope=$1 AND id=$2 AND revoked_at IS NULL RETURNING provider`, [scope,id])).rows[0];
+        const ended = (await tx.query<{ id: string }>(`UPDATE assistant_requests SET cancelled_at=now() WHERE scope=$1 AND connection_id=$2
+          AND approved_at IS NULL AND cancelled_at IS NULL AND expires_at>now() RETURNING id`, [scope,id])).rows;
+        if (ended.length) await this.changed(tx, actor, { type: "request.cancelled", requestIds: ended.map(row => row.id) });
+        if (revoked) await this.changed(tx, actor, { type: "connection.updated", connectionId: id, provider: revoked.provider });
       }),
       preview,
       approve: async (id: string, shown: { messageId: string; text: string }) => {
         const draft = await preview(id);
         if (!draft || draft.messageId !== shown.messageId || draft.text !== shown.text) throw new Error("Review the current draft");
-        return result(required((await this.db.query<Turn>(`UPDATE assistant_requests SET answer=$3, approved_at=now()
+        return this.db.transaction(async tx => {
+          const row = required((await tx.query<Turn>(`UPDATE assistant_requests SET answer=$3, approved_at=now()
           WHERE scope=$1 AND id=$2 AND approved_at IS NULL AND cancelled_at IS NULL AND expires_at>now()
           AND EXISTS (SELECT 1 FROM assistant_connections WHERE scope=$1 AND id=assistant_requests.connection_id AND revoked_at IS NULL)
-          RETURNING *`, [scope,id,draft.text])).rows[0]));
+          RETURNING *`, [scope,id,draft.text])).rows[0]);
+          await this.changed(tx, actor, { type: "request.answered", requestId: row.id, threadId: row.thread_id, connectionId: row.connection_id });
+          return result(row);
+        });
       },
     };
   }
