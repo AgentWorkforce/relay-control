@@ -25,12 +25,16 @@ async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp, at
   const row = (await tx.query<{token_ciphertext:string; relaygate_agent_id:string|null; relaycast_workspace_id:string}>(
     `SELECT p.token_ciphertext,p.relaygate_agent_id,p.relaycast_workspace_id
      FROM hosted_relay_participants p
+     JOIN workspaces w ON w.id=p.workspace_id AND w.relaycast_workspace_id=p.relaycast_workspace_id
      WHERE p.id=$1 AND p.workspace_id=$2 AND p.user_id=$3 AND p.chat_grant_id=$4
        AND p.agent_name=$5 AND p.agent_remote_id=$6
        AND NOT EXISTS (SELECT 1 FROM person_identities h WHERE h.workspace_id=p.workspace_id
          AND h.relaycast_workspace_id=p.relaycast_workspace_id AND h.agent_remote_id=$7)`,
     [b.participantId,b.workspaceId,b.userId,b.grantId,b.agentName,b.agentId,item.recipient])).rows[0];
-  if (row && await verifiedMember(tx, b.workspaceId, row.relaycast_workspace_id, item.recipient)) return row;
+  // Receipt reconciliation proves a historical DM, even if the original
+  // worker has since left. Reminders and pilot receipts require live membership.
+  if (row && (purpose === "manual-receipt" ||
+      await verifiedMember(tx, b.workspaceId, row.relaycast_workspace_id, item.recipient))) return row;
 }
 
 // Internal only. The worker cannot select a recipient, supply text or mint

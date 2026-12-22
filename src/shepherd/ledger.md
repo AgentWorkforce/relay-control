@@ -133,7 +133,10 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   reservation pending. Resolve the original receipt without sending again.
   Control checks the named sender, exact two agents, root and marker before
   settling sent. The interactive chat may reconcile after returning to
-  observe. This read cannot send a message or enable observer automation.
+  observe. A departed worker's original DM can still settle the receipt
+  when Relay proves the exact pair, root and marker. Reminders and reports
+  still require current membership. This read cannot send a message or
+  enable observer automation.
 
   Drain older writers before upgrading or rolling back. Older binaries do
   not enforce these checks. Pre-upgrade reservations without a marker can

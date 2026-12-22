@@ -5118,6 +5118,42 @@ test("manual receipt verifies the exact lead DM and dispatch before settling unc
   assert.equal((await f.read()).details.sequence,1);
 });
 
+test("manual receipt after worker departure settles only the historical root and permits reassignment", async t => {
+  const f = await reportFixture(t);
+  const reservation = await f.reserve();
+  const {id, manualRoot} = reservation.details.dispatch;
+  const send = async (text:string) => (await f.tool("send_relay_message", {to:"test-peer",text}, "work")).message_id;
+  const unrelated = await send("Unrelated");
+  const root = await send(manualRoot);
+  const held = await f.ledger({action:"receipt",taskId:f.taskId,revision:reservation.revision,
+    dispatchId:id,delivery:"uncertain",note:"Verify first"});
+  // The report was sent while still a member but arrives after departure.
+  await f.tool("send_relay_message",{to:f.agent,text:f.progress(1),reply_to:root},"peer");
+  await f.database.query("DELETE FROM hosted_relay_participants WHERE agent_remote_id=$1", [f.peer.id]);
+  const sent = {action:"receipt",taskId:f.taskId,revision:held.revision,dispatchId:id,
+    delivery:"sent",note:"Confirmed historical send"};
+  await f.deny("work","shepherd_ledger",{...sent,messageId:unrelated});
+  const confirmed = await f.ledger({...sent,messageId:root});
+  assert.equal(confirmed.details.dispatch.state,"sent");
+  await f.worker.runOnce();
+  assert.equal((await f.read()).details.sequence,0);
+  const event = (await f.database.query<{id:string}>(`SELECT id FROM mcp_chat_events
+    WHERE participant_id=$1 AND payload->'data'->>'threadId'=$2`, [f.binding.participantId,root])).rows[0];
+  assert.ok(event);
+  await f.deny("work","shepherd_report",{eventId:event.id});
+  f.advance(16*60_000);
+  await new ShepherdReconciler(f.database,f.shepherds,undefined,f.worker.options).runOnce(f.clock());
+  const task = await f.read();
+  assert.equal(task.revision,confirmed.revision);
+  assert.equal([...f.world.messages.values()].filter(m=>m.thread_id===root && m.agent_id===f.binding.agentId).length,0);
+  await f.name("replacement","test-next");
+  const replacement = f.world.agents.get("test-next")!;
+  const moved = await f.ledger({action:"reassign",taskId:f.taskId,revision:confirmed.revision,
+    owner:{id:replacement.id,name:"test-next"},note:"Original worker left"});
+  assert.equal(moved.details.generation,2);
+  assert.equal(moved.details.dispatch,undefined);
+});
+
 test("manual legacy receipt stays reconcilable without automatic progress or reminders", async t => {
   const f = await reportFixture(t);
   const reserved = await f.reserve();
