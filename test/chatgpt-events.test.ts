@@ -1475,6 +1475,13 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
   assert.equal(attempts[0]?.body,attempts[1]?.body);
   assert.ok(attempts[0]?.token!==attempts[1]?.token);
   assert.deepEqual(await stored(),[{status:"delivered",payload_ciphertext:null,token_hash:null}]);
+  for (const mode of ["selected","new"] as const) {
+    f.config.defaultSharingMode=mode;
+    await save("restricted-"+mode);
+    await pump.runOnce();
+    assert.equal(attempts.length,2);
+  }
+  delete f.config.defaultSharingMode;
   await save("decision-456");
   await pump.runOnce();
   assert.equal((await stored()).filter(r=>r.status==="pending" && !r.token_hash).length,1);
@@ -1482,6 +1489,6 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
   await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now()");
   await pump.runOnce();
   assert.equal(attempts.length,3);
-  assert.equal((await stored()).filter(r=>r.status==="refused").length,1);
+  assert.equal((await stored()).filter(r=>r.status==="refused").length,3);
   await pump.stop();
 });

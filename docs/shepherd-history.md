@@ -48,6 +48,9 @@ outbox record. A duplicate native message or explicit key retains the first
 capture. Only the live configured identity can authorize an attempt. Grant
 revocation, loss of membership, a different assigned repository, changed
 mode or History origin stops that delivery. Incoming capture is transactional.
+A selected-only sharing policy or a positive undo window blocks delivery.
+New-only requires the primary identity to have been created at or after the
+known policy start. An unknown cutoff blocks new-only delivery.
 Tool metadata capture failure after a completed call is logged without
 changing its result. A failure at that point can lose that activity record.
 
