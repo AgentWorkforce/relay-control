@@ -51,8 +51,9 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
   const health = failed.length ? "delivery_failed" : "ok";
   const sweep = await sweepLedger(tx, b, now);
   let queued = 0;
+  const wakeId = (key: unknown) => "evt_" + hashSecret(JSON.stringify(["shepherd", b.grantId, b.participantId, b.identityId, b.repoId, key])).slice(0,32);
   async function enqueue(key: unknown, count: number, detail: Record<string, unknown>) {
-    const id = "evt_" + hashSecret(JSON.stringify(["shepherd", b.grantId, b.participantId, b.identityId, b.repoId, key])).slice(0,32);
+    const id = wakeId(key);
     const payload = relayEvent(id, now, shepherdWakeData(id, b.agentName, count), "relay.message", {repoId:b.repoId, ...detail});
     const inserted = await tx.query(`INSERT INTO mcp_chat_events (id,grant_id,participant_id,agent_name,created_at,payload)
       VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING RETURNING id`,
@@ -69,11 +70,21 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
   if (sweep.items.length) {
     await enqueue([Math.floor(now.getTime()/PERIOD),sweep.items], sweep.items.length, sweep);
   }
-  // Alert once per set of failed provider deliveries. An exhausted wake
-  // callback itself must never create a chain of synthetic alerts.
+  // Alert only when this chat has not already been told about an event.
+  // A shrinking set during recovery must not create fresh synthetic turns.
   const missed = failed.filter(row => row.name !== "relay.message" && providerAllowed(b,row.name,row.arguments)
     && providerAllowed(b,row.name,row.data ?? {})).map(row => row.id);
-  if (missed.length) await enqueue(["provider",missed], missed.length, {failedProviderEventIds:missed});
+  if (missed.length) {
+    const prior = (await tx.query<{id:string; ids:unknown}>(`SELECT id,payload->'detail'->'failedProviderEventIds' AS ids
+      FROM mcp_chat_events WHERE grant_id=$1 AND participant_id=$2 AND payload->>'name'='relay.message'
+        AND payload->'data'->'shepherdWake'='true'::jsonb AND payload->'detail' ? 'failedProviderEventIds'`,
+    [b.grantId,b.participantId])).rows;
+    const told = new Set<string>();
+    for (const row of prior) if (Array.isArray(row.ids) && row.ids.every((id):id is string => typeof id === "string")
+      // The existing id pins the original chat and repo even if its subscription moves later.
+      && row.id === wakeId(["provider",row.ids])) for (const id of row.ids) told.add(id);
+    if (missed.some(id => !told.has(id))) await enqueue(["provider",missed], missed.length, {failedProviderEventIds:missed});
+  }
   return {health,queued};
 }
 
