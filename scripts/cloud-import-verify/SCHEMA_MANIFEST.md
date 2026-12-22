@@ -357,3 +357,14 @@ nullable `shepherd_wake_claims.recovery_attempted_at` reservation and
 synthetic PostgreSQL 15 candidate adds exactly seven column objects and the new
 migration hash; all 3,959 prior required objects, 158 prior migration hashes
 and optional inventory remain unchanged. No outcomes are backfilled.
+
+0165 adds the messaging scope settings (docs/messaging-scope.md): 53 catalogue
+objects. They are the `workspace_messaging_policy`, `workspace_messaging_scopes`
+and `workspace_messaging_guest_grants` tables (3 tables, 17 columns, 16
+constraints, 6 indexes), the `bump_workspace_messaging_generations(uuid)`
+function, and five trigger functions with their AFTER triggers on
+`organization_team_assignments`, `organization_team_access_members`,
+`organization_memberships`, `organization_teams` and `workspaces`
+(`relaycast_workspace_id`). The migration is expand
+only. The disposable PostgreSQL 15 candidate preserves all 3,966 prior catalogue
+entries and 159 migration hashes.
