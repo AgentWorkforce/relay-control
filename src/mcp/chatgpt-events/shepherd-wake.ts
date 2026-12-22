@@ -88,6 +88,7 @@ export async function issueWake(
 }
 
 type Row = ChatIdentity & {
+  wake_event_id: string;
   token_hash: string;
   event_id: string;
   subscription_id: string;
@@ -97,12 +98,21 @@ type Row = ChatIdentity & {
   seq: string;
 };
 type Operation = { token: string } | { eventId: string };
+// ChatGPT may pool the same transport session across automation runs. Never
+// authorize a reply with the journal ID (visible in other clients). Expose a
+// delivery-specific event ID derived from the private proof, usable only in
+// the redeeming session. Keep the journal ID for Relay send deduplication.
+const wakeEventId = "('evt_' || left(encode(sha256(convert_to('wake-reply-v1:' || c.token_hash,'UTF8')),'hex'),32))";
 async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext, session: string, op: Operation) {
   const { grantId, principal } = context.oauth!.access;
   const relay = context.workspace.relaycastWorkspaceId;
   const claim = "token" in op;
+  // Old binaries match unprefixed session hashes and accept journal IDs.
+  // Keep the permanent restriction unversioned, but never let an old
+  // binary authorize a reply against a pooled claim (or vice versa).
+  const pooledSession = "v2:" + session;
   const rows = await tx.query<Row>(
-    `SELECT c.token_hash,c.event_id,c.subscription_id,c.audience_hash,
+    `SELECT ${wakeEventId} AS wake_event_id,c.token_hash,c.event_id,c.subscription_id,c.audience_hash,
       s.destination_ciphertext,e.payload,pos.seq,i.id,i.session_hash,i.participant_id,
       p.agent_name,p.agent_remote_id,p.relaycast_workspace_id
     FROM shepherd_wake_claims c
@@ -124,12 +134,10 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       AND ${READABLE_EVENT_WORKSPACE} AND ${EVENT_WORKSPACE}=nullif(btrim(s.relay_workspace_id),'')
       AND c.replied_at IS NULL AND ${
         claim
-          ? "c.token_hash=$6 AND (c.session_hash IS NULL OR c.session_hash=$7)"
-          : "c.event_id=$6 AND c.session_hash=$7"
+          ? "c.token_hash=$6 AND (c.session_hash IS NULL OR c.session_hash=$8)"
+          : `${wakeEventId}=$6 AND c.session_hash=$8`
       }
       AND NOT EXISTS(SELECT 1 FROM mcp_chat_identities other WHERE other.grant_id=g.id AND other.session_hash=$7)
-      AND (c.session_hash=$7 OR NOT EXISTS(SELECT 1 FROM shepherd_wake_sessions other
-        WHERE other.grant_id=g.id AND other.session_hash=$7))
     FOR UPDATE OF c`,
     [
       grantId,
@@ -139,6 +147,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       service.clock(),
       claim ? hashSecret(op.token) : op.eventId,
       session,
+      pooledSession,
     ],
   );
   const row = rows.rows[0];
@@ -174,14 +183,14 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
           binding.mode === "lead",
         )
       : { trustedSender: false, replyMode: "never", nextSteps: "Observation only. Do not reply or take actions." };
-  const event = { ...payload, cursor: String(row.seq), ...steps };
+  const event = { ...payload, eventId: row.wake_event_id, cursor: String(row.seq), ...steps };
   if (claim)
     await tx.query("INSERT INTO shepherd_wake_sessions(grant_id,session_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING", [
       grantId,
       session,
     ]);
   if (claim)
-    await tx.query("UPDATE shepherd_wake_claims SET session_hash=$2 WHERE token_hash=$1", [row.token_hash, session]);
+    await tx.query("UPDATE shepherd_wake_claims SET session_hash=$2 WHERE token_hash=$1", [row.token_hash, pooledSession]);
   return { binding, row, event };
 }
 
@@ -195,7 +204,7 @@ const reply = z.strictObject({
     .trim()
     .min(1)
     .max(16000)
-    .refine((text) => !/evt_w[a-f0-9]{32}/i.test(text)),
+    .refine((text) => !/evt_w?[a-f0-9]{32}/i.test(text)),
   as_person: z.literal(false).optional(),
 });
 
