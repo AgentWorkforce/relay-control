@@ -13,15 +13,18 @@ automation has been verified independently.
 2. Use a unique test DM and verify a threaded reply in the original
    conversation. Compare the identityId seen by the interactive chat with
    the one returned from relay_events_status during two real wakes. If
-   the latter is distinct and stable, explicitly pin it in automationIdentityIds.
-   For rotating wake sessions, verify the interactive enrollment twice
+   the latter is distinct and stable, use automationIdentityIds only when
+   explicitly granting full interactive access. For callback-only access
+   use the secondary option below. For rotating wake sessions, verify
+   the interactive enrollment twice
    and pin only the exact active thisChat subscription IDs in wakeSubscriptionIds.
    Never approve a name alone. Treat evt_w callback values as credentials.
    In each wake, call get_event first with that value. Never log,
    quote or save it. The first session to redeem it can read that single
    delivered event for ten minutes from dispatch. The session can be unbound
-   or the exact primary chat pinned to that subscription. Other named chats
-   cannot redeem it. Only unbound sessions become permanently wake-only.
+   or the exact primary chat pinned to that subscription. An observer can
+   also use one explicitly pinned secondary. Other named chats cannot
+   redeem it. Only unbound sessions become permanently wake-only.
    The primary retains interactive tools and manual messaging. Its automatic
    replies always require a redeemed wake. Only a verified DM with
    replyMode answer allows one threaded send_relay_message attempt. Use
@@ -83,6 +86,34 @@ automation has been verified independently.
 The relay-control worker does not ingest provider webhooks. Provision
 the authenticated publisher in relayfile-control separately. No staging
 provider credential is included. Never infer full coverage from a working DM.
+
+## Optional named secondary for callbacks
+
+Leave `wakeOnlyIdentityId` absent unless the host runs callbacks as a
+second existing named chat. Confirm its UUID independently against the
+same grant, participant and workspace as the primary. A matching name
+or a `read_named_session` diagnostic alone is insufficient. In observe mode
+with `wakeSubscriptionIds`, set this single UUID on the relevant binding.
+It must be distinct from every primary, automation, participant and
+other secondary ID. Keep subscriptions pinned to the primary. Do not
+rename, remove or create identities to make a callback work.
+
+While configured, the secondary can redeem a fresh private callback
+and attempt its permitted reply once. Each claim lasts at most ten
+minutes from dispatch and stays with the redeeming session. The pin
+grants no journal, history, ledger, manual messaging or subscription
+access. Moving the identity or losing consent prevents a pending send.
+Verify a fresh probe and the primary's progress counters. The static
+`read_secondary_session` and `reply_secondary_session` diagnostics indicate
+routing only. Recheck the enrollment after identity changes or pruning.
+
+Drain in-flight requests and allow outstanding proofs to expire before
+adding, changing or removing this pin on all workers and API replicas.
+Changing the pin invalidates the previous proof audience. For rollback
+remove only the secondary pin and verify a fresh primary wake. A secondary
+claim cannot be used without its pin or transferred to the primary.
+No permanent session restriction or identity change is written for
+a named chat. Removing the pin restores only its prior standing.
 
 ## Reading the compact status
 

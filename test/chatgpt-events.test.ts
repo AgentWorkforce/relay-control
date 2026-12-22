@@ -3204,6 +3204,125 @@ for (const failure of ["send outcome", "receipt bookkeeping"] as const) test(`wa
   assert.equal((await f.reconciler.runOnce(f.clock()))[0]!.health, "wake_stalled");
 });
 
+test("wake-only identity pins require unique observer identities and exact subscription pins", () => {
+  const row = { workspaceId: randomUUID(), userId: randomUUID(), grantId: randomUUID(), participantId: randomUUID(),
+    identityId: randomUUID(), agentId: "first", agentName: "first", repo: "org/one", repoId: "1",
+    wakeSubscriptionIds: ["sub_" + "1".repeat(32)], wakeOnlyIdentityId: randomUUID() };
+  const parse = (...rows: unknown[]) => parseShepherds(JSON.stringify(rows));
+  assert.equal(parse(row)[0]!.wakeOnlyIdentityId, row.wakeOnlyIdentityId);
+  for (const change of [{ mode: "lead" }, { wakeSubscriptionIds: undefined }, { automationIdentityIds: [randomUUID()] },
+    { wakeOnlyIdentityId: row.identityId.toUpperCase() }, { wakeOnlyIdentityId: row.participantId },
+    { wakeOnlyIdentityId: "not-a-uuid" }]) assert.throws(() => parse({ ...row, ...change }));
+  const other = { ...row, participantId: randomUUID(), identityId: randomUUID(), agentId: "second", agentName: "second",
+    repo: "org/two", repoId: "2", wakeSubscriptionIds: ["sub_" + "2".repeat(32)] };
+  assert.throws(() => parse(row, other));
+  assert.throws(() => parse({ ...other, wakeOnlyIdentityId: row.identityId }, row));
+  assert.throws(() => parse(row, { ...other, wakeOnlyIdentityId: undefined, wakeSubscriptionIds: undefined,
+    automationIdentityIds: [row.wakeOnlyIdentityId] }));
+});
+
+const secondaryHash = (name: string) => chatSessionHash({ _meta: { "openai/session": name } }, new Headers());
+async function secondaryFixture(t: test.TestContext) {
+  const f = await rotatingWakeFixture(t);
+  const pin = randomUUID();
+  await f.database.query(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
+    SELECT $1, grant_id, $2, participant_id, now(), now() FROM mcp_chat_identities WHERE id=$3`,
+    [pin, secondaryHash("secondary"), f.binding.identityId]);
+  f.binding.wakeOnlyIdentityId = pin;
+  return { ...f, pin };
+}
+
+test("rotating shepherd wake accepts only one pinned secondary proof with no interactive access", async t => {
+  const f = await secondaryFixture(t);
+  const identities = async () => (await f.database.query(
+    "SELECT id, session_hash, participant_id FROM mcp_chat_identities ORDER BY id")).rows;
+  const before = await identities();
+  const restricted = async () => {
+    for (const name of ["relay_events_status", "shepherd_status", "shepherd_memory", "shepherd_ledger",
+      "get_recent_events", "save_shepherd_history", "list_relay_identities", "use_relay_identity", "release_relay_identity"])
+      await f.deny("secondary", name, {});
+    await f.deny("secondary", "send_relay_message", { to: "test-peer", text: "manual" });
+    for (const method of ["events/subscribe", "events/unsubscribe"]) {
+      const response = await f.requestRpc(method, { name: "relay.message",
+        delivery: { url: "https://connectors.api.openai.com/shepherd", secret: WEBHOOK_SECRET } }, "secondary");
+      assert.equal(response.error?.code, -32003);
+    }
+  };
+  await restricted();
+  const { alias, canonical, reply } = await f.deliver("one verified DM");
+  await f.deny("secondary", "get_event", { eventId: canonical });
+  await f.deny("secondary", "send_relay_message", reply);
+  const event = await f.get(alias, "secondary");
+  assert.equal(event.data.text, "one verified DM");
+  assert.equal(event.wakeReply.singleUse, true);
+  assert.equal((await f.get(alias, "secondary")).eventId, event.eventId);
+  reply.automatic_event_id = event.eventId;
+  for (const session of ["work", "pool", "peer"]) {
+    await f.deny(session, "get_event", { eventId: alias });
+    await f.deny(session, "send_relay_message", reply);
+  }
+  await f.consent(false);
+  await f.deny("secondary", "send_relay_message", reply);
+  await f.consent(true);
+  await f.tool("send_relay_message", reply, "secondary");
+  await f.deny("secondary", "send_relay_message", reply);
+  await f.deny("secondary", "get_event", { eventId: alias });
+  await restricted();
+  await f.tool("shepherd_status", {}, "work");
+  assert.equal((await f.status(f.subscription.id)).chat_identity_id, f.binding.identityId);
+  assert.deepEqual([...f.world.messages.values()].filter(row => row.agent_name === f.agent).map(row => row.text), ["ack"]);
+  assert.deepEqual(await identities(), before);
+  assert.equal((await f.database.query("SELECT 1 FROM shepherd_wake_sessions")).rows.length, 0);
+});
+
+test("rotating shepherd wake rejects a different participant, pre-pin proofs, changed pins and expired claims", async t => {
+  const f = await secondaryFixture(t);
+  delete f.binding.wakeOnlyIdentityId;
+  const before = await f.deliver("old audience");
+  f.binding.wakeOnlyIdentityId = f.pin;
+  await f.deny("secondary", "get_event", { eventId: before.alias });
+  const { alias, reply } = await f.deliver("check exact participant");
+  const changeParticipant = async (session: string) => f.database.query(`UPDATE mcp_chat_identities
+    SET participant_id=(SELECT participant_id FROM mcp_chat_identities WHERE grant_id=$1 AND session_hash=$2)
+    WHERE id=$3`, [f.binding.grantId, secondaryHash(session), f.pin]);
+  await changeParticipant("peer");
+  await f.deny("secondary", "get_event", { eventId: alias });
+  await changeParticipant("work");
+  reply.automatic_event_id = (await f.get(alias, "secondary")).eventId;
+  delete f.binding.wakeOnlyIdentityId;
+  await f.deny("secondary", "send_relay_message", reply);
+  await f.deny("secondary", "get_event", { eventId: alias });
+  f.binding.wakeOnlyIdentityId = f.pin;
+  f.advance(10 * 60_000);
+  await f.deny("secondary", "send_relay_message", reply);
+  await f.deny("secondary", "get_event", { eventId: alias });
+  const untrusted = await f.deliver("untrusted", false);
+  const read = await f.get(untrusted.alias, "secondary");
+  assert.equal(read.trustedSender, false);
+  await f.deny("secondary", "send_relay_message", { ...untrusted.reply, automatic_event_id: read.eventId });
+});
+
+test("rotating shepherd wake rechecks the secondary under the final send lock", async t => {
+  const f = await secondaryFixture(t);
+  const { alias, reply, canonical } = await f.deliver("move during parent check");
+  reply.automatic_event_id = (await f.get(alias, "secondary")).eventId;
+  let moved = false;
+  f.messaging.onRequest = async path => {
+    if (moved || !path.endsWith("/messages")) return;
+    moved = true;
+    await f.database.query("UPDATE mcp_chat_identities SET session_hash=$1 WHERE id=$2", [secondaryHash("moved"), f.pin]);
+  };
+  await f.deny("secondary", "send_relay_message", reply);
+  assert.equal(moved, true);
+  for (const session of ["secondary", "moved"]) {
+    await f.deny(session, "get_event", { eventId: alias });
+    await f.deny(session, "send_relay_message", reply);
+  }
+  const [event] = (await f.database.query("SELECT wake_reply_reserved_at FROM mcp_chat_events WHERE id=$1", [canonical])).rows;
+  assert.equal(event!.wake_reply_reserved_at, null);
+  assert.ok(![...f.world.messages.values()].some(row => row.agent_name === f.agent));
+});
+
 test("rotating shepherd wake permits the exact primary without fencing it or falling back to journal replies", async t => {
   const f = await rotatingWakeFixture(t);
   const { alias, canonical, reply } = await f.deliver("primary ping");

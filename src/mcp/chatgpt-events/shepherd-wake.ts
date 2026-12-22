@@ -33,6 +33,8 @@ export function wakeAudience(b: ShepherdBinding, relay: string, destination: str
       b.repo,
       relay,
       destination,
+      // Opt-in changes the audience. Never broaden previously issued proofs.
+      ...(b.wakeOnlyIdentityId ? ["wake-only:v1", b.wakeOnlyIdentityId] : []),
     ]),
   );
 }
@@ -116,21 +118,24 @@ type Row = ChatIdentity & {
   payload: StoredRelayEvent;
   seq: string;
 };
+type NamedSession = { kind: "primary" | "secondary"; id: string };
 type Operation = { token: string } | { eventId: string };
 // ChatGPT may pool the same transport session across automation runs. Never
 // authorize a reply with the journal ID (visible in other clients). Expose a
 // delivery-specific event ID derived from the private proof, usable only in
 // the redeeming session. Keep the journal ID for Relay send deduplication.
 const wakeEventId = "('evt_' || left(encode(sha256(convert_to('wake-reply-v1:' || c.token_hash,'UTF8')),'hex'),32))";
-async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext, session: string, op: Operation, primaryId?: string) {
+async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext, session: string, op: Operation, named?: NamedSession) {
   const { grantId, principal } = context.oauth!.access;
   const relay = context.workspace.relaycastWorkspaceId;
   const claim = "token" in op;
   // Old binaries match unprefixed session hashes and accept journal IDs.
   // Keep the permanent restriction unversioned, but never let an old
   // binary authorize a reply against a pooled claim (or vice versa).
-  // A named primary must never inherit an unbound claim, or vice versa.
-  const claimSession = (primaryId ? "v3:primary:" : "v2:") + session;
+  // A secondary can never inherit a primary or pooled claim. Neither
+  // removing its pin nor reusing its session with a new ID transfers a claim.
+  const secondary = named?.kind === "secondary";
+  const claimSession = (secondary ? "v4:secondary:" + named.id + ":" : named ? "v3:primary:" : "v2:") + session;
   const rows = await tx.query<Row>(
     `SELECT ${wakeEventId} AS wake_event_id,c.token_hash,c.event_id,c.subscription_id,c.audience_hash,
       s.destination_ciphertext,e.payload,pos.seq,i.id,i.session_hash,i.participant_id,
@@ -160,10 +165,13 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
           ? "c.token_hash=$6 AND (c.session_hash IS NULL OR c.session_hash=$8)"
           : `${wakeEventId}=$6 AND c.session_hash=$8`
       }
-      AND ($9::uuid IS NULL OR (i.id=$9 AND i.session_hash=$7 AND NOT EXISTS(
-        SELECT 1 FROM shepherd_wake_sessions pooled WHERE pooled.grant_id=g.id AND pooled.session_hash=$7)))
-      AND NOT EXISTS(SELECT 1 FROM mcp_chat_identities other
-        WHERE other.grant_id=g.id AND other.session_hash=$7 AND other.id IS DISTINCT FROM $9::uuid)
+      AND CASE WHEN $9::uuid IS NULL THEN NOT EXISTS(
+        SELECT 1 FROM mcp_chat_identities other WHERE other.grant_id=g.id AND other.session_hash=$7)
+      ELSE NOT EXISTS(SELECT 1 FROM shepherd_wake_sessions pooled WHERE pooled.grant_id=g.id AND pooled.session_hash=$7)
+        AND CASE WHEN $10 THEN i.id<>$9 AND EXISTS(
+          SELECT 1 FROM mcp_chat_identities other WHERE other.id=$9 AND other.session_hash=$7
+            AND other.grant_id=g.id AND other.participant_id=i.participant_id)
+        ELSE i.id=$9 AND i.session_hash=$7 END END
     FOR UPDATE OF c`,
     [
       grantId,
@@ -174,7 +182,8 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       claim ? hashSecret(op.token) : op.eventId,
       session,
       claimSession,
-      primaryId ?? null,
+      named?.id ?? null,
+      secondary,
     ],
   );
   const row = rows.rows[0];
@@ -185,6 +194,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       b.userId === principal.userId &&
       b.workspaceId === principal.workspaceId &&
       b.identityId === row.id &&
+      (!secondary || (b.mode === "observe" && b.wakeOnlyIdentityId === named.id)) &&
       b.participantId === row.participant_id &&
       b.agentId === row.agent_remote_id &&
       b.agentName === row.agent_name &&
@@ -211,7 +221,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
         )
       : { trustedSender: false, replyMode: "never", nextSteps: "Observation only. Do not reply or take actions." };
   const event = { ...payload, eventId: row.wake_event_id, cursor: String(row.seq), ...steps };
-  if (claim && !primaryId)
+  if (claim && !named)
     await tx.query("INSERT INTO shepherd_wake_sessions(grant_id,session_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING", [
       grantId,
       session,
@@ -244,7 +254,7 @@ export async function wakeTool(
   tool: string,
   args: Record<string, unknown>,
   diagnose: boolean,
-  primaryId?: string,
+  named?: NamedSession,
 ) {
   const oauth = context.oauth!;
   oauth.requireRelayScope = true;
@@ -254,7 +264,7 @@ export async function wakeTool(
       const input = z.strictObject({ eventId: z.string().regex(/^evt_w[a-f0-9]{32}$/) }).parse(args);
       failure = "read_error";
       const read = await service.withGrant(oauth, (tx) =>
-        lookup(tx, service, context, session, { token: input.eventId }, primaryId),
+        lookup(tx, service, context, session, { token: input.eventId }, named),
       );
       if (!read) {
         if (diagnose) wakeDiagnostic("read_unavailable");
@@ -284,7 +294,7 @@ export async function wakeTool(
     failure = "reply_error";
     const op = { eventId: input.automatic_event_id };
     const check = async (tx: SqlExecutor) => {
-      const found = await lookup(tx, service, context, session, op, primaryId);
+      const found = await lookup(tx, service, context, session, op, named);
       const data = found?.event.data;
       if (
         !found?.event.trustedSender ||
