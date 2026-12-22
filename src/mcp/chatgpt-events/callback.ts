@@ -36,8 +36,22 @@ export function postCallback(url: string, headers: Record<string, string>, body:
   });
 }
 
+const CALLBACK_FAILURES: Record<string, { message: string; retryable: boolean }> = {
+  challenge_failed: { message: "The callback answered the verification request without echoing its challenge, so no subscription was created.", retryable: false },
+  http_4xx: { message: "The callback refused the verification request (HTTP 4xx), so no subscription was created.", retryable: false },
+  http_5xx: { message: "The callback failed the verification request (HTTP 5xx), so no subscription was created. Retry later.", retryable: true },
+  timeout: { message: "The callback did not answer the verification request in time, so no subscription was created. Retry later.", retryable: true },
+  tls_error: { message: "The callback's TLS connection failed during verification, so no subscription was created.", retryable: false },
+  connection_refused: { message: "The callback URL could not be reached, so no subscription was created.", retryable: false },
+};
 export class CallbackError extends ChatEventsError {
-  constructor(readonly reason: string) { super("CallbackEndpointError", -32015); }
+  constructor(readonly reason: string, status?: number, dns = false) {
+    const failure = dns ? { message: "The callback URL's host could not be resolved, so no subscription was created. Retry later.", retryable: true }
+      : status === 408 || status === 429 ? { message: "The callback asked to try the verification request again later (HTTP 408 or 429), so no subscription was created. Retry later.", retryable: true }
+      : status !== undefined && status >= 300 && status < 400 ? { message: "The callback redirected the verification request (HTTP 3xx) instead of answering it, so no subscription was created.", retryable: false }
+      : CALLBACK_FAILURES[reason] ?? { message: "The callback could not be verified, so no subscription was created.", retryable: false };
+    super(failure.message, -32015, { reason, retryable: failure.retryable, stage: "callback_verification" });
+  }
 }
 
 export class CallbackVerifier {
@@ -45,7 +59,7 @@ export class CallbackVerifier {
   constructor(private readonly transport?: typeof fetch) {}
 
   async verify(grant: string, id: string, url: string, secret: string) {
-    const key = hashSecret(JSON.stringify([grant, id, url, secret]));
+    const key = hashSecret(JSON.stringify([grant, url, secret]));
     if ((this.verified.get(key) ?? 0) > Date.now()) return;
     const challenge = randomBytes(32).toString("base64url");
     const body = JSON.stringify({ type: "verification", challenge });
@@ -56,19 +70,23 @@ export class CallbackVerifier {
       const result = await postCallback(url, { ...headers, "X-MCP-Subscription-Id": id }, body, signal, true, this.transport);
       if (!result.ok) {
         await result.body?.cancel();
-        throw new CallbackError(result.status >= 500 ? "http_5xx" : result.status >= 400 ? "http_4xx" : "challenge_failed");
+        throw new CallbackError(result.status >= 500 ? "http_5xx" : result.status >= 400 ? "http_4xx" : "challenge_failed", result.status);
       }
-      const echo = (await result.json())?.challenge;
+      let echo: unknown;
+      try { echo = (await result.json())?.challenge; } catch { throw new CallbackError("challenge_failed"); }
       if (typeof echo !== "string" || !secureEqual(echo, challenge)) throw new CallbackError("challenge_failed");
     } catch (error) {
       if (error && typeof error === "object" && "code" in error && error.code === "EPRIVATEADDRESS") {
         throw new ChatEventsError("delivery.url must resolve to a public HTTPS address.", -32602, { stage: "delivery", retryable: false });
       }
       if (error instanceof CallbackError) throw error;
-      throw new CallbackError(signal.aborted ? "timeout" : "challenge_failed");
+      const code = (error as NodeJS.ErrnoException)?.code ?? "";
+      const dns = code === "ENOTFOUND" || code === "ENODATA" || code === "EAI_AGAIN";
+      const tls = /TLS|CERT|SSL/.test(code);
+      throw new CallbackError(signal.aborted ? "timeout" : tls ? "tls_error" : "connection_refused", undefined, dns);
     }
     this.verified.delete(key);
     if (this.verified.size >= 1024) this.verified.delete(this.verified.keys().next().value!);
-    this.verified.set(key, Date.now() + 300_000);
+    this.verified.set(key, Date.now() + 24 * 60 * 60_000);
   }
 }

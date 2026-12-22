@@ -1,5 +1,4 @@
 import { replyStatus, type ReplyChoice } from "./replies.js";
-import { CallbackError } from "./callback.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
@@ -10,7 +9,7 @@ import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
 import { registerRelayMessaging } from "../relay-messaging.js";
 import { RelayToolError, relayService } from "../relay-participants.js";
 import { chatListenKey } from "./identities.js";
-import { automationPrompt, ChatEventsError, MCP_EVENTS_ERRORS, chatSessionHash, modernProtocol, MODERN_PROTOCOL, record, RELAY_MESSAGE_EVENT } from "./protocol.js";
+import { automationPrompt, ChatEventsError, MCP_EVENTS_ERRORS, subscribeStageOf, chatSessionHash, modernProtocol, MODERN_PROTOCOL, record, RELAY_MESSAGE_EVENT } from "./protocol.js";
 import type { ChatEvents } from "./service.js";
 import { ChatEventsWorker } from "./worker.js";
 import { GITHUB_PULL_REQUEST_EVENT_DEFINITION } from "./github-pull-request.js";
@@ -98,7 +97,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       case "events/subscribe": {
         const result = await service.subscribe(oauth, params, relay, session, openDefault);
         return "full" in result
-          ? envelope({ error: { code: MCP_EVENTS_ERRORS.resourceExhausted, message: "ResourceExhausted", data: { limit: result.limit } } })
+          ? envelope({ error: { code: MCP_EVENTS_ERRORS.resourceExhausted, message: "ResourceExhausted", data: { limit: result.limit, stage: "quota", retryable: false } } })
           : ok(result);
       }
       case "events/unsubscribe":
@@ -110,10 +109,14 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         return error(-32601, "Method not found.");
     }
   } catch (cause) {
-    if (cause instanceof CallbackError) return envelope({ error: { code: cause.code, message: cause.message, data: { reason: cause.reason } } });
     if (cause instanceof ChatEventsError) return envelope({ error: { code: cause.code, message: cause.message, ...(cause.data ? { data: cause.data } : {}) } });
-    if (cause instanceof McpOAuthAccessRefused || cause instanceof McpOAuthActorRefused) return error(-32003, cause.message, 403);
-    throw cause;
+    if (cause instanceof McpOAuthAccessRefused || cause instanceof McpOAuthActorRefused) {
+      return method.startsWith("events/") ? envelope({ error: { code: MCP_EVENTS_ERRORS.forbidden, message: cause.message,
+        ...(method === "events/subscribe" ? { data: { stage: subscribeStageOf(cause) ?? "identity", retryable: false } } : {}) } })
+        : error(-32003, cause.message, 403);
+    }
+    const stage = method === "events/subscribe" ? subscribeStageOf(cause) : undefined;
+    return envelope({ error: { code: -32603, message: "Internal error", ...(stage ? { data: { stage, retryable: true } } : {}) } }, 500);
   }
 
   async function tools(): Promise<Response> {
