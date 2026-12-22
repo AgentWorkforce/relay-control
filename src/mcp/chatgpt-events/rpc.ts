@@ -141,7 +141,12 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
               identityCheck: { type: "boolean" }, shepherdWake: { type: "boolean" }, count: { type: "integer" },
             },
           },
-        }, ...(service.providerEventsEnabled ? [GITHUB_PULL_REQUEST_EVENT_DEFINITION, ...additionalGitHubEventDefinitions, SLACK_MESSAGE_CREATED_EVENT_DEFINITION] : [])] });
+        }, ...(service.providerEventsEnabled ? [GITHUB_PULL_REQUEST_EVENT_DEFINITION, ...additionalGitHubEventDefinitions, SLACK_MESSAGE_CREATED_EVENT_DEFINITION].map(event => ({
+          ...event, inputSchema: { ...event.inputSchema, properties: {
+            ...record(event.inputSchema.properties),
+            chat: { type: "string", description: "Optional. Use the private listen_key from this named chat to bind its callback." },
+          } },
+        })) : [])] });
       case "events/subscribe": {
         const result = await service.subscribe(oauth, params, relay, session, openDefault);
         return "full" in result
@@ -149,7 +154,11 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           : ok(result);
       }
       case "events/unsubscribe":
-        return ok(await service.unsubscribe(oauth, params));
+        if (params.name !== RELAY_MESSAGE_EVENT && !session &&
+            (Object.hasOwn(record(params._meta), "openai/session") || headers.has("x-openai-session"))) {
+          throw new ChatEventsError("Invalid provider callback session.");
+        }
+        return ok(await service.unsubscribe(oauth, params, relay, session));
       case "tools/list":
       case "tools/call":
         return await tools();

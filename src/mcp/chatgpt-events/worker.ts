@@ -138,6 +138,62 @@ function mergeRepeat(stored: Record<string, unknown>, repeat: Record<string, unk
   return Object.keys(changes).length ? { ...stored, ...changes } : stored;
 }
 
+function providerEventId(grant: string, participant: string, name: string, sourceId: string) {
+  return `evt_${hashSecret(JSON.stringify([grant, participant, name, sourceId])).slice(0, 32)}`;
+}
+
+// Repeats can lack an occurrence timestamp. A named callback may have used
+// the default inbox or several prior names, including released participants.
+// Seek one retained ID per inbox via mcp_chat_events_inbox, without scanning
+// payloads. Page both axes to bound each delivery PK lookup to 64 x 32 pairs.
+async function priorProviderDeliveries(tx: SqlExecutor, subscriptions: (CallbackScope & { id: string })[], event: ProviderEvent) {
+  const seen = new Set<string>();
+  const named = subscriptions.filter(s => s.chat_identity_id);
+  const inboxPage = 32;
+  for (let i = 0; i < named.length; i += 64) {
+    const batch = named.slice(i, i + 64);
+    const starts = new Map<string, string | null>(batch.map(s => [s.grant_id, null]));
+    while (starts.size) {
+      const inboxes = (await tx.query<{ grant_id: string; participant_id: string; n: number }>(`
+        WITH RECURSIVE inbox(grant_id,participant_id,n) AS (
+          SELECT g.id,e.participant_id,1 FROM unnest($1::uuid[], $2::uuid[]) g(id,start_id)
+          CROSS JOIN LATERAL (
+            SELECT participant_id FROM mcp_chat_events WHERE grant_id = g.id
+              AND participant_id >= coalesce(g.start_id,'00000000-0000-0000-0000-000000000000'::uuid)
+            ORDER BY participant_id LIMIT 1
+          ) e
+          UNION ALL
+          SELECT p.grant_id,e.participant_id,p.n+1 FROM inbox p
+          CROSS JOIN LATERAL (
+            SELECT participant_id FROM mcp_chat_events WHERE grant_id = p.grant_id
+              AND participant_id > p.participant_id ORDER BY participant_id LIMIT 1
+          ) e WHERE p.n <= $3
+        ) SELECT * FROM inbox`, [[...starts.keys()], [...starts.values()], inboxPage])).rows;
+      starts.clear();
+      const ids: string[] = [];
+      const callbacks: string[] = [];
+      for (const row of inboxes) {
+        if (row.n > inboxPage) {
+          starts.set(row.grant_id, row.participant_id);
+          continue;
+        }
+        const id = providerEventId(row.grant_id, row.participant_id, event.name, event.sourceId);
+        for (const sub of batch) {
+          if (sub.grant_id !== row.grant_id || sub.participant_id === row.participant_id || seen.has(sub.id)) continue;
+          ids.push(id);
+          callbacks.push(sub.id);
+        }
+      }
+      if (!ids.length) continue;
+      const delivered = await tx.query<{ subscription_id: string }>(`
+        SELECT d.subscription_id FROM unnest($1::text[], $2::text[]) AS prior(event_id, subscription_id)
+        JOIN mcp_chat_event_deliveries d USING (event_id, subscription_id)`, [ids, callbacks]);
+      for (const row of delivered.rows) seen.add(row.subscription_id);
+    }
+  }
+  return seen;
+}
+
 export async function ingestProviderEvent(database: Database, workspaceId: string, now: Date, event: ProviderEvent,
   shepherds: readonly ShepherdBinding[], catalog: EventCatalog) {
   const { name } = event;
@@ -153,17 +209,19 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
       SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND g.workspace_id = $2 AND s.event_name = $3)
       ORDER BY id FOR UPDATE`, [now, workspaceId, name])).rows.map(row => row.id);
     if (!grants.length) return 0;
-    const subscriptions = (await tx.query<CallbackScope & { id: string }>(`SELECT s.id, ${CALLBACK_SCOPE}
+    const subscriptions = (await tx.query<CallbackScope & { id: string }>(`
+      SELECT s.id, ${CALLBACK_SCOPE}
       FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND g.workspace_id = $2 AND s.event_name = $3
       AND g.id = ANY($4::uuid[]) AND s.created_at <= $5 ORDER BY s.id`,
     [now, workspaceId, name, grants, event.occurredAt ?? now])).rows;
+    const priorInbox = await priorProviderDeliveries(tx, subscriptions, event);
     let queued = 0;
     // One stored copy per inbox. The grant locks above keep a concurrent repeat out until this one commits.
     const copies = new Map<string, { data: Record<string, unknown>; stored: boolean; connectionId: string | null }>();
     for (const sub of subscriptions) {
       // Before the merge, so an event outside a shepherd's assignment cannot add to one it already has.
       if (!callbackAllowed(shepherds, sub, { name, data })) continue;
-      const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, sub.participant_id, name, event.sourceId])).slice(0, 32)}`;
+      const id = providerEventId(sub.grant_id, sub.participant_id, name, event.sourceId);
       let copy = copies.get(id);
       if (!copy) {
         const prior = (await tx.query<{ payload: StoredRelayEvent; provider_relay_workspace_id: string | null }>(
@@ -184,6 +242,9 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
           }
         }
       }
+      // A repeat can enrich a copy already held here. It must never create
+      // a destination copy or a new wake for the moved callback.
+      if (priorInbox.has(sub.id)) continue;
       if (!matchesEvent(entry, sub.arguments, { ...copy.data, connectionId: copy.connectionId })) continue;
       if (!copy.stored) {
         const payload: StoredRelayEvent = { ...relayEvent(id, event.occurredAt ?? now, { ...data, agent: sub.agent_name }, name, event.detail, event.recordRef),

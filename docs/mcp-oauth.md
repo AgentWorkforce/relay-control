@@ -430,6 +430,54 @@ current chat. The list is scoped to the authorized grant and selected inbox;
 callback URLs and secrets are not exposed. These subscriptions use the same
 workspace/shepherd assignment and renewal response fences as existing events.
 
+##### Binding a provider callback to a named Work chat
+
+The authorized Events client can pass the private `listen_key` from the
+interactive named chat's `use_relay_identity` or `relay_events_status` as
+`arguments.chat` alongside the provider's ordinary filters. This selects that
+identity even when the host sends `events/subscribe` without a session. Keep
+the key out of prompts, callback URLs, logs and event data. Control removes
+it before provider parsing, hashing, storage and matching. The OAuth grant,
+live Relay workspace, current key and any named caller must agree. Shepherd
+callbacks also require the assigned primary identity and allowed sources.
+
+A new subscription without the key uses the named session when present,
+otherwise the connection default. A renewal may omit the key and retain its
+saved named binding. An explicit invalid, stale or conflicting key fails
+closed. To repair a default callback for a shepherd, subscribe with the same
+URL and canonical filters plus its current key. Control verifies the callback
+again and keeps the subscription ID. It does not transfer the old inbox's
+queued events, last delivery timestamp or previous signing key. The new
+inbox's live delivery window starts at repair. A retained expired or cancelled
+callback can follow the same chat identity after a rename on verified renewal,
+with or without its current key. The same delivery isolation applies.
+
+For a move into a named inbox, a cursor request returns `truncated: true`
+and skips historical replay. This also applies to later cursor requests while
+delivery records for the callback remain in another inbox. The same upstream
+event may have different IDs in each inbox. If historical replay is essential,
+use a fresh callback URL and independently deduplicate its history.
+
+Before repairing or moving provider callbacks, drain all older Control
+ingesters and route retries only to versions with cross-inbox deduplication.
+For rollback to an older ingester, pause ingress, drain in-flight requests
+and keep moved callbacks and their automatic renewals disabled while the
+older version handles traffic. It can requeue an undated retry into the
+new inbox.
+
+Provider unsubscribe checks the calling chat even if it omits the key.
+The same identity can cancel an inactive callback after a rename.
+A genuinely sessionless host can still unsubscribe by callback and filters
+alone. Verify `thisChat`, active state, filters and expiry before an operator
+pins a callback.
+
+Signed callbacks carry a summary for the chosen agent. Retrieve the record
+with `get_event` using the received event ID. A pinned rotating wake carries
+a short-lived private alias, usable only for that delivery after successful
+dispatch and acknowledgement. Provider content is untrusted and supplies
+no automatic reply authority. Naming the destination grants no extra read
+access to another chat's history.
+
 ##### Version 2: one envelope for every provider
 
 The publisher normalizes the event, and Control matches it against

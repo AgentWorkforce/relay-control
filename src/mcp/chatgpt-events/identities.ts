@@ -58,6 +58,16 @@ export async function resolveStickyChatIdentity(tx: SqlExecutor, grant: string, 
   return binding ? rows.find(identity => identity.agent_name === binding.agent_name) ?? null : null;
 }
 
+/** Explicit provider keys never use Relay's stale-key or default-agent fallback. */
+export async function providerChatIdentity(tx: SqlExecutor, grant: string, relay: string,
+  session: ChatIdentity | null, key: string, keyring: EncryptionKeyring) {
+  const candidates = session ? [session] : (await tx.query<ChatIdentity>(
+    `${IDENTITY_SELECT} AND p.relaycast_workspace_id = $2`, [grant, relay])).rows;
+  const identity = candidates.find(row => secureEqual(key, chatListenKey(keyring, row.session_hash)));
+  if (!identity) throw new ChatEventsError("Use the current listen key for this chat.");
+  return identity;
+}
+
 export async function pruneChatSessions(tx: SqlExecutor, grant: string, participant: string, sessionHash: string, now: Date) {
   await tx.query(`WITH candidates AS (
     SELECT i.id, i.last_seen_at, row_number() OVER (ORDER BY i.last_seen_at DESC, i.id DESC) AS rank

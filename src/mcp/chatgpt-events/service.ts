@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { ciphertextKeyReference, decryptSecret, encryptSecret, EncryptedSecretError, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
-import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
+import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, providerChatIdentity, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
 import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, deliveryAttemptLimit, isShepherdWake, RELAY_CHANNEL_MESSAGE_EVENT, RELAY_MESSAGE_EVENT, parseSubscription, hasOtherSenderFilter, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
 import { additionalGitHubEvent } from "./github-events.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
@@ -42,6 +42,15 @@ type Subscription = {
   refresh_before: string | Date;
   created_at: string | Date;
 };
+
+type ProviderBinding = Pick<Subscription, "chat_identity_id" | "participant_id" | "status" | "refresh_before">;
+
+// moveNamedChat follows active subscriptions only. The same identity may
+// renew or cancel its inactive callback after a rename to another inbox.
+function ownsProviderBinding(bound: ProviderBinding, identity: ChatIdentity | null, now: Date) {
+  return identity !== null && identity.id === bound.chat_identity_id &&
+    (identity.participant_id === bound.participant_id || bound.status === "cancelled" || new Date(bound.refresh_before) <= now);
+}
 
 export type RelayEvent = {
   eventId: string;
@@ -184,7 +193,12 @@ export class ChatEvents {
         if (!(await tx.query(`SELECT 1 FROM workspaces WHERE id=$1 AND nullif(btrim(relaycast_workspace_id),'')=$2`,
           [oauth.access.principal.workspaceId,relay.trim()])).rows.length) throw new ChatEventsError("Connection Relay workspace changed. Reconnect.",MCP_EVENTS_ERRORS.forbidden,{retryable:true});
         const requestIdentity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
-        const identity = await resolveStickyChatIdentity(tx, grant, relay, prior, requestIdentity, session, args.chat, this.keyring);
+        const identity = !relayWake && args.chat
+          ? await providerChatIdentity(tx, grant, relay, requestIdentity, args.chat, this.keyring)
+          : await resolveStickyChatIdentity(tx, grant, relay, prior, requestIdentity, session, args.chat, this.keyring);
+        if (!relayWake && prior?.chat_identity_id && !ownsProviderBinding(prior, identity, now)) {
+          throw new ChatEventsError("Provider callback belongs to another chat.", MCP_EVENTS_ERRORS.forbidden);
+        }
         const protectedInbox = this.shepherds.find(b => b.participantId === identity?.participant_id || b.participantId === prior?.participant_id);
         if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox || identity?.id !== protectedInbox.identityId)) {
           throw new ChatEventsError("Only the assigned chat can bind this subscription.", -32003);
@@ -201,6 +215,13 @@ export class ChatEvents {
             ON g.agent_remote_id = p.agent_remote_id AND g.workspace_id = p.workspace_id AND g.user_id = p.user_id
             WHERE g.id = $1 AND p.id = $2 AND p.relaycast_workspace_id = $3 AND p.chat_grant_id IS NULL`, [grant, inbox.id, relay]);
           if (!current.rows.length) throw new ChatEventsError("Connection inbox changed.", MCP_EVENTS_ERRORS.forbidden, { retryable: true });
+        }
+        const providerMove = !relayWake && prior && prior.participant_id !== inbox.id;
+        // A mismatched callback cannot be taken from a sibling. Repairing a
+        // grant-default callback for a shepherd needs its explicit primary key.
+        if (providerMove && !prior.chat_identity_id && (args.chat || protectedInbox) &&
+            (!args.chat || !identity || !await this.isDefaultEvent(tx, grant, prior.participant_id))) {
+          throw new ChatEventsError("Use the current chat listen key to bind a default provider callback.", MCP_EVENTS_ERRORS.forbidden);
         }
         const legacy = prior && !prior.chat_identity_id && !requestIdentity && identity
           && prior.agent_name === inbox.name && (!args.chat || !secureEqual(args.chat, chatListenKey(this.keyring, identity.session_hash)));
@@ -232,7 +253,7 @@ export class ChatEvents {
           status: prior?.status ?? "active", error: prior?.last_error ?? null,
           revision: String(prior?.delivery_revision ?? 0),
         };
-        if (verifiedState === undefined) return { verify: true, state, invalidate: Boolean(prior?.last_error || prior?.status === "cancelled") } as const;
+        if (verifiedState === undefined) return { verify: true, state, invalidate: Boolean(providerMove || prior?.last_error || prior?.status === "cancelled") } as const;
         const healthWorsened = (state.status === "cancelled" && verifiedState.status !== "cancelled")
           || (state.error !== null && (state.error !== verifiedState.error || state.revision !== verifiedState.revision));
         if (verifiedState.binding !== state.binding || healthWorsened) {
@@ -244,9 +265,9 @@ export class ChatEvents {
         const refreshBefore = new Date(now.getTime() + args.ttlMs);
         const moved = prior && prior.participant_id !== inbox.id;
         const wasExpired = prior && new Date(prior.refresh_before) <= now;
-        const createdAt = prior && prior.status !== "cancelled" && !wasExpired ? prior.created_at : now;
+        const createdAt = prior && !providerMove && prior.status !== "cancelled" && !wasExpired ? prior.created_at : now;
         let previousDestination: CallbackDestination | undefined;
-        if (prior && prior.status !== "cancelled") {
+        if (prior && !providerMove && prior.status !== "cancelled") {
           let decrypted: string | undefined;
           try { decrypted = decryptSecret(prior.destination_ciphertext, this.keyring); }
           catch (error) {
@@ -275,22 +296,32 @@ export class ChatEvents {
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10, $11, $12, $13)
           ON CONFLICT (id) DO UPDATE SET chat_identity_id = EXCLUDED.chat_identity_id, participant_id = EXCLUDED.participant_id,
             renewal_id = $15::uuid,
+            last_delivery_at = CASE WHEN $16::boolean THEN NULL ELSE mcp_chat_event_subscriptions.last_delivery_at END,
             agent_name = EXCLUDED.agent_name, destination_ciphertext = EXCLUDED.destination_ciphertext, sender_filter = EXCLUDED.sender_filter,
             status = 'active', last_error = NULL, created_at = EXCLUDED.created_at, refresh_before = EXCLUDED.refresh_before, arguments = EXCLUDED.arguments,
             relay_rebound_at = CASE WHEN mcp_chat_event_subscriptions.relay_left_at IS NOT NULL OR (mcp_chat_event_subscriptions.relay_workspace_id IS NOT NULL AND mcp_chat_event_subscriptions.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id)
               THEN $14 ELSE mcp_chat_event_subscriptions.relay_rebound_at END, relay_workspace_id = EXCLUDED.relay_workspace_id, relay_left_at = NULL`,
           [id, grant, binding, inbox.id, inbox.name, callbackHash,
             keepEnvelope ? prior.destination_ciphertext : encryptSecret(JSON.stringify(destination), this.keyring.active),
-            sender, createdAt, refreshBefore, args.name, args.filters, relay.trim(), now, keepEnvelope ? randomUUID() : null]);
-        if (relayWake && moved) await this.restorePrevious(tx, prior, now);
+            sender, createdAt, refreshBefore, args.name, args.filters, relay.trim(), now, keepEnvelope ? randomUUID() : null, Boolean(providerMove)]);
+        if (moved) await this.restorePrevious(tx, prior, now);
         if (relayWake) await this.selectNewest(tx, grant, inbox.id, now);
         if (relayWake && !identity && await this.hasUnboundChatIdentity(tx, grant, relay, now)) {
           await this.sendIdentityCheck(tx, grant, id, "subscribe", now);
         }
         const active = (await tx.query<{ status: string }>("SELECT status FROM mcp_chat_event_subscriptions WHERE id = $1", [id])).rows[0]?.status === "active";
-        const replay = args.cursor !== null && active ? await this.replay(tx, grant, id, inbox.id, args, now) : { truncated: false, ceiling: null };
+        // Provider IDs are inbox-specific. Replay lacks the upstream source ID
+        // needed to distinguish a second copy, even one ingested after repair.
+        // Keep live delivery, but decline ambiguous history across renewals.
+        const wantsReplay = args.cursor !== null && active;
+        const ambiguous = wantsReplay && !relayWake && binding && (providerMove || (prior && (await tx.query(`SELECT 1
+          FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id = d.event_id
+          WHERE d.subscription_id = $1 AND e.grant_id = $2 AND e.participant_id <> $3 LIMIT 1`,
+        [id, grant, inbox.id])).rows.length > 0));
+        const replay = wantsReplay && !ambiguous ? await this.replay(tx, grant, id, inbox.id, args, now)
+          : { truncated: Boolean(ambiguous), ceiling: null };
         const watermark = await this.watermark(tx, grant, id, inbox.id, args.name);
-        const lastDelivery = prior?.last_delivery_at;
+        const lastDelivery = providerMove ? null : prior?.last_delivery_at;
         return { id, refreshBefore: refreshBefore.toISOString(), truncated: replay.truncated,
           cursor: replay.ceiling === null ? watermark : String(Math.min(Number(watermark), replay.ceiling)),
           deliveryStatus: { active, lastDeliveryAt: lastDelivery ? new Date(lastDelivery).toISOString() : null, lastError: active ? null : "replaced by a newer chat on this connector" },
@@ -389,10 +420,23 @@ export class ChatEvents {
     return { truncated, ceiling: count >= 500 && truncated ? ceiling : null };
   }
 
-  async unsubscribe(oauth: McpOAuthConnection, params: Record<string, unknown>) {
+  async unsubscribe(oauth: McpOAuthConnection, params: Record<string, unknown>, relay: string, session: string | null) {
     const args = parseSubscription(params, false);
     const { id } = subscriptionKey(oauth.access.grantId, args);
     await this.withGrant(oauth, async (tx, grant, now) => {
+      // A sessionless host may still cancel by callback identity. A supplied
+      // session or key must never fall back to grant-wide cancellation.
+      if (args.name !== RELAY_MESSAGE_EVENT && (session || args.chat)) {
+        const caller = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
+        const identity = args.chat ? await providerChatIdentity(tx, grant, relay, caller, args.chat, this.keyring) : caller;
+        const bound = (await tx.query<ProviderBinding>(
+          "SELECT chat_identity_id,participant_id,status,refresh_before FROM mcp_chat_event_subscriptions WHERE grant_id=$1 AND id=$2",
+          [grant, id])).rows[0];
+        const matches = bound && (identity
+          ? ownsProviderBinding(bound, identity, now)
+          : bound.chat_identity_id === null && await this.isDefaultEvent(tx, grant, bound.participant_id));
+        if (!matches) throw new ChatEventsError("Provider callback does not match this chat.", MCP_EVENTS_ERRORS.forbidden);
+      }
       const old = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled', last_error = NULL
         WHERE grant_id = $1 AND id = $2 AND (status <> 'cancelled' OR last_error IS NOT NULL) RETURNING *`, [grant, id])).rows[0];
       if (old) await this.restorePrevious(tx, old, now);

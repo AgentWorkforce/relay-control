@@ -107,19 +107,21 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
   }
   const args = record(params.arguments);
   if (params.arguments != null && args !== params.arguments) throw new ChatEventsError("arguments must be an object.");
+  // Chat routing is a host argument. It must never enter the provider
+  // parser, stored filters, callback identity hash or replay matcher.
+  const { chat, ...providerArgs } = args;
   let filters: Record<string, unknown> = {};
   if (name !== RELAY_MESSAGE_EVENT) {
     try {
-      filters = name === GITHUB_PULL_REQUEST_EVENT ? parseGitHubPullRequestArguments(args)
-        : name === SLACK_MESSAGE_CREATED_EVENT ? parseSlackMessageCreatedArguments(args, !requireSecret)
-        : github!.parseFilters(args);
+      filters = name === GITHUB_PULL_REQUEST_EVENT ? parseGitHubPullRequestArguments(providerArgs)
+        : name === SLACK_MESSAGE_CREATED_EVENT ? parseSlackMessageCreatedArguments(providerArgs, !requireSecret)
+        : github!.parseFilters(providerArgs);
     } catch (error) {
       throw new ChatEventsError(error instanceof Error ? error.message : "Invalid subscription arguments.");
     }
   } else if (Object.keys(args).some(key => key !== "from" && key !== "chat")) {
     throw new ChatEventsError(`Unknown argument: ${Object.keys(args).find(key => key !== "from" && key !== "chat")}.`);
   }
-  const chat = name === RELAY_MESSAGE_EVENT ? args.chat : undefined;
   if (chat !== undefined && (typeof chat !== "string" || !LISTEN_KEY_PATTERN.test(chat))) {
     throw new ChatEventsError("arguments.chat must be the listen_key use_relay_identity returned in this chat.");
   }
