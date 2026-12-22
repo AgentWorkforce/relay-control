@@ -2,11 +2,13 @@ import { randomBytes } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { page } from "../identity/pages.js";
 
-const CONNECT = /^\/cloud\/assistant-connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
-export const CONNECTIONS_PATH = "/cloud/assistant-connections";
+const CONNECT = /^\/cloud\/assistants\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+/** One prefix for every page, so an edge needs one route to Control. */
+export const CONNECTIONS_PATH = "/cloud/assistants";
+export const APPS_PATH = "/cloud/assistants/apps";
 
 export function isAssistantPage(publicPath: string): boolean {
-  return publicPath === CONNECTIONS_PATH || publicPath.startsWith("/cloud/assistant-connect/");
+  return publicPath === CONNECTIONS_PATH || publicPath.startsWith(`${CONNECTIONS_PATH}/`);
 }
 
 // Shared by both pages. Everything from the server is set as text, never markup.
@@ -30,7 +32,7 @@ keep();
 // Opening the link again in this tab changes only the fragment, which does not load the page again.
 addEventListener('hashchange',()=>{if(keep())location.reload()});
 const secret=sessionStorage.getItem(key);
-const connections=()=>el('a',{href:'/cloud/assistant-connections'},'See your connections');
+const connections=()=>el('a',{href:'/cloud/assistants'},'See your connections');
 function ended(){sessionStorage.removeItem(key);show(el('h1',{},'This setup link has ended'),el('p',{},'It expired or was already used. Go back to the app you came from and start again.'),connections())}
 function problem(error){
   if(error.status===401)return signInView('Sign in with your own Agent Relay account to connect your assistant.');
@@ -126,25 +128,79 @@ async function load(keepError){
 load();setInterval(()=>{if(document.visibilityState==='visible')load()},20000);
 `;
 
-const STYLE = `h1:focus{outline:none}h2{font-size:1.05rem;margin:24px 0 8px}h3{font-size:.95rem;margin:14px 0 6px}
+const APPS_SCRIPT = String.raw`
+let base='',selected='';
+const when=value=>new Date(value).toLocaleString();
+function problem(error){
+  if(error.status===401)return signInView('Sign in to manage assistant applications.');
+  if(error.status===403)return show(el('h1',{},'Owners and admins only'),el('p',{},'Ask an owner or admin of this workspace to manage assistant applications.'));
+  fail(error.code==='webhook_origin_not_allowed'?'This installation does not allow webhooks to that origin. Leave it empty to poll.':error.status===400?'Check the values and try again. Use https addresses.':error.status===409?'This workspace has reached its application limit.':'Something went wrong. Check the current state before trying again.');
+}
+const table=(head,rows)=>el('div',{class:'scroll',tabIndex:0},el('table',{},el('thead',{},el('tr',{},...head.map(h=>el('th',{scope:'col'},h)))),el('tbody',{},...rows.map(r=>el('tr',{},...r.map(c=>el('td',{},c)))))));
+const label=app=>app.name+(app.environment==='test'?' (test)':'')+(app.disabled?' (disabled)':'');
+async function list(){
+  selected='';
+  try{
+    const me=await call('/auth/whoami');base='/workspaces/'+me.currentWorkspace.id+'/assistant-apps';
+    const apps=(await call(base)).apps;alertBox.textContent='';
+    show(el('h1',{},'Assistant applications'),el('p',{class:'muted'},'Let your product ask a customer\'s own assistant. The customer approves every answer.'),
+      ...(apps.length?apps.map(app=>el('div',{class:'choice'},el('strong',{},label(app)),el('button',{class:'btn secondary small',onclick:()=>open(app.id)},'Open'))):[el('p',{},'No applications yet.')]),
+      el('h2',{},'New application'),form());
+  }catch(error){problem(error)}
+}
+function form(){
+  const name=el('input',{type:'text',id:'name',maxLength:80}),env=el('select',{id:'env'},el('option',{value:'test'},'Test'),el('option',{value:'live'},'Live')),
+    ret=el('input',{type:'text',id:'ret',placeholder:'https://app.example.com'}),hook=el('input',{type:'text',id:'hook',placeholder:'https://api.example.com/relay'}),go=el('button',{class:'btn'},'Create');
+  go.addEventListener('click',()=>busy(go,async()=>{
+    const body={name:name.value,environment:env.value,returnOrigins:ret.value.trim()?[ret.value.trim()]:[]};if(hook.value.trim())body.webhookUrl=hook.value.trim();
+    try{const made=await call(base,{method:'POST',body});
+      show(el('h1',{},'Save these now'),el('p',{},'They are shown once. Keep them on your server, never in a browser or app.'),
+        el('p',{class:'muted'},'API key'),el('p',{class:'mono secret'},made.apiKey),
+        ...(made.webhookSecret?[el('p',{class:'muted'},'Webhook secret'),el('p',{class:'mono secret'},made.webhookSecret)]:[]),el('button',{class:'btn',onclick:()=>open(made.id)},'I saved them'))}
+    catch(error){problem(error)}
+  }));
+  return el('div',{},el('label',{htmlFor:'name'},'Name customers will see'),name,el('label',{htmlFor:'env'},'Environment'),env,el('label',{htmlFor:'ret'},'Return address (optional)'),ret,el('label',{htmlFor:'hook'},'Webhook address (optional)'),hook,go);
+}
+async function open(id){
+  selected=id;
+  try{
+    const data=await call(base+'/'+id+'/activity');if(selected!==id)return;alertBox.textContent='';
+    const stop=el('button',{class:'btn secondary small'},'Disable');let sure=false;
+    stop.addEventListener('click',()=>{if(!sure){sure=true;stop.textContent='Disable for good?';return}busy(stop,async()=>{try{await call(base+'/'+id,{method:'DELETE'});await open(id)}catch(error){problem(error)}})});
+    const threads=new Map();for(const r of [...data.requests].reverse())threads.set(r.threadId,[...(threads.get(r.threadId)||[]),r]);
+    show(el('button',{class:'btn secondary small',onclick:list},'All applications'),el('h1',{class:'after'},label(data.app)),
+      el('div',{class:'row'},el('button',{class:'btn secondary small',onclick:()=>open(id)},'Refresh'),data.app.disabled?null:stop),
+      el('h2',{},'Connections'),data.connections.length?table(['Customer','Assistant','Status','Connected'],data.connections.map(c=>[c.organizationId+' / '+c.userId,names[c.provider]||c.provider,c.revokedAt?'Disconnected':'Connected',when(c.connectedAt)])):el('p',{class:'muted'},'No customer has connected yet.'),
+      el('h2',{},'Questions'),...(threads.size?[...threads.values()].reverse().map(items=>el('section',{class:'notice'},el('p',{class:'muted'},items[0].organizationId+' / '+items[0].userId),
+        ...items.flatMap(r=>[el('p',{class:'words'},el('strong',{},r.question)),el('p',{class:r.answer===undefined?'muted':'words'},r.answer===undefined?{pending:'Waiting for the customer',expired:'Expired with no answer',cancelled:'Cancelled'}[r.status]:r.answer)]))):[el('p',{class:'muted'},'No questions yet.')]),
+      el('h2',{},'Webhooks'),data.app.webhookUrl?(data.events.length?table(['Event','Time','Status','Tries'],data.events.map(e=>[e.type,when(e.createdAt),e.status,String(e.attempts)])):el('p',{class:'muted'},'No events yet.')):el('p',{class:'muted'},'No webhook address. Poll for answers.'));
+  }catch(error){problem(error)}
+}
+list();
+`;
+
+const WIDE = "main{max-width:52rem}";
+const STYLE = `.scroll{overflow-x:auto;margin:0 0 14px}table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;padding:8px 12px 8px 0;border-bottom:1px solid var(--border);white-space:nowrap}
+.row{display:flex;gap:10px;align-items:center}.row .btn+.btn{margin-top:0}.secret{padding:10px;border:1px solid var(--border);border-radius:6px;user-select:all}h1:focus{outline:none}h2{font-size:1.05rem;margin:24px 0 8px}h3{font-size:.95rem;margin:14px 0 6px}
 fieldset{border:0;padding:0;margin:0 0 16px;display:grid;gap:8px}legend{padding:0;margin:0 0 8px;font-weight:600}
 label.choice{justify-content:flex-start;align-items:center;margin:0;cursor:pointer}label.choice span{display:grid;min-width:0}label.choice small{overflow-wrap:anywhere}
 .btn+.btn{margin-top:10px}.actions .btn+.btn{margin-top:0}.btn.small{width:auto;min-height:44px;margin:0}.mono{font-family:ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
 div.choice{align-items:center;flex-wrap:wrap}blockquote{margin:0 0 14px;padding:10px 14px;border-left:3px solid var(--mark)}.after{margin:16px 0 0}label:has(#agree){margin:0 0 14px}`;
 
-/** The hosted customer pages. They hold no data: each reads the owner routes as the signed-in person. */
+/** The hosted customer and partner pages. They hold no data: each reads the owner routes as the signed-in person. */
 export function serveAssistantPage(response: ServerResponse, publicPath: string): boolean {
   const connect = CONNECT.test(publicPath);
-  if (!connect && publicPath !== CONNECTIONS_PATH) return false;
+  const apps = publicPath === APPS_PATH;
+  if (!connect && !apps && publicPath !== CONNECTIONS_PATH) return false;
   const nonce = randomBytes(18).toString("base64url");
-  const title = connect ? "Connect your assistant" : "Questions for your assistant";
+  const title = apps ? "Assistant applications" : connect ? "Connect your assistant" : "Questions for your assistant";
   const body = `<div id="view" aria-live="polite"><h1>${title}</h1><p class="muted">Loading…</p></div><p id="error" class="alert" role="alert"></p><noscript>This page needs JavaScript.</noscript>`;
   response.writeHead(200, {
     "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer",
     "x-content-type-options": "nosniff", "x-robots-tag": "noindex, nofollow, noarchive",
     "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
   });
-  response.end(page(title, body, `{${COMMON}${connect ? CONNECT_SCRIPT : CONNECTIONS_SCRIPT}}`, "", nonce)
-    .replace("</style>", `${STYLE}</style>`));
+  response.end(page(title, body, `{${COMMON}${apps ? APPS_SCRIPT : connect ? CONNECT_SCRIPT : CONNECTIONS_SCRIPT}}`, "", nonce)
+    .replace("</style>", `${STYLE}${apps ? WIDE : ""}</style>`));
   return true;
 }
