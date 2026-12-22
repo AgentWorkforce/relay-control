@@ -2,8 +2,9 @@
 
 Who may read a session, by team. Design sees Design's sessions and Finance
 sees Finance's; one person can be in several teams. **Team sync** is on for
-every workspace created from now on, and off for a workspace made before it
-until an operator, owner or admin turns it on
+every workspace created from now on where relaygate serves per-session
+access, and off for a workspace made before it until an operator, owner or
+admin turns it on
 ([Team sync is on for new workspaces](#team-sync-is-on-for-new-workspaces)).
 
 - **Roles** (owner, admin, member, guest) decide what a person may do.
@@ -53,18 +54,34 @@ plus one **internal members** group of every non-guest member.
 ## Team sync is on for new workspaces
 
 Things should just work without making a team: a new workspace's sessions
-read by its teams and internal members without anyone turning anything on.
+are shared with its internal members, or with the uploader's one team,
+without anyone turning anything on.
 
-- Every product path that creates a workspace (`insertWorkspace`) writes an
-  explicit `workspace_session_audience` row, `team_sync = true` and
-  `default_audience = 'single_team'`, in the creating transaction. Its
-  history trigger records that row as of creation, so the as-of decision for
-  any session accepted in the workspace reads it.
+- It applies where relaygate serves per-session access
+  (`sessionAccessConfigured`: the session read API mints reader-kind tokens
+  and `SESSION_READ_API_MCP_READS` is on). There, every product path that
+  creates a workspace (`insertWorkspace`, through `ControlPlaneStore` and
+  `IdentityStore`) writes an explicit `workspace_session_audience` row,
+  `team_sync = true` and `default_audience = 'single_team'`, in the creating
+  transaction. Its history trigger records that row as of creation, so the
+  as-of decision for any session accepted in the workspace reads it.
+- Without per-session access nothing reads team groups, and a direct Reader
+  refuses a team-scoped workspace's work groups (501
+  `team_scoped_sessions`), so a new workspace there gets no row, exactly as
+  before. It does not depend on the `teams` feature: with no teams, the
+  internal-members group alone gives the `single_team` default somewhere to
+  share (an uploader in no team gets the whole workspace).
+- What a new workspace's sessions get under `single_team` (see [Defaults for new sessions](#defaults-for-new-sessions)): an uploader in exactly one team, that team; in several,
+  private; in none, the whole workspace (internal members); a guest, private.
 - The directory renewal visits every enabled directory and every workspace
-  with team sync on. A new workspace has no directory until its first sync,
-  which runs within one renewal (10 s) and creates the directory, the
-  internal-members group and a group per live team. Until then `teams` is
-  404 `unknown_team` and `workspace` is `group_directory_unavailable`.
+  with team sync on, at most `DIRECTORY_RENEW_CONCURRENCY` (4) at a time
+  from a first-come queue, so renewal holds at most a few of the database
+  pool's connections however many workspaces there are; a workspace still
+  queued or running is not queued again. A new workspace has no directory
+  until its first sync, which runs at its first renewal and creates the
+  directory, the internal-members group and a group per live team. Until
+  then `teams` is 404 `unknown_team` and `workspace` is
+  `group_directory_unavailable`.
 - A workspace made before this has no row. It reads as team sync off
   (`GET .../session-audience` answers `teamSync: false`), the renewal does not
   sync it, and the as-of decision gives its sessions private
@@ -78,10 +95,12 @@ read by its teams and internal members without anyone turning anything on.
 - Turning team sync off for a new workspace works as before: its groups are
   retired, and later sessions are private (`team_sync_off`). Its earlier
   history is not rewritten.
-- Everything team sync on means (narrow-only raw access changes, refused
-  resets, 501 `team_scoped_sessions` for a direct Reader's work groups,
-  `self_team_join`) applies to new workspaces from creation. Relaygate with
-  team-scoped narrowing (relaygate#68) must already be deployed.
+- What team sync on means for access changes applies to new workspaces from
+  creation: raw access changes by an installation access admin
+  (`sessionAccessAdmins`) can only narrow, and their resets are refused.
+  Owners and narrowers are unaffected. (`self_team_join` is not a team-sync
+  rule: it applies to every workspace.) Relaygate with team-scoped narrowing
+  (relaygate#68) must already be deployed.
 
 ### Operators: switching on an existing workspace
 

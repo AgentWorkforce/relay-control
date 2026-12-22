@@ -10,7 +10,6 @@ import { EXPORT_COLUMNS, insertReadAudit, type ReadAuditRecord } from "../src/mc
 import { migrate } from "../src/migrations.js";
 import { WorkspaceGroupDirectory } from "../src/group-directory/store.js";
 import { ControlPlaneStore } from "../src/store.js";
-import { setWorkspaceAudienceSettings } from "../src/teams/directory-sync.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
 
 /**
@@ -309,9 +308,6 @@ async function setup(t: TestContext, options: { configured?: boolean; sessionsOn
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
   const org = await store.createOrganization({ name: "Fake Org", ownerEmail: "owner@example.test", ownerName: "Fake Owner" });
   const workspace = await store.createWorkspace({ organizationId: org.id, name: "Fake Workspace", relaycastApiKey: "fake-relay-key" });
-  // These fixtures start with team sync off, turned off explicitly: a new
-  // workspace has it on (test/team-sync-default.test.ts). Tests that need it turn it on.
-  await setWorkspaceAudienceSettings(database, workspace.id, { teamSync: false });
   const teammate = await store.putMembership({
     organizationId: org.id, email: "teammate@example.test", name: "Fake Teammate", role: "member", operator: true,
   }) as { userId: string };

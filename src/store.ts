@@ -20,7 +20,7 @@ import {
 import { closeOpenTeamAssignmentInTx } from "./teams/store.js";
 import { removeFromOrganizationDirectoriesInTx } from "./group-directory/store.js";
 import { lockRelaycastWorkspace } from "./relaycast-workspace-lock.js";
-import { insertWorkspace } from "./workspace-create.js";
+import { insertWorkspace, type NewWorkspaceOptions } from "./workspace-create.js";
 import { retireWorkspaceIdentitiesInTx } from "./replicas/service.js";
 import { DASHBOARD_DEVICE_CLIENT, isDeviceReservedClientName } from "./reserved-client-names.js";
 import {
@@ -321,16 +321,24 @@ export class ControlPlaneStore {
     readonly database: Database,
     private readonly encryptionKeyring: EncryptionKeyring,
     private readonly devicePollIntervalSeconds = 5,
-    options: { tenancy?: TenancyMode; relaycastProvisioner?: RelaycastProvisioner | null; originNow?: () => number } = {},
+    options: {
+      tenancy?: TenancyMode;
+      relaycastProvisioner?: RelaycastProvisioner | null;
+      originNow?: () => number;
+      /** How a workspace this store creates starts (src/workspace-create.ts). */
+      newWorkspace?: NewWorkspaceOptions;
+    } = {},
   ) {
     this.tenancy = options.tenancy ?? "single";
     this.relaycastProvisioner = options.relaycastProvisioner ?? null;
+    this.newWorkspace = options.newWorkspace ?? {};
     this.originNow = options.originNow ?? Date.now;
   }
 
   /** SELFHOST_TENANCY: the request-time gate that replaced the schema singleton (0014). */
   readonly tenancy: TenancyMode;
   private readonly relaycastProvisioner: RelaycastProvisioner | null;
+  private readonly newWorkspace: NewWorkspaceOptions;
   private readonly originNow: () => number;
   private sharePersonalOriginRequired = false;
   private originColumnsPresent = false;
@@ -539,7 +547,7 @@ export class ControlPlaneStore {
         name,
         relaycastWorkspaceId,
         relaycastApiKeyCiphertext: encryptSecret(apiKey, this.encryptionKeyring.active),
-      });
+      }, this.newWorkspace);
     });
     return { id, organizationId: input.organizationId, name, relaycastWorkspaceId };
   }

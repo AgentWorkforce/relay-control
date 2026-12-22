@@ -65,8 +65,9 @@ import {
 } from "./analytics/lifecycle.js";
 import { createDelegationRetention } from "./delegation/retention.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
+import { sessionAccessConfigured } from "./sessions/access.js";
 import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
-import { DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
+import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewalQueue, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
 import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
 import { directoryRenewalWorkspaceIds, syncTeamDirectory } from "./teams/directory-sync.js";
 
@@ -84,9 +85,14 @@ const identityConfig = loadIdentityConfig();
 const provisioner = identityConfig.relaycastInternalSecret
   ? relaycastProvisioner(config.relaycastUrl, identityConfig.relaycastInternalSecret)
   : null;
+// A new workspace has team sync on only where relaygate serves per-session
+// access: elsewhere nothing reads team groups, and a direct Reader refuses a
+// team-scoped workspace's work groups (docs/team-scoped-sessions.md).
+const newWorkspace = { teamSync: sessionAccessConfigured(config) };
 const store = new ControlPlaneStore(database, config.encryptionKeyring, undefined, {
   tenancy: identityConfig.tenancy.mode,
   relaycastProvisioner: provisioner,
+  newWorkspace,
 });
 const identityStore = new IdentityStore(database, config.encryptionKeyring, {
   inviteTtlMs: identityConfig.inviteTtlMs,
@@ -94,6 +100,7 @@ const identityStore = new IdentityStore(database, config.encryptionKeyring, {
   tenancy: identityConfig.tenancy,
   ...(provisioner ? { provisioner } : {}),
   issueSession: (tx, session) => store.issueBrowserSession(tx, session),
+  newWorkspace,
   // SELFHOST_ADMIN_EMAILS; the SELFHOST_BOOTSTRAP_ADMIN_EMAIL alias is the boot-time owner.
   adminEmails: identityConfig.bootstrap?.adminEmails.filter((email) => email !== identityConfig.bootstrap?.adminEmail) ?? [],
 });
@@ -447,52 +454,45 @@ void start().catch(async (error: unknown) => {
 /**
  * Republish each enabled workspace directory on the existing issuer-secret PUT.
  * An empty read API URL or secret does not start the timer, so a snapshot is
- * not advanced when it cannot be published. Each workspace has its own in-flight
- * slot and its own time bound. A slow workspace does not skip the others.
+ * not advanced when it cannot be published. At most DIRECTORY_RENEW_CONCURRENCY
+ * workspaces renew at once, each under its own time bound. A slow workspace
+ * does not skip the others.
  * Renewal does not read the gid map. A failed workspace leaves its previous lease.
  */
 function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
   const api = config.sessionReadApi;
   if (!api.url || !api.secret) return null;
-  const inflight = new Set<string>();
+  // At most DIRECTORY_RENEW_CONCURRENCY workspaces at a time, each in one slot
+  // and under its own time bound; a workspace still queued or running is not
+  // queued again by the next tick.
+  const queue = renewalQueue(DIRECTORY_RENEW_CONCURRENCY, async (workspaceId) => {
+    try {
+      const result = await renewWorkspaceDirectories({
+        workspaceIds: [workspaceId],
+        timeoutMs: DIRECTORY_RENEW_WORKSPACE_MS,
+        // Team sync first (a no-op when the workspace has it off), so a team change reaches the gate
+        // within one renewal interval. A failed sync fails this workspace's renewal; its lease stays.
+        snapshot: async (id) => {
+          await syncTeamDirectory(database, id, { queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2 });
+          return workspaceDirectory(database, id).snapshot({
+            queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2,
+          });
+        },
+        publish: (snapshot) => publishWorkspaceDirectory(config, snapshot, { leaseOnly: true }),
+      });
+      if (result.failed.length > 0) console.error("[directory] lease renewal failed", { workspaceId });
+    } catch {
+      console.error("[directory] lease renewal failed", { workspaceId });
+    }
+  });
   return setInterval(() => {
     void (async () => {
-      let rows: Array<{ workspace_id: string }>;
       try {
         // Enabled directories, plus team-synced workspaces whose first sync has not run yet.
-        rows = (await directoryRenewalWorkspaceIds(database)).map((workspace_id) => ({ workspace_id }));
+        queue.enqueue(await directoryRenewalWorkspaceIds(database));
       } catch {
         console.error("[directory] lease renewal failed");
-        return;
       }
-      const due: string[] = [];
-      for (const row of rows) {
-        if (inflight.has(row.workspace_id)) continue;
-        inflight.add(row.workspace_id);
-        due.push(row.workspace_id);
-      }
-      await Promise.all(due.map(async (workspaceId) => {
-        try {
-          const result = await renewWorkspaceDirectories({
-            workspaceIds: [workspaceId],
-            timeoutMs: DIRECTORY_RENEW_WORKSPACE_MS,
-            // Team sync first (a no-op when the workspace has it off), so a team change reaches the gate
-            // within one renewal interval. A failed sync fails this workspace's renewal; its lease stays.
-            snapshot: async (id) => {
-              await syncTeamDirectory(database, id, { queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2 });
-              return workspaceDirectory(database, id).snapshot({
-                queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2,
-              });
-            },
-            publish: (snapshot) => publishWorkspaceDirectory(config, snapshot, { leaseOnly: true }),
-          });
-          if (result.failed.length > 0) console.error("[directory] lease renewal failed", { workspaceId });
-        } catch {
-          console.error("[directory] lease renewal failed", { workspaceId });
-        } finally {
-          inflight.delete(workspaceId);
-        }
-      }));
     })();
   }, DIRECTORY_RENEW_INTERVAL_MS).unref();
 }

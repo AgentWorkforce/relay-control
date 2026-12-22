@@ -584,8 +584,7 @@ test("team-scoped sessions: extra access members, the workspace audience setting
   // Workspace audience settings: any member reads, owner/admin writes, only known values.
   const settings = `/api/v1/workspaces/${env.a.workspaceId}/session-audience`;
   const read = await request(env.origin, settings, { token: member });
-  // A new workspace has team sync on from creation.
-  assert.deepEqual(read.body, { teamSync: true, defaultAudience: "single_team" });
+  assert.deepEqual(read.body, { teamSync: false, defaultAudience: "single_team" });
   assert.equal((await request(env.origin, settings, { method: "PATCH", token: member, body: { teamSync: true } })).status, 403);
   assert.equal((await request(env.origin, settings, { method: "PATCH", token: env.owner, body: { defaultAudience: "all" } })).status, 400);
   assert.equal((await request(env.origin, settings, { method: "PATCH", token: env.owner, body: { teamSync: "yes" } })).status, 400);
