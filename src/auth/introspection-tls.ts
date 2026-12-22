@@ -1,3 +1,4 @@
+import { admitIntrospectionPeer } from "./introspection-peer.js";
 import { X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
@@ -24,7 +25,8 @@ export function createIntrospectionTlsServer(
 ) {
   const certFile = env.RELAYCONTROL_INTROSPECTION_TLS_CERT_FILE;
   const keyFile = env.RELAYCONTROL_INTROSPECTION_TLS_KEY_FILE;
-  if (certFile === undefined && keyFile === undefined) return;
+  const clientCA = env.RELAYCONTROL_INTROSPECTION_CLIENT_CA_FILE;
+  if (certFile === undefined && keyFile === undefined && clientCA === undefined) return;
   if (!certFile?.trim() || !keyFile?.trim()) {
     throw new Error("Set both RELAYCONTROL_INTROSPECTION_TLS_CERT_FILE and RELAYCONTROL_INTROSPECTION_TLS_KEY_FILE");
   }
@@ -34,14 +36,25 @@ export function createIntrospectionTlsServer(
     const leaf = new X509Certificate(cert);
     const now = Date.now();
     if (now < Date.parse(leaf.validFrom) || now >= Date.parse(leaf.validTo)) throw new Error();
+    const ca = clientCA === undefined ? undefined : readFileSync(clientCA);
+    if (ca) {
+      const issuer = new X509Certificate(ca);
+      if (!issuer.ca || now < Date.parse(issuer.validFrom) || now >= Date.parse(issuer.validTo)) throw new Error();
+    }
     let draining: Promise<void> | undefined;
     const pending = new Map<ServerResponse, IncomingMessage>();
     // Node validates the key pair synchronously. Match the original request
     // target before any URL normalization, alias handling or body reads.
     const listener = createServer({
+      ...(ca ? { ca, requestCert: true, rejectUnauthorized: true } : {}),
       cert, key, minVersion: "TLSv1.2", handshakeTimeout: 5_000,
       headersTimeout: 10_000, requestTimeout: 15_000,
     }, (request, response) => {
+      if (ca && !admitIntrospectionPeer(request)) {
+        response.writeHead(403, { "cache-control": "no-store", connection: "close" });
+        response.end();
+        return;
+      }
       // A previously opened keep-alive connection must not start another
       // redemption once the listener has begun draining.
       if (draining) {

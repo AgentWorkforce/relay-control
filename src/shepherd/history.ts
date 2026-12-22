@@ -1,3 +1,4 @@
+import { introspectionPeer } from "../auth/introspection-peer.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { IncomingMessage } from "node:http";
@@ -171,7 +172,8 @@ export async function checkHistoryToken(db: Database, config: SelfhostConfig, re
   const credential = presentedSecret(request);
   const gate = credential && secretMatches(credential, secret.gate);
   const ingest = credential && secretMatches(credential, secret.ingest);
-  if ((!gate && !ingest) || (gate && ingest)) {
+  if ((!gate && !ingest) || (gate && ingest) ||
+      (config.shepherdHistoryRequiresMTLS && introspectionPeer(request) !== (gate ? "gate" : "ingest"))) {
     request.resume();
     return { status: 401, body: { error: "unauthorized" } };
   }

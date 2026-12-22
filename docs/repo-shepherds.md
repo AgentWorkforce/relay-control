@@ -122,3 +122,15 @@ to revoke any token that fails scope validation. Tokens are never written
 to the ledger. After rollout, verify `shepherd_github` with action `repo`
 from each pinned chat and verify the watch checkpoint after one sweep.
 An incomplete read cannot establish readiness.
+
+## Optional private client authentication
+
+Set RELAYCONTROL_INTROSPECTION_CLIENT_CA_FILE on the Control API alongside
+the server certificate and key to require mutual TLS on port 8443. Use a
+dedicated, short-lived client issuer with exactly two clientAuth leaves.
+The subjects must be CN=relaygate and CN=ingest-edge. Install only the
+matching certificate and key in each workload. Never put the issuer key
+on a workload. Control keeps existing service authorization, and additionally
+requires the matching client on the History verifier, even when the caller
+knows a valid service secret. The public HTTP listener cannot verify these
+uploads in this mode. Rotate the issuer and both clients before expiry.
