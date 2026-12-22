@@ -80,3 +80,27 @@ bindings stops the pump, including cleanup. Drain before planned disablement.
 For an emergency, stop capture immediately, block the gateway path and
 review outstanding encrypted records with an authorized operator. Never
 resend messages to recover a failed History upload.
+
+## Service isolation and rollout
+
+Control requires both RELAYGATE_SHEPHERD_HISTORY_SECRET and
+RELAYHISTORY_SELFHOST_SHEPHERD_SECRET for active capture. Supply independent
+random secrets (at least 32 visible ASCII bytes) through secret references.
+Mount the former only on Control and Relaygate and the latter only on Control
+and ingest. Neither can be the general introspection credential. The endpoint
+rejects a service attempting the other transition.
+
+A binding edit rolls out gradually. Treat activation as effective only after
+all Events workers and Control replicas have converged. An old worker may
+still journal a DM without capture before that point. Record a fresh test
+message after convergence. A History write failure deliberately rolls back
+the journal and wake scheduling for the poll batch so source acknowledgment
+cannot discard the record. Monitor poll failures and restore storage before
+retrying. Do not replay messages manually.
+
+For withdrawal, block new batches at the gateway first, verify the block on
+all replicas and wait for inflight admission to settle before removing the
+binding. Revoke the live grant for emergency withdrawal if authorized.
+Editing a ConfigMap alone cannot revoke access on an old replica. Verify
+the old pods have exited before restoring gateway intake for remaining
+pilots. Never reassign a primary identity to a different repository.

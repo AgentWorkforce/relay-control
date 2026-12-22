@@ -2578,15 +2578,20 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
   const aud=f.config.relayhistoryPublicUrl;
   f.config.relayhistoryAudiences=[aud];
   f.config.introspectSecret=randomUUID();
+  const secrets={gate:randomUUID(),ingest:randomUUID()};
+  f.config.shepherdHistorySecrets=secrets;
   await f.name("lead","gpt-repo-history");
   const {enrollment}=await f.tool("relay_events_status",{},"lead");
   const [pin]=parseShepherds(JSON.stringify([{...enrollment,repo:"example/repo",repoId:"12",historySync:"activity"}]));
   f.shepherds.push(pin!);
   const save=(key:string)=>f.tool("save_shepherd_history",{kind:"decision",summary:"Use exact receipts",source:"test",key},"lead");
   await save("decision-123");
-  const check=async (token:string, stage?:string, audience=aud, path=HISTORY_CHECK)=>{
+  const otherPump=new HistoryPump(f.database,{...f.config,mcpOAuth:{...f.config.mcpOAuth!,shepherds:[{...pin!,identityId:randomUUID()}]}});
+  assert.equal(await otherPump.runOnce(),false);
+  await otherPump.stop();
+  const check=async (token:string, stage?:string, audience=aud, path=HISTORY_CHECK, credential:string=stage==="gate"?secrets.gate:secrets.ingest)=>{
     const res=await fetch(f.base+path,{method:"POST",headers:{"content-type":"application/json",
-      authorization:"Bearer "+f.config.introspectSecret},body:JSON.stringify({token,aud:audience,stage})});
+      authorization:"Bearer "+credential},body:JSON.stringify({token,aud:audience,stage})});
     return res.json() as Promise<Record<string,unknown>>;
   };
   const attempts:{body:string;token:string}[]=[];
@@ -2602,9 +2607,12 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
         acceptedRevisionIds:[batch.records[0].revision_id],unsupportedRevisionIds:[],acceptanceLevel:"durable"},
         {headers:{"x-relay-admission":JSON.stringify({version:1,state:"admitted"})}});
     }
+    assert.equal((await check(token,"gate",aud,HISTORY_CHECK,secrets.ingest)).error,"forbidden");
+    assert.equal((await check(token,"gate",aud,HISTORY_CHECK,f.config.introspectSecret!)).error,"unauthorized");
     const wrong=await check(token,"gate","https://wrong.example");
     const early=await check(token);
     const gate=await check(token,"gate");
+    assert.equal((await check(token,undefined,aud,HISTORY_CHECK,secrets.gate)).error,"forbidden");
     const used=await check(token);
     const replay=await check(token);
     outcomes.push([url,wrong.active,early.active,gate.active,used.active,replay.active,
@@ -2651,4 +2659,15 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
   assert.equal(attempts.length,3);
   assert.equal((await stored()).filter(r=>r.status==="refused").length,4);
   await pump.stop();
+});
+
+test("History service credentials must be present and independent", async () => {
+  const {loadShepherdHistorySecrets: load}=await import("../src/config.js");
+  const general=randomUUID(),gate=randomUUID(),ingest=randomUUID();
+  const env={RELAYGATE_SHEPHERD_HISTORY_SECRET:gate,RELAYHISTORY_SELFHOST_SHEPHERD_SECRET:ingest};
+  assert.deepEqual(load(env,general),{gate,ingest});
+  for(const value of [undefined, "", "short", general, gate, " "+general+" ", ingest+" invalid"]) {
+    assert.throws(()=>load({...env,RELAYHISTORY_SELFHOST_SHEPHERD_SECRET:value},general),/separate gate/);
+  }
+  assert.throws(()=>load(env,gate),/separate gate/);
 });

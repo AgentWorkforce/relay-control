@@ -163,13 +163,15 @@ const checkRequest = z.strictObject({
 });
 
 export async function checkHistoryToken(db: Database, config: SelfhostConfig, request: IncomingMessage) {
-  const secret = config.introspectSecret;
+  const secret = config.shepherdHistorySecrets;
   if (!secret || !config.mcpOAuth?.shepherds?.some((b) => b.historySync)) {
     request.resume();
     return { status: 404, body: { error: "not_found" } };
   }
   const credential = presentedSecret(request);
-  if (!credential || !secretMatches(credential, secret)) {
+  const gate = credential && secretMatches(credential, secret.gate);
+  const ingest = credential && secretMatches(credential, secret.ingest);
+  if ((!gate && !ingest) || (gate && ingest)) {
     request.resume();
     return { status: 401, body: { error: "unauthorized" } };
   }
@@ -180,6 +182,7 @@ export async function checkHistoryToken(db: Database, config: SelfhostConfig, re
   } catch {
     return inactive;
   }
+  if (input.stage === "gate" ? !gate : !ingest) return { status: 403, body: { error: "forbidden" } };
   // Hold grant, live session, role and policy writer locks through redemption.
   return db.transaction(async (tx) => {
     const hash = hashSecret(input.token);
@@ -273,20 +276,24 @@ export class HistoryPump {
     // Do not retain encrypted prose indefinitely during a prolonged outage.
     if (this.nextPurge <= Date.now()) {
       await this.db.query(`UPDATE shepherd_history_outbox SET status='failed',settled_at=now(),
-        token_hash=NULL,payload_ciphertext=NULL WHERE status='pending' AND created_at<now()-interval '24 hours'`);
+        token_hash=NULL,payload_ciphertext=NULL WHERE status='pending' AND (token_hash IS NULL OR due_at<=now()) AND created_at<now()-interval '24 hours'`);
       this.nextPurge = Date.now() + 3600000;
     }
+    const pins = this.config.mcpOAuth?.shepherds?.filter(b => b.historySync) ?? [];
+    if (!pins.length) return false;
     const token = opaqueToken("sh_hb_"),
       hash = hashSecret(token);
     const row = (
       await this.db.query<Row>(
         `WITH candidate AS (
       SELECT identity_id,event_id FROM shepherd_history_outbox
-      WHERE status='pending' AND due_at<=now() ORDER BY due_at,identity_id,event_id LIMIT 1 FOR UPDATE SKIP LOCKED
+      WHERE status='pending' AND due_at<=now()
+        AND (identity_id::text,capture_mode) IN (SELECT * FROM unnest($2::text[], $3::text[]))
+      ORDER BY due_at,identity_id,event_id LIMIT 1 FOR UPDATE SKIP LOCKED
     ) UPDATE shepherd_history_outbox o SET attempts=attempts+1,token_hash=$1,
       gate_checked_at=NULL,consumed_at=NULL,expires_at=NULL,due_at=now()+interval '45 seconds'
       FROM candidate c WHERE c.identity_id=o.identity_id AND c.event_id=o.event_id RETURNING o.*`,
-        [hash],
+        [hash, pins.map(b => b.identityId), pins.map(b => b.historySync)],
       )
     ).rows[0];
     if (!row) return false;
