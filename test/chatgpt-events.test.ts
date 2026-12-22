@@ -275,6 +275,55 @@ test("observation chats read scoped GitHub evidence with launch disabled", async
   assert.deepEqual(calls, ["https://api.github.com/repositories/12"]);
 });
 
+test("watch evidence committed during a GitHub read fences stale terminal states and old heads at settlement", async t => {
+  const { checkpoint, saveBatch } = await import("../src/shepherd/watch-state.js");
+  const head = "a".repeat(40), branch = "feature", repo = { id: 12, full_name: "example/repo" };
+  let state: "open" | "closed" = "closed";
+  let duringRead = async () => {};
+  const f = await fixture(t, undefined, async url => {
+    if (new URL(String(url)).pathname === "/repositories/12") return Response.json(repo);
+    const snapshot = Response.json({ number: 4, state, merged: false, draft: false,
+      head: { sha: head, ref: branch }, base: { repo } });
+    await duringRead();
+    return snapshot;
+  });
+  await f.name("lead", "gpt-repo-example");
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  const [binding] = parseShepherds(JSON.stringify([{ ...enrollment, repo: repo.full_name, repoId: "12", workflow: "pulls" }]));
+  assert.ok(binding);
+  f.shepherds.push(binding);
+  const startedAt = f.clock();
+  f.advance();
+  const { task } = await f.tool("shepherd_ledger", { action: "create", workKey: "race", title: "Patch",
+    source: "issue", doneWhen: "verified", nextStep: "check", head, branch, pullNumber: 4 }, "lead");
+  const check = () => f.rpc("tools/call", { name: "shepherd_ledger", arguments: {
+    action: "check", note: "reviewed", nextStep: "verify", taskId: task.id, revision: 0,
+    review: { head, pullNumber: 4, prState: state, ciState: "passing", unresolvedFeedback: 0, source: "checks" },
+  } }, "lead");
+  duringRead = async () => {
+    f.advance();
+    // The scan predates task creation, so its observations commit without a revision bump.
+    await f.database.transaction(async tx => saveBatch(tx, binding, f.clock(), {
+      startedAt, prior: await checkpoint(tx, binding), scan: { errors: [], wrapped: true, next: {}, items: [{
+        key: "pull:4", number: 4, branch, head: state === "closed" ? head : "b".repeat(40), base: "c".repeat(40),
+        ci: "failing", failedChecks: [], requested: [], unresolved: 0, stale: false, ready: false, errors: [],
+      }] },
+    }));
+    f.advance();
+  };
+  assert.equal((await check()).structuredContent.error, "verification_blocked");
+  state = "open";
+  assert.equal((await check()).structuredContent.error, "verification_blocked");
+  const unchanged = await f.tool("shepherd_ledger", { action: "get", taskId: task.id }, "lead");
+  assert.equal(unchanged.task.revision, 0);
+  assert.equal(unchanged.task.pr_checked_at, null);
+  const checked = f.clock();
+  duringRead = async () => f.advance();
+  const verified = (await check()).structuredContent.task;
+  assert.equal(verified.revision, 1);
+  assert.equal(verified.pr_checked_at, checked.toISOString());
+});
+
 test("a configured observation chat uses only its pinned installation token, including on failure", async t => {
   const allowlist: { workspaceId: string; repoId: string; repo: string }[] = [];
   const calls: string[] = [];
@@ -2902,10 +2951,10 @@ async function rotatingWakeFixture(t: test.TestContext) {
   const identities = async () => (await f.database.query(
     "SELECT id, participant_id, session_hash FROM mcp_chat_identities ORDER BY id")).rows;
   const before = await identities();
-  const deliver = async (text: string, trusted = true) => {
+  const deliver = async (text: string, trusted = true, reply_to?: string) => {
     f.advance();
     const start = f.callbacks.length;
-    if (trusted) await f.tool("send_relay_message", { to: f.agent, text }, "peer");
+    if (trusted) await f.tool("send_relay_message", { to: f.agent, text, reply_to }, "peer");
     else await f.dm(f.agent, text);
     await f.worker.runOnce();
     const index = f.callbacks.findIndex((row, i) => i >= start && row.path === "/shepherd" && !!row.data.messageId);
@@ -5032,14 +5081,107 @@ async function reportFixture(t: test.TestContext) {
   const progress = (sequence: number, fields = {}) =>
     JSON.stringify({ taskId, generation: 1, sequence, status: "active", note: "Checking", ...fields });
   const reserve = async () => ledger({ action: "reserve_dispatch", taskId, revision: (await read()).revision });
+  let parent: string | undefined;
   const sent = async () => {
     const current = await read();
-    const { message_id } = await f.tool("send_relay_message", { to: "test-peer", text: "Check progress" }, "work");
+    const { message_id } = await f.tool("send_relay_message", { to: current.owner_agent_name,
+      text: current.details.dispatch.manualRoot + "\nCheck progress" }, "work");
+    parent = message_id;
     return ledger({ action: "receipt", taskId, revision: current.revision, dispatchId: current.details.dispatch.id,
       delivery: "sent", messageId: message_id, note: "Accepted by Relay" });
   };
-  return { ...f, ledger, taskId, peer, read, progress, reserve, sent };
+  const threaded = (text: string) => f.deliver(text, true, parent);
+  return { ...f, ledger, taskId, peer, read, progress, reserve, sent, threaded };
 }
+
+test("manual receipt verifies the exact lead DM and dispatch before settling uncertainty", async t => {
+  const f = await reportFixture(t);
+  const reservation = await f.reserve();
+  const { id, manualRoot } = reservation.details.dispatch;
+  assert.equal(manualRoot, "Task " + f.taskId + ", generation 1, dispatch " + id + ".");
+  const held = await f.ledger({ action:"receipt", taskId:f.taskId, revision:reservation.revision,
+    dispatchId:id, delivery:"uncertain", note:"Verify first" });
+  const sent = { action:"receipt", taskId:f.taskId, revision:held.revision, dispatchId:id,
+    delivery:"sent", note:"Receipt from Relay" };
+  const deny = (messageId:string) => f.deny("work", "shepherd_ledger", {...sent, messageId});
+  const send = async (text:string, to="test-peer", session="work", reply_to?:string) =>
+    (await f.tool("send_relay_message", {to,text,reply_to}, session)).message_id;
+  await deny("123");
+  for (const text of ["Unrelated", manualRoot.replace(id,randomUUID()), manualRoot.replace(f.taskId,randomUUID()),
+    manualRoot.replace("generation 1","generation 2"), "Quoted\n"+manualRoot]) await deny(await send(text));
+  await f.name("other-worker","test-other");
+  await deny(await send(manualRoot,"test-other"));
+  await deny(await send(manualRoot,f.agent,"peer"));
+  await f.worker.runOnce(); // drain the peer-authored negative case
+  const root = await send(manualRoot);
+  await deny(await send(manualRoot,"test-peer","work",root));
+  assert.equal((await f.read()).revision, held.revision);
+  f.binding.mode = "observe"; // read-only reconciliation on handback
+  await f.consent(false);
+  const confirmed = await f.ledger({...sent,messageId:root});
+  await f.consent(true);
+  f.binding.mode = "lead";
+  assert.equal(confirmed.details.dispatch.state,"sent");
+  assert.equal(confirmed.details.dispatch.manualProof,undefined);
+  const unrelated = await send("Another thread");
+  await f.deliver(f.progress(1),true,unrelated);
+  assert.equal((await f.read()).revision,confirmed.revision);
+  await f.deliver(f.progress(1),true,root);
+  assert.equal((await f.read()).details.sequence,1);
+});
+
+test("manual receipt after worker departure settles only the historical root and permits reassignment", async t => {
+  const f = await reportFixture(t);
+  const reservation = await f.reserve();
+  const {id, manualRoot} = reservation.details.dispatch;
+  const send = async (text:string) => (await f.tool("send_relay_message", {to:"test-peer",text}, "work")).message_id;
+  const unrelated = await send("Unrelated");
+  const root = await send(manualRoot);
+  const held = await f.ledger({action:"receipt",taskId:f.taskId,revision:reservation.revision,
+    dispatchId:id,delivery:"uncertain",note:"Verify first"});
+  // The report was sent while still a member but arrives after departure.
+  await f.tool("send_relay_message",{to:f.agent,text:f.progress(1),reply_to:root},"peer");
+  await f.database.query("DELETE FROM hosted_relay_participants WHERE agent_remote_id=$1", [f.peer.id]);
+  const sent = {action:"receipt",taskId:f.taskId,revision:held.revision,dispatchId:id,
+    delivery:"sent",note:"Confirmed historical send"};
+  await f.deny("work","shepherd_ledger",{...sent,messageId:unrelated});
+  const confirmed = await f.ledger({...sent,messageId:root});
+  assert.equal(confirmed.details.dispatch.state,"sent");
+  await f.worker.runOnce();
+  assert.equal((await f.read()).details.sequence,0);
+  const event = (await f.database.query<{id:string}>(`SELECT id FROM mcp_chat_events
+    WHERE participant_id=$1 AND payload->'data'->>'threadId'=$2`, [f.binding.participantId,root])).rows[0];
+  assert.ok(event);
+  await f.deny("work","shepherd_report",{eventId:event.id});
+  f.advance(16*60_000);
+  await new ShepherdReconciler(f.database,f.shepherds,undefined,f.worker.options).runOnce(f.clock());
+  const task = await f.read();
+  assert.equal(task.revision,confirmed.revision);
+  assert.equal([...f.world.messages.values()].filter(m=>m.thread_id===root && m.agent_id===f.binding.agentId).length,0);
+  await f.name("replacement","test-next");
+  const replacement = f.world.agents.get("test-next")!;
+  const moved = await f.ledger({action:"reassign",taskId:f.taskId,revision:confirmed.revision,
+    owner:{id:replacement.id,name:"test-next"},note:"Original worker left"});
+  assert.equal(moved.details.generation,2);
+  assert.equal(moved.details.dispatch,undefined);
+});
+
+test("manual legacy receipt stays reconcilable without automatic progress or reminders", async t => {
+  const f = await reportFixture(t);
+  const reserved = await f.reserve();
+  await f.database.query("UPDATE shepherd_tasks SET details=details #- '{dispatch,manualRoot}' WHERE task_id=$1",[f.taskId]);
+  const {message_id} = await f.tool("send_relay_message",{to:"test-peer",text:"Earlier dispatch"},"work");
+  const old = await f.ledger({action:"receipt",taskId:f.taskId,revision:reserved.revision,
+    dispatchId:reserved.details.dispatch.id,delivery:"sent",note:"Reconciled",messageId:message_id});
+  const {canonical} = await f.deliver(f.progress(1),true,message_id);
+  assert.equal((await f.read()).revision,old.revision);
+  f.advance(16*60_000);
+  await new ShepherdReconciler(f.database,f.shepherds,undefined,f.worker.options).runOnce(f.clock());
+  assert.equal((await f.read()).revision,old.revision);
+  assert.equal([...f.world.messages.values()].filter(m=>m.thread_id===message_id && m.agent_id===f.binding.agentId).length,0);
+  const restored = await f.tool("shepherd_report",{eventId:canonical},"work");
+  assert.equal(restored.state,"active");
+});
 
 test("worker report ingestion verifies assignment before callback, keeps rotating chats read-only and awaits review", async t => {
   const f = await reportFixture(t);
@@ -5049,7 +5191,9 @@ test("worker report ingestion verifies assignment before callback, keeps rotatin
   await f.deliver(f.progress(1)); // no confirmed dispatch yet
   assert.equal((await f.read()).details.sequence, 0);
   const sent = await f.sent();
-  const { alias, canonical, reply } = await f.deliver(f.progress(1));
+  await f.deliver(f.progress(1)); // standalone reports never update a manual assignment
+  assert.equal((await f.read()).revision, sent.revision);
+  const { alias, canonical, reply } = await f.threaded(f.progress(1));
   const update = await f.read();
   assert.equal(update.details.sequence, 1);
   assert.equal(update.state, "active");
@@ -5063,9 +5207,9 @@ test("worker report ingestion verifies assignment before callback, keeps rotatin
   await f.deny("worker-wake", "shepherd_report", { eventId: canonical });
   await f.deny("worker-wake", "shepherd_ledger", { action: "get", taskId: f.taskId });
   await f.deny("work", "shepherd_report", { eventId: canonical });
-  await f.deliver(f.progress(1, { status: "done" }));
-  await f.deliver(f.progress(2, { generation: 2 }));
-  await f.deliver(f.progress(2, { senderId: f.peer.id, messageId: "fake" }));
+  await f.threaded(f.progress(1, { status: "done" }));
+  await f.threaded(f.progress(2, { generation: 2 }));
+  await f.threaded(f.progress(2, { senderId: f.peer.id, messageId: "fake" }));
   await f.deliver(f.progress(2), false);
   assert.equal((await f.read()).revision, update.revision);
   await f.tool("send_relay_message", { to: f.agent, reply_to: sent.details.dispatch.receipt,
@@ -5075,7 +5219,7 @@ test("worker report ingestion verifies assignment before callback, keeps rotatin
   assert.equal(reviewed.state, "review");
   assert.equal(reviewed.details.sequence, 2);
   assert.equal(reviewed.details.verifiedAt, undefined);
-  await f.deliver(f.progress(3));
+  await f.threaded(f.progress(3));
   assert.equal((await f.read()).revision, reviewed.revision);
   const evidence = await f.tool("shepherd_evidence", { kind: "report", taskId: f.taskId }, "work");
   assert.equal(evidence.items.length, 2);
@@ -5103,7 +5247,7 @@ test("worker report ingestion preserves ordinary delivery and rolls back on audi
   await f.database.query(`CREATE FUNCTION refuse_report() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN IF NEW.action = 'report' THEN RAISE EXCEPTION 'audit unavailable'; END IF; RETURN NEW; END $$`);
   await f.database.query("CREATE TRIGGER refuse_report BEFORE INSERT ON shepherd_history FOR EACH ROW EXECUTE FUNCTION refuse_report()");
-  const failed = await f.deliver(f.progress(1));
+  const failed = await f.threaded(f.progress(1));
   assert.equal((await f.get(failed.alias, "audit-outage")).trustedSender, false);
   assert.equal((await f.read()).revision, sent.revision);
   await f.database.query("DROP TRIGGER refuse_report ON shepherd_history");
@@ -5124,12 +5268,11 @@ test("worker report ingestion cannot follow a reassigned worker or an uncertain 
   const next = f.world.agents.get("test-next")!;
   const moved = await f.ledger({ action: "reassign", taskId: f.taskId, revision: (await f.read()).revision,
     owner: { id: next.id, name: "test-next" }, note: "Transfer" });
-  const second = await f.reserve();
-  const accepted = await f.ledger({ action: "receipt", taskId: f.taskId, revision: second.revision,
-    dispatchId: second.details.dispatch.id, delivery: "sent", note: "Sent", messageId: "second" });
+  await f.reserve();
+  const accepted = await f.sent();
   await f.deliver(f.progress(2, { generation: moved.details.generation }));
   assert.equal((await f.read()).revision, accepted.revision);
-  await f.tool("send_relay_message", { to: f.agent, text: f.progress(1, { generation: moved.details.generation }) }, "replacement");
+  await f.tool("send_relay_message", { to: f.agent, reply_to: accepted.details.dispatch.receipt, text: f.progress(1, { generation: moved.details.generation }) }, "replacement");
   await f.worker.runOnce();
   assert.equal((await f.read()).details.sequence, 1);
 });
@@ -5140,17 +5283,17 @@ test("worker report ingestion requires both grant scopes and the enrolled active
   const sent = await f.sent();
   const pinned = f.binding.wakeSubscriptionIds;
   f.binding.wakeSubscriptionIds = ["sub_" + "0".repeat(32)];
-  await f.dm(f.agent, f.progress(1), "test-peer");
+  await f.tool("send_relay_message",{to:f.agent,text:f.progress(1),reply_to:sent.details.dispatch.receipt},"peer");
   await f.worker.runOnce();
   assert.equal((await f.read()).revision, sent.revision);
   f.binding.wakeSubscriptionIds = pinned;
+  await f.tool("send_relay_message",{to:f.agent,text:f.progress(2),reply_to:sent.details.dispatch.receipt},"peer");
   await f.database.query("UPDATE mcp_oauth_grants SET scopes=ARRAY['relay:events'] WHERE id=$1", [f.owner.grantId]);
-  await f.dm(f.agent, f.progress(2), "test-peer");
   await f.worker.runOnce();
   await f.database.query("UPDATE mcp_oauth_grants SET scopes=ARRAY['relay:events','relay:mcp'] WHERE id=$1", [f.owner.grantId]);
   await f.worker.runOnce();
   assert.equal((await f.read()).revision, sent.revision);
-  await f.deliver(f.progress(3));
+  await f.threaded(f.progress(3));
   assert.equal((await f.read()).details.sequence, 3);
 });
 
@@ -5215,7 +5358,7 @@ test("lead follow-up uses only the verified assignment thread, honors cadence an
   assert.equal(f.replies().length, 2);
   const wakes = await f.database.query("SELECT details->>'reason' AS reason FROM shepherd_history WHERE task_id=$1 AND action='wake' ORDER BY recorded_at", [f.taskId]);
   assert.deepEqual(wakes.rows.map(row => row.reason), ["check_follow_up","check_follow_up","escalate"]);
-  await f.dm(f.agent, f.progress(1), "test-peer");
+  await f.tool("send_relay_message",{to:f.agent,text:f.progress(1),reply_to:f.parent},"peer");
   await f.worker.runOnce();
   assert.equal((await f.read()).details.followUps, 0);
 });
@@ -5231,7 +5374,7 @@ test("lead follow-up never replays an ambiguous send", async t => {
   await f.run();
   assert.equal(f.replies().length, 1);
   assert.equal((await f.read()).details.followUps, 0);
-  await f.dm(f.agent, f.progress(1), "test-peer");
+  await f.tool("send_relay_message",{to:f.agent,text:f.progress(1),reply_to:f.parent},"peer");
   await f.worker.runOnce();
   assert.equal((await f.read()).details.pendingFollowUp, undefined);
 });
@@ -5261,6 +5404,10 @@ test("lead follow-up refuses observation, missing consent, human or stale assign
   author.agent_id = id;
   await retry();
   author.agent_id = f.binding.agentId;
+  const original = author.text;
+  author.text = "Unrelated conversation";
+  await retry();
+  author.text = original;
   f.messaging.onRequest = async path => {
     if (path.endsWith("/messages")) {
       await f.database.query("UPDATE mcp_chat_reply_preferences SET reply=false WHERE participant_id=$1", [f.binding.participantId]);

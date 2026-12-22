@@ -1,5 +1,6 @@
 import { pilotDenied, pilotKeys, pilotOpen, pilotStamp, pilotText, requirePilotWorker, reserved, type PilotScope } from "./worker-pilot.js";
 import { ownerEvidence } from "./owner-inbox.js";
+import { hashSecret } from "../crypto.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { PullProof } from "./github.js";
@@ -164,6 +165,8 @@ type Dispatch = {
   state: "sending" | "sent" | "uncertain" | "failed";
   startedAt: string;
   receipt?: string;
+  manualRoot?: string;
+  manualProof?: string;
 };
 type Details = {
   resources: string[];
@@ -193,6 +196,9 @@ type Details = {
   unresolvedFeedback?: number;
   reviewRequired?: boolean;
   watchRefresh?: "pulls" | "branches";
+  watchBlock?: { reasons: string[]; base?: string };
+  reviewedBase?: string;
+  branchCheckedAt?: number;
   hold?: boolean;
 };
 type Row = {
@@ -329,13 +335,83 @@ async function save(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date) {
 async function resetHead(tx: SqlExecutor, r: Row, head: string) {
   const d = r.details;
   if (r.pr_url && d.head) d.reviewRequired = true;
+  if (head !== d.head) delete d.reviewedBase;
   d.head = head;
+  delete d.watchBlock;
   delete d.approvalRef;
   delete d.verifiedAt;
   delete d.evidence;
   delete d.unresolvedFeedback;
   r.ci_state = r.pr_state = r.pr_checked_at = null;
   await tx.query("UPDATE relay_tasks SET ci_state=NULL,pr_state=NULL,pr_checked_at=NULL WHERE id=$1", [r.id]);
+}
+
+// Only independently observed facts may invalidate a review. A candidate,
+// a missing item, and a later green scan never accept work on their own.
+type StoredWatchItem = WatchItem & { lastBlockedAt?: number; requiresPassingCi?: boolean };
+export function watchReasons(item: StoredWatchItem, workflow: "pulls" | "branches") {
+  const reasons: string[] = [];
+  if (item.ci === "failing" || item.ci === "pending" || (item.ci === "unknown" && item.requiresPassingCi))
+    reasons.push("ci_" + item.ci);
+  if (workflow === "branches") {
+    // main can be ahead precisely because it contains this exact tip.
+    if (item.stale !== false && !(item.stale === true && item.landed === true)) reasons.push("stale_branch");
+  } else {
+    if (item.unresolved) reasons.push("unresolved_feedback");
+    if (item.requested.length || item.reviewDecision === "REVIEW_REQUIRED") reasons.push("review_requested");
+    if (item.reviewDecision === "CHANGES_REQUESTED" || item.verdicts?.some(v => v.startsWith("CHANGES_REQUESTED@")))
+      reasons.push("changes_requested");
+  }
+  return reasons;
+}
+
+// Recheck under the task lock. A task may have been created or edited
+// during discovery, so its revision alone cannot rule out a negative scan.
+async function observed(tx: SqlExecutor, s: LedgerScope, r: Row, workflow: "pulls" | "branches", key: string) {
+  const [row] = (await tx.query<{ evidence: StoredWatchItem; fault: string | null; verified_at: Date }>(`
+    SELECT o.evidence,w.fault,o.verified_at FROM shepherd_observations o
+    JOIN shepherd_watch w USING (workspace_id,user_id,repo_id,workflow)
+    WHERE o.workspace_id=$1 AND o.user_id=$2 AND o.repo_id=$3 AND o.workflow=$4 AND o.ref_key=$5`,
+    [s.workspaceId, s.userId, s.repoId, workflow, key])).rows;
+  if (!row) return;
+  const item = row.evidence;
+  if (!item || row.fault === "shepherd_repo_denied" || item.key !== key || item.errors.length ||
+      !sha.safeParse(item.head).success || !sha.safeParse(item.base).success) fail("verification_blocked");
+  if (r.details.branch !== undefined && item.branch !== r.details.branch) return;
+  return { ...item, verifiedAt: row.verified_at };
+}
+
+// The snapshot may already be stale when the HTTP response arrives. Compare
+// the start of that read (never the write time) both at settlement and close.
+function stalePull(item: StoredWatchItem & { verifiedAt: Date },
+    state: string | null, head: string | undefined, checkedAt: Date | null) {
+  const conflicts = state === "merged" || state === "closed" || item.head !== head;
+  return !checkedAt || (conflicts && +item.verifiedAt >= +checkedAt) ||
+    (item.lastBlockedAt !== undefined && item.lastBlockedAt >= +checkedAt);
+}
+
+async function verifyWatchedClosure(tx: SqlExecutor, s: LedgerScope, r: Row) {
+  const d = r.details;
+  if (s.workflow === "pulls" && r.pr_url) {
+    if (r.ci_state !== "passing" || d.unresolvedFeedback !== 0) fail("verification_blocked");
+    const pr = d.resources.find(k => k.startsWith("pr:"));
+    if (!pr) return fail("verification_blocked");
+    const item = await observed(tx, s, r, "pulls", "pull:" + pr.slice(3));
+    if (!item) return;
+    // A scan skipped by the edit fence still publishes its verified facts.
+    // A newer open-PR result invalidates an earlier terminal snapshot (the
+    // PR may have reopened) or an obsolete head. Ties fail closed. An older
+    // observation cannot override a later independently verified final push.
+    if (stalePull(item, r.pr_state, d.head, r.pr_checked_at)) fail("verification_blocked");
+    if (r.pr_state !== "merged" && r.pr_state !== "closed" && item.head === d.head && watchReasons(item, "pulls").length)
+      fail("verification_blocked");
+  } else if (s.workflow === "branches" && d.branch?.startsWith("review/")) {
+    const item = await observed(tx, s, r, "branches", "branch:" + d.branch);
+    if (!item || item.head !== d.head || item.base !== d.reviewedBase ||
+        (item.lastBlockedAt !== undefined && (!d.branchCheckedAt || item.lastBlockedAt >= d.branchCheckedAt)) ||
+        d.staleBranch !== false || watchReasons(item, "branches").length)
+      fail("verification_blocked");
+  }
 }
 
 // Only call after the verified batch has won the checkpoint CAS. Match live
@@ -350,7 +426,7 @@ export async function invalidateWatchedHeads(
 ) {
   const refs = new Map<string, WatchItem>();
   for (const item of items) {
-    if (item.errors.length || !sha.safeParse(item.head).success) continue;
+    if (item.errors.length || !sha.safeParse(item.head).success || !sha.safeParse(item.base).success) continue;
     if (workflow === "pulls") {
       if (item.number && item.key === "pull:" + item.number) refs.set("pr:" + item.number, item);
     } else if (!item.number && item.branch.startsWith("review/") && item.key === "branch:" + item.branch) {
@@ -371,13 +447,25 @@ export async function invalidateWatchedHeads(
     const d = r.details;
     const resource = d.resources.find(key => refs.has(key));
     const item = resource && refs.get(resource);
-    if (!item || d.head === item.head || (d.branch !== undefined && d.branch !== item.branch)) continue;
+    if (!item || (d.branch !== undefined && d.branch !== item.branch)) continue;
     if (workflow === "pulls" && r.pr_url !== `https://github.com/${s.repo}/pull/${item.number}`) continue;
     // Never overwrite a PR snapshot from an independent branch ref, even
     // on a legacy task or after an operator changes the workflow.
     if (workflow === "branches" && (r.pr_url || d.branch !== item.branch)) continue;
     const previous = d.head ?? null;
+    const changedHead = previous !== item.head;
+    const reasons = watchReasons(item, workflow);
+    if (!changedHead && workflow === "branches" && d.reviewedBase && d.reviewedBase !== item.base)
+      reasons.push("base_changed");
+    const base = workflow === "branches" ? item.base : undefined;
+    if (!changedHead) {
+      if (!reasons.length) continue;
+      if (item.ci === "unknown" && d.watchBlock?.reasons.some(reason => reason.startsWith("ci_")))
+        reasons.push("ci_unknown");
+      if (d.watchBlock && d.watchBlock.base === base && d.watchBlock.reasons.join() === reasons.join()) continue;
+    }
     await resetHead(tx, r, item.head);
+    if (reasons.length) d.watchBlock = { reasons, base };
     d.watchRefresh = workflow;
     // Older writers block completion on reviewRequired but ignore watchRefresh.
     // Mirror the gate for branch tasks until the exact ref is rechecked.
@@ -386,7 +474,8 @@ export async function invalidateWatchedHeads(
     if (r.state === "review") r.state = "active";
     r.next_check_at = now;
     await save(tx, s, r, now);
-    await audit(tx, s, r, now, "github_head_changed", {ref: item.key, previous, head: item.head});
+    if (changedHead) await audit(tx, s, r, now, "github_head_changed", {ref: item.key, previous, head: item.head});
+    else await audit(tx, s, r, now, "github_readiness_blocked", {ref: item.key, head: item.head, ...d.watchBlock});
   }
 }
 
@@ -570,8 +659,8 @@ export async function runLedger(
   s: LedgerScope,
   raw: unknown,
   now: Date,
-  proof?: PullProof,
-  pilotReceipt?: FollowUp,
+  proof?: PullProof & { startedAt: Date },
+  verifiedReceipt?: FollowUp,
 ): Promise<Record<string, unknown>> {
   const input = changes.parse(raw);
   if (input.action === "list") {
@@ -616,10 +705,10 @@ export async function runLedger(
     if (input.action==="receipt") {
       if (input.delivery==="uncertain") {
         if (input.messageId) pilotDenied();
-      } else if (input.delivery!=="sent" || !pilotReceipt || !input.messageId ||
-          pilotReceipt.parent!==input.messageId || pilotReceipt.recipient!==r.owner_agent_id ||
-          pilotReceipt.name!==r.owner_agent_name || pilotReceipt.revision!==r.revision ||
-          pilotReceipt.taskId!==r.id || pilotReceipt.pilotRoot!==pilotText(r.id,d.generation,input.dispatchId)) pilotDenied();
+      } else if (input.delivery!=="sent" || !verifiedReceipt || !input.messageId ||
+          verifiedReceipt.parent!==input.messageId || verifiedReceipt.recipient!==r.owner_agent_id ||
+          verifiedReceipt.name!==r.owner_agent_name || verifiedReceipt.revision!==r.revision ||
+          verifiedReceipt.taskId!==r.id || verifiedReceipt.pilotRoot!==pilotText(r.id,d.generation,input.dispatchId)) pilotDenied();
     }
   } else if (pilotOpen(s,now)) pilotDenied();
   const wasClosed = closed(r);
@@ -648,12 +737,14 @@ export async function runLedger(
         d.unresolvedFeedback ||
         d.reviewRequired ||
         d.watchRefresh ||
+        d.watchBlock ||
         d.hold ||
         d.staleBranch ||
         r.ci_state === "failing" ||
         r.ci_state === "pending"
       )
         fail("verification_blocked");
+      await verifyWatchedClosure(tx, s, r);
       d.evidence = input.evidence;
       d.verifiedAt = now.toISOString();
     }
@@ -671,12 +762,23 @@ export async function runLedger(
     if (!r.owner_agent_id || (r.spawn_id && !["failed", "released"].includes(r.spawn_state ?? "")))
       fail("manual_owner_required");
     await reserve(tx, s, r, now, "manual");
+    if (!synthetic && s.mode === "lead") d.dispatch!.manualRoot = manualRoot(r);
   } else if (input.action === "receipt") {
     const dispatch = d.dispatch;
     if (dispatch?.kind !== "manual" || dispatch.id !== input.dispatchId || !pending(r))
       throw new RelayTaskError(409, "dispatch_changed");
     if (input.delivery === "sent" && !input.messageId) fail("missing_message_id");
     if (dispatch.receipt && input.messageId && dispatch.receipt !== input.messageId) fail("receipt_mismatch");
+    // Older reservations can be reconciled interactively, but without a
+    // dispatch marker they can never authorize automated work.
+    if (!synthetic && input.delivery === "sent" && dispatch.manualRoot !== undefined) {
+      const item = verifiedReceipt;
+      if (s.workerPilot || !item?.manualProof || item.pilotRoot || item.parent !== input.messageId ||
+          item.taskId !== r.id || item.revision !== r.revision || item.recipient !== r.owner_agent_id ||
+          item.name !== r.owner_agent_name || item.manualRoot !== manualRoot(r) || item.manualRoot !== dispatch.manualRoot)
+        throw new RelayTaskError(409, "unverified_dispatch_receipt");
+      dispatch.manualProof = item.manualProof;
+    }
     // The first observation owns the unique message ID. Later transitions
     // for this dispatch retain that binding without claiming the ID twice.
     if (!dispatch.receipt) receipt = dispatch.receipt = input.messageId;
@@ -720,9 +822,20 @@ export async function runLedger(
       await resetHead(tx, r, head);
       if (r.state !== "blocked") r.state = "active";
     }
-    if (d.watchRefresh === "branches" && head && input.staleBranch !== undefined) {
+    if ((s.workflow === "branches" || d.watchRefresh === "branches") && d.branch?.startsWith("review/") &&
+        !r.pr_url && head && input.staleBranch === false) {
+      const item = await observed(tx, s, r, "branches", "branch:" + d.branch);
+      if (!item || item.head !== head || watchReasons(item, "branches").length ||
+          (d.watchBlock?.reasons.some(reason => reason.startsWith("ci_")) && item.ci !== "passing"))
+        return fail("verification_blocked");
+      if (item.lastBlockedAt !== undefined && item.lastBlockedAt >= +now) fail("verification_blocked");
+      if (item.lastBlockedAt !== undefined && (!d.branchCheckedAt || item.lastBlockedAt >= d.branchCheckedAt))
+        delete d.approvalRef;
+      d.reviewedBase = item.base;
+      d.branchCheckedAt = +now;
+      delete d.watchBlock;
       delete d.watchRefresh;
-      if (!r.pr_url) delete d.reviewRequired;
+      delete d.reviewRequired;
     }
     if (input.state) {
       r.state = input.state;
@@ -737,18 +850,35 @@ export async function runLedger(
         await claim(tx, s, r, [resource]);
         d.resources.push(resource);
       }
-      if (d.watchRefresh === "pulls") delete d.watchRefresh;
-      delete d.reviewRequired;
+      const cleanReview = review.ciState === "passing" && review.unresolvedFeedback === 0;
+      if (watchedPull && proof) {
+        const item = await observed(tx, s, r, "pulls", "pull:" + review.pullNumber);
+        if (item && stalePull(item, review.prState, review.head, proof.startedAt)) fail("verification_blocked");
+        if (item && stalePull(item, r.pr_state, d.head, r.pr_checked_at)) delete d.approvalRef;
+        if (cleanReview && review.prState !== "merged" && review.prState !== "closed") {
+          if (d.watchBlock && (!item || item.head !== review.head || item.ci !== "passing" || item.unresolved !== 0))
+            fail("verification_blocked");
+          if (item && item.head === review.head && watchReasons(item, "pulls").length) fail("verification_blocked");
+        }
+      }
+      if (!watchedPull || cleanReview) {
+        if (d.watchRefresh === "pulls") delete d.watchRefresh;
+        delete d.watchBlock;
+        delete d.reviewRequired;
+      }
       d.unresolvedFeedback = review.unresolvedFeedback;
       await tx.query("UPDATE relay_tasks SET pr_url=$2,pr_state=$3,ci_state=$4,pr_checked_at=$5 WHERE id=$1", [
         r.id,
         url,
         review.prState,
         review.ciState,
-        now,
+        proof?.startedAt ?? now,
       ]);
     }
-    if (input.staleBranch !== undefined) d.staleBranch = input.staleBranch;
+    if (input.staleBranch !== undefined) {
+      d.staleBranch = input.staleBranch;
+      if (input.staleBranch) delete d.reviewedBase;
+    }
     if (input.approvalRef) d.approvalRef = input.approvalRef;
     if (input.ownerRequestId !== undefined) {
       if (d.ownerRequestId && input.ownerRequestId && d.ownerRequestId !== input.ownerRequestId)
@@ -781,8 +911,10 @@ export async function runLedger(
   }
   await save(tx, s, r, now);
   await audit(tx, s, r, now, input.action, cleared ? { ...input, cleared } : input, receipt);
-  return { task: await load(tx, s, r.id), ...(synthetic && input.action==="reserve_dispatch" ?
-    {pilotRoot:pilotText(r.id,d.generation,d.dispatch!.id)} : {}) };
+  const result = { task: await load(tx, s, r.id) };
+  if (input.action !== "reserve_dispatch") return result;
+  return synthetic ? { ...result, pilotRoot: pilotText(r.id,d.generation,d.dispatch!.id) }
+    : { ...result, manualRoot: d.dispatch!.manualRoot };
 }
 
 async function reserve(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date, kind: Dispatch["kind"]) {
@@ -876,7 +1008,45 @@ function reason(r: Row, now: Date): string {
 }
 export type FollowUp = {
   taskId: string; revision: number; recipient: string; name: string; parent: string; pilotRoot?: string;
+  manualRoot?: string; manualProof?: string;
 };
+
+function manualRoot(r: Row) {
+  return "Task " + r.id + ", generation " + r.details.generation + ", dispatch " + r.details.dispatch!.id + ".";
+}
+
+export function manualStamp(s: LedgerScope, item: FollowUp, relay: string, conversation: string) {
+  return hashSecret(JSON.stringify(["manual-v1", s.workspaceId, s.userId, s.repoId, s.grantId, s.participantId,
+    s.identityId, s.agentId, s.agentName, relay, conversation, item.recipient, item.name, item.parent, item.manualRoot]));
+}
+
+export async function manualReceiptCandidate(tx: SqlExecutor, s: LedgerScope, raw: unknown): Promise<FollowUp | undefined> {
+  const input = changes.parse(raw);
+  if (input.action !== "receipt" || input.delivery !== "sent") return;
+  const r = await load(tx, s, input.taskId);
+  const d = r.details.dispatch;
+  if (!d || d.manualRoot === undefined) return;
+  if (s.workerPilot || r.details.pilotStamp || !input.messageId || !/^[1-9]\d{0,19}$/.test(input.messageId) ||
+      !r.owner_agent_id || !r.owner_agent_name || r.revision !== input.revision || !pending(r) ||
+      d.kind !== "manual" || d.id !== input.dispatchId || d.manualRoot !== manualRoot(r))
+    throw new RelayTaskError(409, "unverified_dispatch_receipt");
+  return { taskId: r.id, revision: r.revision, recipient: r.owner_agent_id, name: r.owner_agent_name,
+    parent: input.messageId, manualRoot: d.manualRoot };
+}
+
+function confirmedManual(r: Row): FollowUp | undefined {
+  const d = r.details.dispatch;
+  if (d?.kind !== "manual" || d.state !== "sent" || !d.receipt || !d.manualProof ||
+      d.manualRoot !== manualRoot(r) || !r.owner_agent_id || !r.owner_agent_name) return;
+  return { taskId: r.id, revision: r.revision, recipient: r.owner_agent_id, name: r.owner_agent_name,
+    parent: d.receipt, manualRoot: d.manualRoot, manualProof: d.manualProof };
+}
+
+export function matchesManualThread(s: LedgerScope, r: Row, relay: string, conversation: unknown, thread: unknown) {
+  const item = confirmedManual(r);
+  return !!item && item.parent === thread && typeof conversation === "string" && !!conversation &&
+    item.manualProof === manualStamp(s, item, relay, conversation);
+}
 
 function nextContact(r: Row) {
   const d = r.details;
@@ -906,8 +1076,9 @@ function candidate(r: Row, now: Date): FollowUp | undefined {
       !r.next_check_at || +r.next_check_at > +now || reason(r, now) !== "follow_up") return;
   // An early explicit check is not permission to shorten the contact interval.
   if (!(nextContact(r) <= now)) return;
+  if (!r.details.pilotStamp) return confirmedManual(r);
   return {taskId:r.id, revision:r.revision, recipient:r.owner_agent_id, name:r.owner_agent_name, parent:dispatch.receipt,
-    ...(r.details.pilotStamp ? {pilotRoot:pilotText(r.id,d.generation,dispatch.id)}:{})};
+    pilotRoot:pilotText(r.id,d.generation,dispatch.id)};
 }
 
 // Commit this reservation BEFORE the network write. A crash at any later
@@ -919,7 +1090,8 @@ export async function reserveFollowUp(tx: SqlExecutor, s: LedgerScope, item: Fol
   else if (s.workerPilot) return;
   const current = candidate(r, now);
   if (!current || current.revision !== item.revision || current.recipient !== item.recipient ||
-      current.name !== item.name || current.parent !== item.parent || current.pilotRoot !== item.pilotRoot) return;
+      current.name !== item.name || current.parent !== item.parent || current.pilotRoot !== item.pilotRoot ||
+      current.manualRoot !== item.manualRoot || current.manualProof !== item.manualProof) return;
   await requireOpenParent(tx, s, r);
   await requireDependencies(tx, s, r);
   if ((await ownerEvidence(tx, s, [r], now))(r).pending) return;
