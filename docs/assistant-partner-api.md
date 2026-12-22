@@ -1,0 +1,103 @@
+# Personal assistant partner API
+
+Lets a business ask a customer's own assistant a question. The customer sees the
+assistant's private draft and shares only the exact text they approve. An
+ordinary backend and a business agent use the same API.
+
+Off by default. Select `assistants` in `SELFHOST_FEATURES`. While it is off every
+route answers 404 before authentication. This is the hosted backend for the
+request contract in [assistant-client.md](assistant-client.md). The hosted
+connect page, approval page and partner dashboard are not part of it yet: the
+setup URL points at `/assistant-connect/{id}`, which nothing serves today.
+
+## Status
+
+Tested with simulated Relaycast peers and synthetic data. No live provider round
+trip has been run through these routes.
+
+## Partner application
+
+An owner or admin of the partner's workspace manages applications at
+`/cloud/api/v1/workspaces/{workspaceId}/assistant-apps`: `POST` creates, `GET`
+lists, `DELETE .../{appId}` disables. Create accepts `name`, `environment`
+(`test` or `live`), `returnOrigins` and an optional `webhookUrl`. The answer
+shows `apiKey` and `webhookSecret` once. Only a hash of the key is stored.
+Disabling stops the key, new setups, owner access and webhooks at once.
+
+`webhookUrl` must be on an https origin the operator lists in
+`SELFHOST_ASSISTANT_WEBHOOK_ORIGINS`. Without that setting, partners poll.
+
+## Partner routes
+
+Under `/cloud/api/v1/assistants/organizations/{org}`, with
+`Authorization: Bearer <apiKey>` from a server. `{org}` and `{user}` are the
+partner's own opaque IDs, 1 to 128 letters, digits, `_` or `-`. Derive both from
+the partner's signed-in session, never from browser input.
+
+| Route | Result |
+| --- | --- |
+| `POST /users/{user}/connect-sessions` | `{id, url, expiresAt}`. Optional `returnUrl` on a registered origin. Valid for 30 minutes, one connection |
+| `GET /users/{user}/connect-sessions/{id}` | `pending`, `expired`, or `connected` with `connectionId` |
+| `GET /connections`, `GET /users/{user}/connections` | Connections. `provider` and `id` only |
+| `DELETE /users/{user}/connections/{id}` | Revokes; cancels pending requests |
+| `POST /users/{user}/connections/{id}/requests` | Asks a question |
+| `POST /users/{user}/threads/{threadId}/requests` | Follow-up in the same thread; needs a new approval |
+| `GET /users/{user}/requests`, `GET .../requests/{id}` | `pending`, `answered`, `expired` or `cancelled` |
+| `POST /users/{user}/requests/{id}/cancel` | Cancels while pending |
+
+Give the setup URL only to the signed-in customer it was made for. Whoever opens
+it first with a Relay account becomes that customer's owner.
+
+## Customer routes
+
+These need the customer's own full Relay sign-in. Partner keys, agents and
+sign-in handoffs are refused, and browser writes need an allowed `Origin`.
+
+| Route | Result |
+| --- | --- |
+| `POST /cloud/api/v1/assistant-connect/{id}/claim` | Body `{secret}`, from the URL fragment. Returns what the consent screen must show, `linkId`, and `inboxName` |
+| `/cloud/api/v1/assistant-connect/{id}/v1/me...` | The owner operations of `src/assistants/http.ts`. The only place a connection can be added |
+| `GET /cloud/api/v1/assistant-links` | Every application this person is linked to |
+| `/cloud/api/v1/assistant-links/{linkId}/v1/me...` | Review, approve and disconnect at any time |
+
+`GET .../v1/me` lists `choices` that resolve now and `unavailable` accounts with
+`no_exact_address`, `sender_excluded` or `not_eligible`. The onboarding example
+from #534 reads this response. For `sender_excluded`, allow `inboxName` in the
+Grok routine's sender filter.
+
+A different Relay account is refused with 409 `wrong_account`. There is no owner
+transfer.
+
+## Private inbox
+
+Control registers one Relay identity per customer and workspace and keeps its
+token encrypted. Questions are sent from it and drafts are read in it. Every
+send resolves the assistant's immutable agent ID and exact machine address
+again, and refuses a mismatch. A Dot inbox with no machine address stays
+unavailable.
+
+## Webhooks
+
+`connection.created`, `connection.updated`, `request.answered` and
+`request.expired`, signed with Standard Webhooks (`webhook-id`,
+`webhook-timestamp`, `webhook-signature`). Verify the raw body, reject old
+timestamps, deduplicate on `webhook-id`, and store before answering 2xx.
+
+Bodies hold identifiers only, so fetch the request to read the approved answer.
+Delivery is at least once and may be out of order. A failure is retried with
+backoff up to 12 attempts, then dropped; polling returns the same facts.
+
+## What the partner can learn
+
+A draft, a refusal and an unopened setup link produce no event, status or field.
+A question the customer kept private stays `pending` and becomes `expired` at the
+partner's own deadline, exactly like one nobody saw. Disconnecting is visible:
+the connection is revoked and its pending requests become `cancelled`.
+
+## Not done
+
+- Hosted connect, approval and dashboard pages, SDK and OpenAPI for these paths.
+- A reconnect that pins the same assistant. Today a partner starts a new setup.
+- Server-side retry of an uncertain send. The partner repeats the same request.
+- Retention limits for questions and answers. Use synthetic data until set.
+- Providers other than Dot and Grok Bot.
