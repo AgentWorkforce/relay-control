@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { chatGptCallbackHost } from "./callback-policy.js";
 import { hashSecret } from "../../crypto.js";
 import { GITHUB_PULL_REQUEST_EVENT, parseGitHubPullRequestArguments } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, parseSlackMessageCreatedArguments } from "./slack-message.js";
@@ -6,7 +7,13 @@ import { SLACK_MESSAGE_CREATED_EVENT, parseSlackMessageCreatedArguments } from "
 export const CHATGPT_EVENTS_PATH = "/api/v1/mcp/relay-events";
 export const RELAY_MESSAGE_EVENT = "relay.message";
 export const RELAY_CHANNEL_MESSAGE_EVENT = "relay.channel_message";
-export const MAX_DELIVERY_ATTEMPTS = 8;
+// Cloud's durable webhook retry schedule, following each failed attempt.
+export const RETRY_BACKOFF_SECONDS = [5, 30, 120, 600, 1800, 3600, 7200, 14_400, 28_800, 43_200, 86_400] as const;
+export const MAX_DELIVERY_ATTEMPTS = RETRY_BACKOFF_SECONDS.length + 1;
+export const MAX_EVENT_BODY_BYTES = 256 * 1024;
+export function deliveryRetryDelay(attempts: number): number {
+  return (RETRY_BACKOFF_SECONDS[Math.max(0, Math.min(attempts - 1, RETRY_BACKOFF_SECONDS.length - 1))] ?? 86_400) * 1000;
+}
 export const CHECK_TTL_MS = 10 * 60_000;
 export const DAY_MS = 24 * 60 * 60_000;
 export const LISTEN_KEY_PATTERN = /^rck1_[0-9a-f]{32}$/;
@@ -21,6 +28,21 @@ export const MCP_EVENTS_ERRORS = {
 export class ChatEventsError extends Error {
   constructor(message: string, readonly code: number = MCP_EVENTS_ERRORS.invalidParams,
     readonly data?: Record<string, unknown>) { super(message); }
+}
+
+export type SubscribeStage = "identity" | "arguments" | "delivery" | "quota" | "inbox" | "callback_verification" | "create";
+const internalSubscribeStage = new WeakMap<object, SubscribeStage>();
+export function subscribeStageOf(error: unknown): SubscribeStage | undefined {
+  return error instanceof ChatEventsError ? error.data?.stage as SubscribeStage | undefined
+    : error && typeof error === "object" ? internalSubscribeStage.get(error) : undefined;
+}
+export function throwAtSubscribeStage(error: unknown, stage: SubscribeStage): never {
+  if (error instanceof ChatEventsError) {
+    if (error.data?.stage !== undefined) throw error;
+    throw new ChatEventsError(error.message, error.code, { ...error.data, stage, retryable: error.data?.retryable ?? false });
+  }
+  if (error && typeof error === "object" && !internalSubscribeStage.has(error)) internalSubscribeStage.set(error, stage);
+  throw error;
 }
 
 export function record(value: unknown): Record<string, unknown> {
@@ -57,6 +79,8 @@ export function withoutSelfSenderFilter(from: string | null, ownAgentName: strin
 }
 
 export function parseSubscription(params: Record<string, unknown>, requireSecret: boolean) {
+  let stage: SubscribeStage = "arguments";
+  try {
   const name = params.name;
   if (typeof name !== "string") throw new ChatEventsError("name is required.");
   if (name !== RELAY_MESSAGE_EVENT && name !== GITHUB_PULL_REQUEST_EVENT && name !== SLACK_MESSAGE_CREATED_EVENT) {
@@ -84,6 +108,7 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
   if (from !== null && (!from || from.includes("@") || from.includes("\0") || from.includes("#released-"))) {
     throw new ChatEventsError("arguments.from must be an agent name.");
   }
+  stage = "delivery";
   const delivery = record(params.delivery);
   if (delivery !== params.delivery) throw new ChatEventsError("delivery is required.");
   if (delivery.mode !== undefined && delivery.mode !== "webhook") throw new ChatEventsError(
@@ -97,7 +122,7 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
     throw new ChatEventsError("delivery.url must be a ChatGPT HTTPS callback.");
   }
   if (url.protocol !== "https:" || url.username || url.password || url.port
-    || !/(^|\.)(chatgpt|openai)\.com$/i.test(url.hostname)) {
+    || !chatGptCallbackHost(url.hostname)) {
     throw new ChatEventsError("delivery.url must be a ChatGPT HTTPS callback.");
   }
   url.hash = "";
@@ -113,6 +138,10 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
   const requested = typeof params.ttlMs === "number" && Number.isFinite(params.ttlMs) ? params.ttlMs
     : params.ttlMs === null ? 30 * DAY_MS : 7 * DAY_MS;
   return { name, filters, url: url.href, secret, from, chat, ttlMs: Math.min(30 * DAY_MS, Math.max(DAY_MS / 24, requested)) };
+  } catch (error) {
+    if (requireSecret) throwAtSubscribeStage(error, stage);
+    throw error;
+  }
 }
 
 export function eventHeaders(secret: string, id: string, timestamp: number, body: string) {

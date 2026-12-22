@@ -7,6 +7,8 @@ import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, hashSecret } from "../src/crypto.js";
+import { deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS } from "../src/mcp/chatgpt-events/protocol.js";
+import { CHATGPT_CALLBACK_REFUSED } from "../src/mcp/chatgpt-events/callback.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
 import type { StoredRelayEvent } from "../src/mcp/chatgpt-events/service.js";
 import { acceptProviderEnvelope, PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
@@ -16,6 +18,7 @@ import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
+import type { SqlExecutor } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
@@ -33,7 +36,7 @@ const BOOTSTRAP_TOKEN = "fake-bootstrap-token-at-least-thirty-two-bytes";
 
 type Subscription = { id: string; agent_name: string; status: string; chat_identity_id: string | null };
 type Check = { id: string; subscription_id: string; check_trigger: string };
-type Callback = { subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
+type Callback = { cursor?: string; signature?: string; subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
 async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch) {
   const database = new PGliteDatabase();
@@ -58,7 +61,8 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   await database.query("UPDATE mcp_oauth_sessions SET access_token_expires_at = $2 WHERE grant_id = $1",
     [owner.grantId, new Date(now.getTime() + 7 * 24 * 60 * 60_000)]);
   const world = createRelaycastWorld([]);
-  const verification = { count: 0, fail: false, id: "" };
+  const signing = { key: WEBHOOK_KEY };
+  const verification = { count: 0, fail: false, id: "", onChallenge: async () => {} };
   const relayFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     const headers = new Headers(init?.headers);
@@ -69,9 +73,10 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
       assert.equal(init?.redirect, "error");
       const id = headers.get("webhook-id")!;
       assert.match(id, /^msg_verification_/);
-      const signature = createHmac("sha256", WEBHOOK_KEY)
+      const signature = createHmac("sha256", signing.key)
         .update(`${id}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
       assert.equal(headers.get("webhook-signature"), `v1,${signature}`);
+      await verification.onChallenge();
       verification.count++;
       verification.id = headers.get("x-mcp-subscription-id")!;
       return Response.json({ challenge: verification.fail ? "wrong" : challenge });
@@ -85,20 +90,20 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   };
   const cast = createRelaycastClient({ internalOrigin: "http://fake-relay.test", fetchImpl: relayFetch });
   const callbacks: Callback[] = [];
-  const callback = { onSend: async (_event: Callback) => {} };
+  const callback = { status: 202, onSend: async (_event: Callback) => {} };
   const shepherds: ShepherdBinding[] = [];
   const worker = new ChatEventsWorker({ database, shepherds, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
     const path = new URL(String(input)).pathname;
     const headers = new Headers(init?.headers);
     const body = String(init?.body);
-    const event = { path, ...JSON.parse(body), subscriptionHeader: headers.get("X-MCP-Subscription-Id") } as Callback;
+    const event = { path, ...JSON.parse(body), signature: headers.get("webhook-signature")!, subscriptionHeader: headers.get("X-MCP-Subscription-Id") } as Callback;
     assert.equal(headers.get("webhook-id"), event.eventId);
-    const signature = createHmac("sha256", WEBHOOK_KEY)
+    const signature = createHmac("sha256", signing.key)
       .update(`${event.eventId}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
-    assert.equal(headers.get("webhook-signature"), `v1,${signature}`);
+    assert.ok(headers.get("webhook-signature")!.split(" ").includes(`v1,${signature}`));
     callbacks.push(event);
     await callback.onSend(event);
-    return new Response(null, { status: 202 });
+    return new Response(null, { status: callback.status });
   } });
   const config: SelfhostConfig = {
     databaseUrl: "unused", publicBaseUrl: ORIGIN, dashboardUrl: ORIGIN,
@@ -113,7 +118,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const server = createServer(createApp({ config, store, messagingFetch: relayFetch, taskGithubFetch, now: () => now }));
   const base = await listen(server);
   t.after(() => close(server));
-  const requestRpc = async (method: string, params: Record<string, unknown> = {}, session?: string) => {
+  const requestRpc = async (method: string, params: Record<string, unknown> = {}, session?: string, serverError = false) => {
     const response = await fetch(base + "/cloud" + PATH, { method: "POST", headers: {
       authorization: `Bearer ${pair.accessToken}`, "content-type": "application/json",
       "mcp-protocol-version": "2026-07-28", "mcp-method": method,
@@ -121,7 +126,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
       _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", ...(session ? { "openai/session": session } : {}) },
     } }) });
     const payload = await response.json();
-    assert.equal(response.status, 200, JSON.stringify(payload));
+    assert.equal(response.status, serverError ? 500 : 200, JSON.stringify(payload));
     return payload;
   };
   const rpc = async (method: string, params: Record<string, unknown> = {}, session?: string) => {
@@ -150,7 +155,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
-  return { shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
+  return { signing, shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -1328,7 +1333,7 @@ test("a signed challenge must succeed before subscription and only verified call
     name: "relay.message", arguments: {},
     delivery: { url: "https://connectors.api.openai.com/probe", secret: WEBHOOK_SECRET },
   });
-  assert.deepEqual(refused.error, { code: -32015, message: "CallbackEndpointError", data: { reason: "challenge_failed" } });
+  assert.deepEqual(refused.error, { code: -32015, message: "The callback answered the verification request without echoing its challenge, so no subscription was created. " + CHATGPT_CALLBACK_REFUSED, data: { reason: "challenge_failed", stage: "callback_verification", retryable: false, fallback: "get_recent_events" } });
   assert.equal((await f.database.query("SELECT id FROM mcp_chat_event_subscriptions")).rows.length, 0);
   f.verification.fail = false;
   const sub = await f.subscribe("probe");
@@ -1348,11 +1353,402 @@ test("MCP Events subscription errors match the Cloud protocol fixtures", async t
     const response = await f.requestRpc("events/subscribe", item.params);
     assert.equal(response.error?.code, item.error.code, item.label);
     assert.equal(response.error?.message, item.error.message, item.label);
+    assert.equal(response.error?.data?.stage, item.label.includes("delivery") ? "delivery" : "arguments", item.label);
+    assert.equal(response.error?.data?.retryable, false, item.label);
     for (const [key, value] of Object.entries(item.error.data)) {
       assert.deepEqual(response.error?.data?.[key], value, `${item.label}: ${key}`);
     }
   }
   assert.equal(f.verification.count, 0, "invalid subscriptions never contact a callback");
+});
+
+test("receiver 413 fails one delivery while 410 stops its whole subscription", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("terminal");
+  await f.dm(DEFAULT_AGENT, "first");
+  f.callback.status = 413;
+  await f.worker.runOnce();
+  assert.equal((await f.status(sub.id)).status, "active");
+  assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [sub.id])).rows[0]?.status, "failed");
+  await f.dm(DEFAULT_AGENT, "second");
+  await f.dm(DEFAULT_AGENT, "third");
+  f.callback.status = 410;
+  await f.worker.runOnce();
+  assert.equal((await f.status(sub.id)).status, "cancelled");
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_deliveries WHERE subscription_id = $1 AND status <> 'failed'", [sub.id])).rows[0]?.count, 0);
+  const sent = f.callbacks.length;
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, sent);
+  assert.equal((await f.subscribe("terminal")).id, sub.id, "explicit reconnect can reactivate the callback");
+  assert.equal((await f.status(sub.id)).status, "active");
+  f.callback.status = 202;
+  await f.dm(DEFAULT_AGENT, "after reconnect");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, sent + 1, "new DMs arrive after an explicit reconnect");
+});
+
+test("delivery retries follow Cloud's twelve-attempt schedule", () => {
+  assert.equal(MAX_DELIVERY_ATTEMPTS, 12);
+  assert.deepEqual(Array.from({ length: 11 }, (_, i) => deliveryRetryDelay(i + 1)),
+    [5, 30, 120, 600, 1800, 3600, 7200, 14400, 28800, 43200, 86400].map(seconds => seconds * 1000));
+});
+
+test("an oversized event fails before network delivery", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("oversized");
+  await f.dm(DEFAULT_AGENT, "small");
+  f.callback.status = 503;
+  await f.worker.runOnce();
+  const row = (await f.database.query<{ event_id: string }>("SELECT event_id FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [sub.id])).rows[0]!;
+  await f.database.query(`UPDATE mcp_chat_events SET payload = jsonb_set(payload, '{data,summary}', to_jsonb($2::text)) WHERE id = $1`, [row.event_id, "x".repeat(256 * 1024)]);
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET next_attempt_at = $2 WHERE event_id = $1", [row.event_id, new Date(0)]);
+  const sent = f.callbacks.length;
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, sent);
+  assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries WHERE event_id = $1", [row.event_id])).rows[0]?.status, "failed");
+  assert.equal((await f.status(sub.id)).status, "active");
+});
+
+for (const code of [410, 403, 429]) test(`channel ${code} never stops direct messages`, async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const sub = await f.subscribe("channel-refusal", {}, "work");
+  const named = f.world.agents.get(NAMED)!;
+  const human = f.world.addAgent("human-channel-sender");
+  human.type = "human";
+  await f.cast.createChannel(named.token, "support");
+  await f.cast.joinChannel(human.token, "support");
+  await f.cast.postChannelMessage({ token: human.token, text: "addressed", channel: "support", idempotencyKey: randomUUID() });
+  f.world.deliveries.at(-1)!.reason = "mention";
+  f.callback.status = code;
+  await f.worker.runOnce();
+  assert.equal((await f.status(sub.id)).status, "active");
+  assert.equal((await f.database.query(`SELECT d.status FROM mcp_chat_event_deliveries d
+    JOIN mcp_chat_events e ON e.id = d.event_id WHERE e.payload->>'name' = 'relay.channel_message'`)).rows[0]?.status,
+    code === 429 ? "pending" : "failed");
+  f.callback.status = 202;
+  await f.dm(NAMED, "DM after channel refusal");
+  await f.worker.runOnce();
+  assert.ok(f.callbacks.some(event => event.name === "relay.message" && event.data.messageId));
+});
+
+test("retry delay starts when the request finishes", async t => {
+  const f = await fixture(t);
+  await f.subscribe("slow");
+  f.callback.status = 503;
+  f.callback.onSend = async () => { f.advance(5_000); };
+  await f.dm(DEFAULT_AGENT, "slow callback");
+  await f.worker.runOnce();
+  const next = (await f.database.query<{ next_attempt_at: Date }>("SELECT next_attempt_at FROM mcp_chat_event_deliveries")).rows[0]!;
+  assert.equal(new Date(next.next_attempt_at).getTime() - f.clock().getTime(), 5_000);
+  const sent = f.callbacks.length;
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, sent, "a timed-out attempt cannot retry immediately");
+});
+
+test("a late 410 cannot cancel an identity rebound while its check was in flight", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const sub = await f.subscribe("identity-refusal");
+  f.callback.status = 410;
+  f.callback.onSend = async event => {
+    if (event.data.identityCheck) await f.get(event.eventId, "work");
+  };
+  await f.worker.deliver();
+  assert.equal((await f.status(sub.id)).status, "active");
+  assert.equal((await f.status(sub.id)).agent_name, NAMED);
+  f.callback.status = 202;
+  await f.dm(NAMED, "after binding");
+  await f.worker.runOnce();
+  assert.ok(f.callbacks.some(event => event.data.messageId));
+});
+
+test("a receiver stop restores an older live callback and preserves other in-flight successes", async t => {
+  const f = await fixture(t);
+  const older = await f.subscribe("older");
+  f.advance();
+  const newer = await f.subscribe("newer");
+  let release!: () => void;
+  const stopped = new Promise<void>(resolve => { release = resolve; });
+  let sends = 0;
+  f.callback.onSend = async () => {
+    if (++sends === 1) { f.callback.status = 410; return; }
+    await stopped;
+    f.callback.status = 202;
+  };
+  await f.dm(DEFAULT_AGENT, "receiver stop");
+  await f.dm(DEFAULT_AGENT, "already in flight");
+  const running = f.worker.runOnce();
+  // Wait for the first outcome to settle, keeping the second send in flight.
+  for (let count = 0; count < 100 && (await f.status(newer.id)).status !== "cancelled"; count++) {
+    await new Promise(resolve => setTimeout(resolve, 1));
+  }
+  assert.equal((await f.status(newer.id)).status, "cancelled");
+  release();
+  await running;
+  assert.equal((await f.status(older.id)).status, "active");
+  assert.deepEqual((await f.database.query(`SELECT status FROM mcp_chat_event_deliveries WHERE subscription_id = $1 ORDER BY status`,
+    [newer.id])).rows.map(row => row.status), ["delivered", "failed"]);
+  f.callback.onSend = async () => {};
+  await f.dm(DEFAULT_AGENT, "fallback works");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.at(-1)?.path, "/older");
+});
+
+test("callback rotation dual-signs for 24 hours without extending the grace on refresh", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("rotate");
+  const newKey = Buffer.alloc(32, 11);
+  const newSecret = "whsec_" + newKey.toString("base64");
+  f.signing.key = newKey;
+  const refresh = () => f.rpc("events/subscribe", { name: "relay.message",
+    delivery: { url: "https://connectors.api.openai.com/rotate", secret: newSecret } });
+  assert.equal((await refresh()).id, sub.id);
+  await f.dm(DEFAULT_AGENT, "during overlap");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.at(-1)!.signature!.split(" ").length, 2);
+  f.advance(23 * 60 * 60_000);
+  await refresh();
+  f.advance(2 * 60 * 60_000);
+  await f.dm(DEFAULT_AGENT, "after overlap");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.at(-1)!.signature!.split(" ").length, 1);
+});
+
+
+test("reconnecting a cancelled callback does not retain its old signing secret", async t => {
+  const f = await fixture(t);
+  await f.subscribe("cancelled-key");
+  await f.unsubscribe("cancelled-key");
+  const nextKey = Buffer.alloc(32, 12);
+  f.signing.key = nextKey;
+  await f.rpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/cancelled-key", secret: "whsec_" + nextKey.toString("base64") } });
+  await f.dm(DEFAULT_AGENT, "fresh key after cancellation");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.at(-1)!.signature!.split(" ").length, 1);
+});
+
+
+test("a receiver stop persists its reason and forces a fresh challenge across verifier instances", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("health");
+  await f.dm(DEFAULT_AGENT, "receiver has gone");
+  f.callback.status = 410;
+  await f.worker.runOnce();
+  const status = await f.tool("relay_events_status");
+  assert.equal(status.subscriptions.find((row: { id: string }) => row.id === sub.id)?.lastError, "http_410");
+  const verified = f.verification.count;
+  await f.subscribe("health");
+  assert.equal(f.verification.count, verified + 1, "endpoint cache must observe the worker's persisted failure");
+  f.callback.status = 202;
+  await f.dm(DEFAULT_AGENT, "healthy again");
+  await f.worker.runOnce();
+  const row = (await f.database.query<{ last_error: string | null; last_delivery_at: Date }>(
+    "SELECT last_error, last_delivery_at FROM mcp_chat_event_subscriptions WHERE id = $1", [sub.id])).rows[0]!;
+  assert.equal(row.last_error, null);
+  assert.equal(new Date(row.last_delivery_at).toISOString(), f.clock().toISOString());
+  f.callback.status = 410;
+  await f.dm(DEFAULT_AGENT, "receiver stops again");
+  await f.worker.runOnce();
+  await f.unsubscribe("health");
+  assert.equal((await f.tool("relay_events_status")).subscriptions.length, 0, "explicit unsubscribe hides receiver-stopped health too");
+});
+
+test("ChatGPT challenge refusals include Cloud's on-request inbox fallback", async t => {
+  const f = await fixture(t);
+  f.verification.fail = true;
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/refused", secret: WEBHOOK_SECRET } });
+  assert.equal(out.error.code, -32015);
+  assert.equal(out.error.data.fallback, "get_recent_events");
+  assert.equal(out.error.data.retryable, false);
+  assert.match(out.error.message, /ChatGPT did not verify this conversation's callback/);
+});
+
+test("unexpected RPC errors log only a safe method, stage and static error class", async t => {
+  const f = await fixture(t);
+  await f.database.query("DROP TABLE mcp_chat_event_subscriptions CASCADE");
+  const logged: unknown[][] = [];
+  const original = console.error;
+  console.error = (...args) => { logged.push(args); };
+  try {
+    const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+      url: "https://connectors.api.openai.com/private-callback-path", secret: WEBHOOK_SECRET } }, undefined, true);
+    assert.equal(out.error.code, -32603);
+    assert.equal(logged.length, 1);
+    assert.deepEqual(logged[0], ["[chatgpt-events] RPC failed", { method: "events/subscribe", stage: "identity", errorClass: "Error" }]);
+    assert.doesNotMatch(JSON.stringify(logged), /private-callback-path|whsec_|SELECT|subscriptions/);
+  } finally { console.error = original; }
+});
+
+test("event reads expose stable sequence cursors, oldest-first pages and full text", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-cursors");
+  for (const text of ["first", "second", "third"]) {
+    await f.dm(DEFAULT_AGENT, text);
+    await f.worker.runOnce();
+    f.advance();
+  }
+  await f.database.query(`UPDATE mcp_chat_events SET payload = jsonb_set(payload, '{recordRef}', $1::jsonb)`,
+    [{ path: "/private/provider-record" }]);
+  const latest = await f.tool("get_recent_events", { limit: 2 });
+  assert.ok(latest.events.every((event: Record<string, unknown>) => !Object.hasOwn(event, "recordRef")));
+  assert.deepEqual(latest.events.map((event: { text: string }) => event.text), ["second", "third"]);
+  assert.match(latest.cursor, /^\d+$/);
+  const first = f.callbacks[0]!;
+  assert.match(first.cursor!, /^\d+$/);
+  const firstRead = await f.get(first.eventId);
+  assert.ok(Number(first.cursor) < Number(firstRead.cursor), "webhook cursor is a settled watermark, event read cursor is its own position");
+  const after = await f.tool("get_recent_events", { since: firstRead.cursor });
+  assert.deepEqual(after.events.map((event: { text: string }) => event.text), ["second", "third"]);
+  assert.equal(after.cursor, latest.cursor);
+  const empty = await f.tool("get_recent_events", { since: latest.cursor });
+  assert.deepEqual(empty, { events: [], cursor: latest.cursor });
+  const scheduled = await f.tool("get_recent_events", { scheduled: true, since: latest.cursor });
+  assert.equal(scheduled.polling_active, false);
+  assert.deepEqual(scheduled.events, []);
+  assert.equal(scheduled.cursor, latest.cursor);
+  for (const args of [{ since: "not-a-cursor" }, { agent: "someone-else" }]) {
+    const refused = await f.rpc("tools/call", { name: "get_recent_events", arguments: args });
+    assert.equal(refused.isError, true);
+  }
+
+});
+
+
+test("webhook cursors never pass an older delivery that is still retrying", async t => {
+  const f = await fixture(t);
+  await f.subscribe("safe-cursor");
+  f.callback.status = 503;
+  await f.dm(DEFAULT_AGENT, "first is still owed");
+  await f.worker.runOnce();
+  const first = f.callbacks.at(-1)!;
+  f.callback.status = 202;
+  await f.dm(DEFAULT_AGENT, "second arrives");
+  await f.worker.runOnce();
+  const second = f.callbacks.at(-1)!;
+  assert.equal(second.cursor, first.cursor);
+  const after = await f.tool("get_recent_events", { since: second.cursor });
+  assert.equal(after.events.length, 2);
+  assert.equal(after.events[0].eventId, first.eventId, "resuming at the webhook watermark includes the owed event");
+  f.advance(5_000);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.at(-1)!.eventId, first.eventId);
+});
+
+
+test("callback verification holds no SQL transaction and refuses an in-flight subscription change", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("outside-lock");
+  const original = f.database.transaction.bind(f.database);
+  let active = 0;
+  f.database.transaction = <T>(work: (tx: SqlExecutor) => Promise<T>) => original(async tx => {
+    active++;
+    try { return await work(tx); } finally { active--; }
+  });
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET last_error = 'http_503' WHERE id = $1", [sub.id]);
+  f.verification.onChallenge = async () => {
+    assert.equal(active, 0, "no transaction is open during the challenge");
+    await f.database.query(`UPDATE mcp_chat_event_subscriptions SET last_error = 'http_410',
+      delivery_revision = delivery_revision + 1, status = 'cancelled' WHERE id = $1`, [sub.id]);
+  };
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/outside-lock", secret: WEBHOOK_SECRET } });
+  assert.equal(out.error.code, -32012);
+  assert.equal(out.error.data.retryable, true);
+  assert.equal((await f.status(sub.id)).status, "cancelled", "the old proof cannot reactivate changed health");
+  f.verification.onChallenge = async () => { assert.equal(active, 0); };
+  await f.subscribe("outside-lock");
+  assert.equal((await f.status(sub.id)).status, "active");
+});
+
+
+test("a successful in-flight delivery does not refuse callback renewal", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("renew-during-success");
+  let release!: () => void;
+  const answer = new Promise<void>(resolve => { release = resolve; });
+  let sent!: () => void;
+  const entered = new Promise<void>(resolve => { sent = resolve; });
+  t.after(() => release());
+  f.callback.onSend = async () => { sent(); await answer; };
+  await f.dm(DEFAULT_AGENT, "successful in-flight delivery");
+  const delivery = f.worker.runOnce();
+  await entered;
+  const nextKey = Buffer.alloc(32, 13);
+  f.signing.key = nextKey;
+  f.verification.onChallenge = async () => { release(); await delivery; };
+  const renewed = await f.rpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/renew-during-success", secret: "whsec_" + nextKey.toString("base64") } });
+  assert.equal(renewed.id, sub.id);
+  assert.equal((await f.status(sub.id)).status, "active");
+  assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries")).rows[0]?.status, "delivered");
+});
+
+test("overlapping identical first subscriptions both succeed", { timeout: 10_000 }, async t => {
+  const f = await fixture(t);
+  await f.tool("relay_events_status");
+  let release!: () => void;
+  const answer = new Promise<void>(resolve => { release = resolve; });
+  t.after(() => release());
+  let challenges = 0;
+  f.verification.onChallenge = async () => { if (++challenges === 2) release(); await answer; };
+  const [first, second] = await Promise.all([f.subscribe("concurrent-first"), f.subscribe("concurrent-first")]);
+  assert.equal(challenges, 2);
+  assert.equal(first.id, second.id);
+  assert.equal((await f.status(first.id)).status, "active");
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_subscriptions")).rows[0]?.count, 1);
+});
+
+test("a changed chat binding still refuses an in-flight callback proof", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  await f.subscribe("renew-binding", {}, "work");
+  const nextKey = Buffer.alloc(32, 14);
+  f.signing.key = nextKey;
+  f.verification.onChallenge = async () => { await f.name("work", "renamed-chat"); };
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/renew-binding", secret: "whsec_" + nextKey.toString("base64") } }, "work");
+  assert.equal(out.error.code, -32012);
+  assert.equal(out.error.data.retryable, true);
+});
+
+
+test("a repeated delivery error during verification still requires a fresh proof", async t => {
+  const f = await fixture(t);
+  await f.subscribe("renew-repeated-error");
+  f.callback.status = 503;
+  await f.dm(DEFAULT_AGENT, "failed delivery");
+  await f.worker.runOnce();
+  f.advance(5_000);
+  f.verification.onChallenge = async () => { await f.worker.deliver(); };
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/renew-repeated-error", secret: WEBHOOK_SECRET } });
+  assert.equal(out.error.code, -32012);
+  assert.equal(out.error.data.retryable, true);
+  assert.equal(f.callbacks.length, 2);
+});
+
+
+test("cursor event reads retain the assigned repository fence after source narrowing", async t => {
+  const f = await providerFixture(t);
+  await f.name("work", "gpt-repo-example");
+  for (const repo of ["acme/repo", "acme/other"]) {
+    await f.sub("github.pull_request", { repo }, repo.slice(5), "work");
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { sourceId: repo,
+      fields: { repo, pullNumber: 7, event: "pull_request", action: "opened", messageId: repo } })), [202, { queued: 1 }]);
+  }
+  const before = await f.tool("get_recent_events", {}, "work");
+  assert.equal(before.events.length, 2);
+  const other = before.events.find((e: { data: { repo: string } }) => e.data.repo === "acme/other");
+  const { enrollment } = await f.tool("relay_events_status", {}, "work");
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/repo", repoId: "42" }])));
+  for (const args of [{}, { since: "0" }, { since: "2000-01-01T00:00:00.000Z" }]) {
+    const after = await f.tool("get_recent_events", args, "work");
+    assert.deepEqual(after.events.map((e: { data: { repo: string } }) => e.data.repo), ["acme/repo"]);
+  }
+  assert.equal((await f.rpc("tools/call", { name: "get_event", arguments: { eventId: other.eventId } }, "work")).isError, true);
 });
 
 

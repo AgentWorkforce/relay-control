@@ -6,12 +6,15 @@ import { isChannelDelivery, ownerHash, HOSTED_SOURCE } from "../relay-participan
 import { RelaycastCallError, type RelaycastClient } from "../../messaging/relaycast.js";
 import { enrolHostedAtGate, freshAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
-import { eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
+import { deliveryRetryDelay, MAX_EVENT_BODY_BYTES, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
 import { ChatEvents, providerAllowed, relayEvent, type RelayEvent, type StoredRelayEvent } from "./service.js";
 import { catalogEvent, exceededFieldLimit, matchesEvent, type EventCatalog } from "./event-catalog.js";
 import { jsonbEventFields, truncateEventText } from "./event-text.js";
 import { SLACK_MESSAGE_CREATED_EVENT, storedBySlackChannelName } from "./slack-message.js";
+
 import { retireChatCallbacks } from "./retire.js";
+
+import { destinationHeaders, type CallbackDestination } from "./destination.js";
 
 type InboxRow = {
   id: string;
@@ -35,6 +38,7 @@ type Claim = {
   grant_id: string;
   participant_id: string;
   destination_ciphertext: string;
+  chat_identity_id: string | null;
   payload: StoredRelayEvent;
 };
 
@@ -479,8 +483,13 @@ export class ChatEventsWorker {
 
   private async claim(tx: SqlExecutor, now: Date) {
     return (await tx.query<Claim>(`WITH due AS (
-      SELECT d.event_id, d.subscription_id, e.payload, e.grant_id, e.participant_id, s.destination_ciphertext
+      SELECT d.event_id, d.subscription_id, e.payload || jsonb_build_object('cursor',
+        coalesce((SELECT (min(owed_position.seq) - 1)::text FROM mcp_chat_event_deliveries owed
+          JOIN mcp_chat_event_positions owed_position ON owed_position.event_id = owed.event_id
+          WHERE owed.subscription_id = s.id AND owed.status IN ('pending', 'sending')), positions.seq::text)) AS payload,
+        e.grant_id, e.participant_id, s.destination_ciphertext, s.chat_identity_id
       FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id = d.event_id
+      JOIN mcp_chat_event_positions positions ON positions.event_id = e.id
       JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id AND s.grant_id = e.grant_id
       ${AVAILABLE_INBOX}
       AND e.participant_id = p.id AND d.status IN ('pending', 'sending') AND d.next_attempt_at <= $1 AND d.attempts < $3
@@ -489,7 +498,7 @@ export class ChatEventsWorker {
     )
     UPDATE mcp_chat_event_deliveries d SET status = 'sending', attempts = d.attempts + 1, next_attempt_at = $5
     FROM due WHERE d.event_id = due.event_id AND d.subscription_id = due.subscription_id
-    RETURNING d.event_id, d.subscription_id, d.attempts, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext`,
+    RETURNING d.event_id, d.subscription_id, d.attempts, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext, due.chat_identity_id`,
     [now, PAGE, MAX_DELIVERY_ATTEMPTS, new Date(now.getTime() - CHECK_TTL_MS), new Date(now.getTime() + 60_000)])).rows;
   }
 
@@ -521,35 +530,67 @@ export class ChatEventsWorker {
     await this.inBatches(rows, async row => {
       let status = row.attempts < MAX_DELIVERY_ATTEMPTS ? "pending" : "failed";
       const now = this.now();
+      let gone = false;
+      let attempted = false;
+      let lastError: string | null = null;
       try {
         // Release can retire a claimed callback before any network write.
         const current = await database.query<CallbackScope>(`SELECT ${CALLBACK_SCOPE} FROM mcp_chat_event_deliveries d
           JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id ${AVAILABLE_INBOX}
           AND d.event_id = $2 AND d.subscription_id = $3 AND d.attempts = $4
-          AND d.status = 'sending' AND NOT s.retired AND s.destination_ciphertext = $5 AND p.id = $6`,
-        [now, row.event_id, row.subscription_id, row.attempts, row.destination_ciphertext, row.participant_id]);
+          AND d.status = 'sending' AND NOT s.retired AND s.destination_ciphertext = $5 AND p.id = $6
+          AND s.chat_identity_id IS NOT DISTINCT FROM $7::uuid`,
+        [now, row.event_id, row.subscription_id, row.attempts, row.destination_ciphertext, row.participant_id, row.chat_identity_id]);
         const sub = current.rows[0];
         if (!sub) return;
         if (!callbackAllowed(this.events.shepherds, sub, row.payload)) {
           status = "failed";
           return;
         }
-        const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as { url: string; secret: string };
+        const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as CallbackDestination;
+
         const { text: _text, ...data } = row.payload.data;
         const { detail: _detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
         const body = JSON.stringify({ ...event, data });
+        if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BODY_BYTES) {
+          status = "failed";
+          attempted = true;
+          lastError = "event_body_too_large";
+          return;
+        }
+        attempted = true;
         const response = await postCallback(destination.url,
-          { ...eventHeaders(destination.secret, row.event_id, Math.floor(now.getTime() / 1000), body),
+          { ...destinationHeaders(destination, row.event_id, now, body),
             "X-MCP-Subscription-Id": row.subscription_id },
           body, this.requestSignal(), false, this.options.fetchImpl);
+        lastError = response.ok ? null : `http_${response.status}`;
         if (response.ok) status = "delivered";
+        else if (row.payload.name === RELAY_CHANNEL_MESSAGE_EVENT) {
+          // A refused channel post must never disable this chat's DMs.
+          if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) status = "failed";
+        } else {
+          if (response.status === 410 || response.status === 413) status = "failed";
+          gone = response.status === 410;
+        }
         await response.body?.cancel();
+      } catch (error) {
+        lastError = "connection_refused";
+        throw error;
       } finally {
         await database.transaction(async tx => {
           await tx.query("SELECT id FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
+          const completedAt = this.now();
+          if (gone) await this.events.stopCallback(tx, row, completedAt);
           const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
             WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
-          [row.event_id, row.subscription_id, row.attempts, status, new Date(now.getTime() + 2_000 * 2 ** row.attempts)]);
+          [row.event_id, row.subscription_id, row.attempts, status, new Date(completedAt.getTime() + deliveryRetryDelay(row.attempts))]);
+          if (attempted && updated.rows.length) await tx.query(`UPDATE mcp_chat_event_subscriptions
+            SET delivery_revision = delivery_revision + 1, last_error = CASE WHEN status = 'cancelled' THEN last_error ELSE $6 END, last_delivery_at = CASE WHEN $7 THEN $8 ELSE last_delivery_at END
+            WHERE id = $1 AND grant_id = $2 AND participant_id = $3
+              AND chat_identity_id IS NOT DISTINCT FROM $4::uuid AND destination_ciphertext = $5
+              AND (status <> 'cancelled' OR last_error = 'http_410')`,
+          [row.subscription_id, row.grant_id, row.participant_id, row.chat_identity_id, row.destination_ciphertext,
+            lastError, status === "delivered", completedAt]);
           if (status === "pending" && updated.rows.length) {
             await this.events.retryReplaced(tx, row.grant_id, row.subscription_id, row.participant_id, this.now());
           }
