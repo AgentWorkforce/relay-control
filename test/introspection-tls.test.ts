@@ -156,3 +156,38 @@ test("Control rejects a TLS bind conflict and drains a slow request and handshak
   assert.equal(await primary.exited, 0);
   assert.ok(Date.now() - started < 9_000, "TLS drain must leave time for database cleanup");
 });
+
+test("TLS drain preserves an admitted one-time redemption past the incomplete-request cutoff", { timeout: 15_000 }, async t => {
+  const pair = fixture(t);
+  let committed!: () => void;
+  const redeemed = new Promise<void>(resolve => { committed = resolve; });
+  const listener = createIntrospectionTlsServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      committed();
+      // Simulate a committed enrollment whose active verdict is still in flight.
+      setTimeout(() => res.end('{"active":true}'), 2_500);
+    });
+  }, pair)!;
+  listener.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  t.after(() => { if (listener.listening) listener.close(); });
+  const address = listener.address();
+  assert.ok(address && typeof address !== "string");
+  const target = { host: "127.0.0.1", port: address.port, servername: "localhost",
+    ca: readFileSync(pair.RELAYCONTROL_INTROSPECTION_TLS_CERT_FILE) };
+  const result = new Promise<string>((resolve, reject) => {
+    const req = request({ ...target, method: "POST", path: "/internal/v1/auth/introspect" }, res => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", chunk => { body += chunk; });
+      res.on("end", () => resolve(body));
+    });
+    req.on("error", reject);
+    req.end('{"token":"synthetic-launch"}');
+  });
+  await redeemed;
+  const [body] = await Promise.all([result, listener.drain()]);
+  assert.equal(body, '{"active":true}');
+  assert.equal(listener.listening, false);
+});

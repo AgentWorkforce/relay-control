@@ -429,6 +429,7 @@ void start().catch(async (error: unknown) => {
   console.error("[selfhost-api] startup failed", {
     error: error instanceof Error ? error.message : String(error),
   });
+  if (introspectionTls?.listening) setTimeout(() => process.exit(1), 10_000).unref();
   if (server.listening) server.close();
   const tlsStopped = introspectionTls?.drain();
   // The flush deadline timer holds the process open, so this completes or

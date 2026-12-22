@@ -124,6 +124,12 @@ Verify the clients use the new transport before activating capture.
 The original HTTP listener is unchanged, so restrict its network access
 separately and never fall back to it for sensitive requests.
 
+During shutdown both listeners stop accepting new connections. The HTTPS
+listener closes stalled handshakes and incomplete requests after two seconds.
+An admitted request with a complete body can finish returning its verdict
+within the existing ten-second process shutdown window. A timeout after
+redemption does not make a spent enrollment credential valid again.
+
 Only exact POSTs to these paths reach the existing authenticated handlers.
 
 - `/internal/v1/auth/introspect`
