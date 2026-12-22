@@ -295,3 +295,9 @@ health changes during callback verification. The candidate was generated only
 by the documented disposable PostgreSQL15 harness on T7. Its complete diff is
 three added columns and the0153 migration hash; no existing schema object or
 migration hash changed. The focused synthetic verifier passes against it.
+
+0156 adds first-known delivery failure age in `mcp_chat_event_failures`: six
+catalogue objects (one table, two columns, two constraints and one index).
+Its event foreign key cascades on journal retention or grant deletion. The
+isolated PostgreSQL15 candidate changes no prior object or migration hash.
+The separate table preserves migration ordering for the staged replay column.
