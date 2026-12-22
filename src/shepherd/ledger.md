@@ -95,12 +95,27 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   `pulls` workflow the branch on a PR task constrains the PR head ref name.
   Only the PR watch supplies that task's head.
 - To delegate to an existing verified worker, `reserve_dispatch` first.
-  Send once, including task ID, generation and reporting instructions.
+  In ordinary lead mode send one new direct message to the assigned agent.
+  Copy the returned `manualRoot` exactly as the first line. Put the instructions
+  on subsequent lines and require reports as replies to that root. The marker
+  includes the task ID, generation and dispatch ID. A reload also shows it in
+  `task.details.dispatch.manualRoot`. The synthetic pilot still uses its own
+  exact `pilotRoot` with no extra text.
   Record `receipt` with `dispatchId` from `task.details.dispatch.id`,
   `delivery` (sent, failed or uncertain), `note` and `messageId` for sent.
   For a timeout or interrupted send inspect original delivery evidence.
   Record failed only on proof of non-delivery. A pending reservation blocks
-  blind retries, reassignment and closure.
+  blind retries, reassignment and closure. A failed proof check leaves the
+  reservation pending. Resolve the original receipt without sending again.
+  Control checks the named sender, exact two agents, root and marker before
+  settling sent. The interactive chat may reconcile after returning to
+  observe. This read cannot send a message or enable observer automation.
+
+  Drain older writers before upgrading or rolling back. Older binaries do
+  not enforce these checks. Pre-upgrade reservations without a marker can
+  still record receipts and import reports interactively. They never drive
+  automated report intake or worker DMs on the upgraded binary. No receipt
+  is backfilled from history. A due ledger wake can still prompt inspection.
 - To launch an unassigned task use the dispatch tool with `action:spawn`,
   `taskId`, `revision`, `target_node`, `worker_cwd`, `cli` and optional
   `model` and `reasoning_effort`. Only configured targets and interactive
@@ -121,8 +136,11 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
 
   In lead mode with an explicitly pinned rotating wake subscription, Control
   processes a fresh report during DM intake. Both Relay scopes must be live.
-  A manual assignment requires a sent receipt and a verified workspace
-  member or agent. Threaded reports must reply to that dispatch. A launched
+  A manual assignment requires a server-verified sent receipt. Only replies
+  by the assigned verified agent in the same Relay workspace, conversation
+  and exact dispatch thread qualify. Standalone messages require interactive
+  review. Follow-ups independently recheck the original root before sending.
+  A launched
   worker must own the same confirmed, ready spawn. Uncertain sends, holds,
   pending owner decisions and tasks already in review require an interactive
   check. Lead mode suppresses automatic replies to reports. Observe mode

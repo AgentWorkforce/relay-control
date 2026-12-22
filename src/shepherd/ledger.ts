@@ -1,5 +1,6 @@
 import { pilotDenied, pilotKeys, pilotOpen, pilotStamp, pilotText, requirePilotWorker, reserved, type PilotScope } from "./worker-pilot.js";
 import { ownerEvidence } from "./owner-inbox.js";
+import { hashSecret } from "../crypto.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { PullProof } from "./github.js";
@@ -164,6 +165,8 @@ type Dispatch = {
   state: "sending" | "sent" | "uncertain" | "failed";
   startedAt: string;
   receipt?: string;
+  manualRoot?: string;
+  manualProof?: string;
 };
 type Details = {
   resources: string[];
@@ -571,7 +574,7 @@ export async function runLedger(
   raw: unknown,
   now: Date,
   proof?: PullProof,
-  pilotReceipt?: FollowUp,
+  verifiedReceipt?: FollowUp,
 ): Promise<Record<string, unknown>> {
   const input = changes.parse(raw);
   if (input.action === "list") {
@@ -616,10 +619,10 @@ export async function runLedger(
     if (input.action==="receipt") {
       if (input.delivery==="uncertain") {
         if (input.messageId) pilotDenied();
-      } else if (input.delivery!=="sent" || !pilotReceipt || !input.messageId ||
-          pilotReceipt.parent!==input.messageId || pilotReceipt.recipient!==r.owner_agent_id ||
-          pilotReceipt.name!==r.owner_agent_name || pilotReceipt.revision!==r.revision ||
-          pilotReceipt.taskId!==r.id || pilotReceipt.pilotRoot!==pilotText(r.id,d.generation,input.dispatchId)) pilotDenied();
+      } else if (input.delivery!=="sent" || !verifiedReceipt || !input.messageId ||
+          verifiedReceipt.parent!==input.messageId || verifiedReceipt.recipient!==r.owner_agent_id ||
+          verifiedReceipt.name!==r.owner_agent_name || verifiedReceipt.revision!==r.revision ||
+          verifiedReceipt.taskId!==r.id || verifiedReceipt.pilotRoot!==pilotText(r.id,d.generation,input.dispatchId)) pilotDenied();
     }
   } else if (pilotOpen(s,now)) pilotDenied();
   const wasClosed = closed(r);
@@ -671,12 +674,23 @@ export async function runLedger(
     if (!r.owner_agent_id || (r.spawn_id && !["failed", "released"].includes(r.spawn_state ?? "")))
       fail("manual_owner_required");
     await reserve(tx, s, r, now, "manual");
+    if (!synthetic && s.mode === "lead") d.dispatch!.manualRoot = manualRoot(r);
   } else if (input.action === "receipt") {
     const dispatch = d.dispatch;
     if (dispatch?.kind !== "manual" || dispatch.id !== input.dispatchId || !pending(r))
       throw new RelayTaskError(409, "dispatch_changed");
     if (input.delivery === "sent" && !input.messageId) fail("missing_message_id");
     if (dispatch.receipt && input.messageId && dispatch.receipt !== input.messageId) fail("receipt_mismatch");
+    // Older reservations can be reconciled interactively, but without a
+    // dispatch marker they can never authorize automated work.
+    if (!synthetic && input.delivery === "sent" && dispatch.manualRoot !== undefined) {
+      const item = verifiedReceipt;
+      if (s.workerPilot || !item?.manualProof || item.pilotRoot || item.parent !== input.messageId ||
+          item.taskId !== r.id || item.revision !== r.revision || item.recipient !== r.owner_agent_id ||
+          item.name !== r.owner_agent_name || item.manualRoot !== manualRoot(r) || item.manualRoot !== dispatch.manualRoot)
+        throw new RelayTaskError(409, "unverified_dispatch_receipt");
+      dispatch.manualProof = item.manualProof;
+    }
     // The first observation owns the unique message ID. Later transitions
     // for this dispatch retain that binding without claiming the ID twice.
     if (!dispatch.receipt) receipt = dispatch.receipt = input.messageId;
@@ -781,8 +795,10 @@ export async function runLedger(
   }
   await save(tx, s, r, now);
   await audit(tx, s, r, now, input.action, cleared ? { ...input, cleared } : input, receipt);
-  return { task: await load(tx, s, r.id), ...(synthetic && input.action==="reserve_dispatch" ?
-    {pilotRoot:pilotText(r.id,d.generation,d.dispatch!.id)} : {}) };
+  const result = { task: await load(tx, s, r.id) };
+  if (input.action !== "reserve_dispatch") return result;
+  return synthetic ? { ...result, pilotRoot: pilotText(r.id,d.generation,d.dispatch!.id) }
+    : { ...result, manualRoot: d.dispatch!.manualRoot };
 }
 
 async function reserve(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date, kind: Dispatch["kind"]) {
@@ -876,7 +892,45 @@ function reason(r: Row, now: Date): string {
 }
 export type FollowUp = {
   taskId: string; revision: number; recipient: string; name: string; parent: string; pilotRoot?: string;
+  manualRoot?: string; manualProof?: string;
 };
+
+function manualRoot(r: Row) {
+  return "Task " + r.id + ", generation " + r.details.generation + ", dispatch " + r.details.dispatch!.id + ".";
+}
+
+export function manualStamp(s: LedgerScope, item: FollowUp, relay: string, conversation: string) {
+  return hashSecret(JSON.stringify(["manual-v1", s.workspaceId, s.userId, s.repoId, s.grantId, s.participantId,
+    s.identityId, s.agentId, s.agentName, relay, conversation, item.recipient, item.name, item.parent, item.manualRoot]));
+}
+
+export async function manualReceiptCandidate(tx: SqlExecutor, s: LedgerScope, raw: unknown): Promise<FollowUp | undefined> {
+  const input = changes.parse(raw);
+  if (input.action !== "receipt" || input.delivery !== "sent") return;
+  const r = await load(tx, s, input.taskId);
+  const d = r.details.dispatch;
+  if (!d || d.manualRoot === undefined) return;
+  if (s.workerPilot || r.details.pilotStamp || !input.messageId || !/^[1-9]\d{0,19}$/.test(input.messageId) ||
+      !r.owner_agent_id || !r.owner_agent_name || r.revision !== input.revision || !pending(r) ||
+      d.kind !== "manual" || d.id !== input.dispatchId || d.manualRoot !== manualRoot(r))
+    throw new RelayTaskError(409, "unverified_dispatch_receipt");
+  return { taskId: r.id, revision: r.revision, recipient: r.owner_agent_id, name: r.owner_agent_name,
+    parent: input.messageId, manualRoot: d.manualRoot };
+}
+
+function confirmedManual(r: Row): FollowUp | undefined {
+  const d = r.details.dispatch;
+  if (d?.kind !== "manual" || d.state !== "sent" || !d.receipt || !d.manualProof ||
+      d.manualRoot !== manualRoot(r) || !r.owner_agent_id || !r.owner_agent_name) return;
+  return { taskId: r.id, revision: r.revision, recipient: r.owner_agent_id, name: r.owner_agent_name,
+    parent: d.receipt, manualRoot: d.manualRoot, manualProof: d.manualProof };
+}
+
+export function matchesManualThread(s: LedgerScope, r: Row, relay: string, conversation: unknown, thread: unknown) {
+  const item = confirmedManual(r);
+  return !!item && item.parent === thread && typeof conversation === "string" && !!conversation &&
+    item.manualProof === manualStamp(s, item, relay, conversation);
+}
 
 function nextContact(r: Row) {
   const d = r.details;
@@ -906,8 +960,9 @@ function candidate(r: Row, now: Date): FollowUp | undefined {
       !r.next_check_at || +r.next_check_at > +now || reason(r, now) !== "follow_up") return;
   // An early explicit check is not permission to shorten the contact interval.
   if (!(nextContact(r) <= now)) return;
+  if (!r.details.pilotStamp) return confirmedManual(r);
   return {taskId:r.id, revision:r.revision, recipient:r.owner_agent_id, name:r.owner_agent_name, parent:dispatch.receipt,
-    ...(r.details.pilotStamp ? {pilotRoot:pilotText(r.id,d.generation,dispatch.id)}:{})};
+    pilotRoot:pilotText(r.id,d.generation,dispatch.id)};
 }
 
 // Commit this reservation BEFORE the network write. A crash at any later
@@ -919,7 +974,8 @@ export async function reserveFollowUp(tx: SqlExecutor, s: LedgerScope, item: Fol
   else if (s.workerPilot) return;
   const current = candidate(r, now);
   if (!current || current.revision !== item.revision || current.recipient !== item.recipient ||
-      current.name !== item.name || current.parent !== item.parent || current.pilotRoot !== item.pilotRoot) return;
+      current.name !== item.name || current.parent !== item.parent || current.pilotRoot !== item.pilotRoot ||
+      current.manualRoot !== item.manualRoot || current.manualProof !== item.manualProof) return;
   await requireOpenParent(tx, s, r);
   await requireDependencies(tx, s, r);
   if ((await ownerEvidence(tx, s, [r], now))(r).pending) return;

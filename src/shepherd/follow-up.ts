@@ -5,15 +5,23 @@ import type { ChatEventsWorker } from "../mcp/chatgpt-events/worker.js";
 import { replyPreference, verifiedMember } from "../mcp/chatgpt-events/replies.js";
 import { HOSTED_SOURCE, ownerHash } from "../mcp/relay-participants.js";
 import type { ShepherdBinding } from "./bindings.js";
-import { completeFollowUp, reserveFollowUp, type FollowUp } from "./ledger.js";
+import { completeFollowUp, manualStamp, reserveFollowUp, type FollowUp } from "./ledger.js";
 
 export type FollowUpTransport = Pick<ChatEventsWorker["options"], "client" | "gate" | "keyring">;
 
-async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp, at:Date) {
-  if (item.pilotRoot) await requirePilotWorker(tx,b,at,item.recipient,item.name);
-  else if (b.mode!=="lead") return;
-  if (!b.wakeSubscriptionIds?.length || b.agentId === item.recipient ||
-      b.agentName === item.name || await replyPreference(tx, b.grantId, b.participantId) !== "workspace") return;
+type Purpose = "manual-receipt" | "follow-up" | "pilot-receipt";
+
+async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp, at:Date, purpose: Purpose) {
+  if (b.agentId === item.recipient || b.agentName === item.name) return;
+  if (purpose === "manual-receipt") {
+    // Interactive read-only reconciliation also works after returning to
+    // observation. Never use this path for a pilot or outbound reminder.
+    if (item.pilotRoot || !item.manualRoot || b.workerPilot) return;
+  } else {
+    if (item.pilotRoot) await requirePilotWorker(tx,b,at,item.recipient,item.name);
+    else if (b.mode!=="lead" || !item.manualProof) return;
+    if (!b.wakeSubscriptionIds?.length || await replyPreference(tx, b.grantId, b.participantId) !== "workspace") return;
+  }
   const row = (await tx.query<{token_ciphertext:string; relaygate_agent_id:string|null; relaycast_workspace_id:string}>(
     `SELECT p.token_ciphertext,p.relaygate_agent_id,p.relaycast_workspace_id
      FROM hosted_relay_participants p
@@ -28,8 +36,8 @@ async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp, at
 // Internal only. The worker cannot select a recipient, supply text or mint
 // approval, and has no workspace credential or fallback sender.
 async function dispatchRoot(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp,
-  signal: AbortSignal, now?: Date) {
-  const row = await authorize(db, b, item, now ?? new Date());
+  signal: AbortSignal, purpose: Purpose, now?: Date) {
+  const row = await authorize(db, b, item, now ?? new Date(), purpose);
   if (!row) return;
   const via = row.relaygate_agent_id ? transport.gate : transport.client;
   if (!via) return;
@@ -51,24 +59,43 @@ async function dispatchRoot(db: Database, transport: FollowUpTransport, b: Sheph
   if (!conversation || conversations.length !== 1) return;
   const page = await via.listMessages(token, conversation.id, {signal, limit:1, before:String(BigInt(item.parent)+1n)});
   if (!page.messages.some(m => m.id === item.parent && m.sender === b.agentName &&
-    (!item.pilotRoot || m.text===item.pilotRoot))) return;
+    (item.pilotRoot ? m.text === item.pilotRoot : !!item.manualRoot && m.text.split("\n", 1)[0] === item.manualRoot))) return;
+  if (!item.pilotRoot && item.manualProof !== undefined &&
+      item.manualProof !== manualStamp(b, item, row.relaycast_workspace_id, conversation.id)) return;
   return {row,via,token,conversation};
 }
 
 export async function verifiedPilotReceipt(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp) {
-  return !!item.pilotRoot && !!await dispatchRoot(db,transport,b,item,AbortSignal.timeout(5000));
+  return !!item.pilotRoot && !!await dispatchRoot(db,transport,b,item,AbortSignal.timeout(5000),"pilot-receipt");
+}
+
+// Verify the immutable root outside the grant lock. Recheck the actual
+// sender credential and assignment under the grant before settlement.
+export async function verifyManualReceipt(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp,
+  relay: string) {
+  if (!item.manualRoot || item.pilotRoot || item.manualProof) return;
+  const root = await dispatchRoot(db, transport, b, item, AbortSignal.timeout(5000), "manual-receipt");
+  if (!root || root.row.relaycast_workspace_id !== relay) return;
+  const manualProof = manualStamp(b, item, relay, root.conversation.id);
+  return async (tx: SqlExecutor, scope: ShepherdBinding, now: Date): Promise<FollowUp | undefined> => {
+    if (manualProof !== manualStamp(scope, item, relay, root.conversation.id)) return;
+    const current = await authorize(tx, scope, item, now, "manual-receipt");
+    if (current?.relaycast_workspace_id !== relay || current.token_ciphertext !== root.row.token_ciphertext ||
+        current.relaygate_agent_id !== root.row.relaygate_agent_id) return;
+    return { ...item, manualProof };
+  };
 }
 
 export async function deliverFollowUp(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp,
   pinnedSubscription: (tx:SqlExecutor,b:ShepherdBinding,now:Date) => Promise<string | undefined>,
   signal: AbortSignal, now?: Date) {
-  const root=await dispatchRoot(db,transport,b,item,signal,now);
+  const root=await dispatchRoot(db,transport,b,item,signal,"follow-up",now);
   if (!root) return;
   const {row,via,token,conversation}=root;
   const attempt = await db.transaction(async tx => {
     const at = now ?? new Date();
     if (!await pinnedSubscription(tx, b, at)) return;
-    const current = await authorize(tx, b, item, at);
+    const current = await authorize(tx, b, item, at, "follow-up");
     if (!current || current.token_ciphertext !== row.token_ciphertext || current.relaygate_agent_id !== row.relaygate_agent_id ||
         current.relaycast_workspace_id !== row.relaycast_workspace_id) return;
     return reserveFollowUp(tx, b, item, at);

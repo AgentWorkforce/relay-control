@@ -1,6 +1,6 @@
 import { readinessBrief } from "./brief.js";
 import { pilotKeys, pilotOpen } from "./worker-pilot.js";
-import { verifiedPilotReceipt } from "./follow-up.js";
+import { verifiedPilotReceipt, verifyManualReceipt } from "./follow-up.js";
 import {observations,watchInput} from "./watch-state.js";
 import { evidenceInput, runShepherdEvidence } from "./evidence.js";
 import { githubInput, readLedgerPull, runShepherdGithub, type PullProof } from "./github.js";
@@ -15,7 +15,7 @@ import { READABLE_EVENT_WORKSPACE } from "../mcp/chatgpt-events/workspace.js";
 import { chatIdentityForSession } from "../mcp/chatgpt-events/identities.js";
 import { applyWorkerReport } from "./reports.js";
 import { assigned, type ShepherdBinding } from "./bindings.js";
-import { ledgerInput, pilotReceiptCandidate, reviewNeedsProof, runLedger, type FollowUp } from "./ledger.js";
+import { ledgerInput, manualReceiptCandidate, pilotReceiptCandidate, reviewNeedsProof, runLedger, type FollowUp } from "./ledger.js";
 import { memoryInput, runMemory } from "./memory.js";
 
 type Result = Record<string,unknown>;
@@ -88,7 +88,7 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     inputSchema:memoryInput.shape,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},
   },async input=>result(()=>bound((tx,b,now)=>runMemory(tx,b,input,now))));
   server.registerTool("shepherd_ledger",{
-    description:"Manage durable repo tasks. List or get before editing. Create with stable workKey, source, title, doneWhen and nextStep. Use revision for changes. For watched pulls submit check.review with the current GitHub PR head and state, even after merge. For branch watches use separate branch and PR tasks. Refresh with head and staleBranch. Check independently before close. Never retry uncertain dispatch.",
+    description:"Manage durable repo tasks. List or get before editing. Create with stable workKey, source, title, doneWhen and nextStep. Use revision for changes. For watched pulls submit check.review with the current GitHub PR head and state, even after merge. For branch watches use separate branch and PR tasks. Refresh with head and staleBranch. Check independently before close. In lead mode, reserve_dispatch first. Send manualRoot verbatim as the first line of a new DM to the assigned agent. Require reports in that thread. Never retry uncertain dispatch.",
     inputSchema:ledgerInput.shape,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:true},
   },async input=>result(async()=>{
     if (input.owner) {
@@ -111,19 +111,27 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
       }
     }
     let receipt:FollowUp|undefined;
-    if (input.action==="receipt" && input.delivery==="sent" && rows.some(b=>b.workerPilot)) {
-      const pin=await bound(async(tx,b,now)=>pilotOpen(b,now) ? {b,item:await pilotReceiptCandidate(tx,b,input,now)} : {});
+    let confirm: Awaited<ReturnType<typeof verifyManualReceipt>>;
+    if (input.action==="receipt" && input.delivery==="sent") {
+      const pin=await bound(async(tx,b,now)=>pilotOpen(b,now) ? {b,item:await pilotReceiptCandidate(tx,b,input,now)}
+        : {b,item:await manualReceiptCandidate(tx,b,input)});
       if (pin.error) return pin;
       if (pin.item) {
         const item=pin.item as FollowUp;
         const {database,client,gateClient:gate,keyring}=context.relay;
-        if (!await verifiedPilotReceipt(database,{client,gate,keyring},pin.b as ShepherdBinding,item))
-          return {error:"unverified_pilot_receipt"};
-        receipt=item;
+        if (item.pilotRoot) {
+          if (!await verifiedPilotReceipt(database,{client,gate,keyring},pin.b as ShepherdBinding,item))
+            return {error:"unverified_pilot_receipt"};
+          receipt=item;
+        } else {
+          confirm=await verifyManualReceipt(database,{client,gate,keyring},pin.b as ShepherdBinding,item,relay);
+          if (!confirm) return {error:"unverified_dispatch_receipt"};
+        }
       }
     }
     return bound(async(tx,b,now)=>{
       if (b.mode !== "lead" && !pilotOpen(b,now) && ["reserve_dispatch","reassign"].includes(input.action)) return {error:"observe_only"};
+      if (confirm && !(receipt=await confirm(tx,b,now))) return {error:"unverified_dispatch_receipt"};
       return projectTasks(tx,b,await runLedger(tx,b,input,now,proof,receipt));
     });
   }));
@@ -145,6 +153,7 @@ async function projectTasks(tx:SqlExecutor,b:ShepherdBinding,out:Result) {
   const ids:string[]=[];
   for (const item of items) {
     if (!item || typeof item!=="object") continue;
+    if ("details" in item && item.details?.dispatch) delete item.details.dispatch.manualProof;
     if ("actor_id" in item) {
       // Historical assignments can refer to an earlier, now-hidden worker.
       delete item.actor_id;
