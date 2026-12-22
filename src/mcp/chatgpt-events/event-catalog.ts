@@ -1,34 +1,14 @@
+import { EVENT_LIMITS, MCP_EVENT_CATALOG_VERSION, MCP_EVENT_REGISTRY, type McpEventFilterRule } from "@relayfile/mcp-events";
+
 /**
- * The provider events this server knows, as data. A new provider event is a new entry here, not new code.
- *
- * TODO(#587): replace this copy with `MCP_EVENT_CATALOG` and `MCP_EVENT_CATALOG_VERSION` from a pinned
- * `@relayfile/adapter-core/mcp-events` once a published version carries `filters`. Until then
- * test/mcp-event-catalog.test.ts compares the two as soon as that package is installed.
- * Copied from AgentWorkforce/relayfile-adapters#344 at 19e70b69; rules agreed in relay-control#581.
+ * The provider events this server knows, as data from the pinned `@relayfile/mcp-events`. A new provider event is a new
+ * version of that package, not new code. docs/mcp-oauth.md says how to move the pin.
  */
 
 type Scalar = string | number | boolean;
 
 /** How one subscription argument is compared with an event's fields. */
-export type EventFilterRule = {
-  argument: string;
-  /** A stored argument used instead of this one when present: the id a name was resolved to. */
-  resolved?: string;
-  /** Matches when any of these fields does. */
-  fields: readonly string[];
-  /** `prefix`: the field starts with the argument. Default `equals`. */
-  match?: "equals" | "prefix";
-  /** For a list field: `any` of the subscribed values is present. The only mode there is. */
-  mode?: "any";
-  /** Applied in order to both sides. */
-  normalize?: readonly ("trim" | "strip-hash" | "lowercase")[];
-  /** Without this argument the subscription matches nothing. */
-  required?: true;
-  /** Used when the subscription has no such argument. */
-  default?: readonly Scalar[];
-  /** A field value that also counts as others: a merged pull request is also closed. */
-  aliases?: Readonly<Record<string, readonly string[]>>;
-};
+export type EventFilterRule = McpEventFilterRule;
 
 type Fields = Readonly<Record<string, unknown>>;
 export type EventCatalogEntry = {
@@ -42,37 +22,11 @@ export type EventCatalogEntry = {
 };
 export type EventCatalog = { version: string; events: readonly EventCatalogEntry[] };
 
-const REPO: EventFilterRule = { argument: "repo", fields: ["repo"], normalize: ["lowercase"], required: true };
-
 export const EVENT_CATALOG: EventCatalog = {
-  version: "vendored-19e70b69",
-  events: [
-    { name: "github.branch", providerId: "github", filters: [
-      REPO,
-      { argument: "branch", fields: ["branch"] },
-      { argument: "branchPrefix", fields: ["branch"], match: "prefix" },
-      { argument: "actions", fields: ["action"], default: ["created"] },
-    ] },
-    { name: "github.issue", providerId: "github", filters: [
-      REPO,
-      { argument: "issueNumber", fields: ["issueNumber"] },
-      { argument: "actions", fields: ["action"] },
-      // `label` is the one just removed, so an unlabeled event still matches it.
-      { argument: "labels", fields: ["labels", "label"], mode: "any", normalize: ["lowercase"] },
-    ] },
-    { name: "github.pull_request", providerId: "github", filters: [
-      REPO,
-      { argument: "pullNumber", fields: ["pullNumber"] },
-      { argument: "events", fields: ["event"] },
-      { argument: "actions", fields: ["action"], aliases: { merged: ["closed"] } },
-    ] },
-    { name: "slack.message.created", providerId: "slack", upgradable: ["mention"], filters: [
-      // The channel id only: a name can change, and Slack does not send it.
-      { argument: "channel", resolved: "channelId", fields: ["channel"], normalize: ["trim", "strip-hash", "lowercase"], required: true },
-      { argument: "mention", fields: ["mention"] },
-      { argument: "connectionId", fields: ["connectionId"] },
-    ] },
-  ],
+  version: MCP_EVENT_CATALOG_VERSION,
+  // Without the registry's own `matches`, which only applies these filters. An entry with one cannot leave out long fields.
+  events: MCP_EVENT_REGISTRY.list().map(({ name, providerId, filters, upgradable }) =>
+    ({ name, providerId, filters, ...(upgradable ? { upgradable } : {}) })),
 };
 
 export function catalogEvent(name: string, catalog: EventCatalog = EVENT_CATALOG): EventCatalogEntry | undefined {
@@ -83,9 +37,7 @@ export function catalogEvent(name: string, catalog: EventCatalog = EVENT_CATALOG
  * The publisher enforces the same limits. An event over one is refused, never cut: a cut field could change what matches.
  * The exception is a long string no filter reads, which `omitLongFields` leaves out.
  */
-export const EVENT_LIMITS = {
-  fieldKeys: 32, fieldsBytes: 8 * 1024, stringBytes: 1024, listItems: 128, listItemBytes: 256, detailBytes: 64 * 1024,
-} as const;
+export { EVENT_LIMITS };
 
 const bytes = (value: unknown) => Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value));
 
