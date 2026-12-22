@@ -14,6 +14,7 @@ import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
+import type { SqlExecutor } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
@@ -57,7 +58,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     [owner.grantId, new Date(now.getTime() + 7 * 24 * 60 * 60_000)]);
   const world = createRelaycastWorld([]);
   const signing = { key: WEBHOOK_KEY };
-  const verification = { count: 0, fail: false, id: "" };
+  const verification = { count: 0, fail: false, id: "", onChallenge: async () => {} };
   const relayFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     const headers = new Headers(init?.headers);
@@ -71,6 +72,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
       const signature = createHmac("sha256", signing.key)
         .update(`${id}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
       assert.equal(headers.get("webhook-signature"), `v1,${signature}`);
+      await verification.onChallenge();
       verification.count++;
       verification.id = headers.get("x-mcp-subscription-id")!;
       return Response.json({ challenge: verification.fail ? "wrong" : challenge });
@@ -1044,4 +1046,30 @@ test("unexpected RPC errors log only a safe method, stage and static error class
     assert.deepEqual(logged[0], ["[chatgpt-events] RPC failed", { method: "events/subscribe", stage: "identity", errorClass: "Error" }]);
     assert.doesNotMatch(JSON.stringify(logged), /private-callback-path|whsec_|SELECT|subscriptions/);
   } finally { console.error = original; }
+});
+
+
+test("callback verification holds no SQL transaction and refuses an in-flight subscription change", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("outside-lock");
+  const original = f.database.transaction.bind(f.database);
+  let active = 0;
+  f.database.transaction = <T>(work: (tx: SqlExecutor) => Promise<T>) => original(async tx => {
+    active++;
+    try { return await work(tx); } finally { active--; }
+  });
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET last_error = 'http_503' WHERE id = $1", [sub.id]);
+  f.verification.onChallenge = async () => {
+    assert.equal(active, 0, "no transaction is open during the challenge");
+    await f.database.query(`UPDATE mcp_chat_event_subscriptions SET last_error = 'http_410',
+      delivery_revision = delivery_revision + 1, status = 'cancelled' WHERE id = $1`, [sub.id]);
+  };
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/outside-lock", secret: WEBHOOK_SECRET } });
+  assert.equal(out.error.code, -32012);
+  assert.equal(out.error.data.retryable, true);
+  assert.equal((await f.status(sub.id)).status, "cancelled", "the old proof cannot reactivate changed health");
+  f.verification.onChallenge = async () => { assert.equal(active, 0); };
+  await f.subscribe("outside-lock");
+  assert.equal((await f.status(sub.id)).status, "active");
 });
