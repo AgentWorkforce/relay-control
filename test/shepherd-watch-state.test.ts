@@ -38,4 +38,13 @@ test("GitHub watch preserves checkpoints, isolates repositories and rejects stal
   const delta=await saveBatch(db,b,new Date(now+5),{scan:updated,prior:await checkpoint(db,b)});
   assert.deepEqual(delta?.changed,["pull:4"]);
   assert.equal((await observations(db,b,{since:new Date(now+6).toISOString()})).items?.length,0);
+  const batch=(n:number,next:typeof scan.next,wrapped:boolean,errors:string[]=[])=>db.transaction(async tx=>
+    saveBatch(tx,b,new Date(now+n),{scan:{...updated,next,wrapped,errors},prior:await checkpoint(tx,b)}));
+  assert.equal((await batch(7,{after:"more"},false,["partial"]))?.fault,"incomplete_github_read");
+  await batch(8,{},true);
+  assert.equal(+(await checkpoint(db,b))!.completed_at!,now+5);
+  assert.equal(await batch(9,{after:"more"},false),undefined);
+  assert.equal((await checkpoint(db,b))?.fault,"incomplete_github_read");
+  assert.equal((await batch(10,{},true))?.fault,null);
+  assert.equal(+(await checkpoint(db,b))!.completed_at!,now+10);
 });

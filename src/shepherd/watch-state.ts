@@ -9,7 +9,7 @@ export const watchInput = z.strictObject({
   since: z.string().datetime({offset:true}).optional(),
 });
 const scope = (b:ShepherdBinding) => [b.workspaceId,b.userId,b.repoId,b.workflow];
-export type Checkpoint = { generation:string;cursor:WatchCursor;fault:string|null;checked_at:Date|null;completed_at:Date|null };
+export type Checkpoint = { generation:string;cursor:WatchCursor & {partial?:boolean};fault:string|null;checked_at:Date|null;completed_at:Date|null };
 
 export async function checkpoint(tx:SqlExecutor,b:ShepherdBinding) {
   return (await tx.query<Checkpoint>(`SELECT generation::text,cursor,checked_at,completed_at,fault
@@ -39,12 +39,12 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   const failed=scan.errors.length>0 || scan.items.some(i=>i.errors.length);
   // Item errors must not starve subsequent pages. Carry partial coverage
   // through the end of that rotation, and clear only on a clean full pass.
-  const incomplete=failed || Boolean(prior?.cursor.after && prior.fault);
+  const incomplete=failed || Boolean(prior?.cursor.after && prior.cursor.partial);
   const fault=incomplete?"incomplete_github_read":(!scan.wrapped?prior?.fault??null:null);
   const advance=await tx.query(`UPDATE shepherd_watch SET generation=generation+1, checked_at=$5,
     cursor=$6, fault=$7, completed_at=CASE WHEN $8 THEN $5 ELSE completed_at END
     WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4 AND generation=$9 RETURNING generation`,
-    [...keys,now,JSON.stringify(scan.next),fault,!incomplete&&scan.wrapped,prior?.generation??"0"]);
+    [...keys,now,JSON.stringify(scan.next.after ? {after:scan.next.after,partial:incomplete} : {}),fault,!incomplete&&scan.wrapped,prior?.generation??"0"]);
   if(!advance.rows.length) return;
   const changed:string[]=[];
   const valid=scan.items.filter(i=>!i.errors.length);

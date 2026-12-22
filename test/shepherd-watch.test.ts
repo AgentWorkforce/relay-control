@@ -121,3 +121,13 @@ test("credential, binding, provider and cursor failures return no replacement fa
   const stuck = fixture([repo, response(page([], true, cursor.after))]);
   assert.deepEqual((await scanGithub(stuck.github, app, cursor)).errors, ["invalid_next_cursor"]);
 });
+
+test("observed provider refs allow plus and Unicode independently of request paths",async()=>{
+  const f=fixture([repo,response(page([{...pull,headRefName:"feature/foo+bar"}])),
+    repo,response(page([{...branch,name:"review/fix+test-α"}]))]);
+  const pr=await scanGithub(f.github,scope);
+  const ref=await scanGithub(f.github,app);
+  assert.equal(pr.items[0]?.branch,"feature/foo+bar");
+  assert.equal(ref.items[0]?.branch,"review/fix+test-α");
+  assert.deepEqual([...pr.errors,...ref.errors],[]);
+});

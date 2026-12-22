@@ -26,7 +26,12 @@ export type WatchItem = {
 export type WatchScan = { items: WatchItem[]; next: WatchCursor; wrapped: boolean; errors: string[] };
 
 const sha = githubInput.shape.sha.unwrap();
-const ref = githubInput.shape.branch.unwrap();
+// Observed refs are returned as untrusted evidence, never used to build a
+// request URL. Keep caller-selectable request paths on their narrower schema.
+const ref = z.string().min(1).max(1024).refine(value =>
+  !/[\x00-\x20\x7f~^:?*\[\\]/u.test(value) && !value.includes("..") &&
+  !value.includes("@{") && !value.endsWith(".") &&
+  value.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock")));
 const cursorValue = githubInput.shape.cursor.unwrap();
 const oid = z.object({ oid: sha });
 const page = z.object({ nodes: z.array(z.unknown()).max(50), pageInfo: z.object({ hasNextPage: z.boolean() }) });
