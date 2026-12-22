@@ -105,3 +105,32 @@ binding. Revoke the live grant for emergency withdrawal if authorized.
 Editing a ConfigMap alone cannot revoke access on an old replica. Verify
 the old pods have exited before restoring gateway intake for remaining
 pilots. Never reassign a primary identity to a different repository.
+
+## Private Control HTTPS listener
+
+Control opens no additional port by default. To enable TLS 1.2 or later on
+port 8443, mount an approved certificate chain and matching unencrypted
+private key as read-only PEM files on the API container. Set
+`RELAYCONTROL_INTROSPECTION_TLS_CERT_FILE` to the chain path (leaf first)
+and `RELAYCONTROL_INTROSPECTION_TLS_KEY_FILE` to the key path. Both paths
+are required. Invalid files or a port conflict prevent startup. Roll the
+pods after rotation. The listener binds the existing Control host.
+
+Allow only authorized internal callers through network policy. Keep 8443
+off public ingress and load balancers. Use the internal DNS name covered
+by the certificate and verify the issuing CA in each client. Point the
+gateway at the HTTPS introspection URL and ingest at the HTTPS origin.
+Verify the clients use the new transport before activating capture.
+The original HTTP listener is unchanged, so restrict its network access
+separately and never fall back to it for sensitive requests.
+
+Only exact POSTs to these paths reach the existing authenticated handlers.
+
+- `/internal/v1/auth/introspect`
+- `/internal/v1/auth/shepherd-history-introspect`
+- `/internal/v1/auth/membership`
+
+Aliases, queries, trailing slashes, readiness checks and other API routes
+are unavailable on 8443. Continue using existing readiness probes. For
+rollback, stop capture and redirect dependent clients to an approved
+protected endpoint before removing both file settings and rolling Control.
