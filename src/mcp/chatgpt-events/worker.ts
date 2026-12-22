@@ -1,5 +1,5 @@
 import { ingestWorkerReport } from "../../shepherd/reports.js";
-import { existingWakeToken, issueWake, WAKE_RECOVERY_AFTER_MS } from "./shepherd-wake.js";
+import { existingWakeToken, issueWake, wakeAudience, WAKE_RECOVERY_AFTER_MS } from "./shepherd-wake.js";
 import { EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorkspace, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { enqueueHistory } from "../../shepherd/history.js";
@@ -832,13 +832,13 @@ export class ChatEventsWorker {
           return;
         }
         if (scoped) {
-          const alias = await issueWake(database, pilot, sub.relaycast_workspace_id, row, dispatchAt, keyring);
+          const alias = await issueWake(database, pilot, sub.relaycast_workspace_id, { ...row, cursor: row.payload.cursor }, dispatchAt, keyring);
           if (!alias) {
             status = "failed";
             await clearUnsentReceipt();
             return;
           }
-          body = JSON.stringify({ ...event, eventId:alias, data });
+          body = JSON.stringify({ ...event, eventId:alias.token, cursor:alias.cursor ?? event.cursor, data });
           if (Buffer.byteLength(body,"utf8") > MAX_EVENT_BODY_BYTES) {
             status = "failed";
             await clearUnsentReceipt();
@@ -936,6 +936,19 @@ export class ChatEventsWorker {
     const { database, keyring } = this.options;
     const now = this.now();
     const pins = Object.fromEntries(bindings.map(b => [b.participantId, b.wakeSubscriptionIds]));
+    // Audience checks precede the candidate limit. A rotated callback or
+    // binding must not fill every page with proofs it can no longer redeem.
+    const scopes = (await database.query<CallbackScope & { id: string; destination_ciphertext: string }>(
+      `SELECT s.id,s.destination_ciphertext,${CALLBACK_SCOPE} FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX}
+       AND p.id=ANY(ARRAY(SELECT jsonb_object_keys($2::jsonb))::uuid[])
+       AND ($2::jsonb -> p.id::text) ? s.id::text`, [now, JSON.stringify(pins)])).rows;
+    const audiences: Record<string, { audience: string; destination: string }> = {};
+    for (const scope of scopes) {
+      const binding = bindings.find(b => b.participantId === scope.participant_id);
+      if (binding && callbackAllowed(bindings, scope))
+        audiences[scope.id] = { audience: wakeAudience(binding, scope.relaycast_workspace_id, scope.destination_ciphertext),
+          destination: scope.destination_ciphertext };
+    }
     type Recovery = Claim & CallbackScope & { token_hash: string; audience_hash: string; cursor: string; renewal_id: string | null };
     const eligible = `FROM shepherd_wake_claims c
       JOIN mcp_chat_event_deliveries d USING(event_id,subscription_id)
@@ -952,29 +965,36 @@ export class ChatEventsWorker {
       AND NOT e.history_only AND e.check_subscription_id IS NULL
       AND e.wake_read_at IS NULL AND e.wake_reply_reserved_at IS NULL
       AND c.session_hash IS NULL AND c.replied_at IS NULL AND c.expires_at>$1
-      AND e.wake_started_at <= $3`;
+      AND e.wake_started_at <= $3 AND c.dispatch_cursor IS NOT NULL
+      AND c.audience_hash=($4::jsonb -> s.id::text ->> 'audience')
+      AND s.destination_ciphertext=($4::jsonb -> s.id::text ->> 'destination')`;
     const due = (await database.query<Recovery>(`SELECT c.token_hash,c.audience_hash,
       d.event_id,d.subscription_id,d.attempts,positions.seq::text AS event_seq,
       s.destination_ciphertext,s.renewal_id,e.payload,e.check_subscription_id,${CALLBACK_SCOPE},
-      coalesce((SELECT (min(owed_position.seq)-1)::text FROM mcp_chat_event_deliveries owed
+      least(c.dispatch_cursor,coalesce((SELECT min(owed_position.seq)-1 FROM mcp_chat_event_deliveries owed
         JOIN mcp_chat_event_positions owed_position ON owed_position.event_id=owed.event_id
-        WHERE owed.subscription_id=s.id AND owed.status IN ('pending','sending')),positions.seq::text) AS cursor
+        WHERE owed.subscription_id=s.id AND owed.status IN ('pending','sending')),c.dispatch_cursor))::text AS cursor
       ${eligible} AND c.recovery_attempted_at IS NULL
-      ORDER BY e.wake_started_at,e.id LIMIT $4`,
-    [now, JSON.stringify(pins), new Date(+now - WAKE_RECOVERY_AFTER_MS), PAGE])).rows;
+      ORDER BY e.wake_started_at,e.id LIMIT $5`,
+    [now, JSON.stringify(pins), new Date(+now - WAKE_RECOVERY_AFTER_MS), JSON.stringify(audiences), PAGE])).rows;
     await this.inBatches(due, async row => {
       const binding = bindings.find(b => b.participantId === row.participant_id);
       if (!binding || !callbackAllowed(bindings, row, row.payload)) return;
-      const token = existingWakeToken(binding, row.relaycast_workspace_id, row, keyring);
-      if (!token) return;
       // Re-evaluate all live gates while atomically reserving this attempt.
       // Reads keep seeing delivered throughout; no cursor or attempt rewrites.
       const reserved = await database.query(`UPDATE shepherd_wake_claims claim SET recovery_attempted_at=$1
-        WHERE claim.token_hash=$4 AND claim.recovery_attempted_at IS NULL
+        WHERE claim.token_hash=$5 AND claim.recovery_attempted_at IS NULL
           AND claim.session_hash IS NULL AND claim.replied_at IS NULL AND claim.expires_at>$1 AND EXISTS (
-          SELECT 1 ${eligible} AND c.token_hash=claim.token_hash AND s.destination_ciphertext=$5)
-        RETURNING token_hash`, [this.now(), JSON.stringify(pins), new Date(+now - WAKE_RECOVERY_AFTER_MS), row.token_hash, row.destination_ciphertext]);
+          SELECT 1 ${eligible} AND c.token_hash=claim.token_hash AND s.destination_ciphertext=$6)
+        RETURNING token_hash`, [this.now(), JSON.stringify(pins), new Date(+now - WAKE_RECOVERY_AFTER_MS), JSON.stringify(audiences), row.token_hash, row.destination_ciphertext]);
       if (!reserved.rows.length) return;
+      const token = existingWakeToken(binding, row.relaycast_workspace_id, row, keyring);
+      if (!token) {
+        // A removed signing key is not a reason to create new authority. The
+        // reservation also prevents unreconstructable rows starving later work.
+        console.warn("[shepherd-wake] recovery proof unavailable");
+        return;
+      }
       const { text: _text, ...data } = row.payload.data;
       const { detail: _detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
       const body = JSON.stringify({ ...event, eventId: token, cursor: row.cursor, data });

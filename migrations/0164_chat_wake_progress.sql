@@ -8,3 +8,6 @@ ALTER TABLE mcp_chat_events ADD COLUMN wake_stalled_at timestamptz;
 -- One recovery attempt per proof, consumed before network I/O. A crash or
 -- uncertain callback does not authorize another action or extend expiry.
 ALTER TABLE shepherd_wake_claims ADD COLUMN recovery_attempted_at timestamptz;
+-- Preserve the original dispatch checkpoint across normal and recovery retries.
+-- Legacy claims stay NULL: no checkpoint is invented from a journal position.
+ALTER TABLE shepherd_wake_claims ADD COLUMN dispatch_cursor bigint;

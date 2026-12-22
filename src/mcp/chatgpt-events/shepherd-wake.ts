@@ -19,7 +19,7 @@ const unavailable = () => ({
   isError: true,
   content: [{ type: "text", text: "Wake unavailable. Do not retry as a manual send." }],
 });
-function audience(b: ShepherdBinding, relay: string, destination: string) {
+export function wakeAudience(b: ShepherdBinding, relay: string, destination: string) {
   return hashSecret(
     JSON.stringify([
       b.workspaceId,
@@ -50,7 +50,7 @@ export function existingWakeToken(binding: ShepherdBinding, relay: string, row: 
   event_id: string; event_seq: string; subscription_id: string; destination_ciphertext: string;
   audience_hash: string; token_hash: string;
 }, keyring: EncryptionKeyring) {
-  const scope = audience(binding, relay, row.destination_ciphertext);
+  const scope = wakeAudience(binding, relay, row.destination_ciphertext);
   if (scope !== row.audience_hash) return null;
   return wakeCandidates(keyring, JSON.stringify([row.event_id, row.event_seq, row.subscription_id, scope]))
     .find(candidate => candidate.hash === row.token_hash)?.token ?? null;
@@ -64,18 +64,18 @@ export async function issueWake(
   db: SqlExecutor,
   binding: ShepherdBinding,
   relay: string,
-  row: { event_id: string; event_seq: string; subscription_id: string; destination_ciphertext: string; attempts: number },
+  row: { event_id: string; event_seq: string; subscription_id: string; destination_ciphertext: string; attempts: number; cursor: string },
   now: Date,
   keyring: EncryptionKeyring,
 ) {
-  const scope = audience(binding, relay, row.destination_ciphertext);
+  const scope = wakeAudience(binding, relay, row.destination_ciphertext);
   // The journal sequence distinguishes a later re-ingest of the same deterministic event ID.
   const input = JSON.stringify([row.event_id, row.event_seq, row.subscription_id, scope]);
   const candidates = wakeCandidates(keyring, input);
-  const result = await db.query<{ token_hash: string }>(
+  const result = await db.query<{ token_hash: string; dispatch_cursor: string | null }>(
     `INSERT INTO shepherd_wake_claims
-    (token_hash,event_id,subscription_id,attempt,audience_hash,expires_at)
-    SELECT $1,d.event_id,d.subscription_id,d.attempts,$5,$6
+    (token_hash,event_id,subscription_id,attempt,audience_hash,expires_at,dispatch_cursor)
+    SELECT $1,d.event_id,d.subscription_id,d.attempts,$5,$6,$10::bigint
     FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id=d.event_id
     JOIN mcp_chat_event_subscriptions s ON s.id=d.subscription_id AND s.grant_id=e.grant_id
     JOIN mcp_chat_event_positions pos ON pos.event_id=e.id AND pos.seq=$9
@@ -87,7 +87,7 @@ export async function issueWake(
     WHERE shepherd_wake_claims.attempt < excluded.attempt AND shepherd_wake_claims.session_hash IS NULL
       AND shepherd_wake_claims.audience_hash=excluded.audience_hash
       AND shepherd_wake_claims.expires_at>$7 AND shepherd_wake_claims.token_hash=ANY($8::text[])
-    RETURNING token_hash`,
+    RETURNING token_hash,dispatch_cursor::text`,
     [
       candidates[0]!.hash,
       row.event_id,
@@ -98,11 +98,12 @@ export async function issueWake(
       now,
       candidates.map(({ hash }) => hash),
       row.event_seq,
+      row.cursor,
     ],
   );
   const token = candidates.find(({ hash }) => hash === result.rows[0]?.token_hash)?.token ?? null;
   if (token) await db.query(`UPDATE mcp_chat_events SET wake_started_at=coalesce(wake_started_at,$2) WHERE id=$1`, [row.event_id, now]);
-  return token;
+  return token ? { token, cursor: result.rows[0]!.dispatch_cursor } : null;
 }
 
 type Row = ChatIdentity & {
@@ -183,7 +184,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
   );
   if (
     !binding ||
-    audience(binding, relay, row.destination_ciphertext) !== row.audience_hash ||
+    wakeAudience(binding, relay, row.destination_ciphertext) !== row.audience_hash ||
     row.payload.eventId !== row.event_id ||
     !eventAllowed(binding, row.payload)
   )

@@ -160,7 +160,7 @@
     {"name":"0161_mcp_event_workspace_isolation.sql","sha256":"d6e306adb69da968d9732845bf08ce55c808775b59b65676e3f63e847082f544"},
     {"name":"0162_mcp_chat_callback_renewal.sql","sha256":"d423d55aef278d3ad0fba7ab547f08799e2fdaaf4e7e9167063ae23e7392acfb"},
     {"name":"0163_assistant_notices.sql","sha256":"b535bce810041be380274575624981843b1a1eab31f5afcaa2fc9834ac918887"},
-    {"name":"0164_chat_wake_progress.sql","sha256":"aa1e1f86cf72cff961c790e036cc2463fd2cd0d0f31108f2ea9b61d338733cfd"}
+    {"name":"0164_chat_wake_progress.sql","sha256":"c1efd09d8aadfbf0de083f921409c95a626ec857c6813e969df9480bd156d882"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -2061,6 +2061,7 @@
     {"kind":"column","name":"public.shepherd_tasks.work_key","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"text"}},
     {"kind":"column","name":"public.shepherd_wake_claims.attempt","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"integer"}},
     {"kind":"column","name":"public.shepherd_wake_claims.audience_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"text"}},
+    {"kind":"column","name":"public.shepherd_wake_claims.dispatch_cursor","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":10,"type":"bigint"}},
     {"kind":"column","name":"public.shepherd_wake_claims.event_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"text"}},
     {"kind":"column","name":"public.shepherd_wake_claims.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.shepherd_wake_claims.recovery_attempted_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":9,"type":"timestamp with time zone"}},
@@ -4132,5 +4133,5 @@
   "optional":{
 
   },
-  "sha256":"21c1dbd217a6cdbddf148b0b054cffac234a59ef536666af773b3adca6c705f3"
+  "sha256":"afd29f8cda87cfde3db5f083332983a1c80868cfc447a1bc1fe074db9af9a0e8"
 }

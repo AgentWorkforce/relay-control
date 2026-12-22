@@ -352,7 +352,8 @@ all 3,947 prior catalogue entries and 157 migration hashes.
 
 0164 adds five nullable event observations (`wake_started_at`, `wake_read_at`,
 `wake_reply_reserved_at`, `wake_reply_message_id`, `wake_stalled_at`) and the
-nullable `shepherd_wake_claims.recovery_attempted_at` reservation. The isolated
-synthetic PostgreSQL 15 candidate adds exactly six column objects and the new
+nullable `shepherd_wake_claims.recovery_attempted_at` reservation and
+`dispatch_cursor` checkpoint. The isolated
+synthetic PostgreSQL 15 candidate adds exactly seven column objects and the new
 migration hash; all 3,959 prior required objects, 158 prior migration hashes
 and optional inventory remain unchanged. No outcomes are backfilled.
