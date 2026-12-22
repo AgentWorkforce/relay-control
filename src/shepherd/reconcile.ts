@@ -1,4 +1,4 @@
-import { READABLE_EVENT_WORKSPACE } from "../mcp/chatgpt-events/workspace.js";
+import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "../mcp/chatgpt-events/workspace.js";
 import { replyPreference } from "../mcp/chatgpt-events/replies.js";
 import type { ShepherdGithub } from "./read-app.js";
 import { checkpoint, saveBatch, type WatchBatch } from "./watch-state.js";
@@ -53,7 +53,7 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
     LEFT JOIN mcp_chat_event_failures failure ON failure.event_id=e.id
     JOIN mcp_chat_event_subscriptions s ON s.id=d.subscription_id
     WHERE e.grant_id=$1 AND e.participant_id=$2 AND s.grant_id=$1 AND s.participant_id=$2
-      AND ${READABLE_EVENT_WORKSPACE}
+      AND ${READABLE_EVENT_WORKSPACE} AND ${RELAY_WAKE_ALLOWED}
       AND s.chat_identity_id=$3 AND s.status='active' AND NOT s.retired AND s.refresh_before>$4
       AND (d.status='failed' OR (d.status IN ('pending','sending') AND failure.first_failed_at <= $5
         AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)))

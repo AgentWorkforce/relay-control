@@ -1,6 +1,6 @@
 import { ingestWorkerReport } from "../../shepherd/reports.js";
 import { issueWake } from "./shepherd-wake.js";
-import { EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorkspace, withholdDelivery } from "./workspace.js";
+import { EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorkspace, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { enqueueHistory } from "../../shepherd/history.js";
 import { eventRecord } from "../../shepherd/history-records.js";
@@ -74,7 +74,7 @@ const AVAILABLE_INBOX = `
 // a provider fact that was originally queued in a different Relay workspace.
 const EVENT_ORIGIN_ALLOWED = `AND EXISTS (SELECT 1 FROM mcp_chat_events e
   WHERE e.id = d.event_id AND ${EVENT_WORKSPACE} = nullif(btrim(p.relaycast_workspace_id), '')
-    AND ${EVENT_WORKSPACE} = nullif(btrim(s.relay_workspace_id), '') AND NOT ${PROVIDER_WITHHELD})`;
+    AND ${EVENT_WORKSPACE} = nullif(btrim(s.relay_workspace_id), '') AND NOT ${PROVIDER_WITHHELD} AND ${RELAY_WAKE_ALLOWED})`;
 
 type CallbackScope = {
   grant_id: string; participant_id: string; agent_name: string; chat_identity_id: string | null;
@@ -480,9 +480,9 @@ export class ChatEventsWorker {
         "SELECT chat_event_cursor FROM hosted_relay_participants WHERE id = $1", [row.id])).rows[0]?.chat_event_cursor ?? 0)
         : Number(row.chat_event_cursor ?? 0);
       const subscriptions: { id: string | null; grant_id: string; sender_filter: string | null;
-        created_at: string | Date; relay_rebound_at?: string | Date | null; callback?: CallbackScope & { can_capture: boolean } }[] = (await tx.query<CallbackScope & {
-          id: string; sender_filter: string | null; created_at: string | Date; relay_rebound_at: string | Date | null; can_capture: boolean }>(`SELECT DISTINCT ON (g.id)
-        s.id, ${CALLBACK_SCOPE}, s.sender_filter, s.created_at, s.relay_rebound_at,
+        created_at: string | Date; relay_rebound_at?: string | Date | null; connection_wake_after?: string | Date | null; callback?: CallbackScope & { can_capture: boolean } }[] = (await tx.query<CallbackScope & {
+          id: string; sender_filter: string | null; created_at: string | Date; relay_rebound_at: string | Date | null; connection_wake_after: string | Date | null; can_capture: boolean }>(`SELECT DISTINCT ON (g.id)
+        s.id, ${CALLBACK_SCOPE}, s.sender_filter, s.created_at, s.relay_rebound_at, w.mcp_relay_wake_after AS connection_wake_after,
         (g.scopes @> ARRAY['relay:events','relay:mcp']::text[] AND NOT s.retired) AS can_capture FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
         AND p.agent_remote_id = $3 AND g.id = ANY($4::uuid[]) AND s.event_name = 'relay.message' AND s.relay_left_at IS NULL
         ORDER BY g.id, s.created_at DESC, s.id DESC`,
@@ -510,7 +510,7 @@ export class ChatEventsWorker {
           if (sub.callback && !callbackAllowed(this.events.shepherds, sub.callback, full)) continue;
           // Pulling history cannot revive old wakes through a later cursor
           // renewal. Persist this property separately from the public payload.
-          const freshForWake = (!sub.relay_rebound_at || occurredAt >= new Date(sub.relay_rebound_at)) && (!pull || (Boolean(sub.id) && Number(delivery.seq ?? 0) > liveCursor
+          const freshForWake = (!sub.connection_wake_after || (Boolean(delivery.created_at) && !Number.isNaN(sourceTime.getTime()) && occurredAt >= new Date(sub.connection_wake_after))) && (!sub.relay_rebound_at || occurredAt >= new Date(sub.relay_rebound_at)) && (!pull || (Boolean(sub.id) && Number(delivery.seq ?? 0) > liveCursor
             && occurredAt.getTime() >= new Date(sub.created_at).getTime() - SOURCE_CLOCK_SKEW_MS));
           const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, history_only, relay_workspace_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING RETURNING id`,
@@ -669,12 +669,12 @@ export class ChatEventsWorker {
           (d.status='pending' AND (s.refresh_before <= $1 OR (nullif(btrim(w.relaycast_workspace_id),'') IS NOT NULL AND (
             (${EVENT_WORKSPACE} IS NULL OR ${EVENT_WORKSPACE}<>btrim(w.relaycast_workspace_id))
             OR (nullif(btrim(s.relay_workspace_id),'') IS NOT NULL AND btrim(s.relay_workspace_id)<>btrim(w.relaycast_workspace_id))
-            OR ${PROVIDER_WITHHELD})))))
+            OR ${PROVIDER_WITHHELD} OR NOT ${RELAY_WAKE_ALLOWED})))))
           AND s.status = 'active' AND NOT s.retired
         ORDER BY d.next_attempt_at, d.event_id LIMIT $2 FOR UPDATE OF d SKIP LOCKED`, [now, PAGE])).rows;
       for (const row of rows) {
-        const state = await deliveryWorkspace(tx, row.event_id, row.subscription_id);
-        if (state === "moved") await withholdDelivery(tx, row.event_id, row.subscription_id, now);
+        const state = await deliveryWorkspace(tx, row.event_id, row.subscription_id, now);
+        if (state === "moved") continue;
         else if (state === "origin_unknown") {
           await tx.query(`UPDATE mcp_chat_event_deliveries SET status='failed',disposition='event_origin_unknown'
             WHERE event_id=$1 AND subscription_id=$2 AND status IN ('pending','sending')`,[row.event_id,row.subscription_id]);
@@ -803,9 +803,8 @@ export class ChatEventsWorker {
           await tx.query("SELECT id FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
           const completedAt = this.now();
           if (gone) await this.events.stopCallback(tx, row, completedAt);
-          const realm = !attempted || definitelyUnsent ? await deliveryWorkspace(tx, row.event_id, row.subscription_id) : "current";
+          const realm = !attempted || definitelyUnsent ? await deliveryWorkspace(tx, row.event_id, row.subscription_id, completedAt, row.attempts) : "current";
           if (realm === "moved") {
-            await withholdDelivery(tx, row.event_id, row.subscription_id, completedAt, row.attempts);
             return;
           }
           if (realm === "origin_unknown") {

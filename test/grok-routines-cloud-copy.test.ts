@@ -717,3 +717,19 @@ for(const copy of [false,true]) test(`workspace isolation fresh routine messages
  await f.routines.tick();assert.equal(f.calls.length,1);
  if(copy) assert.equal(f.calls[0]!.body.data.messageId,fresh.message.id);else assert.equal(f.calls[0]!.body.pending_count,1);
 });
+
+
+for(const cloudCopy of [false,true]) for(const failedWake of [false,true]) test(`workspace isolation reconnect retains connection cutoff: copy=${cloudCopy}, queued=${failedWake}`,async t=>{
+ const f=await fixture(t,cloudCopy);await f.tool("connect_grok_bot_routine");assert.equal((await f.setup("POST",{webhook_url:URL,authorization:KEY})).status,200);
+ await f.message("sender","unread before move and reconnect");
+ if(failedWake){f.fail(503);await f.routines.tick();f.advance();}
+ const before=f.calls.length;
+ for(const realm of ["reconnect-B","fake-workspace"]){
+   f.messaging.relayWorkspaceId=realm;await f.database.query("UPDATE workspaces SET relaycast_workspace_id=$2 WHERE id=$1",[f.owner.workspaceId,realm]);
+   await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id=$2 WHERE workspace_id=$1",[f.owner.workspaceId,realm]);
+   if(realm!=="fake-workspace")await f.routines.tick();
+ }
+ await f.tool("disconnect_grok_bot_routine");assert.equal((await f.setup("POST",{webhook_url:URL,authorization:KEY})).status,200);f.fail(202);
+ await f.routines.tick();assert.equal(f.calls.length,before,"disconnect cannot erase the connection's no-replay window");
+ f.advance();const fresh=await f.message("sender","fresh after reconnect");f.world.messages.get(fresh.message.id)!.created_at=f.clock().toISOString();await f.routines.tick();assert.equal(f.calls.length,before+1,"the durable cutoff does not mute fresh messages");
+});

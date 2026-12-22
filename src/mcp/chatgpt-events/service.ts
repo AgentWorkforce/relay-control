@@ -1,4 +1,4 @@
-import { READABLE_EVENT_WORKSPACE } from "./workspace.js";
+import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { CallbackVerifier } from "./callback.js";
 import { randomUUID } from "node:crypto";
@@ -317,7 +317,7 @@ export class ChatEvents {
         const rows = (await tx.query<{ id: string; seq: string | number; created_at: string | Date; payload: StoredRelayEvent }>(`SELECT e.id, p.seq, e.created_at, e.payload
       FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
       WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3 AND e.check_subscription_id IS NULL AND NOT e.history_only
-        AND e.created_at >= $7 AND ${READABLE_EVENT_WORKSPACE}
+        AND e.created_at >= $7 AND ${READABLE_EVENT_WORKSPACE} AND ${RELAY_WAKE_ALLOWED}
         AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)
       AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message'))
       AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries d WHERE d.event_id = e.id AND d.subscription_id = $5

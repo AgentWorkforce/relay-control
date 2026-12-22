@@ -1,4 +1,4 @@
-import { EVENT_WORKSPACE, READABLE_EVENT_WORKSPACE } from "./workspace.js";
+import { EVENT_WORKSPACE, READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { createHmac } from "node:crypto";
 import { z } from "zod";
 import { hashSecret, type EncryptionKeyring } from "../../crypto.js";
@@ -65,7 +65,7 @@ export async function issueWake(
     WHERE d.event_id=$2 AND d.subscription_id=$3 AND d.attempts=$4 AND d.status='sending'
       AND d.send_started_at IS NOT NULL AND e.check_subscription_id IS NULL AND NOT e.history_only
       AND d.disposition IS DISTINCT FROM 'handed_over'
-      AND ${READABLE_EVENT_WORKSPACE} AND ${EVENT_WORKSPACE}=nullif(btrim(s.relay_workspace_id),'')
+      AND ${READABLE_EVENT_WORKSPACE} AND ${RELAY_WAKE_ALLOWED} AND ${EVENT_WORKSPACE}=nullif(btrim(s.relay_workspace_id),'')
     ON CONFLICT(event_id,subscription_id) DO UPDATE SET attempt=excluded.attempt
     WHERE shepherd_wake_claims.attempt < excluded.attempt AND shepherd_wake_claims.session_hash IS NULL
       AND shepherd_wake_claims.audience_hash=excluded.audience_hash

@@ -3886,7 +3886,7 @@ test("workspace isolation upgrade seeds matching live instructions and sends the
   assert.deepEqual(await counts(),{subscriptions:1,routines:1});
   const before=(await f.database.query("SELECT ctid::text,relay_workspace_id,relay_rebound_at FROM mcp_chat_event_subscriptions ORDER BY id")).rows;
   const routineBefore=(await f.database.query("SELECT ctid::text,relay_workspace_id,relay_rebound_at FROM grok_bot_routines ORDER BY grant_id")).rows;
-  const seed=readFileSync(new URL("../migrations/0161_mcp_event_workspace_isolation.sql",import.meta.url),"utf8").split("-- BEGIN MATCHING INSTRUCTION SEED")[1]!;
+  const seed=readFileSync(new URL("../migrations/0161_mcp_event_workspace_isolation.sql",import.meta.url),"utf8").split("-- BEGIN MATCHING INSTRUCTION SEED")[1]!.split("-- END MATCHING INSTRUCTION SEED")[0]!;
   await f.database.exec(seed);await f.database.exec(seed);
   assert.deepEqual((await f.database.query("SELECT ctid::text,relay_workspace_id,relay_rebound_at FROM mcp_chat_event_subscriptions ORDER BY id")).rows,before,"repeating seed rewrites zero callback rows");
   assert.deepEqual((await f.database.query("SELECT ctid::text,relay_workspace_id,relay_rebound_at FROM grok_bot_routines ORDER BY grant_id")).rows,routineBefore,"repeating seed rewrites zero routine rows");
@@ -3981,3 +3981,60 @@ test("workspace isolation rebound report cannot bypass canonical event read",asy
 });
 
 
+
+
+for(const route of ["replacement","delete-old","create-in-B"] as const) test(`workspace isolation no replay of withheld message through ${route}`,async t=>{
+ const f=await fixture(t);const old=await f.subscribe("old-move");const sent=await f.dm(DEFAULT_AGENT,"withheld original message");
+ f.world.messages.get(sent.message.id)!.created_at=f.clock().toISOString();await f.tool("get_recent_events");
+ const id=(await f.database.query<{event_id:string}>("SELECT event_id FROM mcp_chat_event_deliveries WHERE subscription_id=$1",[old.id])).rows[0]!.event_id;
+ const move=async(realm:string)=>{f.messaging.relayWorkspaceId=realm;await f.database.query("UPDATE workspaces SET relaycast_workspace_id=$2 WHERE id=$1",[f.owner.workspaceId,realm]);await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id=$2 WHERE workspace_id=$1",[f.owner.workspaceId,realm]);};
+ await move("replay-B");await f.worker.deliver();f.advance(10_000);
+ if(route==="create-in-B")await f.subscribe("replacement-move");
+ await move("fake-workspace");f.advance(10_000);
+ await f.rpc("events/subscribe",{name:"relay.message",cursor:"0",delivery:{url:"https://connectors.api.openai.com/replacement-move",secret:WEBHOOK_SECRET}});
+ if(route==="delete-old")await f.unsubscribe(old.id);
+ await f.worker.deliver();assert.equal(f.callbacks.length,0,"an older cursor cannot revive a withheld message for another callback");
+ assert.equal((await f.get(id)).data.text,"withheld original message","own historical read remains open after return");
+});
+
+test("workspace isolation decision and durable mark use the same binding snapshot",async t=>{
+ const f=await providerFixture(t);const sub=await f.sub("slack.message.created",{channelId:"D0123456789"},"atomic-move");
+ await f.post(eventEnvelope(f.owner.workspaceId,{name:"slack.message.created",provider:"slack",sourceId:"atomic-move",fields:{channel:"D0123456789"}}));
+ const id=(await f.database.query<{event_id:string}>("SELECT event_id FROM mcp_chat_event_deliveries WHERE subscription_id=$1",[sub.id])).rows[0]!.event_id;
+ await f.database.query("UPDATE workspaces SET relaycast_workspace_id='atomic-B' WHERE id=$1",[f.owner.workspaceId]);
+ const transact=f.database.transaction.bind(f.database);let returned=false;
+ t.mock.method(f.database,"transaction",async(run:any)=>transact(tx=>run({...tx,query:async(sql:string,args:unknown[]=[])=>{
+   const result=await tx.query(sql,args);
+   if(!returned && sql.includes("AS subscribed")){
+     returned=true;await tx.query("UPDATE workspaces SET relaycast_workspace_id='fake-workspace' WHERE id=$1",[f.owner.workspaceId]);
+   }
+   return result;
+ }})));
+ await f.worker.deliver();assert.equal(returned,true,"interleave return after the move-decision statement");assert.equal(f.callbacks.length,0);
+ assert.ok((await f.database.query("SELECT withheld_after_move_at FROM mcp_chat_events WHERE id=$1",[id])).rows[0]!.withheld_after_move_at);
+ assert.equal(await new ChatEvents(f.database,KEYRING,f.clock,true).getEvent(await f.connection(),null,"fake-workspace",id),null);
+});
+
+test("workspace isolation unread pre-move message cannot wake a new instruction after return",async t=>{
+ const f=await fixture(t);await f.subscribe("original-unread");const sent=await f.dm(DEFAULT_AGENT,"unread before move");
+ f.world.messages.get(sent.message.id)!.created_at=f.clock().toISOString();
+ for(const realm of ["unread-B","fake-workspace"]){
+   f.messaging.relayWorkspaceId=realm;await f.database.query("UPDATE workspaces SET relaycast_workspace_id=$2 WHERE id=$1",[f.owner.workspaceId,realm]);
+   await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id=$2 WHERE workspace_id=$1",[f.owner.workspaceId,realm]);
+ }
+ f.advance(10_000);await f.subscribe("replacement-unread");await f.worker.runOnce();assert.equal(f.callbacks.length,0);
+ const id=(await f.database.query<{id:string}>("SELECT id FROM mcp_chat_events WHERE payload->'data'->>'messageId'=$1",[sent.message.id])).rows[0]!.id;
+ assert.equal((await f.get(id)).data.text,"unread before move");
+ f.advance(10_000);const fresh=await f.dm(DEFAULT_AGENT,"fresh after connection returned");f.world.messages.get(fresh.message.id)!.created_at=f.clock().toISOString();
+ await f.worker.runOnce();assert.equal(f.callbacks.length,1);assert.equal(f.callbacks[0]!.data.messageId,fresh.message.id);
+});
+
+
+test("workspace isolation connection cutoff records actual moves and survives unknown intervals",async t=>{
+ const f=await fixture(t);
+ const move=(realm:string|null)=>f.database.query("UPDATE workspaces SET relaycast_workspace_id=$2,relaycast_api_key_ciphertext=CASE WHEN $2::text IS NULL THEN NULL ELSE $3 END WHERE id=$1",[f.owner.workspaceId,realm,encryptSecret("rk_fake",KEYRING.active)]);
+ const state=async()=>(await f.database.query<{mcp_relay_last_workspace_id:string|null;mcp_relay_wake_after:Date|null}>("SELECT mcp_relay_last_workspace_id,mcp_relay_wake_after FROM workspaces WHERE id=$1",[f.owner.workspaceId])).rows[0]!;
+ await move(null);await move("fake-workspace");assert.equal((await state()).mcp_relay_wake_after,null,"a transient unknown binding is not a move");
+ await move("");await move("cutoff-B");const left=await state();assert.equal(left.mcp_relay_last_workspace_id,"cutoff-B");assert.ok(left.mcp_relay_wake_after);
+ await move(null);await move("fake-workspace");const back=await state();assert.equal(back.mcp_relay_last_workspace_id,"fake-workspace");assert.ok(+new Date(back.mcp_relay_wake_after!)>=+new Date(left.mcp_relay_wake_after!));
+});

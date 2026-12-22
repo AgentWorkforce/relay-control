@@ -37,3 +37,28 @@ JOIN hosted_relay_participants p ON p.workspace_id=g.workspace_id AND p.user_id=
 WHERE r.grant_id=g.id AND g.revoked_at IS NULL AND r.relay_workspace_id IS NULL
   AND nullif(btrim(w.relaycast_workspace_id),'') IS NOT NULL
   AND btrim(p.relaycast_workspace_id)=btrim(w.relaycast_workspace_id);
+
+-- END MATCHING INSTRUCTION SEED
+
+-- A Relay connection outlives its subscriptions and routine rows. Record the
+-- actual binding mutation, including a move out and back between worker polls.
+ALTER TABLE workspaces ADD COLUMN mcp_relay_last_workspace_id text;
+ALTER TABLE workspaces ADD COLUMN mcp_relay_wake_after timestamptz;
+CREATE FUNCTION mcp_relay_workspace_wake_fence() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE next_relay text; prior_relay text;
+BEGIN
+  next_relay := nullif(btrim(NEW.relaycast_workspace_id), '');
+  IF TG_OP = 'INSERT' THEN
+    NEW.mcp_relay_last_workspace_id := next_relay;
+    RETURN NEW;
+  END IF;
+  prior_relay := coalesce(nullif(btrim(OLD.mcp_relay_last_workspace_id), ''), nullif(btrim(OLD.relaycast_workspace_id), ''));
+  IF next_relay IS NOT NULL AND prior_relay IS NOT NULL AND next_relay <> prior_relay THEN
+    NEW.mcp_relay_wake_after := greatest(OLD.mcp_relay_wake_after, clock_timestamp());
+  END IF;
+  -- Unknown/empty bindings do not invent a move or erase the last known one.
+  NEW.mcp_relay_last_workspace_id := coalesce(next_relay, prior_relay);
+  RETURN NEW;
+END $$;
+CREATE TRIGGER mcp_relay_workspace_wake_fence BEFORE INSERT OR UPDATE OF relaycast_workspace_id ON workspaces
+  FOR EACH ROW EXECUTE FUNCTION mcp_relay_workspace_wake_fence();

@@ -33,7 +33,7 @@ type RoutineKind = "grok-bot" | "cursor-cloud";
  * message). Rows saved without it keep the inbox-batch behaviour whatever the flag says now, so turning
  * the flag on never changes a routine whose pasted prompt reads the inbox.
  */
-type Routine = { relay_workspace_id: string | null; relay_rebound_at: Date | string | null; relay_left_at: Date | string | null; credentials_ciphertext: string | null; notified_delivery_ids: string[]; failures: number;
+type Routine = { connection_wake_after?: Date | string | null; relay_workspace_id: string | null; relay_rebound_at: Date | string | null; relay_left_at: Date | string | null; credentials_ciphertext: string | null; notified_delivery_ids: string[]; failures: number;
   last_delivered_at: Date | string | null; last_error: string | null; cloud_copy: boolean;
   delivery_mode: "webhook" | "polling"; reply_mode: ReplyMode; from_filter: string | null; polling_since: Date | string | null };
 /** A gated participant to enrol again at relaygate after the delivery transaction ends (GrokRoutines.recover). */
@@ -391,7 +391,10 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
           AND ($3::boolean OR NOT cloud_copy) FOR UPDATE`, [grant.id, this.now(), this.cloudCopy])).rows[0];
         if (!routine) return null;
         // A live binding and the setup-time snapshot are independent of a participant that can be rebound in place.
-        const bound = (await tx.query<{ realm: string | null }>("SELECT nullif(btrim(relaycast_workspace_id), '') AS realm FROM workspaces WHERE id=$1", [owner.workspaceId])).rows[0]?.realm;
+        const connection = (await tx.query<{ realm: string | null; wake_after: Date | string | null }>("SELECT nullif(btrim(relaycast_workspace_id), '') AS realm, mcp_relay_wake_after AS wake_after FROM workspaces WHERE id=$1", [owner.workspaceId])).rows[0];
+        const connectionCutoff=connection?.wake_after;
+        const bound=connection?.realm;
+        routine.connection_wake_after=connectionCutoff;
         if (bound && routine.relay_left_at && bound === routine.relay_workspace_id?.trim()) {
           routine.relay_rebound_at=this.now();
           routine.relay_left_at=null;
@@ -405,6 +408,8 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
             [grant.id,new Date(+this.now()+WORKSPACE_RECHECK_MS),knownMoved ? WORKSPACE_MOVED : "relay_workspace_unknown",knownMoved,this.now()]);
           return null;
         }
+        if (connectionCutoff && (!routine.relay_rebound_at || new Date(connectionCutoff)>new Date(routine.relay_rebound_at)))
+          routine.relay_rebound_at=connectionCutoff;
         // A failing statement must not abort the scan's transaction: roll back to here, record the failure, go on.
         await tx.query("SAVEPOINT grok_routine_scan");
         try {
@@ -470,15 +475,18 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
           const credentialsCiphertext = routine.credentials_ciphertext;
           const inbox = (await via.readHostedInbox(token, requestSignal)).slice(0, 100).filter(message => message.sender_id !== remote.id
             && (!routine.relay_rebound_at || (message.created_at && new Date(message.created_at) >= new Date(routine.relay_rebound_at))));
-          const ids = inbox.map(message => message.delivery_id).sort();
+          const current = (await tx.query<{realm:string|null;wake_after:Date|string|null}>(
+            "SELECT nullif(btrim(relaycast_workspace_id), '') AS realm,mcp_relay_wake_after AS wake_after FROM workspaces WHERE id=$1",[owner.workspaceId])).rows[0];
+          const live=current?.realm;
+          if (!live || live !== participant.relaycast_workspace_id || live !== routine.relay_workspace_id) {
+            await tx.query("UPDATE grok_bot_routines SET next_attempt_at=$2,last_error=$3,relay_left_at=CASE WHEN $4 THEN coalesce(relay_left_at,$5) ELSE relay_left_at END WHERE grant_id=$1",
+              [grant.id,new Date(+this.now()+WORKSPACE_RECHECK_MS),live ? WORKSPACE_MOVED : "relay_workspace_unknown",Boolean(live),this.now()]);
+            return null;
+          }
+          const eligible=inbox.filter(message=>!current?.wake_after || (message.created_at && new Date(message.created_at)>=new Date(current.wake_after)));
+          const ids = eligible.map(message => message.delivery_id).sort();
           const fresh = ids.filter(id => !routine.notified_delivery_ids.includes(id));
           if (fresh.length) {
-            const live = (await tx.query<{ realm: string | null }>("SELECT nullif(btrim(relaycast_workspace_id), '') AS realm FROM workspaces WHERE id=$1", [owner.workspaceId])).rows[0]?.realm;
-            if (!live || live !== participant.relaycast_workspace_id || live !== routine.relay_workspace_id) {
-              await tx.query("UPDATE grok_bot_routines SET next_attempt_at=$2,last_error=$3,relay_left_at=CASE WHEN $4 THEN coalesce(relay_left_at,$5) ELSE relay_left_at END WHERE grant_id=$1",
-                [grant.id,new Date(+this.now()+WORKSPACE_RECHECK_MS),live ? WORKSPACE_MOVED : "relay_workspace_unknown",Boolean(live),this.now()]);
-              return null;
-            }
             const saved = JSON.parse(decryptSecret(credentialsCiphertext, this.options.keyring));
             const credentials = parseGrokRoutineCredentials(saved.url, saved.key);
             const eventId = hashSecret(JSON.stringify([grant.id, fresh]));
@@ -537,6 +545,7 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
           channel: message.channel_id ? channels.get(message.channel_id) ?? null : null,
           senderKind: message.sender_id && senders.people.has(message.sender_id) ? "person" : "agent" });
         await insertEvent(tx, this.options.keyring, grant.id, event, wakesRoutine(event)
+          && (!routine.connection_wake_after || (Boolean(message.created_at) && !Number.isNaN(new Date(message.created_at!).getTime())))
           && (!routine.relay_rebound_at || event.occurredAt >= new Date(routine.relay_rebound_at)), now, input.relaycastWorkspaceId);
       }
     }
@@ -546,13 +555,14 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
       const saved = JSON.parse(decryptSecret(routine.credentials_ciphertext, this.options.keyring));
       const credentials = parseGrokRoutineCredentials(saved.url, saved.key);
       for (const row of await pendingWakes(tx, grant.id)) {
-        const live = (await tx.query<{ realm:string|null }>("SELECT nullif(btrim(relaycast_workspace_id), '') AS realm FROM workspaces WHERE id=$1", [input.owner.workspaceId])).rows[0]?.realm;
+        const current=(await tx.query<{realm:string|null;wake_after:Date|string|null}>("SELECT nullif(btrim(relaycast_workspace_id), '') AS realm,mcp_relay_wake_after AS wake_after FROM workspaces WHERE id=$1",[input.owner.workspaceId])).rows[0];
+        const live=current?.realm;
         if (!live) {
           await tx.query("UPDATE grok_bot_routines SET next_attempt_at=$2,last_error='relay_workspace_unknown' WHERE grant_id=$1",[grant.id,new Date(+this.now()+WORKSPACE_RECHECK_MS)]);
           return page.map(message=>message.delivery_id);
         }
         if (!row.relay_workspace_id) continue; // Legacy unknown content stays closed; no routing inference.
-        if (live !== row.relay_workspace_id || live !== routine.relay_workspace_id) {
+        if (live !== row.relay_workspace_id || live !== routine.relay_workspace_id || (current?.wake_after && new Date(row.occurred_at)<new Date(current.wake_after))) {
           await tx.query(`UPDATE grok_bot_events SET notified_at=$3,withheld_after_move_at=coalesce(withheld_after_move_at,$3)
             WHERE grant_id=$1 AND event_id=$2`,[grant.id,row.event_id,now]);
           continue;

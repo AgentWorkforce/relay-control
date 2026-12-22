@@ -82,6 +82,10 @@ test("reconciliation validates subscription, commits a bounded wake atomically, 
   await db.query(`INSERT INTO mcp_chat_events (id,grant_id,participant_id,agent_name,created_at,payload,relay_workspace_id)
     VALUES ('missed',$1,$2,$3,$4,'{"data":{"repo":"org/repo"}}','remote-workspace')`,[b.grantId,b.participantId,b.agentName,later]);
   await db.query("INSERT INTO mcp_chat_event_deliveries VALUES ('missed','github','failed',8,$1)",[later]);
+  await db.query("UPDATE mcp_chat_event_deliveries SET status='delivered' WHERE event_id<>'missed'");
+  await db.query("UPDATE mcp_chat_events SET relay_workspace_id='another-workspace' WHERE id='missed'");
+  assert.deepEqual(await worker.runOnce(later),[{health:"ok",queued:0}],"a failed event from another realm cannot produce an alert");
+  await db.query("UPDATE mcp_chat_events SET relay_workspace_id='remote-workspace' WHERE id='missed'");
   assert.deepEqual(await worker.runOnce(later),[{health:"delivery_failed",queued:0}]);
   await db.query(`UPDATE mcp_chat_event_subscriptions SET arguments='{"repo":"org/repo"}' WHERE id='github'`);
   assert.deepEqual(await worker.runOnce(later),[{health:"delivery_failed",queued:1}]);
