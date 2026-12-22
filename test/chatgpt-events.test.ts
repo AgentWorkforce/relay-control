@@ -841,6 +841,10 @@ test("receiver 413 fails one delivery while 410 stops its whole subscription", a
   assert.equal(f.callbacks.length, sent);
   assert.equal((await f.subscribe("terminal")).id, sub.id, "explicit reconnect can reactivate the callback");
   assert.equal((await f.status(sub.id)).status, "active");
+  f.callback.status = 202;
+  await f.dm(DEFAULT_AGENT, "after reconnect");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, sent + 1, "new DMs arrive after an explicit reconnect");
 });
 
 test("delivery retries follow Cloud's twelve-attempt schedule", () => {
@@ -863,4 +867,90 @@ test("an oversized event fails before network delivery", async t => {
   assert.equal(f.callbacks.length, sent);
   assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries WHERE event_id = $1", [row.event_id])).rows[0]?.status, "failed");
   assert.equal((await f.status(sub.id)).status, "active");
+});
+
+for (const code of [410, 403, 429]) test(`channel ${code} never stops direct messages`, async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const sub = await f.subscribe("channel-refusal", {}, "work");
+  const named = f.world.agents.get(NAMED)!;
+  const human = f.world.addAgent("human-channel-sender");
+  human.type = "human";
+  await f.cast.createChannel(named.token, "support");
+  await f.cast.joinChannel(human.token, "support");
+  await f.cast.postChannelMessage({ token: human.token, text: "addressed", channel: "support", idempotencyKey: randomUUID() });
+  f.world.deliveries.at(-1)!.reason = "mention";
+  f.callback.status = code;
+  await f.worker.runOnce();
+  assert.equal((await f.status(sub.id)).status, "active");
+  assert.equal((await f.database.query(`SELECT d.status FROM mcp_chat_event_deliveries d
+    JOIN mcp_chat_events e ON e.id = d.event_id WHERE e.payload->>'name' = 'relay.channel_message'`)).rows[0]?.status,
+    code === 429 ? "pending" : "failed");
+  f.callback.status = 202;
+  await f.dm(NAMED, "DM after channel refusal");
+  await f.worker.runOnce();
+  assert.ok(f.callbacks.some(event => event.name === "relay.message" && event.data.messageId));
+});
+
+test("retry delay starts when the request finishes", async t => {
+  const f = await fixture(t);
+  await f.subscribe("slow");
+  f.callback.status = 503;
+  f.callback.onSend = async () => { f.advance(5_000); };
+  await f.dm(DEFAULT_AGENT, "slow callback");
+  await f.worker.runOnce();
+  const next = (await f.database.query<{ next_attempt_at: Date }>("SELECT next_attempt_at FROM mcp_chat_event_deliveries")).rows[0]!;
+  assert.equal(new Date(next.next_attempt_at).getTime() - f.clock().getTime(), 5_000);
+  const sent = f.callbacks.length;
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, sent, "a timed-out attempt cannot retry immediately");
+});
+
+test("a late 410 cannot cancel an identity rebound while its check was in flight", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const sub = await f.subscribe("identity-refusal");
+  f.callback.status = 410;
+  f.callback.onSend = async event => {
+    if (event.data.identityCheck) await f.get(event.eventId, "work");
+  };
+  await f.worker.deliver();
+  assert.equal((await f.status(sub.id)).status, "active");
+  assert.equal((await f.status(sub.id)).agent_name, NAMED);
+  f.callback.status = 202;
+  await f.dm(NAMED, "after binding");
+  await f.worker.runOnce();
+  assert.ok(f.callbacks.some(event => event.data.messageId));
+});
+
+test("a receiver stop restores an older live callback and preserves other in-flight successes", async t => {
+  const f = await fixture(t);
+  const older = await f.subscribe("older");
+  f.advance();
+  const newer = await f.subscribe("newer");
+  let release!: () => void;
+  const stopped = new Promise<void>(resolve => { release = resolve; });
+  let sends = 0;
+  f.callback.onSend = async () => {
+    if (++sends === 1) { f.callback.status = 410; return; }
+    await stopped;
+    f.callback.status = 202;
+  };
+  await f.dm(DEFAULT_AGENT, "receiver stop");
+  await f.dm(DEFAULT_AGENT, "already in flight");
+  const running = f.worker.runOnce();
+  // Wait for the first outcome to settle, keeping the second send in flight.
+  for (let count = 0; count < 100 && (await f.status(newer.id)).status !== "cancelled"; count++) {
+    await new Promise(resolve => setTimeout(resolve, 1));
+  }
+  assert.equal((await f.status(newer.id)).status, "cancelled");
+  release();
+  await running;
+  assert.equal((await f.status(older.id)).status, "active");
+  assert.deepEqual((await f.database.query(`SELECT status FROM mcp_chat_event_deliveries WHERE subscription_id = $1 ORDER BY status`,
+    [newer.id])).rows.map(row => row.status), ["delivered", "failed"]);
+  f.callback.onSend = async () => {};
+  await f.dm(DEFAULT_AGENT, "fallback works");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.at(-1)?.path, "/older");
 });

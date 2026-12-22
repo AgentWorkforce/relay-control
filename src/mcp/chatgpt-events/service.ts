@@ -202,6 +202,22 @@ export class ChatEvents {
     return {};
   }
 
+  // Called under the grant lock. A response belongs to the exact destination
+  // and chat binding that was sent, even if get_event rebound it in flight.
+  async stopCallback(tx: SqlExecutor, snapshot: { subscription_id: string; grant_id: string; participant_id: string;
+    chat_identity_id: string | null; destination_ciphertext: string }, now: Date) {
+    const stopped = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled'
+      WHERE id = $1 AND grant_id = $2 AND participant_id = $3
+        AND chat_identity_id IS NOT DISTINCT FROM $4::uuid AND destination_ciphertext = $5 AND status = 'active'
+      RETURNING *`, [snapshot.subscription_id, snapshot.grant_id, snapshot.participant_id,
+      snapshot.chat_identity_id, snapshot.destination_ciphertext])).rows[0];
+    if (!stopped) return;
+    await this.restorePrevious(tx, stopped, now);
+    // Other sends already in flight settle their own actual outcomes.
+    await tx.query(`UPDATE mcp_chat_event_deliveries SET status = 'failed'
+      WHERE subscription_id = $1 AND status = 'pending'`, [stopped.id]);
+  }
+
   async chatReplyPreference(oauth: McpOAuthConnection, session: string | null, relay: string, inbox: ChatInbox, reply?: ReplyChoice) {
     return this.withGrant(oauth, async (tx, grant, now) => {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;

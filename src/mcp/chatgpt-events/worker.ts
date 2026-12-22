@@ -34,6 +34,7 @@ type Claim = {
   grant_id: string;
   participant_id: string;
   destination_ciphertext: string;
+  chat_identity_id: string | null;
   payload: RelayEvent;
 };
 
@@ -384,7 +385,7 @@ export class ChatEventsWorker {
 
   private async claim(tx: SqlExecutor, now: Date) {
     return (await tx.query<Claim>(`WITH due AS (
-      SELECT d.event_id, d.subscription_id, e.payload, e.grant_id, e.participant_id, s.destination_ciphertext
+      SELECT d.event_id, d.subscription_id, e.payload, e.grant_id, e.participant_id, s.destination_ciphertext, s.chat_identity_id
       FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id = d.event_id
       JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id AND s.grant_id = e.grant_id
       ${AVAILABLE_INBOX}
@@ -394,7 +395,7 @@ export class ChatEventsWorker {
     )
     UPDATE mcp_chat_event_deliveries d SET status = 'sending', attempts = d.attempts + 1, next_attempt_at = $5
     FROM due WHERE d.event_id = due.event_id AND d.subscription_id = due.subscription_id
-    RETURNING d.event_id, d.subscription_id, d.attempts, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext`,
+    RETURNING d.event_id, d.subscription_id, d.attempts, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext, due.chat_identity_id`,
     [now, PAGE, MAX_DELIVERY_ATTEMPTS, new Date(now.getTime() - CHECK_TTL_MS), new Date(now.getTime() + 60_000)])).rows;
   }
 
@@ -432,8 +433,9 @@ export class ChatEventsWorker {
         const current = await database.query(`SELECT 1 FROM mcp_chat_event_deliveries d
           JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id ${AVAILABLE_INBOX}
           AND d.event_id = $2 AND d.subscription_id = $3 AND d.attempts = $4
-          AND d.status = 'sending' AND NOT s.retired AND s.destination_ciphertext = $5 AND p.id = $6`,
-        [now, row.event_id, row.subscription_id, row.attempts, row.destination_ciphertext, row.participant_id]);
+          AND d.status = 'sending' AND NOT s.retired AND s.destination_ciphertext = $5 AND p.id = $6
+          AND s.chat_identity_id IS NOT DISTINCT FROM $7::uuid`,
+        [now, row.event_id, row.subscription_id, row.attempts, row.destination_ciphertext, row.participant_id, row.chat_identity_id]);
         if (!current.rows.length) return;
         const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as { url: string; secret: string };
         const { text: _text, ...data } = row.payload.data;
@@ -448,24 +450,22 @@ export class ChatEventsWorker {
             "X-MCP-Subscription-Id": row.subscription_id },
           body, this.requestSignal(), false, this.options.fetchImpl);
         if (response.ok) status = "delivered";
-        else if (response.status === 410 || response.status === 413) status = "failed";
-        gone = response.status === 410;
+        else if (row.payload.name === RELAY_CHANNEL_MESSAGE_EVENT) {
+          // A refused channel post must never disable this chat's DMs.
+          if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) status = "failed";
+        } else {
+          if (response.status === 410 || response.status === 413) status = "failed";
+          gone = response.status === 410;
+        }
         await response.body?.cancel();
       } finally {
         await database.transaction(async tx => {
           await tx.query("SELECT id FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
-          if (gone) {
-            // Reconnect/rotation during the send must not be cancelled by the
-            // old destination's response. The grant lock orders both writes.
-            const stopped = await tx.query(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled'
-              WHERE id = $1 AND grant_id = $2 AND destination_ciphertext = $3 AND status = 'active' RETURNING id`,
-            [row.subscription_id, row.grant_id, row.destination_ciphertext]);
-            if (stopped.rows.length) await tx.query(`UPDATE mcp_chat_event_deliveries SET status = 'failed'
-              WHERE subscription_id = $1 AND status IN ('pending', 'sending')`, [row.subscription_id]);
-          }
+          const completedAt = this.now();
+          if (gone) await this.events.stopCallback(tx, row, completedAt);
           const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
             WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
-          [row.event_id, row.subscription_id, row.attempts, status, new Date(now.getTime() + deliveryRetryDelay(row.attempts))]);
+          [row.event_id, row.subscription_id, row.attempts, status, new Date(completedAt.getTime() + deliveryRetryDelay(row.attempts))]);
           if (status === "pending" && updated.rows.length) {
             await this.events.retryReplaced(tx, row.grant_id, row.subscription_id, row.participant_id, this.now());
           }
