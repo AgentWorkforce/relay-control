@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { postCallback, CallbackVerifier } from "../src/mcp/chatgpt-events/callback.js";
+import { ChatEventsError } from "../src/mcp/chatgpt-events/protocol.js";
 import type { LookupOptions } from "node:dns";
-import { chatGptCallbackHost, isPublicIpAddress, validatingCallbackLookup } from "../src/mcp/chatgpt-events/callback-policy.js";
+import { assertPublicCallbackUrl, chatGptCallbackHost, isPublicIpAddress, validatingCallbackLookup } from "../src/mcp/chatgpt-events/callback-policy.js";
 
 test("Cloud callback address policy rejects special-purpose IPv4 and IPv6", () => {
   for (const address of ["127.0.0.1", "10.0.0.1", "100.64.0.1", "169.254.169.254", "192.0.2.1", "198.18.0.1", "224.0.0.1", "240.0.0.1",
@@ -35,4 +37,19 @@ test("socket lookup rejects mixed DNS answers and pins public IPv6 answers", asy
 test("ChatGPT callback host restriction remains independent of public DNS policy", () => {
   for (const host of ["chatgpt.com", "connectors.api.openai.com", "sub.chatgpt.com"]) assert.equal(chatGptCallbackHost(host), true);
   for (const host of ["example.com", "openai.com.evil.example", "evilopenai.com"]) assert.equal(chatGptCallbackHost(host), false);
+});
+
+
+test("private literal and local hosts are refused before any network transport", async () => {
+  let called = false;
+  const transport: typeof fetch = async () => { called = true; return new Response(); };
+  for (const host of ["127.0.0.1", "[::1]", "169.254.169.254", "localhost", "foo.localhost", "host.internal", "host.local", "host.local."]) {
+    const url = `https://${host}/callback`;
+    await assert.rejects(postCallback(url, {}, "{}", new AbortController().signal, false, transport),
+      (error: NodeJS.ErrnoException) => error.code === "EPRIVATEADDRESS");
+    await assert.rejects(new CallbackVerifier(transport).verify("grant", "sub", url, "secret"),
+      (error: unknown) => error instanceof ChatEventsError && error.code === -32602 && error.data?.stage === "delivery");
+  }
+  assert.equal(called, false);
+  assert.equal(assertPublicCallbackUrl("https://1.1.1.1/callback").hostname, "1.1.1.1");
 });

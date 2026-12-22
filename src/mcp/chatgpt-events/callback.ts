@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { request } from "node:https";
-import { validatingCallbackLookup } from "./callback-policy.js";
+import { assertPublicCallbackUrl, validatingCallbackLookup } from "./callback-policy.js";
 import { hashSecret, secureEqual } from "../../crypto.js";
 import { ChatEventsError, eventHeaders } from "./protocol.js";
 
@@ -8,6 +8,7 @@ import { ChatEventsError, eventHeaders } from "./protocol.js";
 // addresses while retaining the URL hostname for certificate verification.
 export function postCallback(url: string, headers: Record<string, string>, body: string, signal: AbortSignal,
   readBody: boolean, transport?: typeof fetch): Promise<Response> {
+  try { assertPublicCallbackUrl(url); } catch (error) { return Promise.reject(error); }
   if (transport) return transport(url, { method: "POST", headers, body, signal, redirect: "error" });
   return new Promise((resolve, reject) => {
     const req = request(url, {
@@ -60,6 +61,9 @@ export class CallbackVerifier {
       const echo = (await result.json())?.challenge;
       if (typeof echo !== "string" || !secureEqual(echo, challenge)) throw new CallbackError("challenge_failed");
     } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "EPRIVATEADDRESS") {
+        throw new ChatEventsError("delivery.url must resolve to a public HTTPS address.", -32602, { stage: "delivery", retryable: false });
+      }
       if (error instanceof CallbackError) throw error;
       throw new CallbackError(signal.aborted ? "timeout" : "challenge_failed");
     }

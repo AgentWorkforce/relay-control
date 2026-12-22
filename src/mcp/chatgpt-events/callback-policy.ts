@@ -79,6 +79,19 @@ export function isPublicIpAddress(address: string): boolean {
 }
 
 
+// Node bypasses lookup for IP literals. Run this before every transport,
+// independently of the configurable product hostname allowlist.
+export function assertPublicCallbackUrl(value: string): URL {
+  const url = new URL(value);
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (url.protocol !== "https:" || url.username || url.password || url.port
+    || host === "localhost" || [".localhost", ".internal", ".local"].some(suffix => host.endsWith(suffix))
+    || (isIP(host) !== 0 && !isPublicIpAddress(host))) {
+    throw Object.assign(new Error("delivery.url must resolve to a public HTTPS address."), { code: "EPRIVATEADDRESS" });
+  }
+  return url;
+}
+
 // Kept separate from address validation so an approved deployment setting can
 // supply a different host policy without changing the connection code.
 export type CallbackHostPolicy = (hostname: string) => boolean;
