@@ -1267,3 +1267,69 @@ for (const stop of ["receiver", "unsubscribe"] as const) test(`provider replay p
   await f.worker.deliver();
   assert.deepEqual(f.callbacks.slice(sent).map(event => event.eventId), [owed]);
 });
+
+test("a successful in-flight delivery does not refuse callback renewal", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("renew-during-success");
+  let release!: () => void;
+  const answer = new Promise<void>(resolve => { release = resolve; });
+  let sent!: () => void;
+  const entered = new Promise<void>(resolve => { sent = resolve; });
+  t.after(() => release());
+  f.callback.onSend = async () => { sent(); await answer; };
+  await f.dm(DEFAULT_AGENT, "successful in-flight delivery");
+  const delivery = f.worker.runOnce();
+  await entered;
+  const nextKey = Buffer.alloc(32, 13);
+  f.signing.key = nextKey;
+  f.verification.onChallenge = async () => { release(); await delivery; };
+  const renewed = await f.rpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/renew-during-success", secret: "whsec_" + nextKey.toString("base64") } });
+  assert.equal(renewed.id, sub.id);
+  assert.equal((await f.status(sub.id)).status, "active");
+  assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries")).rows[0]?.status, "delivered");
+});
+
+test("overlapping identical first subscriptions both succeed", { timeout: 10_000 }, async t => {
+  const f = await fixture(t);
+  await f.tool("relay_events_status");
+  let release!: () => void;
+  const answer = new Promise<void>(resolve => { release = resolve; });
+  t.after(() => release());
+  let challenges = 0;
+  f.verification.onChallenge = async () => { if (++challenges === 2) release(); await answer; };
+  const [first, second] = await Promise.all([f.subscribe("concurrent-first"), f.subscribe("concurrent-first")]);
+  assert.equal(challenges, 2);
+  assert.equal(first.id, second.id);
+  assert.equal((await f.status(first.id)).status, "active");
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_subscriptions")).rows[0]?.count, 1);
+});
+
+test("a changed chat binding still refuses an in-flight callback proof", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  await f.subscribe("renew-binding", {}, "work");
+  const nextKey = Buffer.alloc(32, 14);
+  f.signing.key = nextKey;
+  f.verification.onChallenge = async () => { await f.name("work", "renamed-chat"); };
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/renew-binding", secret: "whsec_" + nextKey.toString("base64") } }, "work");
+  assert.equal(out.error.code, -32012);
+  assert.equal(out.error.data.retryable, true);
+});
+
+
+test("a repeated delivery error during verification still requires a fresh proof", async t => {
+  const f = await fixture(t);
+  await f.subscribe("renew-repeated-error");
+  f.callback.status = 503;
+  await f.dm(DEFAULT_AGENT, "failed delivery");
+  await f.worker.runOnce();
+  f.advance(5_000);
+  f.verification.onChallenge = async () => { await f.worker.deliver(); };
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/renew-repeated-error", secret: WEBHOOK_SECRET } });
+  assert.equal(out.error.code, -32012);
+  assert.equal(out.error.data.retryable, true);
+  assert.equal(f.callbacks.length, 2);
+});
