@@ -47,6 +47,9 @@ the partner's signed-in session, never from browser input.
 Give the setup URL only to the signed-in customer it was made for. Whoever opens
 it first with a Relay account becomes that customer's owner.
 
+A copyable client, runnable quickstart and OpenAPI file are in
+[examples/assistant-partner](../examples/assistant-partner/README.md).
+
 ## Customer routes
 
 These need the customer's own full Relay sign-in. Partner keys, agents and
@@ -113,7 +116,7 @@ the connection is revoked and its pending requests become `cancelled`.
 
 ## Not done
 
-- The partner dashboard, SDK and OpenAPI for these paths.
+- The partner dashboard, and a published SDK package. A copyable client is below.
 - Telling the customer about a new question. They open the connections page.
 - A reconnect that pins the same assistant. Today a partner starts a new setup.
 - Server-side retry of an uncertain send. The partner repeats the same request.
