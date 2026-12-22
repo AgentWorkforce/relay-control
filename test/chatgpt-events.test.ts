@@ -53,7 +53,7 @@ function assertCallbackSignatures(event: Callback, request: CallbackRequest, key
 }
 
 async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch,
-  shepherdReadApp?: SelfhostConfig["shepherdReadApp"]) {
+  shepherdReadApp?: SelfhostConfig["shepherdReadApp"], providerEventsEnabled = true) {
   const database = new PGliteDatabase();
   t.after(() => database.close());
   await migrate(database);
@@ -136,7 +136,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     sessionReadApi: { url: "http://unused-history.test", publicUrl: "https://history.example.test", secret: "session-read-secret-".repeat(2) },
     internalServiceToken: null, bootstrapToken: BOOTSTRAP_TOKEN, encryptionKeyring: KEYRING,
     oauthRedirectUrl: ORIGIN + "/unused", host: "127.0.0.1", port: 3000,
-    mcpOAuth: { shepherds, enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: PROVIDER_TOKEN, oidc: null },
+    mcpOAuth: { shepherds, enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: providerEventsEnabled ? PROVIDER_TOKEN : undefined, oidc: null },
   };
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
   const server = createServer(createApp({ config, store, messagingFetch: relayFetch, taskGithubFetch, now: () => now }));
@@ -733,7 +733,7 @@ test("verified provider envelopes deliver filtered GitHub and Slack events to th
   const f = await fixture(t);
   await f.name("work");
   const names = (await f.rpc("events/list")).events.map((event: { name: string }) => event.name);
-  assert.deepEqual(names, ["relay.message", "github.pull_request", "slack.message.created"]);
+  assert.deepEqual(names, ["relay.message", "github.pull_request", "github.issue", "github.branch", "slack.message.created"]);
   const delivery = { url: "https://connectors.api.openai.com/providers", secret: WEBHOOK_SECRET };
   const github = "github.pull_request";
   const slack = "slack.message.created";
@@ -823,6 +823,128 @@ async function providerFixture(t: test.TestContext) {
     return [response.status, await response.json()];
   };
   return { ...f, sub, post };
+}
+
+test("public GitHub events expose the published schemas and stay hidden when provider events are off", async t => {
+  const f = await fixture(t);
+  const listed = (await f.rpc("events/list")).events as Record<string, unknown>[];
+  assert.deepEqual(listed.map(row => row.name), ["relay.message", "github.pull_request", "github.issue", "github.branch", "slack.message.created"]);
+  for (const name of ["github.branch", "github.issue"]) {
+    const { description, delivery, inputSchema, payloadSchema } = MCP_EVENT_REGISTRY.get(name)!;
+    assert.deepEqual(listed.find(row => row.name === name), { name, description, delivery, inputSchema, payloadSchema });
+  }
+  const off = await fixture(t, undefined, undefined, undefined, false);
+  assert.deepEqual((await off.rpc("events/list")).events.map((row: { name: string }) => row.name), ["relay.message"]);
+  for (const name of ["github.branch", "github.issue"]) {
+    const refused = await off.requestRpc("events/subscribe", { name, arguments: { repo: "acme/repo" },
+      delivery: { url: "https://connectors.api.openai.com/off", secret: WEBHOOK_SECRET } });
+    assert.equal(refused.error.code, -32011);
+    assert.equal(refused.error.data.stage, "arguments");
+  }
+  assert.equal(off.verification.count, 0);
+});
+
+const publicGitHubCases = [
+  { name: "github.branch", selected: { repo: "acme/repo", branchPrefix: "review/*" },
+    wanted: { repo: "acme/repo", branch: "review/fix", action: "created" },
+    other: { repo: "acme/repo", branch: "Review/fix", action: "created" } },
+  { name: "github.issue", selected: { repo: "acme/repo", labels: ["Bug"] },
+    wanted: { repo: "acme/repo", issueNumber: 7, event: "issues", action: "unlabeled", labels: [], label: "Bug" },
+    other: { repo: "acme/repo", issueNumber: 8, event: "issues", action: "opened", labels: ["Docs"], label: null } },
+];
+
+for (const row of publicGitHubCases) {
+  test(`public GitHub ${row.name} subscribes, reads and replays only selected facts`, async t => {
+    const f = await providerFixture(t);
+    await f.name("work");
+    const broad = await f.sub(row.name, { repo: "ACME/Repo" }, "github-wide", "work");
+    const fields = [row.wanted, row.other];
+    for (const [index, value] of fields.entries()) assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, {
+      name: row.name, sourceId: `public-${index}`, fields: value, summary: "Untrusted GitHub activity",
+      detail: { text: `full ${index}` }, recordRef: { id: `record-${index}`, url: "https://github.com/acme/repo" },
+    })), [202, { queued: 1 }]);
+    await f.worker.deliver();
+    assert.equal(f.callbacks.length, 2);
+    assert.ok(f.callbacks.every(wake => wake.name === row.name && wake.path === "/github-wide"));
+    const first = await f.get(f.callbacks[0]!.eventId, "work");
+    assert.equal(first.data.agent, NAMED);
+    assert.equal(first.nextSteps, MCP_EVENT_REGISTRY.get(row.name)!.nextSteps);
+    assert.equal(first.recordRef.url, "https://github.com/acme/repo");
+    const args = MCP_EVENT_REGISTRY.get(row.name)!.parseFilters(row.selected);
+    const replay = await f.rpc("events/subscribe", { name: row.name, arguments: row.selected, cursor: "0",
+      delivery: { url: "https://connectors.api.openai.com/github-selected", secret: WEBHOOK_SECRET } }, "work");
+    assert.notEqual(replay.id, broad.id);
+    assert.equal(replay.truncated, false);
+    await f.worker.deliver();
+    assert.equal(f.callbacks.length, 3);
+    const selected = f.callbacks[2]!;
+    assert.equal(selected.path, "/github-selected");
+    assert.ok(MCP_EVENT_REGISTRY.get(row.name)!.matches(args, selected.data));
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { name: row.name, sourceId: "public-0", fields: row.wanted })), [202, { queued: 0 }]);
+    const status = await f.tool("relay_events_status", {}, "work");
+    assert.deepEqual(status.subscriptions.find((sub: { id: string }) => sub.id === replay.id).arguments, args);
+  });
+}
+
+test("public GitHub status identifies canonical repo filters in this chat without exposing another inbox", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  const args = { repo: "https://github.com/AgentWorkforce/relay-app/", branchPrefix: " refs/heads/review/* " };
+  const first = await f.sub("github.branch", args, "branch-review", "work");
+  const same = await f.sub("github.branch", { repo: "agentworkforce/relay-app", branchPrefix: "review/" }, "branch-review", "work");
+  assert.equal(same.id, first.id, "canonical prefix spelling keeps the subscription id");
+  const otherRepo = await f.sub("github.branch", { repo: "acme/other", branchPrefix: "review/*" }, "branch-other", "work");
+  const issue = await f.sub("github.issue", { repo: "AgentWorkforce/relay-app", labels: ["Bug"] }, "issue-bug", "work");
+  assert.equal((await f.sub("github.issue", { repo: "agentworkforce/relay-app", labels: ["bug", " BUG "] }, "issue-bug", "work")).id, issue.id);
+  await f.name("other", "different-agent");
+  const otherChat = await f.sub("github.branch", { repo: "private/other" }, "other-chat", "other");
+  const status = await f.tool("relay_events_status", {}, "work");
+  const own = status.subscriptions.filter((sub: { arguments: { repo?: string } }) => sub.arguments.repo === "agentworkforce/relay-app");
+  assert.deepEqual(own.map((sub: { id: string }) => sub.id).sort(), [first.id, issue.id].sort());
+  assert.ok(own.every((sub: { thisChat: boolean; active: boolean }) => sub.thisChat && sub.active));
+  assert.deepEqual(own.find((sub: { id: string }) => sub.id === first.id).arguments,
+    { repo: "agentworkforce/relay-app", branchPrefix: "review/" });
+  assert.deepEqual(status.subscriptions.find((sub: { id: string }) => sub.id === otherRepo.id).arguments,
+    { repo: "acme/other", branchPrefix: "review/" });
+  assert.equal(status.subscriptions.some((sub: { id: string }) => sub.id === otherChat.id), false);
+  assert.ok(!JSON.stringify(status.subscriptions).includes(WEBHOOK_SECRET));
+  assert.ok(!JSON.stringify(status.subscriptions).includes("connectors.api.openai.com"));
+});
+
+for (const row of publicGitHubCases) {
+  test(`public GitHub ${row.name} preserves pinned repo assignment and renewal response generation`, async t => {
+    const f = await providerFixture(t);
+    await f.name("work", "gpt-repo-public");
+    const { enrollment } = await f.tool("relay_events_status", {}, "work");
+    const [binding] = parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/repo", repoId: "42", workflow: "branches" }]));
+    f.shepherds.push(binding!);
+    const sub = await f.sub(row.name, row.selected, "github-pinned", "work");
+    binding!.wakeSubscriptionIds = [sub.id];
+    const wrongRepo = await f.requestRpc("events/subscribe", { name: row.name, arguments: { repo: "acme/other" },
+      delivery: { url: "https://connectors.api.openai.com/outside", secret: WEBHOOK_SECRET } }, "work");
+    assert.equal(wrongRepo.error.code, -32003);
+    const health = async () => (await f.database.query(
+      "SELECT status,last_error,last_delivery_at,delivery_revision,renewal_id FROM mcp_chat_event_subscriptions WHERE id=$1", [sub.id])).rows[0]!;
+    let renewed: Awaited<ReturnType<typeof health>> | undefined;
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { name: row.name, sourceId: "nonmatching", fields: row.other })), [202, { queued: 0 }]);
+    if (row.name === "github.branch") assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,
+      { name: row.name, sourceId: "not-created", fields: { ...row.wanted, action: "updated" } })), [202, { queued: 0 }]);
+    f.callback.status = 410;
+    f.callback.onSend = async () => {
+      assert.equal((await f.sub(row.name, row.selected, "github-pinned", "work")).id, sub.id);
+      renewed = await health();
+      assert.ok(renewed.renewal_id);
+    };
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { name: row.name, sourceId: "old-generation", fields: row.wanted })), [202, { queued: 1 }]);
+    await f.worker.deliver();
+    assert.equal(f.callbacks.length, 1);
+    assert.deepEqual(await health(), renewed, "a delayed410 cannot cancel or rewrite the renewed binding");
+    assert.equal((await health()).status, "active");
+    f.callback.onSend = async () => {};
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { name: row.name, sourceId: "current-generation", fields: row.wanted })), [202, { queued: 1 }]);
+    await f.worker.deliver();
+    assert.equal((await health()).status, "cancelled", "a current-generation410 still retires the callback");
+  });
 }
 
 test("both envelope versions give one event the same id, wake payload and detail", async t => {
@@ -934,7 +1056,7 @@ test("issue events carry their labels as a list", async t => {
   const f = await providerFixture(t);
   await f.name("work");
   const { id } = await f.sub("github.pull_request", { repo: "acme/repo" }, "issues", "work");
-  // Subscribe parsing does not offer github.issue yet, so store what it would.
+  // Store the exact filter fixture; public subscription routing has separate coverage.
   await f.database.query("UPDATE mcp_chat_event_subscriptions SET event_name = 'github.issue', arguments = $2 WHERE id = $1",
     [id, { repo: "acme/repo", labels: ["bug", "urgent"] }]);
   const post = (source: string, labels: string[], label: string | null = null) => f.post(eventEnvelope(f.owner.workspaceId, { name: "github.issue",

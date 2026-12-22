@@ -18,6 +18,7 @@ import { chatListenKey, chatIdentityForSession } from "./identities.js";
 import { automationPrompt, ChatEventsError, MCP_EVENTS_ERRORS, subscribeStageOf, chatSessionHash, modernProtocol, MODERN_PROTOCOL, record, RELAY_MESSAGE_EVENT } from "./protocol.js";
 import type { ChatEvents } from "./service.js";
 import { ChatEventsWorker } from "./worker.js";
+import { additionalGitHubEventDefinitions } from "./github-events.js";
 import { GITHUB_PULL_REQUEST_EVENT_DEFINITION } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT_DEFINITION } from "./slack-message.js";
 
@@ -140,7 +141,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
               identityCheck: { type: "boolean" }, shepherdWake: { type: "boolean" }, count: { type: "integer" },
             },
           },
-        }, ...(service.providerEventsEnabled ? [GITHUB_PULL_REQUEST_EVENT_DEFINITION, SLACK_MESSAGE_CREATED_EVENT_DEFINITION] : [])] });
+        }, ...(service.providerEventsEnabled ? [GITHUB_PULL_REQUEST_EVENT_DEFINITION, ...additionalGitHubEventDefinitions, SLACK_MESSAGE_CREATED_EVENT_DEFINITION] : [])] });
       case "events/subscribe": {
         const result = await service.subscribe(oauth, params, relay, session, openDefault);
         return "full" in result
