@@ -7,9 +7,11 @@ test("provider read fallback pins event and subscription to the same grant, user
   const database = new PGliteDatabase();
   t.after(() => database.close());
   await database.exec(`
-    CREATE TABLE mcp_oauth_grants (id text, user_id text, workspace_id text, revoked_at timestamptz, chatgpt_events boolean, agent_remote_id text);
+    CREATE TABLE workspaces (id text, organization_id text, relaycast_workspace_id text);
+    INSERT INTO workspaces VALUES ('workspace','org','relay');
+    CREATE TABLE mcp_oauth_grants (id text, user_id text, workspace_id text, revoked_at timestamptz, chatgpt_events boolean, agent_remote_id text, organization_id text DEFAULT 'org');
     CREATE TABLE hosted_relay_participants (id text, user_id text, workspace_id text, relaycast_workspace_id text, agent_remote_id text, chat_grant_id text);
-    CREATE TABLE mcp_chat_events (id text, grant_id text, participant_id text, payload jsonb, provider_relay_workspace_id text);
+    CREATE TABLE mcp_chat_events (id text, grant_id text, participant_id text, payload jsonb, provider_relay_workspace_id text, relay_workspace_id text, withheld_after_move_at timestamptz, provider_delivered_at timestamptz);
     CREATE TABLE mcp_chat_event_subscriptions (id text, grant_id text, participant_id text, event_name text);
     CREATE TABLE mcp_chat_event_deliveries (event_id text, subscription_id text, attempts int DEFAULT 1, disposition text,
       send_started_at timestamptz DEFAULT now(), status text DEFAULT 'pending');

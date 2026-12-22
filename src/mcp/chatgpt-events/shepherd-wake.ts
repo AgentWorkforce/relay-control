@@ -1,3 +1,4 @@
+import { EVENT_WORKSPACE, READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { createHmac } from "node:crypto";
 import { z } from "zod";
 import { hashSecret, type EncryptionKeyring } from "../../crypto.js";
@@ -60,10 +61,12 @@ export async function issueWake(
     (token_hash,event_id,subscription_id,attempt,audience_hash,expires_at)
     SELECT $1,d.event_id,d.subscription_id,d.attempts,$5,$6
     FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id=d.event_id
+    JOIN mcp_chat_event_subscriptions s ON s.id=d.subscription_id AND s.grant_id=e.grant_id
     JOIN mcp_chat_event_positions pos ON pos.event_id=e.id AND pos.seq=$9
     WHERE d.event_id=$2 AND d.subscription_id=$3 AND d.attempts=$4 AND d.status='sending'
       AND d.send_started_at IS NOT NULL AND e.check_subscription_id IS NULL AND NOT e.history_only
       AND d.disposition IS DISTINCT FROM 'handed_over'
+      AND ${READABLE_EVENT_WORKSPACE} AND ${RELAY_WAKE_ALLOWED} AND ${EVENT_WORKSPACE}=nullif(btrim(s.relay_workspace_id),'')
     ON CONFLICT(event_id,subscription_id) DO UPDATE SET attempt=excluded.attempt
     WHERE shepherd_wake_claims.attempt < excluded.attempt AND shepherd_wake_claims.session_hash IS NULL
       AND shepherd_wake_claims.audience_hash=excluded.audience_hash
@@ -118,7 +121,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       AND s.status='active' AND NOT s.retired AND s.refresh_before>$5 AND c.expires_at>$5
       AND d.status='delivered' AND d.attempts=c.attempt AND d.send_started_at IS NOT NULL
       AND d.disposition IS DISTINCT FROM 'handed_over' AND NOT e.history_only AND e.check_subscription_id IS NULL
-      AND (e.provider_relay_workspace_id IS NULL OR e.provider_relay_workspace_id=$4)
+      AND ${READABLE_EVENT_WORKSPACE} AND ${EVENT_WORKSPACE}=nullif(btrim(s.relay_workspace_id),'')
       AND c.replied_at IS NULL AND ${
         claim
           ? "c.token_hash=$6 AND (c.session_hash IS NULL OR c.session_hash=$7)"

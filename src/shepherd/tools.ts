@@ -8,6 +8,7 @@ import type { SqlExecutor } from "../database.js";
 import type { McpContext } from "../mcp/context.js";
 import { RelayTaskError } from "../mcp/relay-task-input.js";
 import type { ChatEvents, RelayEvent } from "../mcp/chatgpt-events/service.js";
+import { READABLE_EVENT_WORKSPACE } from "../mcp/chatgpt-events/workspace.js";
 import { chatIdentityForSession } from "../mcp/chatgpt-events/identities.js";
 import { applyWorkerReport } from "./reports.js";
 import { assigned, type ShepherdBinding } from "./bindings.js";
@@ -111,8 +112,9 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     description:"Apply a structured worker progress DM from get_event, including threaded progress. Never reply to threaded reports. Done awaits independent review.",
     inputSchema:{eventId:z.string().regex(/^evt_[a-f0-9]{32}$/)},annotations:{readOnlyHint:false,openWorldHint:false},
   },async ({eventId})=>result(()=>bound(async(tx,b,now)=>{
-    const event = (await tx.query<{payload:RelayEvent}>(`SELECT payload FROM mcp_chat_events WHERE id=$1 AND grant_id=$2
-      AND participant_id=$3 AND agent_name=$4 AND check_subscription_id IS NULL`,[eventId,b.grantId,b.participantId,b.agentName])).rows[0]?.payload;
+    const event = (await tx.query<{payload:RelayEvent}>(`SELECT e.payload FROM mcp_chat_events e
+      WHERE e.id=$1 AND e.grant_id=$2 AND e.participant_id=$3 AND e.agent_name=$4
+        AND e.check_subscription_id IS NULL AND ${READABLE_EVENT_WORKSPACE}`,[eventId,b.grantId,b.participantId,b.agentName])).rows[0]?.payload;
     return applyWorkerReport(tx,b,relay,event,now);
   })));
 }

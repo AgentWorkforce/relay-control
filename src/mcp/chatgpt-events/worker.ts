@@ -1,5 +1,6 @@
 import { ingestWorkerReport } from "../../shepherd/reports.js";
 import { issueWake } from "./shepherd-wake.js";
+import { EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorkspace, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { enqueueHistory } from "../../shepherd/history.js";
 import { eventRecord } from "../../shepherd/history-records.js";
@@ -65,16 +66,16 @@ const AVAILABLE_INBOX = `
   JOIN hosted_relay_participants p ON p.id = s.participant_id AND p.workspace_id = w.id AND p.user_id = g.user_id
     AND p.relaycast_workspace_id = w.relaycast_workspace_id AND p.agent_name = s.agent_name
     AND (p.chat_grant_id = g.id OR (p.chat_grant_id IS NULL AND p.agent_remote_id = g.agent_remote_id))
-  WHERE s.status = 'active' AND s.refresh_before > $1
+  WHERE s.status = 'active' AND s.refresh_before > $1 AND nullif(btrim(s.relay_workspace_id), '') = nullif(btrim(w.relaycast_workspace_id), '')
     AND (s.chat_identity_id IS NULL OR EXISTS (
       SELECT 1 FROM mcp_chat_identities i WHERE i.id = s.chat_identity_id AND i.grant_id = g.id AND i.participant_id = p.id))
 `;
 
 // A participant can be rebound in place. Its current name/id cannot readdress
 // a provider fact that was originally queued in a different Relay workspace.
-const EVENT_ORIGIN_ALLOWED = `AND EXISTS (SELECT 1 FROM mcp_chat_events origin
-  WHERE origin.id = d.event_id AND (origin.provider_relay_workspace_id IS NULL
-    OR origin.provider_relay_workspace_id = p.relaycast_workspace_id))`;
+const EVENT_ORIGIN_ALLOWED = `AND EXISTS (SELECT 1 FROM mcp_chat_events e
+  WHERE e.id = d.event_id AND ${EVENT_WORKSPACE} = nullif(btrim(p.relaycast_workspace_id), '')
+    AND ${EVENT_WORKSPACE} = nullif(btrim(s.relay_workspace_id), '') AND NOT ${PROVIDER_WITHHELD} AND ${RELAY_WAKE_ALLOWED})`;
 
 type CallbackScope = {
   grant_id: string; participant_id: string; agent_name: string; chat_identity_id: string | null;
@@ -187,8 +188,8 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
       if (!copy.stored) {
         const payload: StoredRelayEvent = { ...relayEvent(id, event.occurredAt ?? now, { ...data, agent: sub.agent_name }, name, event.detail, event.recordRef),
           ...(copy.connectionId ? { providerConnectionId: copy.connectionId } : {}) };
-        await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, provider_relay_workspace_id)
-          VALUES ($1, $2, $3, $4, $5, $6, $7)`, [id, sub.grant_id, sub.participant_id, sub.agent_name, now, payload, sub.relaycast_workspace_id]);
+        await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, provider_relay_workspace_id, relay_workspace_id)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $7)`, [id, sub.grant_id, sub.participant_id, sub.agent_name, now, payload, sub.relaycast_workspace_id]);
         copy.stored = true;
       }
       const added = await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at)
@@ -258,7 +259,7 @@ export class ChatEventsWorker {
     await this.deliver();
     const now = this.now();
     const rows = (await this.options.database.query<InboxRow>(`SELECT DISTINCT p.*, w.organization_id
-      FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND s.event_name = 'relay.message' AND ($2::uuid IS NULL OR p.id > $2)
+      FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND s.event_name = 'relay.message' AND s.relay_left_at IS NULL AND ($2::uuid IS NULL OR p.id > $2)
       ORDER BY p.id LIMIT $3`, [now, this.afterInbox, PAGE])).rows;
     this.afterInbox = rows.length === PAGE ? rows.at(-1)!.id : null;
     await this.inBatches(rows, row => this.ingest(row));
@@ -453,7 +454,7 @@ export class ChatEventsWorker {
       // The default inbox can be shared by several grants. Journal each
       // grant's event before acknowledging the shared Relaycast delivery.
       const grants = (await tx.query<{ id: string }>(`SELECT id FROM mcp_oauth_grants WHERE id IN (
-        SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2 AND p.agent_remote_id = $3 AND s.event_name = 'relay.message')
+        SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2 AND p.agent_remote_id = $3 AND s.event_name = 'relay.message' AND s.relay_left_at IS NULL)
         OR id = $4::uuid ORDER BY id FOR UPDATE`, [now, row.id, row.agent_remote_id, pull?.oauth.access.grantId ?? null])).rows.map(grant => grant.id);
       if (pull) {
         // All participating grants were locked in sorted order above. Recheck
@@ -463,15 +464,28 @@ export class ChatEventsWorker {
         if (!await this.pullStillBound(tx, pull, row)) throw new ChatEventsError("Stream authorization changed. Reconnect.", MCP_EVENTS_ERRORS.forbidden);
       }
       if (!grants.length) return null;
+      // The source was authenticated before remote I/O. A same-id rebind or
+      // refresh during that I/O cannot authorize the old source under a new
+      // subscription. Fence both mutable rows through journal/History commit.
+      const sourceStillBound = await tx.query(`SELECT p.id FROM hosted_relay_participants p
+        JOIN workspaces w ON w.id=p.workspace_id AND w.organization_id=$4
+        WHERE p.id=$1 AND p.workspace_id=$2 AND p.user_id=$5 AND p.agent_remote_id=$3
+          AND p.agent_name=$6 AND p.chat_grant_id IS NOT DISTINCT FROM $7::uuid
+          AND p.relaycast_workspace_id=$8 AND w.relaycast_workspace_id=$8 FOR SHARE OF p,w`,
+      [row.id,row.workspace_id,row.agent_remote_id,row.organization_id,row.user_id,row.agent_name,row.chat_grant_id,row.relaycast_workspace_id]);
+      if (!sourceStillBound.rows.length) {
+        if (pull) throw new ChatEventsError("Stream authorization changed. Reconnect.", MCP_EVENTS_ERRORS.forbidden);
+        return null;
+      }
       const liveCursor = pull ? Number((await tx.query<{ chat_event_cursor: string | number | null }>(
         "SELECT chat_event_cursor FROM hosted_relay_participants WHERE id = $1", [row.id])).rows[0]?.chat_event_cursor ?? 0)
         : Number(row.chat_event_cursor ?? 0);
       const subscriptions: { id: string | null; grant_id: string; sender_filter: string | null;
-        created_at: string | Date; callback?: CallbackScope & { can_capture: boolean } }[] = (await tx.query<CallbackScope & {
-          id: string; sender_filter: string | null; created_at: string | Date; can_capture: boolean }>(`SELECT DISTINCT ON (g.id)
-        s.id, ${CALLBACK_SCOPE}, s.sender_filter, s.created_at,
+        created_at: string | Date; relay_rebound_at?: string | Date | null; connection_wake_after?: string | Date | null; callback?: CallbackScope & { can_capture: boolean } }[] = (await tx.query<CallbackScope & {
+          id: string; sender_filter: string | null; created_at: string | Date; relay_rebound_at: string | Date | null; connection_wake_after: string | Date | null; can_capture: boolean }>(`SELECT DISTINCT ON (g.id)
+        s.id, ${CALLBACK_SCOPE}, s.sender_filter, s.created_at, s.relay_rebound_at, w.mcp_relay_wake_after AS connection_wake_after,
         (g.scopes @> ARRAY['relay:events','relay:mcp']::text[] AND NOT s.retired) AS can_capture FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
-        AND p.agent_remote_id = $3 AND g.id = ANY($4::uuid[]) AND s.event_name = 'relay.message'
+        AND p.agent_remote_id = $3 AND g.id = ANY($4::uuid[]) AND s.event_name = 'relay.message' AND s.relay_left_at IS NULL
         ORDER BY g.id, s.created_at DESC, s.id DESC`,
       [now, row.id, row.agent_remote_id, grants])).rows.filter(sub => callbackAllowed(this.events.shepherds, sub))
         .map(sub => ({ ...sub, callback: sub }));
@@ -497,11 +511,11 @@ export class ChatEventsWorker {
           if (sub.callback && !callbackAllowed(this.events.shepherds, sub.callback, full)) continue;
           // Pulling history cannot revive old wakes through a later cursor
           // renewal. Persist this property separately from the public payload.
-          const freshForWake = !pull || (Boolean(sub.id) && Number(delivery.seq ?? 0) > liveCursor
-            && occurredAt.getTime() >= new Date(sub.created_at).getTime() - SOURCE_CLOCK_SKEW_MS);
-          const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, history_only)
-            VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING id`,
-          [id, sub.grant_id, row.id, remote.name, now, full, !freshForWake]);
+          const freshForWake = (!sub.connection_wake_after || (Boolean(delivery.created_at) && !Number.isNaN(sourceTime.getTime()) && occurredAt >= new Date(sub.connection_wake_after))) && (!sub.relay_rebound_at || occurredAt >= new Date(sub.relay_rebound_at)) && (!pull || (Boolean(sub.id) && Number(delivery.seq ?? 0) > liveCursor
+            && occurredAt.getTime() >= new Date(sub.created_at).getTime() - SOURCE_CLOCK_SKEW_MS));
+          const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, history_only, relay_workspace_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING RETURNING id`,
+          [id, sub.grant_id, row.id, remote.name, now, full, !freshForWake, row.relaycast_workspace_id.trim()]);
           if (freshForWake && sub.id && inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
             && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
             || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
@@ -544,7 +558,7 @@ export class ChatEventsWorker {
   private async advanceCursor(tx: SqlExecutor, row: InboxRow, position: number) {
     if (!Number.isSafeInteger(position) || position <= Number(row.chat_event_cursor ?? 0)) return;
     await tx.query(`UPDATE hosted_relay_participants SET chat_event_cursor = GREATEST(chat_event_cursor, $2)
-      WHERE id = $1 AND agent_remote_id = $3`, [row.id, position, row.agent_remote_id]);
+      WHERE id = $1 AND agent_remote_id = $3 AND relaycast_workspace_id=$4`, [row.id, position, row.agent_remote_id, row.relaycast_workspace_id]);
   }
 
   private async recoverGateInbox(row: InboxRow, gate: RelaycastClient) {
@@ -620,10 +634,65 @@ export class ChatEventsWorker {
     });
   }
 
+  private async settleWorkspaceMoves() {
+    const now = this.now();
+    await this.options.database.transaction(async tx => {
+      // Record a departure without relabelling the subscription. On returning,
+      // pending source history is readable but is not a fresh wake. New messages resume.
+      await tx.query(`WITH moved AS (SELECT g.id FROM mcp_oauth_grants g
+        JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
+        WHERE g.revoked_at IS NULL AND nullif(btrim(w.relaycast_workspace_id),'') IS NOT NULL
+          AND EXISTS (SELECT 1 FROM mcp_chat_event_subscriptions s WHERE s.grant_id=g.id
+            AND s.status='active' AND s.refresh_before>$1 AND NOT s.retired AND s.relay_left_at IS NULL
+            AND nullif(btrim(s.relay_workspace_id),'') IS NOT NULL AND btrim(s.relay_workspace_id)<>btrim(w.relaycast_workspace_id))
+        ORDER BY g.id LIMIT $2 FOR UPDATE OF g SKIP LOCKED)
+        UPDATE mcp_chat_event_subscriptions s SET relay_left_at=$1,last_error='relay_workspace_moved'
+        FROM moved,mcp_oauth_grants g JOIN workspaces w ON w.id=g.workspace_id
+        WHERE s.grant_id=moved.id AND g.id=moved.id AND s.status='active' AND s.refresh_before>$1 AND NOT s.retired
+          AND s.relay_left_at IS NULL AND nullif(btrim(s.relay_workspace_id),'') IS NOT NULL
+          AND btrim(s.relay_workspace_id)<>btrim(w.relaycast_workspace_id)`,[now,PAGE]);
+      await tx.query(`WITH returned AS (SELECT g.id FROM mcp_oauth_grants g
+        JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
+        WHERE g.revoked_at IS NULL AND EXISTS (SELECT 1 FROM mcp_chat_event_subscriptions s WHERE s.grant_id=g.id
+          AND s.status='active' AND s.refresh_before>$1 AND NOT s.retired AND s.relay_left_at IS NOT NULL
+          AND nullif(btrim(s.relay_workspace_id),'')=nullif(btrim(w.relaycast_workspace_id),''))
+        ORDER BY g.id LIMIT $2 FOR UPDATE OF g SKIP LOCKED)
+        UPDATE mcp_chat_event_subscriptions s SET relay_left_at=NULL,relay_rebound_at=$1
+        FROM returned,mcp_oauth_grants g JOIN workspaces w ON w.id=g.workspace_id
+        WHERE s.grant_id=returned.id AND g.id=returned.id AND s.status='active' AND s.refresh_before>$1 AND NOT s.retired
+          AND s.relay_left_at IS NOT NULL AND nullif(btrim(s.relay_workspace_id),'')=nullif(btrim(w.relaycast_workspace_id),'')`,[now,PAGE]);
+      const rows = (await tx.query<{ event_id: string; subscription_id: string; refresh_before: Date | string }>(`SELECT d.event_id, d.subscription_id, s.refresh_before
+        FROM mcp_chat_event_deliveries d JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id
+        JOIN mcp_chat_events e ON e.id = d.event_id AND e.grant_id = s.grant_id
+        JOIN mcp_oauth_grants g ON g.id = e.grant_id AND g.revoked_at IS NULL
+        JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
+        WHERE d.status IN ('pending', 'sending') AND (d.next_attempt_at <= $1 OR
+          (d.status='pending' AND (s.refresh_before <= $1 OR (nullif(btrim(w.relaycast_workspace_id),'') IS NOT NULL AND (
+            (${EVENT_WORKSPACE} IS NULL OR ${EVENT_WORKSPACE}<>btrim(w.relaycast_workspace_id))
+            OR (nullif(btrim(s.relay_workspace_id),'') IS NOT NULL AND btrim(s.relay_workspace_id)<>btrim(w.relaycast_workspace_id))
+            OR ${PROVIDER_WITHHELD} OR NOT ${RELAY_WAKE_ALLOWED})))))
+          AND s.status = 'active' AND NOT s.retired
+        ORDER BY d.next_attempt_at, d.event_id LIMIT $2 FOR UPDATE OF d SKIP LOCKED`, [now, PAGE])).rows;
+      for (const row of rows) {
+        const state = await deliveryWorkspace(tx, row.event_id, row.subscription_id, now);
+        if (state === "moved") continue;
+        else if (state === "origin_unknown") {
+          await tx.query(`UPDATE mcp_chat_event_deliveries SET status='failed',disposition='event_origin_unknown'
+            WHERE event_id=$1 AND subscription_id=$2 AND status IN ('pending','sending')`,[row.event_id,row.subscription_id]);
+        } else if (new Date(row.refresh_before) <= now) {
+          await tx.query(`UPDATE mcp_chat_event_deliveries SET status='failed',disposition='subscription_expired'
+            WHERE event_id=$1 AND subscription_id=$2 AND status IN ('pending','sending')`,[row.event_id,row.subscription_id]);
+        } else if (state === "unknown") await tx.query(`UPDATE mcp_chat_event_deliveries SET next_attempt_at = $3
+          WHERE event_id = $1 AND subscription_id = $2`, [row.event_id, row.subscription_id, new Date(+now + WORKSPACE_RECHECK_MS)]);
+      }
+    });
+  }
+
   async deliver() {
     const { database, keyring } = this.options;
     await this.events.restoreExpired();
     await this.recoverMovedClaims();
+    await this.settleWorkspaceMoves();
     const rows = await database.transaction(tx => this.claim(tx, this.now()));
     await this.inBatches(rows, async row => {
       let status = row.attempts < deliveryAttemptLimit(row.payload) ? "pending" : "failed";
@@ -632,6 +701,7 @@ export class ChatEventsWorker {
       let attempted = false;
       let lastError: string | null = null;
       let deliveryFailed = false;
+      let definitelyUnsent = false;
       let dispatchAt: Date | undefined;
       let stampedOwnReceipt = false;
       let postingWake = false;
@@ -734,7 +804,7 @@ export class ChatEventsWorker {
         }
         await response.body?.cancel();
       } catch (error) {
-        if (callbackWasNotSent(error)) await clearUnsentReceipt();
+        if (callbackWasNotSent(error)) { definitelyUnsent = true; await clearUnsentReceipt(); }
         lastError = "connection_refused";
         deliveryFailed = true;
         if (postingWake) wakeDiagnostic("callback_error");
@@ -744,9 +814,27 @@ export class ChatEventsWorker {
           await tx.query("SELECT id FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
           const completedAt = this.now();
           if (gone) await this.events.stopCallback(tx, row, completedAt);
+          const realm = !attempted || definitelyUnsent ? await deliveryWorkspace(tx, row.event_id, row.subscription_id, completedAt, row.attempts) : "current";
+          if (realm === "moved") {
+            return;
+          }
+          if (realm === "origin_unknown") {
+            await tx.query(`UPDATE mcp_chat_event_deliveries SET status='failed',disposition='event_origin_unknown'
+              WHERE event_id=$1 AND subscription_id=$2 AND attempts=$3 AND status='sending'`,[row.event_id,row.subscription_id,row.attempts]);
+            return;
+          }
+          if (realm === "unknown") {
+            await tx.query(`UPDATE mcp_chat_event_deliveries SET status = 'pending', attempts = attempts - 1, next_attempt_at = $4
+              WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending'`,
+            [row.event_id, row.subscription_id, row.attempts, new Date(+completedAt + WORKSPACE_RECHECK_MS)]);
+            return;
+          }
           const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
             WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
           [row.event_id, row.subscription_id, row.attempts, status, new Date((isShepherdWake(row.payload) ? now : completedAt).getTime() + deliveryRetryDelay(row.attempts, row.payload))]);
+          if (status === "delivered" && updated.rows.length) await tx.query(`UPDATE mcp_chat_events
+            SET provider_delivered_at=coalesce(provider_delivered_at,$2) WHERE id=$1
+              AND payload->>'name' NOT IN ('relay.message','relay.channel_message')`,[row.event_id,completedAt]);
           if (attempted && updated.rows.length) await tx.query(`UPDATE mcp_chat_event_subscriptions
             SET delivery_revision = delivery_revision + 1, last_error = CASE WHEN status = 'cancelled' THEN last_error ELSE $6 END, last_delivery_at = CASE WHEN $7 THEN $8 ELSE last_delivery_at END
             WHERE id = $1 AND grant_id = $2 AND participant_id = $3
