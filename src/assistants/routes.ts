@@ -21,7 +21,7 @@ export type AssistantHelpers = {
 const MAX_BODY = 65_536;
 const ID = "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
 const EXTERNAL = "([A-Za-z0-9_-]{1,128})";
-const APPS = new RegExp(`^/api/v1/workspaces/${ID}/assistant-apps(?:/${ID})?$`);
+const APPS = new RegExp(`^/api/v1/workspaces/${ID}/assistant-apps(?:/${ID}(/activity)?)?$`);
 const PARTNER = new RegExp(`^/api/v1/assistants/organizations/${EXTERNAL}(/.*)$`);
 const SETUP = new RegExp(`^/users/${EXTERNAL}/connect-sessions(?:/${ID})?$`);
 const REVOKE = new RegExp(`^/users/${EXTERNAL}/connections/${ID}$`);
@@ -82,6 +82,10 @@ export function createAssistantRoutes(input: { hosted: HostedAssistants; browser
     if (apps) {
       const actor = await owner(request, method, helpers);
       if (apps[1] !== actor.workspaceId) throw new AssistantHostError(404, "not_found");
+      if (apps[3]) {
+        if (method !== "GET") throw new AssistantHostError(405, "method_not_allowed");
+        return { status: 200, body: await hosted.activity(actor, apps[2]!) };
+      }
       if (!apps[2] && method === "GET") return { status: 200, body: await hosted.listApps(actor) };
       if (!apps[2] && method === "POST") return { status: 201, body: await hosted.createApp(actor, parseJson((await body())!)) };
       if (apps[2] && method === "DELETE") return { status: 200, body: await hosted.disableApp(actor, apps[2]) };

@@ -184,7 +184,7 @@ test("the private inbox replaces a refused token and refuses a changed assistant
 
 test("the personal assistant API answers 404 before authentication while it is off", { timeout: 60_000 }, async t => {
   const env = await copilotDesktopSetup(t, { features: testFeatures("connect") });
-  for (const page of ["/cloud/assistant-connections", "/cloud/assistant-connect/" + randomUUID()]) {
+  for (const page of ["/cloud/assistants", "/cloud/assistants/connect/" + randomUUID()]) {
     assert.equal((await fetch(env.origin + page)).status, 404, page);
   }
   for (const path of ["/assistant-links", "/assistants/organizations/acme/connections", `/workspaces/${env.workspaceId}/assistant-apps`]) {

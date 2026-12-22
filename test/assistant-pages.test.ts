@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import test from "node:test";
-import { assistantSetup, deadline } from "./support/assistants.js";
+import { assistantSetup, deadline, WEBHOOK_ORIGIN } from "./support/assistants.js";
 
 test("the hosted assistant pages are private static shells", { timeout: 60_000 }, async t => {
   const { env } = await assistantSetup(t);
   const nonces = new Set<string>();
-  for (const path of ["/cloud/assistant-connections", `/cloud/assistant-connect/${randomUUID()}`]) {
+  for (const path of ["/cloud/assistants/apps", "/cloud/assistants", `/cloud/assistants/connect/${randomUUID()}`]) {
     const answer = await fetch(env.origin + path), body = await answer.text();
     assert.equal(answer.status, 200, path);
     const policy = answer.headers.get("content-security-policy")!;
@@ -20,8 +20,36 @@ test("the hosted assistant pages are private static shells", { timeout: 60_000 }
     assert.equal(answer.headers.get("referrer-policy"), "no-referrer");
     assert.equal((await fetch(env.origin + path, { method: "POST" })).status, 404);
   }
-  assert.equal(nonces.size, 2);
-  assert.equal((await fetch(`${env.origin}/cloud/assistant-connect/not-a-setup`)).status, 404);
+  assert.equal(nonces.size, 3);
+  assert.equal((await fetch(`${env.origin}/cloud/assistants/connect/not-a-setup`)).status, 404);
+});
+
+test("partner activity shows admins exactly what the key can read, and nothing private", { timeout: 60_000 }, async t => {
+  const { env, cookie, call, apps, newApp, assistant, hosted, start, draft } = await assistantSetup(t);
+  const app = await newApp("CRM", { webhookUrl: `${WEBHOOK_ORIGIN}/relay` }), other = await newApp("Other"), bot = await assistant("grok-bot"), made = await start(app);
+  const link = (await call(`/assistant-connect/${made.id}/claim`, { cookie, body: { secret: made.secret } })).linkId;
+  const me = await call(`/assistant-connect/${made.id}/v1/me`, { cookie });
+  const connection = await call(`/assistant-connect/${made.id}/v1/me/connections`, { cookie, body: me.choices[0] }, 201);
+  const base = "/assistants/organizations/acme/users/maya", activity = `${apps}/${app.id}/activity`;
+  const asked = await call(`${base}/connections/${connection.id}/requests`, { token: app.apiKey, body: { text: "Booked?", idempotencyKey: "1", expiresAt: deadline() } });
+  const before = await call(activity, { cookie });
+  draft(bot.peer, asked.id, "PRIVATE");
+  const shown = (await call(`/assistant-links/${link}/v1/me/requests/${asked.id}/preview`, { cookie })).draft;
+  // Drafting and reading a draft change nothing here.
+  assert.deepEqual(await call(activity, { cookie }), before);
+  assert.deepEqual(before.events.map((event: { type: string; status: string }) => [event.type, event.status]), [["connection.created", "queued"]]);
+  await call(`/assistant-links/${link}/v1/me/requests/${asked.id}/approve`, { cookie, body: shown });
+  await hosted((async () => new Response(null, { status: 500 })) as unknown as typeof fetch).deliver();
+  const after = await call(activity, { cookie });
+  assert.deepEqual([after.requests[0].status, after.requests[0].answer], ["answered", "PRIVATE"]);
+  assert.deepEqual(after.events.map((event: { status: string; attempts: number }) => [event.status, event.attempts]), [["retrying", 1], ["retrying", 1]]);
+  assert.doesNotMatch(JSON.stringify(after), /@cloud|assistant-inbox|whsec_|ar_assistant_|bindingId/);
+  assert.deepEqual((await call(`${apps}/${other.id}/activity`, { cookie })).requests, []);
+  await call(activity, { token: app.apiKey }, 401);
+  await call(activity, {}, 401);
+  await call(activity, { cookie, body: {} }, 405);
+  await env.database.query("UPDATE organization_memberships SET role='member' WHERE user_id=$1", [env.ownerId]);
+  await call(activity, { cookie }, 403);
 });
 
 // ASSISTANT_PLAYWRIGHT_MODULE: path of a Playwright index.mjs. ASSISTANT_CHROMIUM: the browser to run.
@@ -60,7 +88,7 @@ test("a customer connects, reviews, keeps private, shares and disconnects in a b
     await shot("1-signed-out");
     // Signing in returns to the same path, and the tab still has the secret.
     await signIn(cookie);
-    await page.goto(`${env.origin}/cloud/assistant-connect/${setup.id}`);
+    await page.goto(`${env.origin}/cloud/assistants/connect/${setup.id}`);
     await page.getByRole("heading", { name: "Let <b>CRM</b> ask your assistant?" }).waitFor();
     assert.equal(await page.locator("#view b").count(), 0, "application names are text, not markup");
     const connect = page.getByRole("button", { name: "Connect", exact: true });
@@ -116,6 +144,22 @@ test("a customer connects, reviews, keeps private, shares and disconnects in a b
     assert.equal(await page.getByRole("radio").count(), 1);
     await shot("6-blocked");
     assert.ok(dot.bindingId);
+
+    // The partner's own page: create an application, see its secrets once, then its activity.
+    await page.goto(`${env.origin}/cloud/assistants/apps`);
+    await page.getByLabel("Name customers will see").fill("Second app");
+    await page.getByRole("button", { name: "Create" }).click();
+    const key = await page.locator(".secret").first().innerText();
+    assert.match(key, /^ar_assistant_test_/);
+    assert.deepEqual(await call(`${base}/connections`, { token: key }), { connections: [] });
+    await page.getByRole("button", { name: "I saved them" }).click();
+    await page.getByText("No customer has connected yet.").waitFor();
+    assert.ok(!(await page.content()).includes(key));
+    await page.getByRole("button", { name: "All applications" }).click();
+    await page.getByRole("button", { name: "Open" }).first().click();
+    await page.getByText("No booking").waitFor();
+    assert.ok(!(await page.locator("#view").innerText()).includes("PRIVATE"));
+    await shot("7-partner");
     assert.deepEqual(errors, []);
     assert.ok(urls.every(url => new URL(url).origin === env.origin && !new URL(url).search.includes("acs_")), "no external request and no secret in a URL");
   });
