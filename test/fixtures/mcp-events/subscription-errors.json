@@ -130,6 +130,25 @@
           "retryable": false
         }
       }
+    },
+    {
+      "label": "invalid cursor",
+      "params": {
+        "name": "relay.message",
+        "delivery": {
+          "url": "https://connectors.api.openai.com/fixture",
+          "secret": "whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        },
+        "cursor": "evt_not-a-sequence"
+      },
+      "error": {
+        "code": -32602,
+        "message": "cursor is not a cursor issued by this server.",
+        "data": {
+          "stage": "arguments",
+          "retryable": false
+        }
+      }
     }
   ]
 }
