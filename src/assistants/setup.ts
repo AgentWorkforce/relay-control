@@ -8,6 +8,7 @@ export function createHostedAssistants(store: ControlPlaneStore, config: Selfhos
   fetches: { relaycast?: typeof fetch; webhook?: typeof fetch } = {}): HostedAssistants {
   return new HostedAssistants({
     database: store.database, keyring: config.encryptionKeyring, publicOrigin: new URL(config.publicBaseUrl).origin,
+    pageOrigin: new URL(config.dashboardUrl).origin,
     webhookOrigins: config.assistantWebhookOrigins ?? [], ...(fetches.webhook ? { fetchImpl: fetches.webhook } : {}),
     inboxes: new AssistantInboxes({ database: store.database, keyring: config.encryptionKeyring,
       gateOnly: Boolean(config.relaygatePublicUrl), binding: workspaceId => store.existingRelaycastBinding(workspaceId),

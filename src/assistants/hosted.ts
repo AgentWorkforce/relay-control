@@ -48,7 +48,9 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
 const scopeOf = (app: App, actor: Actor) => JSON.stringify([app.id, app.environment, actor.organizationId, actor.userId]);
 
 export type HostedDeps = {
-  database: Database; keyring: EncryptionKeyring; publicOrigin: string; inboxes: AssistantInboxes;
+  database: Database; keyring: EncryptionKeyring; publicOrigin: string;
+  /** Where the customer signs in, so their session cookie reaches the hosted pages. */
+  pageOrigin: string; inboxes: AssistantInboxes;
   webhookOrigins: readonly string[]; fetchImpl?: typeof fetch;
 };
 
@@ -142,7 +144,7 @@ export class HostedAssistants {
       VALUES ($1,$2,$3,$4,$5,$6,now()+make_interval(mins => $7)) RETURNING *`,
     [id, app.id, actor.organizationId, actor.userId, hashSecret(secret), input.returnUrl ?? null, CONNECT_MINUTES])).rows[0]!;
     // The secret stays in the fragment, so it reaches no server or access log.
-    return { id, url: `${this.deps.publicOrigin}/assistant-connect/${id}#${secret}`, expiresAt: row.expires_at.toISOString() };
+    return { id, url: `${this.deps.pageOrigin}/cloud/assistant-connect/${id}#${secret}`, expiresAt: row.expires_at.toISOString() };
   }
 
   async session(app: App, actor: Actor, id: string) {

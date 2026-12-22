@@ -6,9 +6,8 @@ ordinary backend and a business agent use the same API.
 
 Off by default. Select `assistants` in `SELFHOST_FEATURES`. While it is off every
 route answers 404 before authentication. This is the hosted backend for the
-request contract in [assistant-client.md](assistant-client.md). The hosted
-connect page, approval page and partner dashboard are not part of it yet: the
-setup URL points at `/assistant-connect/{id}`, which nothing serves today.
+request contract in [assistant-client.md](assistant-client.md). The partner
+dashboard is not part of it yet.
 
 ## Status
 
@@ -68,6 +67,24 @@ Grok routine's sender filter.
 A different Relay account is refused with 409 `wrong_account`. There is no owner
 transfer.
 
+## Customer pages
+
+Control serves two pages on the dashboard origin, so the customer's sign-in
+cookie reaches them:
+
+- `/cloud/assistant-connect/{id}`: the setup URL. Shows the application, the
+  customer's account there and what can be shared, then connects one assistant
+  after explicit consent. The secret moves from the fragment to this tab's
+  session storage, so it survives sign-in.
+- `/cloud/assistant-connections`: reviews private drafts, shares exact text,
+  keeps a draft private, and disconnects. **Keep private** calls no route. If the
+  draft changed after it was shown, sharing is refused and the new one is shown.
+
+Both are static shells that allow only their own nonced script and load nothing
+external. Data comes from the customer routes above. To run the browser test,
+set `ASSISTANT_PLAYWRIGHT_MODULE` and `ASSISTANT_CHROMIUM` and run
+`test/assistant-pages.test.ts`.
+
 ## Private inbox
 
 Control registers one Relay identity per customer and workspace and keeps its
@@ -96,7 +113,8 @@ the connection is revoked and its pending requests become `cancelled`.
 
 ## Not done
 
-- Hosted connect, approval and dashboard pages, SDK and OpenAPI for these paths.
+- The partner dashboard, SDK and OpenAPI for these paths.
+- Telling the customer about a new question. They open the connections page.
 - A reconnect that pins the same assistant. Today a partner starts a new setup.
 - Server-side retry of an uncertain send. The partner repeats the same request.
 - Retention limits for questions and answers. Use synthetic data until set.
