@@ -421,8 +421,8 @@ paths:
           description: Method not allowed
   /internal/v1/mcp/events/provider:
     post:
-      summary: Enqueue a verified GitHub or Slack event for hosted MCP
-      description: The trusted publisher verifies the provider delivery and resolves the Control workspace. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
+      summary: Enqueue a verified provider event for hosted MCP
+      description: The trusted publisher verifies the provider delivery and names the workspace. Version 2 carries any event in the provider event catalogue, already normalized. The two shapes without a version are kept until the publisher sends version 2. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
       requestBody:
         required: true
         content:
@@ -430,9 +430,40 @@ paths:
             schema:
               oneOf:
                 - type: object
+                  required: [version, catalogVersion, name, provider, workspaceId, sourceId, occurredAt, fields, summary]
+                  properties:
+                    version: { type: integer, enum: [2] }
+                    catalogVersion: { type: string, minLength: 1, maxLength: 128, description: "The publisher's event catalogue version. A difference is logged, never refused." }
+                    name: { type: string, minLength: 1, maxLength: 128, description: "Catalogue event name, for example github.pull_request." }
+                    provider: { type: string, minLength: 1, maxLength: 64 }
+                    eventType: { type: string }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, the same id prefixed with rw_, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
+                    connectionId: { type: string, description: "Informational. Never compared with a subscription." }
+                    providerAccountId: { type: string, minLength: 1, maxLength: 256, description: "The provider's own id for the installation (GitHub installation id, Slack team id). Finds the connection that connectionId filters name." }
+                    sourceId: { type: string, minLength: 1, maxLength: 512, description: "Dedupe identity, the same for retries and for every ingress route." }
+                    deliveryId: { type: string }
+                    occurredAt: { type: [string, "null"], format: date-time }
+                    fields:
+                      type: object
+                      maxProperties: 32
+                      description: "Filterable and display fields, sent in the wake payload. At most 8 KiB in total, 1024 bytes per string, 64 items per list and 256 bytes per list item. The names agent, summary and text are reserved."
+                      additionalProperties:
+                        oneOf:
+                          - { type: [string, number, boolean, "null"] }
+                          - { type: array, maxItems: 64, items: { type: string } }
+                    summary: { type: string, minLength: 1, description: "Cut to 200 characters." }
+                    detail: { type: object, description: "Returned by get_event only. At most 64 KiB." }
+                    recordRef:
+                      type: object
+                      description: "Where the full provider record is. Returned by get_event only."
+                      properties:
+                        id: { type: string, maxLength: 512 }
+                        url: { type: string, maxLength: 4096 }
+                        path: { type: string, maxLength: 4096 }
+                - type: object
                   required: [workspaceId, name, eventType, payload]
                   properties:
-                    workspaceId: { type: string, format: uuid }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, the same id prefixed with rw_, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
                     name: { type: string, enum: [github.pull_request] }
                     eventType: { type: string }
                     payload: { type: object }
@@ -440,7 +471,7 @@ paths:
                 - type: object
                   required: [workspaceId, name, connectionId, record]
                   properties:
-                    workspaceId: { type: string, format: uuid }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, the same id prefixed with rw_, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
                     name: { type: string, enum: [slack.message.created] }
                     connectionId: { type: string }
                     record:
@@ -463,8 +494,9 @@ paths:
                   queued: { type: integer, minimum: 0 }
         "400": { description: Invalid envelope }
         "401": { description: Publisher authentication failed }
-        "404": { description: Provider events are disabled }
-        "413": { description: Envelope too large }
+        "404": { description: "Provider events are disabled (not_found), or workspaceId does not match exactly one workspace (workspace_not_found)" }
+        "409": { description: "This server's catalogue does not have the event yet (unknown_event). Retry with backoff." }
+        "413": { description: "Envelope too large, or a version 2 event over a limit (event_too_large, with the limit)" }
   /.well-known/oauth-protected-resource/cloud/api/v1/mcp/relay-events:
     get:
       operationId: mcpChatGptRelayEventsMetadata

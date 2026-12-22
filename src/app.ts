@@ -2361,9 +2361,7 @@ export function createApp(input: {
         return json(response, 401, { error: "unauthorized" }, true);
       }
       const result = await acceptProviderEnvelope(store.database, await bodyText(request), input.now?.() ?? new Date(), config.mcpOAuth.shepherds);
-      return result === null
-        ? json(response, 400, { error: "invalid_request" }, true)
-        : json(response, 202, result, true);
+      return json(response, result.status, result.body, true);
     }
 
     if (request.url === enrollmentPath || request.url === verifierPath) {

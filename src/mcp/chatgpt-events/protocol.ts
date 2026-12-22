@@ -6,8 +6,6 @@ import { SLACK_MESSAGE_CREATED_EVENT, parseSlackMessageCreatedArguments } from "
 export const CHATGPT_EVENTS_PATH = "/api/v1/mcp/relay-events";
 export const RELAY_MESSAGE_EVENT = "relay.message";
 export const RELAY_CHANNEL_MESSAGE_EVENT = "relay.channel_message";
-export type ChatEventName = typeof RELAY_MESSAGE_EVENT | typeof RELAY_CHANNEL_MESSAGE_EVENT
-  | typeof GITHUB_PULL_REQUEST_EVENT | typeof SLACK_MESSAGE_CREATED_EVENT;
 export const MAX_DELIVERY_ATTEMPTS = 8;
 export const CHECK_TTL_MS = 10 * 60_000;
 export const DAY_MS = 24 * 60 * 60_000;
@@ -70,7 +68,7 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
   let filters: Record<string, unknown> = {};
   if (name !== RELAY_MESSAGE_EVENT) {
     try {
-      filters = name === GITHUB_PULL_REQUEST_EVENT ? parseGitHubPullRequestArguments(args) : parseSlackMessageCreatedArguments(args);
+      filters = name === GITHUB_PULL_REQUEST_EVENT ? parseGitHubPullRequestArguments(args) : parseSlackMessageCreatedArguments(args, !requireSecret);
     } catch (error) {
       throw new ChatEventsError(error instanceof Error ? error.message : "Invalid subscription arguments.");
     }
