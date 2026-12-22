@@ -10,6 +10,7 @@ import { ChatEvents, relayEvent, type RelayEvent } from "./service.js";
 import { GITHUB_PULL_REQUEST_EVENT, matchesGitHubPullRequestFilter, type GitHubPullRequestEvent } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, matchesSlackMessageCreatedFilter, type SlackMessageCreatedEvent } from "./slack-message.js";
 import { truncateEventText } from "./event-text.js";
+import { withinChannelLimit } from "./channel-policy.js";
 import { retireChatCallbacks } from "./retire.js";
 
 import { NOTION_PAGE_UPDATED_EVENT, matchesNotionPageUpdatedFilter, type notionPageUpdatedEventFrom } from "./notion-page.js";
@@ -325,7 +326,7 @@ export class ChatEventsWorker {
           }, channel ? RELAY_CHANNEL_MESSAGE_EVENT : undefined);
           const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING id`, [id, sub.grant_id, row.id, remote.name, now, full]);
-          if (inserted.rows.length && (!channel || await this.withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
+          if (inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
             && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
             || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
             await tx.query("INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at) VALUES ($1, $2, $3)", [id, sub.id, now]);
@@ -341,21 +342,6 @@ export class ChatEventsWorker {
     const ackSignal = this.requestSignal();
     for (const id of stored) await via.acknowledgeDelivery(token, id, ackSignal);
     await this.advanceCursor(database, row, position);
-  }
-
-  private async withinChannelLimit(tx: SqlExecutor, participant: string,
-    channel: { channelId: string; replyThreadId: string; senderKind: string | null }, now: Date, messageId: string) {
-    const counts = (await tx.query<{ channel: number; thread: number; agents: number }>(`SELECT
-      count(DISTINCT e.payload->'data'->>'messageId')::int AS channel,
-      count(DISTINCT e.payload->'data'->>'messageId') FILTER (WHERE e.payload->'data'->>'replyThreadId' = $4)::int AS thread,
-      count(DISTINCT e.payload->'data'->>'messageId') FILTER (WHERE e.payload->'data'->>'replyThreadId' = $4
-        AND e.payload->'data'->>'senderKind' IS DISTINCT FROM 'human')::int AS agents
-      FROM mcp_chat_events e WHERE e.participant_id = $1 AND e.created_at > $2
-        AND e.payload->>'name' = 'relay.channel_message' AND e.payload->'data'->>'channelId' = $3
-        AND e.payload->'data'->>'messageId' <> $5
-        AND EXISTS (SELECT 1 FROM mcp_chat_event_deliveries d WHERE d.event_id = e.id)`,
-    [participant, new Date(now.getTime() - 10 * 60_000), channel.channelId, channel.replyThreadId, messageId])).rows[0]!;
-    return counts.channel < 20 && counts.thread < 6 && (channel.senderKind === "human" || counts.agents < 2);
   }
 
   private async advanceCursor(tx: SqlExecutor, row: InboxRow, position: number) {
@@ -470,9 +456,9 @@ export class ChatEventsWorker {
             if (stopped.rows.length) await tx.query(`UPDATE mcp_chat_event_deliveries SET status = 'failed'
               WHERE subscription_id = $1 AND status IN ('pending', 'sending')`, [row.subscription_id]);
           }
-          const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
+          const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5, delivered_at = CASE WHEN $4 = 'delivered' THEN $6 ELSE delivered_at END
             WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
-          [row.event_id, row.subscription_id, row.attempts, status, new Date(now.getTime() + deliveryRetryDelay(row.attempts))]);
+          [row.event_id, row.subscription_id, row.attempts, status, new Date(now.getTime() + deliveryRetryDelay(row.attempts)), now]);
           if (status === "pending" && updated.rows.length) {
             await this.events.retryReplaced(tx, row.grant_id, row.subscription_id, row.participant_id, this.now());
           }

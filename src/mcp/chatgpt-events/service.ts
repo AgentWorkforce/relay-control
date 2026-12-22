@@ -4,15 +4,16 @@ import { decryptSecret, encryptSecret, hashSecret, secureEqual, type EncryptionK
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
-import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter, type ChatEventName } from "./protocol.js";
-import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
-import { SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS } from "./slack-message.js";
+import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT, RELAY_MESSAGE_EVENT, parseSubscription, hasOtherSenderFilter, senderFilterKey, withoutSelfSenderFilter, type ChatEventName } from "./protocol.js";
+import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS, matchesGitHubPullRequestFilter } from "./github-pull-request.js";
+import { SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS, matchesSlackMessageCreatedFilter } from "./slack-message.js";
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
 import { messageSteps, replyPreference, type ReplyChoice } from "./replies.js";
 import { jsonbEventFields } from "./event-text.js";
+import { withinChannelLimit } from "./channel-policy.js";
 import { retireChatCallbacks } from "./retire.js";
 
-import { NOTION_PAGE_UPDATED_EVENT, NOTION_PAGE_UPDATED_NEXT_STEPS } from "./notion-page.js";
+import { NOTION_PAGE_UPDATED_EVENT, NOTION_PAGE_UPDATED_NEXT_STEPS, matchesNotionPageUpdatedFilter } from "./notion-page.js";
 
 import { rotateDestination, type CallbackDestination } from "./destination.js";
 
@@ -198,13 +199,74 @@ export class ChatEvents {
         if (relayWake && !identity && await this.hasUnboundChatIdentity(tx, grant, relay, now)) {
           await this.sendIdentityCheck(tx, grant, id, "subscribe", now);
         }
-        return { id, refreshBefore: refreshBefore.toISOString(), truncated: false, cursor: null };
+        const active = (await tx.query<{ status: string }>("SELECT status FROM mcp_chat_event_subscriptions WHERE id = $1", [id])).rows[0]?.status === "active";
+        const replay = args.cursor !== null && active ? await this.replay(tx, grant, id, inbox.id, args, now) : { truncated: false, ceiling: null };
+        const watermark = await this.watermark(tx, grant, id, inbox.id, args.name);
+        const lastDelivery = (await tx.query<{ at: string | Date | null }>("SELECT max(delivered_at) AS at FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [id])).rows[0]?.at;
+        return { id, refreshBefore: refreshBefore.toISOString(), truncated: replay.truncated,
+          cursor: replay.ceiling === null ? watermark : String(Math.min(Number(watermark), replay.ceiling)),
+          deliveryStatus: { active, lastDeliveryAt: lastDelivery ? new Date(lastDelivery).toISOString() : null, lastError: active ? null : "replaced by a newer chat on this connector" },
+          _meta: { "io.agentrelay/inbox": { name: inbox.name, address: inbox.name } } };
       });
       if (result) return result;
       stage = "inbox";
       defaultInbox = await openDefault();
     }
     } catch (error) { throwAtSubscribeStage(error, stage); }
+  }
+
+  private async watermark(tx: SqlExecutor, grant: string, id: string, participant: string, name: string) {
+    const owed = (await tx.query<{ seq: string | null }>(`SELECT min(p.seq)::text AS seq
+      FROM mcp_chat_event_deliveries d JOIN mcp_chat_event_positions p ON p.event_id = d.event_id
+      WHERE d.subscription_id = $1 AND d.status IN ('pending', 'sending')`, [id])).rows[0]?.seq;
+    if (owed !== null && owed !== undefined) return String(Number(owed) - 1);
+    const head = (await tx.query<{ seq: string }>(`SELECT coalesce(max(p.seq), 0)::text AS seq FROM mcp_chat_events e
+      JOIN mcp_chat_event_positions p ON p.event_id = e.id WHERE e.grant_id = $1 AND e.participant_id = $2
+      AND (e.payload->>'name' = $3 OR ($3 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message'))`, [grant, participant, name])).rows[0];
+    return head?.seq ?? "0";
+  }
+
+  private async replay(tx: SqlExecutor, grant: string, id: string, participant: string,
+    args: ReturnType<typeof parseSubscription>, now: Date) {
+    const scan = async function* () {
+      let after = args.cursor;
+      for (;;) {
+        const rows = (await tx.query<{ id: string; seq: string | number; created_at: string | Date; payload: RelayEvent }>(`SELECT e.id, p.seq, e.created_at, e.payload
+      FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
+      WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3 AND e.check_subscription_id IS NULL
+      AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message'))
+      AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries d WHERE d.event_id = e.id AND d.subscription_id = $5)
+      ORDER BY p.seq LIMIT 500`, [grant, participant, after, args.name, id])).rows;
+        for (const row of rows) { after = Number(row.seq); yield row; }
+        if (rows.length < 500) return;
+      }
+    };
+    const window = now.getTime() - 7 * DAY_MS;
+    let truncated = false;
+    let count = 0;
+    let ceiling: number | null = null;
+    const matches = args.name === GITHUB_PULL_REQUEST_EVENT ? matchesGitHubPullRequestFilter
+      : args.name === SLACK_MESSAGE_CREATED_EVENT ? matchesSlackMessageCreatedFilter
+        : args.name === NOTION_PAGE_UPDATED_EVENT ? matchesNotionPageUpdatedFilter : null;
+    for await (const row of scan()) {
+      if (new Date(row.created_at).getTime() < window) { truncated = true; continue; }
+      if (matches ? !matches(args.filters, row.payload.data)
+        : hasOtherSenderFilter(args.from, String(row.payload.data.agent))
+          && senderFilterKey(String(row.payload.data.from ?? "")) !== args.from) continue;
+      // A channel wake's short live window and loop cap still apply on replay.
+      if (row.payload.name === RELAY_CHANNEL_MESSAGE_EVENT) {
+        if (new Date(row.created_at).getTime() < now.getTime() - 10 * 60_000) continue;
+        const channel = row.payload.data;
+        if (!await withinChannelLimit(tx, participant, { channelId: String(channel.channelId),
+          replyThreadId: String(channel.replyThreadId), senderKind: typeof channel.senderKind === "string" ? channel.senderKind : null }, now, String(channel.messageId))) continue;
+      }
+      if (count >= 500) { truncated = true; break; }
+      await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at)
+        VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [row.id, id, now]);
+      count++;
+      ceiling = Number(row.seq);
+    }
+    return { truncated, ceiling: count >= 500 && truncated ? ceiling : null };
   }
 
   async unsubscribe(oauth: McpOAuthConnection, params: Record<string, unknown>) {
