@@ -571,10 +571,12 @@ a 404, a timeout, an error, an id past the bound) is treated as unreadable.
   `session_id` (declared in its metadata, or synced from Desktop's
   `native_session_id`) is shown for the caller's own agents (`is_mine`), and
   for any other agent only when the same check as `list_team_activity` proves
-  the caller can read that session. Otherwise `session_id`, `session_kind` and
-  `session_attribution` are null, as for an agent that declares no session,
-  with nothing saying a claim was hidden (`session_unavailable_reason` stays
-  null). Only the returned page is checked: at most 40 ids, 4 at a
+  the caller can read that session. Otherwise the agent is listed exactly as
+  it would be with no session: `session_id` and `session_attribution` are
+  null, `session_kind` is the kind its metadata records (or null), and
+  `session_unavailable_reason` is what a sessionless agent gets (null, or
+  `enrichment_failed` / `ambiguous_sync` from the Desktop lookup), so nothing
+  says a session was hidden. Only the returned page is checked: at most 40 ids, 4 at a
   time, within 5 seconds. A connection that does not read with a person's read
   token gets no session ids for other people's agents, and a failed check
   hides the id.

@@ -19,7 +19,8 @@ import {
 } from "../messaging/desktop-identities.js";
 import type { McpContext, McpMember } from "./context.js";
 import {
-  isListedRelayAgent, rankTeamAgents, readableSessionBindings, rosterAgent, ROSTER_TIMEOUT_MS, withinRelayRead, withoutBinding,
+  isListedRelayAgent, metadataSessionKind, rankTeamAgents, readableSessionBindings, rosterAgent, ROSTER_TIMEOUT_MS,
+  withinRelayRead,
 } from "./team-activity.js";
 import { buildAgentCard, cardMetadata, cardSummary, recipientCard, type SetCardInput } from "./relay-agent-cards.js";
 import { loadRelayAgentOwners, relayAgentOwnerTarget } from "./relay-agent-owners.js";
@@ -1175,38 +1176,51 @@ function createRelayService(context: McpContext) {
     ]);
     return listed
       .map(agent => {
-        const row = rosterAgent(agent, people, userId, workspaceId, owners?.get(agent.id));
-        const session = row.session_attribution ? null : synced.sessions.get(agent.id);
-        const unavailableReason = row.session_attribution || session ? null
-          : synced.failed ? "enrichment_failed" as const
-            : synced.ambiguous.has(agent.id) ? "ambiguous_sync" as const : null;
-        return { ...row,
-          ...(session ? { session_id: session.sessionId, session_kind: session.sessionKind, session_attribution: "synced" as const } : {}),
-          session_unavailable_reason: unavailableReason,
-          ...cardSummary(agent.metadata, agent) };
+        const base = rosterAgent(agent, people, userId, workspaceId, owners?.get(agent.id));
+        const session = base.session_attribution ? null : synced.sessions.get(agent.id);
+        const card = cardSummary(agent.metadata, agent);
+        const build = (binding: {
+          session_id: string | null; session_kind: string | null; session_attribution: "declared" | "synced" | null;
+          session_unavailable_reason: "enrichment_failed" | "ambiguous_sync" | null;
+        }) => ({ ...base, ...binding, ...card });
+        // The row this agent gets with no session binding at all. A binding
+        // the caller may not read is replaced by exactly this row, so a
+        // hidden session looks the same as no session.
+        const sessionless = build({
+          session_id: null, session_kind: metadataSessionKind(agent.metadata), session_attribution: null,
+          session_unavailable_reason: synced.failed ? "enrichment_failed" : synced.ambiguous.has(agent.id) ? "ambiguous_sync" : null,
+        });
+        const row = session
+          ? build({ session_id: session.sessionId, session_kind: session.sessionKind, session_attribution: "synced", session_unavailable_reason: null })
+          : base.session_attribution
+            ? build({ session_id: base.session_id, session_kind: base.session_kind, session_attribution: base.session_attribution,
+              session_unavailable_reason: null })
+            : sessionless;
+        return { row, sessionless };
       })
-      .filter(agent => status === "all" || (status === "live" ? agent.online : !agent.online));
+      .filter(({ row: agent }) => status === "all" || (status === "live" ? agent.online : !agent.online));
   }
 
-  type RosterRow = Awaited<ReturnType<typeof roster>>[number];
+  type RosterEntry = Awaited<ReturnType<typeof roster>>[number];
   /**
    * A roster row's session binding (declared, or synced from Desktop) is
    * shown only for the caller's own agent or a session the caller may read,
-   * by list_team_activity's rule (readableSessionBindings): otherwise the
-   * binding is dropped exactly as list_team_activity drops it, with nothing
-   * saying a session was hidden (the row's session_unavailable_reason, null
-   * for a row that had a session, stays null). The readability
+   * by list_team_activity's rule (readableSessionBindings). Otherwise the row
+   * is the agent's sessionless row, exactly as the same agent would be listed
+   * with no session (its metadata session kind and the Desktop enrichment
+   * outcome included), so nothing says a session was hidden. The readability
    * probes are bounded and run concurrently over the returned page only; a
    * failed or unavailable check hides the binding.
    */
-  async function withReadableSessions(rows: RosterRow[]): Promise<RosterRow[]> {
+  async function withReadableSessions(entries: RosterEntry[]) {
+    const rows = entries.map(({ row }) => row);
     const others = rankTeamAgents(rows.filter(row => row.session_id && !row.is_mine)).map(row => row.session_id!);
     if (!others.length) return rows;
     const readable = await readableSessionBindings(context, others, Date.now() + ROSTER_SESSION_PROBE_MS)
       .catch(() => new Set<string>());
     if (!readable) return rows;
-    return rows.map(row => row.session_id && !row.is_mine && !readable.has(row.session_id)
-      ? withoutBinding(row) : row);
+    return entries.map(({ row, sessionless }) => row.session_id && !row.is_mine && !readable.has(row.session_id)
+      ? sessionless : row);
   }
 
   async function addressFor(name: string, bestEffort = false, dir: Directory = directory()): Promise<string | null> {
@@ -2320,7 +2334,7 @@ function createRelayService(context: McpContext) {
       const query = input.query?.toLowerCase();
       const person = input.person?.toLowerCase();
       const agents = await roster(input.status, await context.members(), input.include_stale, await callerDirectory(input.as));
-      const matching = agents.filter(agent =>
+      const matching = agents.filter(({ row: agent }) =>
         (!person || (person === "me" ? agent.is_mine
           : agent.owner?.user_id.toLowerCase() === person || agent.owner?.name.toLowerCase().includes(person))) &&
         (!query || [agent.name, agent.address, agent.description, agent.where].some(value => value?.toLowerCase().includes(query))));

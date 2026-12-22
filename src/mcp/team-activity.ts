@@ -190,6 +190,11 @@ export function relayAgentSessionId(metadata: Record<string, unknown>): { sessio
     ? metadata.session_kind.trim() : null };
 }
 
+/** The session kind a roster row shows for an agent with no validated session binding. */
+export function metadataSessionKind(metadata: Record<string, unknown>): string | null {
+  return text(metadata.session_kind);
+}
+
 export function rosterAgent(agent: RosterAgent, people: readonly McpMember[], userId: string, workspaceId: string,
   trustedOwner?: McpMember) {
   const meta = agent.metadata;
@@ -209,7 +214,7 @@ export function rosterAgent(agent: RosterAgent, people: readonly McpMember[], us
     description: description.replace(/\s+/g, " ").slice(0, 4000),
     owner: owner ? { user_id: owner.userId, name: owner.name ?? owner.email ?? owner.userId } : null,
     is_mine: owner?.userId === userId,
-    session_id: session?.sessionId ?? null, session_kind: session?.sessionKind ?? text(meta.session_kind),
+    session_id: session?.sessionId ?? null, session_kind: session?.sessionKind ?? metadataSessionKind(meta),
     session_attribution: session ? "declared" as const : null,
   };
 }
@@ -396,9 +401,7 @@ export async function readableSessionBindings(
 }
 
 /** The roster entry without its session binding; the agent itself stays listed. */
-export function withoutBinding<T extends { session_id: string | null; session_kind: string | null; session_attribution: string | null }>(
-  agent: T,
-): T {
+function withoutBinding(agent: TeamAgent): TeamAgent {
   return { ...agent, session_id: null, session_kind: null, session_attribution: null };
 }
 
