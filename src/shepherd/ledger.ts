@@ -364,8 +364,8 @@ function watchReasons(item: WatchItem, workflow: "pulls" | "branches") {
 // Recheck under the task lock. A task may have been created or edited
 // during discovery, so its revision alone cannot rule out a negative scan.
 async function observed(tx: SqlExecutor, s: LedgerScope, r: Row, workflow: "pulls" | "branches", key: string) {
-  const [row] = (await tx.query<{ evidence: WatchItem; fault: string | null }>(`
-    SELECT o.evidence,w.fault FROM shepherd_observations o
+  const [row] = (await tx.query<{ evidence: WatchItem; fault: string | null; verified_at: Date }>(`
+    SELECT o.evidence,w.fault,o.verified_at FROM shepherd_observations o
     JOIN shepherd_watch w USING (workspace_id,user_id,repo_id,workflow)
     WHERE o.workspace_id=$1 AND o.user_id=$2 AND o.repo_id=$3 AND o.workflow=$4 AND o.ref_key=$5`,
     [s.workspaceId, s.userId, s.repoId, workflow, key])).rows;
@@ -374,19 +374,26 @@ async function observed(tx: SqlExecutor, s: LedgerScope, r: Row, workflow: "pull
   if (!item || row.fault === "shepherd_repo_denied" || item.key !== key || item.errors.length ||
       !sha.safeParse(item.head).success || !sha.safeParse(item.base).success) fail("verification_blocked");
   if (r.details.branch !== undefined && item.branch !== r.details.branch) return;
-  return item;
+  return { ...item, verifiedAt: row.verified_at };
 }
 
 async function verifyWatchedClosure(tx: SqlExecutor, s: LedgerScope, r: Row) {
   const d = r.details;
   if (s.workflow === "pulls" && r.pr_url) {
     if (r.ci_state !== "passing" || d.unresolvedFeedback !== 0) fail("verification_blocked");
-    // The open-only watch cannot supersede a verified terminal PR review.
-    if (r.pr_state === "merged" || r.pr_state === "closed") return;
     const pr = d.resources.find(k => k.startsWith("pr:"));
     if (!pr) return fail("verification_blocked");
     const item = await observed(tx, s, r, "pulls", "pull:" + pr.slice(3));
-    if (item && item.head === d.head && watchReasons(item, "pulls").length) fail("verification_blocked");
+    if (!item) return;
+    // A scan skipped by the edit fence still publishes its verified facts.
+    // A newer open-PR result invalidates an earlier terminal snapshot (the
+    // PR may have reopened) or an obsolete head. Ties fail closed. An older
+    // observation cannot override a later independently verified final push.
+    if (r.pr_state === "merged" || r.pr_state === "closed" || item.head !== d.head) {
+      if (!r.pr_checked_at || +item.verifiedAt >= +r.pr_checked_at) fail("verification_blocked");
+      return;
+    }
+    if (watchReasons(item, "pulls").length) fail("verification_blocked");
   } else if (s.workflow === "branches" && d.branch?.startsWith("review/")) {
     const item = await observed(tx, s, r, "branches", "branch:" + d.branch);
     if (!item || item.head !== d.head || item.base !== d.reviewedBase ||

@@ -460,3 +460,24 @@ test("branch review is bound to main and CI without releasing a hold or an uncer
   await run({ ...close, revision: 10 });
   assert.equal((await get()).state, "done");
 });
+
+test("a late open-PR observation fences stale heads and reopened terminal reviews even after an unrelated edit", async t => {
+  for (const prState of ["open", "closed"] as const) {
+    const { now, apply, run, get, proof, review, refresh, check, close } = await readinessFixture(t, "pulls");
+    const snapshot = { ...proof, prState };
+    const verified = { ...refresh, review: { ...review, prState } };
+    await run({ ...verified, revision: 0 }, snapshot);
+    const started = now();
+    await run({ ...check, revision: 1, note: "unrelated edit" });
+    const head = prState === "open" ? "c".repeat(40) : proof.head;
+    await apply({ ci: "failing", ready: false, head }, started);
+    assert.equal((await get()).revision, 2, "do not clobber concurrent edits");
+    await assert.rejects(run({ ...close, revision: 2 }), /verification_blocked/);
+    // Even a clean scan of the different head or reopened PR is not a review.
+    await apply({ head }, started);
+    await assert.rejects(run({ ...close, revision: 2 }), /verification_blocked/);
+    await run({ ...verified, revision: 2 }, snapshot);
+    await run({ ...close, revision: 3 });
+    assert.equal((await get()).state, "done", "new provider proof supersedes older open-only discovery");
+  }
+});

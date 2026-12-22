@@ -101,8 +101,10 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   After a CI failure or pending check, verify passing CI before clearing
   the watch block. Watched PRs require passing CI and zero unresolved
   feedback. An open PR's clean review cannot contradict the observed
-  blockers on its head. A verified terminal PR can supersede the open-only
-  watch. Neither `ready` nor `landed` substitutes for independent verification.
+  blockers on its head. A newer open-PR observation after a terminal
+  review or on another head requires a fresh review, including when a
+  concurrent edit prevented a watch update. Ties fail closed. A later
+  verified terminal PR can supersede the open-only watch. Neither `ready` nor `landed` substitutes for independent verification.
 - A task tracks one head. In a `branches` workflow use separate branch
   and PR tasks with a dependency or link. Combining these claims returns
   `separate_branch_and_pull` even when both SHAs currently match. In a
