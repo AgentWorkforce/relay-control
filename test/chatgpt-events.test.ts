@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import test from "node:test";
+import { MCP_EVENT_REGISTRY } from "@relayfile/mcp-events";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, hashSecret } from "../src/crypto.js";
@@ -819,6 +820,9 @@ test("version 2 refuses unknown events with their own code, and bad envelopes, b
   assert.deepEqual(await f.post(eventEnvelope(id, { name: "acme.widget", provider: "acme" })), [409, { error: "unknown_event" }]);
   assert.deepEqual(await f.post(eventEnvelope(id, { catalogVersion: "newer", addedLater: true })), [202, { queued: 0 }]);
   assert.deepEqual(await f.post(eventEnvelope(id, { name: "github.branch" })), [202, { queued: 0 }]);
+  assert.equal(MCP_EVENT_REGISTRY.list().length, 10);
+  for (const { name, providerId } of MCP_EVENT_REGISTRY.list())
+    assert.deepEqual(await f.post(eventEnvelope(id, { name, provider: providerId, catalogVersion: MCP_EVENT_REGISTRY.catalogVersion })), [202, { queued: 0 }], name);
   const fields = eventEnvelope(id).fields;
   for (const over of [{ version: 3 }, { version: null }, { provider: "slack" }, { sourceId: "" }, { occurredAt: "yesterday" }, { occurredAt: undefined },
     { catalogVersion: undefined }, { summary: undefined }, { workspaceId: "a\0b" }, { fields: { ...fields, agent: "someone" } },
@@ -2209,6 +2213,40 @@ test("provider failures alert once after the old failure window while delivery s
   assert.deepEqual(alerts[0]!.payload.detail.failedProviderEventIds, [provider]);
   await f.database.query("DELETE FROM mcp_chat_events WHERE grant_id = $1", [f.owner.grantId]);
   assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_failures")).rows[0]?.count, 0, "retention removes failure-age metadata");
+});
+
+test("partial recovery after a twelve-hour provider outage creates no repeat missed-event alerts", async t => {
+  const f = await shepherdFixture(t);
+  await f.sub("github.pull_request", { repo: "acme/repo" }, "partial-recovery", "work");
+  const alerts = async () => (await f.database.query<{ count: number }>(
+    "SELECT count(*)::int AS count FROM mcp_chat_events WHERE payload->'detail' ? 'failedProviderEventIds'")).rows[0]!.count;
+  f.callback.status = 503;
+  for (let minute = 0; minute < 12 * 60; minute++) {
+    if (minute % 24 === 0) assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, {
+      sourceId: `partial-recovery-${minute}`, fields: { repo: "acme/repo", pullNumber: minute + 1,
+        event: "pull_request", action: "opened", messageId: `partial-recovery-${minute}` } })), [202, { queued: 1 }]);
+    await f.worker.deliver();
+    if (minute % 10 === 0) await f.reconciler.runOnce(f.clock());
+    f.advance(60_000);
+  }
+  const before = await alerts();
+  assert.ok(before > 1, "new missed facts raised alerts during the outage");
+  const firstSuccess = f.callbacks.length;
+  f.callback.status = 202;
+  let rounds = 0;
+  for (;;) {
+    const pending = (await f.database.query<{ due: Date | null }>(`SELECT min(d.next_attempt_at) AS due
+      FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id=d.event_id
+      WHERE e.payload->>'name'='github.pull_request' AND d.status='pending'`)).rows[0]!.due;
+    if (!pending) break;
+    assert.ok(++rounds <= 30, "provider recovery makes progress");
+    f.advance(Math.max(0, +new Date(pending) - +f.clock()));
+    await f.worker.deliver();
+    await f.reconciler.runOnce(f.clock());
+    assert.equal(await alerts(), before, "a shrinking set of already-announced failures creates no new alert");
+  }
+  assert.ok(rounds > 1, "events recover at different retry times");
+  assert.equal(f.callbacks.slice(firstSuccess).filter(event => event.name === "github.pull_request").length, 30);
 });
 
 test("handover does not restart an exhausted shepherd wake but keeps ordinary retry work", async t => {
