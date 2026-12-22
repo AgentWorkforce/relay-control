@@ -1,14 +1,16 @@
 import { parseShepherds, type ShepherdBinding } from "../src/shepherd/bindings.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, hashSecret } from "../src/crypto.js";
-import { deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS } from "../src/mcp/chatgpt-events/protocol.js";
+import { deliveryAttemptLimit, deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS, SHEPHERD_DELIVERY_ALERT_MS } from "../src/mcp/chatgpt-events/protocol.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
+import { ShepherdReconciler } from "../src/shepherd/reconcile.js";
+import type { StoredRelayEvent } from "../src/mcp/chatgpt-events/service.js";
 import { acceptProviderEnvelope, PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { githubPullRequestEventFrom } from "../src/mcp/chatgpt-events/github-pull-request.js";
 import { slackMessageCreatedEventFrom } from "../src/mcp/chatgpt-events/slack-message.js";
@@ -35,7 +37,8 @@ type Subscription = { id: string; agent_name: string; status: string; chat_ident
 type Check = { id: string; subscription_id: string; check_trigger: string };
 type Callback = { signature?: string; subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
-async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch) {
+async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch,
+  shepherdReadApp?: SelfhostConfig["shepherdReadApp"]) {
   const database = new PGliteDatabase();
   t.after(() => database.close());
   await migrate(database);
@@ -102,6 +105,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     return new Response(null, { status: callback.status });
   } });
   const config: SelfhostConfig = {
+    shepherdReadApp,
     databaseUrl: "unused", publicBaseUrl: ORIGIN, dashboardUrl: ORIGIN,
     relaycastUrl: "http://fake-relay.test", relaycastPublicUrl: "https://cast.example.test",
     relayhistoryUrl: "http://unused-history.test", relayhistoryPublicUrl: "https://history.example.test",
@@ -176,6 +180,42 @@ test("observation chats read scoped GitHub evidence with launch disabled", async
   assert.deepEqual(calls, []);
   assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.default_branch, "main");
   assert.deepEqual(calls, ["https://api.github.com/repositories/12"]);
+});
+
+test("a configured observation chat uses only its pinned installation token, including on failure", async t => {
+  const allowlist: { workspaceId: string; repoId: string; repo: string }[] = [];
+  const calls: string[] = [];
+  const credentials = "test-installation-credential";
+  const f = await fixture(t, undefined, async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    const authorization = new Headers(init?.headers).get("authorization");
+    if (path === "/app/installations/42/access_tokens") {
+      const body = JSON.parse(String(init?.body));
+      assert.deepEqual(body.repository_ids, [12]);
+      assert.ok(Object.values(body.permissions).every(permission => permission === "read"));
+      return Response.json({ permissions: body.permissions, token: credentials,
+        expires_at: new Date(Date.now() + 1800000).toISOString() }, { status: 201 });
+    }
+    assert.equal(authorization, "Bearer " + credentials);
+    if (path === "/installation/repositories") return Response.json({ total_count: 1, repositories: [{ id: 12 }] });
+    assert.equal(path, "/repositories/12");
+    return Response.json({ id: 12, full_name: "example/repo" });
+  }, { appId: "24", installationId: "42", allowlist, optionalReads: [],
+    privateKey: generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey });
+  await f.name("lead", "gpt-repo-example");
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  const repo = { repo: "example/repo", repoId: "12", workspaceId: f.owner.workspaceId };
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, ...repo }])));
+  const request = { name: "shepherd_github", arguments: { action: "repo" } };
+  const denied = await f.rpc("tools/call", request, "lead");
+  assert.equal(denied.isError, true);
+  assert.equal(denied.structuredContent.error, "shepherd_repo_denied");
+  allowlist.push(repo);
+  assert.equal((await f.rpc("tools/call", request, "other")).isError, true);
+  assert.deepEqual(calls, []);
+  assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.id, 12);
+  assert.deepEqual(calls, ["/app/installations/42/access_tokens", "/installation/repositories", "/repositories/12"]);
 });
 
 test("shepherd access requires an operator-pinned chat even when two chats have the same grant and Relay name",async t=>{
@@ -770,9 +810,9 @@ test("version 2 refuses unknown events with their own code, and bad envelopes, b
   const strings = (count: number, value: string) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`f${index}`, value]));
   assert.equal((await f.post(eventEnvelope(id, { fields: keys(32) })))[0], 202);
   assert.equal((await f.post(eventEnvelope(id, { fields: strings(7, "é".repeat(512)) })))[0], 202);
-  assert.equal((await f.post(eventEnvelope(id, { fields: { list: Array(64).fill("x") }, detail: { text: "x".repeat(65_000) } })))[0], 202);
-  for (const [over, limit] of [[{ fields: { list: Array(65).fill("x") } }, "fields: 64 items per list"],
-    [{ fields: { list: ["é".repeat(129)] } }, "fields: 256 bytes per list item"], [{ fields: keys(33) }, "fields: 32 keys"], [{ fields: { a: "é".repeat(513) } }, "fields: 1024 bytes per string"],
+  assert.equal((await f.post(eventEnvelope(id, { fields: { list: Array(128).fill("x") }, detail: { text: "x".repeat(65_000) } })))[0], 202);
+  for (const [over, limit] of [[{ fields: { list: Array(129).fill("x") } }, "fields: 128 items per list"],
+    [{ fields: { list: ["é".repeat(129)] } }, "fields: 256 bytes per list item"], [{ fields: keys(33) }, "fields: 32 keys"], [{ fields: { repo: "é".repeat(513) } }, "fields: 1024 bytes per string"],
     [{ fields: strings(8, "x".repeat(1024)) }, "fields: 8192 bytes"], [{ detail: { text: "x".repeat(64 * 1024) } }, "detail: 65536 bytes"]] as const) {
     assert.deepEqual(await f.post(eventEnvelope(id, over)), [413, { error: "event_too_large", limit }]);
   }
@@ -792,6 +832,104 @@ test("issue events carry their labels as a list", async t => {
   assert.deepEqual(await post("removed", [], "Urgent"), [202, { queued: 1 }]);
   await f.worker.deliver();
   assert.deepEqual(f.callbacks.map(row => (row.data as unknown as { labels: string[] }).labels).sort(), [[], ["docs", "Bug"]]);
+});
+
+test("an issue with up to 128 labels is delivered whole, and one with more is refused", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  const { id } = await f.sub("github.pull_request", { repo: "acme/repo" }, "issues", "work");
+  // Matches only the last label, so a shortened list would not be delivered.
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET event_name = 'github.issue', arguments = $2 WHERE id = $1",
+    [id, { repo: "acme/repo", labels: ["last"] }]);
+  const post = (count: number) => f.post(eventEnvelope(f.owner.workspaceId, { name: "github.issue", sourceId: `labels-${count}`, fields: {
+    repo: "Acme/Repo", issueNumber: 4, event: "issues", action: "labeled", labels: [...Array.from({ length: count - 1 }, (_, index) => `label-${index}`), "last"] } }));
+  for (const count of [64, 65, 100, 128]) assert.deepEqual(await post(count), [202, { queued: 1 }], `${count} labels`);
+  assert.deepEqual(await post(129), [413, { error: "event_too_large", limit: "fields: 128 items per list" }]);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => (row.data as unknown as { labels: string[] }).labels.length).sort((a, b) => a - b), [64, 65, 100, 128]);
+});
+
+test("a string over 1,024 bytes is left out when no filter reads it, and refused when one does", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  await f.sub("github.pull_request", { repo: "acme/repo" }, "urls", "work");
+  const fields = eventEnvelope(f.owner.workspaceId).fields;
+  const url = (bytes: number) => "https://example.test/".padEnd(bytes, "x");
+  const post = (sourceId: string, over: Record<string, unknown>, more: Record<string, unknown> = {}) => f.post(eventEnvelope(f.owner.workspaceId,
+    { sourceId, fields: { ...fields, ...over }, ...more }));
+  assert.deepEqual(await post("fits", { url: url(1024) }), [202, { queued: 1 }]);
+  assert.deepEqual(await post("long", { url: url(1025) }, { detail: { url: url(1025) }, recordRef: { url: url(1025) } }), [202, { queued: 1 }]);
+  await f.worker.deliver();
+  const fits = f.callbacks.find(row => !("truncated" in row.data)), long = f.callbacks.find(row => "truncated" in row.data);
+  assert.equal((fits!.data as Record<string, unknown>).url, url(1024));
+  assert.ok(!("url" in long!.data), "left out, not cut");
+  assert.equal((long!.data as Record<string, unknown>).truncated, true);
+  const full = await f.get(long!.eventId, "work");
+  assert.equal(full.detail.url, url(1025));
+  assert.equal(full.recordRef.url, url(1025));
+  // `branch` is read by a filter of github.branch and by none of github.pull_request.
+  assert.deepEqual(await post("unread", { url: null, branch: "b".repeat(1025) }), [202, { queued: 1 }]);
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { name: "github.branch", fields: { ...fields, branch: "b".repeat(1025) } })),
+    [413, { error: "event_too_large", limit: "fields: 1024 bytes per string" }]);
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { name: "acme.widget", provider: "acme", fields: { url: url(1025) } })),
+    [409, { error: "unknown_event" }], "an unknown event stays retryable");
+  assert.deepEqual(await post("huge", { url: url(9 * 1024) }), [202, { queued: 1 }], "a string that is left out does not count in the total");
+  const strings = Object.fromEntries(Array.from({ length: 7 }, (_, index) => [`f${index}`, "x".repeat(1024)]));
+  const rest = (bytes: number) => {
+    const kept = { ...fields, ...strings, pad: "" };
+    return { ...kept, pad: "x".repeat(bytes - JSON.stringify(kept).length), long: url(1025) };
+  };
+  assert.deepEqual(await post("full", rest(8 * 1024)), [202, { queued: 1 }]);
+  assert.deepEqual(await post("over", rest(8 * 1024 + 1)), [413, { error: "event_too_large", limit: "fields: 8192 bytes" }], "the total covers what remains");
+});
+
+test("the root truncated marker reaches the chat without using up a field", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  await f.sub("github.pull_request", { repo: "acme/repo" }, "marker", "work");
+  const fields = eventEnvelope(f.owner.workspaceId).fields;
+  const post = (sourceId: string, over: Record<string, unknown>) => f.post(eventEnvelope(f.owner.workspaceId, { sourceId, summary: sourceId, ...over }));
+  const full = { ...fields, ...Object.fromEntries(Array.from({ length: 32 - Object.keys(fields).length }, (_, index) => [`f${index}`, 1])) };
+  assert.equal(Object.keys(full).length, 32);
+  assert.deepEqual(await post("marked", { truncated: true, fields: full }), [202, { queued: 1 }]);
+  assert.deepEqual(await post("plain", { detail: { truncated: true } }), [202, { queued: 1 }]);
+  assert.deepEqual(await post("false", { truncated: false }), [202, { queued: 1 }]);
+  // A repeat may still add a field up to the 32nd when the stored event carries the marker.
+  const { f0: _f0, ...fewer } = full as Record<string, unknown>;
+  assert.deepEqual(await post("repeat", { truncated: true, fields: fewer }), [202, { queued: 1 }]);
+  assert.deepEqual(await post("repeat", { truncated: true, fields: full }), [202, { queued: 0 }]);
+  for (const over of [{ fields: { ...fields, truncated: true } }, { truncated: "yes" }]) assert.deepEqual(await post("refused", over), [400, { error: "invalid_request" }]);
+  await f.worker.deliver();
+  const data = (summary: string) => f.callbacks.map(row => row.data as Record<string, unknown>).find(row => row.summary === summary)!;
+  assert.equal(data("marked").truncated, true);
+  assert.equal(data("repeat").f0, 1);
+  for (const summary of ["plain", "false"]) assert.ok(!("truncated" in data(summary)), summary);
+});
+
+test("a summary cut to 200 characters sets the truncated marker", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  await f.sub("github.pull_request", { repo: "acme/repo" }, "summary", "work");
+  for (const length of [200, 201]) assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,
+    { sourceId: `summary-${length}`, summary: "s".repeat(length) })), [202, { queued: 1 }]);
+  await f.worker.deliver();
+  const data = f.callbacks.map(row => row.data as Record<string, unknown>);
+  assert.equal(data.length, 2);
+  assert.ok(!("truncated" in data.find(row => row.summary === "s".repeat(200))!), "200 characters fit");
+  assert.equal(data.find(row => row.summary === `${"s".repeat(199)}…`)!.truncated, true, "201 are cut and marked");
+});
+
+test("an unknown event over a limit that no filter rule can change is refused at once, not retried", async t => {
+  const f = await providerFixture(t);
+  const unknown = (over: Record<string, unknown>) => f.post(eventEnvelope(f.owner.workspaceId, { name: "acme.widget", provider: "acme", ...over }));
+  const many = (count: number, value: unknown) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`f${index}`, value]));
+  assert.equal((await unknown({ detail: { text: "x".repeat(1024 * 1024) } }))[0], 413, "the whole body");
+  for (const [over, limit] of [[{ detail: { text: "x".repeat(64 * 1024) } }, "detail: 65536 bytes"], [{ fields: many(8, "x".repeat(1024)) }, "fields: 8192 bytes"],
+    [{ fields: many(33, 1) }, "fields: 32 keys"], [{ fields: { list: Array(129).fill("x") } }, "fields: 128 items per list"],
+    [{ fields: { list: ["x".repeat(257)] } }, "fields: 256 bytes per list item"]] as const) {
+    assert.deepEqual(await unknown(over), [413, { error: "event_too_large", limit }]);
+  }
+  assert.deepEqual(await unknown({ fields: { nested: {} } }), [400, { error: "invalid_request" }]);
 });
 
 test("a provider this server has no code for is delivered from catalogue data alone", async t => {
@@ -920,8 +1058,8 @@ test("a repeat merges into the stored event, and a Slack mention wakes each subs
   assert.deepEqual(data, [
     { channel: "C0123456789", messageId: "a", mention: true, added: 1, summary: "copy false", agent: NAMED },
     { channel: "C0123456789", messageId: "b", mention: true, summary: "copy true", agent: NAMED },
-    { channel: "C0123456789", messageId: "c", mention: true, ...full, summary: "copy false", agent: NAMED },
-  ], "new keys are added up to the field limit and mention is raised, never lowered; nothing else changes");
+    { channel: "C0123456789", messageId: "c", mention: true, ...full, summary: "copy false", agent: NAMED, truncated: true },
+  ], "new keys are added up to the field limit, or marked as left out, and mention is raised, never lowered; nothing else changes");
 });
 
 test("a connection filter uses this server's connection, found by the provider's account", async t => {
@@ -1521,4 +1659,168 @@ test("reconnecting a cancelled callback does not retain its old signing secret",
   await f.dm(DEFAULT_AGENT, "fresh key after cancellation");
   await f.worker.runOnce();
   assert.equal(f.callbacks.at(-1)!.signature!.split(" ").length, 1);
+});
+
+async function shepherdFixture(t: test.TestContext) {
+  const f = await providerFixture(t);
+  const agent = "gpt-repo-example";
+  await f.name("work", agent);
+  const { enrollment } = await f.tool("relay_events_status", {}, "work");
+  const [binding] = parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/repo", repoId: "42" }]));
+  f.shepherds.push(binding!);
+  const subscription = await f.subscribe("shepherd", {}, "work");
+  return { ...f, agent, binding: binding!, subscription, reconciler: new ShepherdReconciler(f.database, f.shepherds) };
+}
+
+test("a twelve-hour outage leaves no old shepherd wakes to send after recovery", async t => {
+  const f = await shepherdFixture(t);
+  for (let task = 0; task < 3; task++) await f.tool("shepherd_ledger", { action: "create", workKey: `overdue-${task}`,
+    source: "fixture", title: "Overdue", doneWhen: "Verified", nextStep: "Check", dueAt: f.clock().toISOString() }, "work");
+  f.callback.status = 503;
+  const start = f.clock().getTime();
+  for (let hour = 0; hour < 12; hour++) {
+    await f.reconciler.runOnce(f.clock());
+    for (let attempt = 1; attempt <= 8; attempt++) {
+      await f.worker.deliver();
+      if (attempt < 8) f.advance(2_000 * 2 ** attempt);
+    }
+    f.advance(start + (hour + 1) * 3_600_000 - f.clock().getTime());
+  }
+  const rows = (await f.database.query<{ status: string; attempts: number }>("SELECT status, attempts FROM mcp_chat_event_deliveries")).rows;
+  assert.ok(rows.length > 3, "the real reconciler queued repeated overdue-task wakes during the outage");
+  assert.ok(rows.every(row => row.status === "failed" && row.attempts === 8));
+  const sent = f.callbacks.length;
+  f.callback.status = 202;
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, sent, "recovery sends zero stale shepherd wakes, as main does");
+  assert.equal(deliveryAttemptLimit({ name: "relay.message", data: {} }), 12);
+  assert.equal(deliveryAttemptLimit({ name: "github.pull_request", data: { shepherdWake: true } }), 12);
+});
+
+test("provider failures alert once after the old failure window while delivery still retries", async t => {
+  const f = await shepherdFixture(t);
+  await f.sub("github.pull_request", { repo: "acme/repo" }, "provider-health", "work");
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { sourceId: "late-provider",
+    fields: { repo: "acme/repo", pullNumber: 7, event: "pull_request", action: "opened", messageId: "late-provider" } })), [202, { queued: 1 }]);
+  await f.database.query("UPDATE mcp_chat_events SET created_at = $1", [new Date(f.clock().getTime() - 3_600_000)]);
+  f.callback.status = 503;
+  await f.worker.deliver();
+  const provider = f.callbacks[0]!.eventId;
+  const first = (await f.database.query<{ first_failed_at: Date }>("SELECT first_failed_at FROM mcp_chat_event_failures WHERE event_id = $1", [provider])).rows[0]!;
+  assert.equal(+new Date(first.first_failed_at), +f.clock());
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "ok", queued: 0 }], "old creation time is not first failure age");
+  f.advance(SHEPHERD_DELIVERY_ALERT_MS - 1);
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "ok", queued: 0 }]);
+  f.advance(1);
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "delivery_failed", queued: 1 }]);
+  assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries WHERE event_id = $1", [provider])).rows[0]?.status, "pending");
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "delivery_failed", queued: 0 }]);
+  await f.worker.deliver(); // Both the provider and the alert fail again.
+  f.advance(SHEPHERD_DELIVERY_ALERT_MS);
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "delivery_failed", queued: 0 }]);
+  const alerts = (await f.database.query<{ payload: { detail: { failedProviderEventIds?: string[] } } }>(
+    "SELECT payload FROM mcp_chat_events WHERE payload->'data'->'shepherdWake' = 'true'::jsonb")).rows;
+  assert.equal(alerts.length, 1, "neither a retry nor a failing wake creates another alert");
+  assert.deepEqual(alerts[0]!.payload.detail.failedProviderEventIds, [provider]);
+  await f.database.query("DELETE FROM mcp_chat_events WHERE grant_id = $1", [f.owner.grantId]);
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_failures")).rows[0]?.count, 0, "retention removes failure-age metadata");
+});
+
+test("handover does not restart an exhausted shepherd wake but keeps ordinary retry work", async t => {
+  const f = await shepherdFixture(t);
+  await f.tool("shepherd_ledger", { action: "create", workKey: "handover", source: "fixture", title: "Overdue",
+    doneWhen: "Verified", nextStep: "Check", dueAt: f.clock().toISOString() }, "work");
+  f.advance(20 * 60_000);
+  await f.reconciler.runOnce(f.clock());
+  await f.dm(f.agent, "ordinary queued work");
+  f.callback.status = 503;
+  await f.worker.runOnce();
+  const events = (await f.database.query<{ id: string; payload: { data: { shepherdWake?: boolean } } }>("SELECT id, payload FROM mcp_chat_events")).rows;
+  const wake = events.find(e => e.payload.data.shepherdWake)!;
+  const ordinary = events.find(e => !e.payload.data.shepherdWake)!;
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET status = 'pending', attempts = 8, next_attempt_at = $1", [f.clock()]);
+  f.advance();
+  const next = await f.subscribe("successor", {}, "work");
+  const copied = (await f.database.query<{ event_id: string; attempts: number }>(
+    "SELECT event_id, attempts FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [next.id])).rows;
+  assert.deepEqual(copied, [{ event_id: ordinary.id, attempts: 8 }]);
+  assert.ok(!copied.some(e => e.event_id === wake.id));
+  f.callback.status = 202;
+  const sent = f.callbacks.length;
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.slice(sent).map(e => e.eventId), [ordinary.id]);
+});
+
+test("a claimed callback cannot send after only its chat identity changes", async t => {
+  const f = await fixture(t);
+  await f.name("first");
+  await f.name("second");
+  const sub = await f.subscribe("same-inbox-binding", {}, "first");
+  const second = (await f.database.query<{ id: string }>(`SELECT i.id FROM mcp_chat_identities i
+    JOIN mcp_chat_event_subscriptions s ON s.grant_id = i.grant_id AND s.participant_id = i.participant_id
+    WHERE s.id = $1 AND i.id <> s.chat_identity_id`, [sub.id])).rows[0]!;
+  await f.dm(NAMED, "queued for first chat binding");
+  const query = f.database.query.bind(f.database);
+  let changed = false;
+  t.mock.method(f.database, "query", async (sql: string, params: unknown[] = []) => {
+    if (!changed && sql.includes("SELECT s.grant_id") && sql.includes("AND d.attempts = $4")) {
+      changed = true;
+      await query("UPDATE mcp_chat_event_subscriptions SET chat_identity_id = $2 WHERE id = $1", [sub.id, second.id]);
+    }
+    return query(sql, params);
+  });
+  await f.worker.runOnce();
+  assert.equal(changed, true);
+  assert.deepEqual(f.callbacks, [], "same participant and destination do not authorize the old chat claim");
+});
+
+
+for (const code of [410, 413]) test(`a shepherd wake retains main's retry policy for HTTP ${code}`, async t => {
+  const f = await shepherdFixture(t);
+  await f.tool("shepherd_ledger", { action: "create", workKey: "refused-wake", source: "fixture", title: "Overdue",
+    doneWhen: "Verified", nextStep: "Check", dueAt: f.clock().toISOString() }, "work");
+  f.advance(20 * 60_000);
+  await f.reconciler.runOnce(f.clock());
+  f.callback.status = code;
+  for (let attempt = 1; attempt <= 8; attempt++) {
+    await f.worker.deliver();
+    assert.equal((await f.status(f.subscription.id)).status, "active", "a synthetic wake cannot stop ordinary inbox deliveries");
+    if (attempt < 8) f.advance(2_000 * 2 ** attempt);
+  }
+  assert.equal(f.callbacks.length, 8);
+  assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries")).rows[0]?.status, "failed");
+});
+
+test("provider connection routing is stored without adding a public payload field", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  const [connection, other] = [randomUUID(), randomUUID()];
+  await f.database.query(`INSERT INTO integration_connections
+    (id, workspace_id, provider, auth_mode, status, credentials_ciphertext, account_id)
+    VALUES ($1, $2, 'slack', 'oauth2', 'ready', 'v2.unused', 'T0123456')`, [connection, f.owner.workspaceId]);
+  await f.sub("slack.message.created", { channelId: "C0123456789" }, "stored", "work");
+  const post = (sourceId: string, providerAccountId?: string) => f.post(eventEnvelope(f.owner.workspaceId,
+    { name: "slack.message.created", provider: "slack", sourceId, providerAccountId,
+      fields: { channel: "C0123456789", messageId: sourceId } }));
+  assert.deepEqual(await post("known", "T0123456"), [202, { queued: 1 }]);
+  assert.deepEqual(await post("late"), [202, { queued: 1 }]);
+  const stored = async (source: string) => (await f.database.query<{ id: string; payload: StoredRelayEvent }>(
+    "SELECT id, payload FROM mcp_chat_events WHERE payload->'data'->>'messageId' = $1", [source])).rows[0]!;
+  const known = await stored("known");
+  assert.equal(known.payload.providerConnectionId, connection);
+  assert.ok(!("connectionId" in known.payload.data));
+  assert.equal((await stored("late")).payload.providerConnectionId, undefined);
+  assert.deepEqual(await post("late", "T0123456"), [202, { queued: 0 }]);
+  assert.equal((await stored("late")).payload.providerConnectionId, connection, "a repeat fills unresolved metadata");
+  await f.database.query("UPDATE integration_connections SET id = $2, account_id = 'T9999999' WHERE id = $1", [connection, other]);
+  assert.deepEqual(await post("known", "T9999999"), [202, { queued: 0 }]);
+  assert.equal((await stored("known")).payload.providerConnectionId, connection, "a resolved fact never changes accounts");
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 2);
+  for (const wake of f.callbacks) assert.ok(!("providerConnectionId" in wake) && !("connectionId" in wake.data));
+  const full = await f.get(known.id, "work");
+  assert.ok(!("providerConnectionId" in full) && !("connectionId" in full.data));
+  const recent = await f.tool("get_recent_events", {}, "work");
+  assert.equal(recent.events.length, 2);
+  for (const event of recent.events) assert.ok(!("providerConnectionId" in event) && !("connectionId" in event.data));
 });

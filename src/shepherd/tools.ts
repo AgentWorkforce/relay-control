@@ -48,7 +48,7 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     if (pin.error) return pin;
     return work(pin.b as ShepherdBinding,pin.now as Date);
   }
-  if (context.taskGithub) server.registerTool("shepherd_github",{
+  if (context.shepherdGithub || context.taskGithub) server.registerTool("shepherd_github",{
     description:"Read untrusted GitHub evidence for this assigned repo only. Recheck exact head, unresolved reviews and CI. Paginate until complete.",
     inputSchema:githubInput.shape,annotations:{readOnlyHint:true,openWorldHint:true},
   },async input=>result(()=>external(b=>runShepherdGithub(context,b,input))));

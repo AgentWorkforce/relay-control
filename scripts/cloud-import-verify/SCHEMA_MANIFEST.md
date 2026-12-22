@@ -288,3 +288,9 @@ names migration. The manifest was regenerated in a fresh synthetic PostgreSQL
 retirement migration retains its original checksum. Native proof adds eight
 catalogue objects relative to main; desktop column positions reflect the
 preceding 0117 columns. No earlier migration was changed.
+
+0156 adds first-known delivery failure age in `mcp_chat_event_failures`: six
+catalogue objects (one table, two columns, two constraints and one index).
+Its event foreign key cascades on journal retention or grant deletion. The
+isolated PostgreSQL15 candidate changes no prior object or migration hash.
+The separate table preserves migration ordering for the staged replay column.

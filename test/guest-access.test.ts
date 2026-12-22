@@ -15,6 +15,8 @@ import { migrate } from "../src/migrations.js";
 import type { SessionShareCheck } from "../src/sessions/share-check.js";
 import { SessionShareStore, ShareOwnerGone } from "../src/sessions/share-store.js";
 import { ControlPlaneStore } from "../src/store.js";
+import { setWorkspaceAudienceSettings, syncTeamDirectory, teamGroupsFor } from "../src/teams/directory-sync.js";
+import { OrganizationTeams } from "../src/teams/store.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
 // Guests are denied by default (docs/identity.md, "Guests"): no route that only
@@ -201,6 +203,80 @@ test("making a member a guest ends what is not checked by their sign-in", async 
   await assert.rejects(env.store.claimNode({ ...scope, relaycastWorkspaceId: "rw_alpha", nodeId: "node-1", nodeName: "laptop" }), /active member/);
   assert.deepEqual((await directory.snapshot()).members, []);
   await assert.rejects(directory.addMembers(group, [userId]), /member of this workspace/);
+});
+
+test("making a member a guest removes them from manual and team groups in every workspace, and a later member starts with none", async (t) => {
+  const env = await setup(t);
+  const userId = await env.person("member@example.test", "member");
+  const actor = { kind: "bootstrap" } as const;
+  const teams = new OrganizationTeams(env.database);
+  const design = await teams.create({ organizationId: env.org.id, name: "Design", actor });
+  await teams.assign({ organizationId: env.org.id, teamId: design.id, userId, actor });
+  const alpha = new WorkspaceGroupDirectory(env.database, env.alpha.id);
+  const beta = new WorkspaceGroupDirectory(env.database, env.beta.id);
+  await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: true });
+  const synced = await syncTeamDirectory(env.database, env.alpha.id);
+  const teamGroup = (await teamGroupsFor(env.database, env.alpha.id)).get(design.id)!;
+  const founders = await alpha.createNamedGroup("Founders", [userId]);
+  const betaFounders = await beta.createNamedGroup("Founders", [userId]);
+  const refs = async (directory: WorkspaceGroupDirectory) =>
+    (await directory.snapshot()).members.find((m) => m.userId === userId)?.groupRefs ?? null;
+  assert.deepEqual(await refs(alpha), [founders.id, teamGroup, synced.memberGroupId!].sort());
+  assert.deepEqual(await refs(beta), [betaFounders.id]);
+  const versions = async () => Object.fromEntries((await env.database.query<{ workspace_id: string; version: string }>(
+    "SELECT workspace_id, version FROM workspace_directory_heads")).rows.map((row) => [row.workspace_id, Number(row.version)]));
+  const before = await versions();
+  const rows = async () => (await env.database.query(
+    "SELECT 1 FROM workspace_directory_members WHERE user_id = $1 UNION ALL SELECT 1 FROM workspace_directory_assignments WHERE user_id = $1",
+    [userId])).rows.length;
+
+  const demoted = await request(env.origin, `/api/v1/organizations/${env.org.id}/memberships`,
+    { method: "POST", token: BOOTSTRAP, body: { email: "member@example.test", name: "M", role: "guest" } });
+  assert.equal(demoted.status, 200, demoted.raw);
+
+  assert.equal(await rows(), 0);
+  const after = await versions();
+  assert.ok(after[env.alpha.id]! > before[env.alpha.id]!, "alpha's directory version advances");
+  assert.ok(after[env.beta.id]! > before[env.beta.id]!, "beta's directory version advances");
+  assert.equal(await refs(alpha), null);
+  assert.equal(await refs(beta), null);
+  await syncTeamDirectory(env.database, env.alpha.id);
+  assert.equal(await refs(alpha), null, "team sync does not enroll the guest");
+  assert.deepEqual(await alpha.listMembers(founders.id), []);
+
+  // Made a member again: no group comes back on its own. Team sync enrolls them
+  // as an internal member only (their team assignment ended with the demotion),
+  // and an administrator re-adds them to a manual group.
+  const promoted = await request(env.origin, `/api/v1/organizations/${env.org.id}/memberships`,
+    { method: "POST", token: BOOTSTRAP, body: { email: "member@example.test", name: "M", role: "member" } });
+  assert.equal(promoted.status, 200, promoted.raw);
+  assert.equal(await rows(), 0);
+  assert.equal(await refs(beta), null);
+  await syncTeamDirectory(env.database, env.alpha.id);
+  assert.deepEqual(await refs(alpha), [synced.memberGroupId!]);
+  await alpha.addMembers(founders.id, [userId]);
+  assert.deepEqual(await refs(alpha), [founders.id, synced.memberGroupId!].sort());
+});
+
+test("a snapshot never publishes a guest, and removing a stray guest row advances the version", async (t) => {
+  const env = await setup(t);
+  const userId = await env.person("member@example.test", "member");
+  const directory = new WorkspaceGroupDirectory(env.database, env.alpha.id);
+  const founders = await directory.createNamedGroup("Founders", [userId]);
+  const first = await directory.snapshot();
+  assert.deepEqual(first.members.map((m) => m.userId), [userId]);
+  // A row that slipped past every write path: the role changes with no directory write.
+  await env.database.query("UPDATE organization_memberships SET role = 'guest' WHERE organization_id = $1 AND user_id = $2", [env.org.id, userId]);
+  const second = await directory.snapshot();
+  assert.deepEqual(second.members, []);
+  assert.ok(second.directoryVersion > first.directoryVersion, "different content is never published at the same version");
+  assert.deepEqual(await directory.snapshot(), second, "and the next read is byte-stable");
+  assert.deepEqual(await directory.listMembers(founders.id), []);
+  assert.equal((await env.database.query("SELECT 1 FROM workspace_directory_members WHERE user_id = $1", [userId])).rows.length, 0);
+  // No write path enrolls a guest.
+  await assert.rejects(directory.setMemberGroups(userId, [founders.id]), /guest/);
+  await assert.rejects(directory.addMembers(founders.id, [userId]), /member of this workspace/);
+  assert.deepEqual((await directory.snapshot()).members, []);
 });
 
 test("a request already past sign-in cannot create a grant for someone who has become a guest", async (t) => {
