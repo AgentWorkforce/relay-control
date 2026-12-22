@@ -197,23 +197,30 @@ case "$*" in
   "api repos/o/r/commits/main "*) cat "${root}/tip" ;;
   "${list}&head_sha=${tip}&per_page=1 "*) cat "${root}/latest" ;;
   "${list}&per_page=50 "*) cat "${root}/runs" ;;
+  "${list}&per_page=50&status=in_progress "*) cat "${root}/running" ;;
+  "${list}&per_page=50&status=queued "*) cat "${root}/queued" ;;
   "run rerun 9 --repo o/r") ;;
   *) echo "unexpected gh $*" >&2; exit 1 ;;
 esac
 `, { mode: 0o755 });
-  function run(latest: string, runs: string[], head = tip) {
+  type Extra = { running?: string[]; queued?: string[]; trigger?: string };
+  function run(latest: string, runs: string[], head = tip, extra: Extra = {}) {
     writeFileSync(join(root, "calls"), "");
+    writeFileSync(join(root, "running"), (extra.running ?? []).map((line) => line + "\n").join(""));
+    writeFileSync(join(root, "queued"), (extra.queued ?? []).map((line) => line + "\n").join(""));
+    const [triggerSha, triggerStarted] = (extra.trigger ?? tip + " " + "2026-12-22T07:00:00Z").split(" ");
     writeFileSync(join(root, "tip"), head + "\n");
     writeFileSync(join(root, "latest"), latest + "\n");
     writeFileSync(join(root, "runs"), runs.map((line) => line + "\n").join(""));
     const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", job.steps[0].run], {
-      encoding: "utf8", env: { ...process.env, PATH: root + ":" + process.env.PATH, REPOSITORY: "o/r" },
+      encoding: "utf8",
+      env: { ...process.env, PATH: root + ":" + process.env.PATH, REPOSITORY: "o/r", TRIGGER_SHA: triggerSha, TRIGGER_STARTED: triggerStarted },
     });
     return { status: r.status, output: r.stderr + r.stdout,
       reruns: readFileSync(join(root, "calls"), "utf8").split("\n").filter((call) => call.startsWith("run rerun")) };
   }
-  function reruns(latest: string, runs: string[]) {
-    const result = run(latest, runs);
+  function reruns(latest: string, runs: string[], extra: Extra = {}) {
+    const result = run(latest, runs, tip, extra);
     assert.equal(result.status, 0, result.output);
     return result.reruns;
   }
@@ -225,6 +232,13 @@ esac
   // A run for an older commit started while the tip's run was live: it superseded it.
   assert.deepEqual(reruns(cancelled, [old + " 2026-12-22T07:01:00Z", own]), rerun);
   assert.deepEqual(reruns(cancelled, [old + " " + ended, own]), rerun);
+  // A re-run of an old main run keeps its old record, beyond the newest runs: found while it
+  // is still queued or running, or as the run whose completion triggered the repair.
+  const inside = old + " 2026-12-22T07:01:00Z";
+  assert.deepEqual(reruns(cancelled, [own], { running: [inside] }), rerun);
+  assert.deepEqual(reruns(cancelled, [own], { queued: [inside] }), rerun);
+  assert.deepEqual(reruns(cancelled, [own], { trigger: inside }), rerun);
+  assert.deepEqual(reruns(cancelled, [own], { running: [old + " 2026-12-22T07:05:00Z"], trigger: old + " 2026-12-22T06:00:00Z" }), []);
   // Cancelled by hand: no other run, one that started earlier, or one that started after it finished.
   assert.deepEqual(reruns(cancelled, [own]), []);
   assert.deepEqual(reruns(cancelled, []), []);
