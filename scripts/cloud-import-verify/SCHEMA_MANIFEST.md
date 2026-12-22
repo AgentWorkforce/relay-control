@@ -295,3 +295,8 @@ health changes during callback verification. The candidate was generated only
 by the documented disposable PostgreSQL15 harness on T7. Its complete diff is
 three added columns and the0153 migration hash; no existing schema object or
 migration hash changed. The focused synthetic verifier passes against it.
+
+0150 adds eleven catalogue entries for the event-position table, its sequence,
+constraints/indexes, function and insert trigger. Its candidate came from the
+isolated PostgreSQL15 harness on T7. No prior schema entry or migration hash
+changed; the focused synthetic verifier passes against the updated manifest.

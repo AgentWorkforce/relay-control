@@ -1056,7 +1056,10 @@ test("event reads expose stable sequence cursors, oldest-first pages and full te
     await f.worker.runOnce();
     f.advance();
   }
+  await f.database.query(`UPDATE mcp_chat_events SET payload = jsonb_set(payload, '{recordRef}', $1::jsonb)`,
+    [{ path: "/private/provider-record" }]);
   const latest = await f.tool("get_recent_events", { limit: 2 });
+  assert.ok(latest.events.every((event: Record<string, unknown>) => !Object.hasOwn(event, "recordRef")));
   assert.deepEqual(latest.events.map((event: { text: string }) => event.text), ["second", "third"]);
   assert.match(latest.cursor, /^\d+$/);
   const first = f.callbacks[0]!;

@@ -40,6 +40,7 @@ export type RelayEvent = {
   cursor: string;
   data: Record<string, unknown>;
   detail?: Record<string, unknown>;
+  recordRef?: { id?: string; url?: string; path?: string };
 };
 
 type EventRow = {
@@ -536,7 +537,7 @@ export class ChatEvents {
       after === null ? [grant, participant, input.limit] : [grant, participant, input.limit, after])).rows;
       if (after === null) rows.reverse();
       return { events: rows.map(row => {
-        const { detail, ...event } = row.payload;
+        const { detail, recordRef: _recordRef, ...event } = row.payload;
         return { ...event, cursor: String(row.seq), text: detail?.text ?? event.data.text ?? null };
       }), cursor: rows.length ? String(rows.at(-1)!.seq) : input.since ?? null };
     });
