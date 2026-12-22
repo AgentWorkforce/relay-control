@@ -1,3 +1,4 @@
+import { ownerEvidence } from "./owner-inbox.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { SqlExecutor } from "../database.js";
@@ -459,9 +460,13 @@ export async function runLedger(
       ORDER BY t.created_at,t.id LIMIT 51 OFFSET $6`,
       [...params(s), input.includeClosed ?? false, offset],
     );
-    return offsetPage(rows.rows, offset);
+    const evidence = await ownerEvidence(tx, s, rows.rows, now);
+    return offsetPage(rows.rows.map(r => ({ ...r, ownerInbox: evidence(r).view })), offset);
   }
-  if (input.action === "get") return { task: await load(tx, s, input.taskId) };
+  if (input.action === "get") {
+    const r = await load(tx, s, input.taskId);
+    return { task: { ...r, ownerInbox: (await ownerEvidence(tx, s, [r], now))(r).view } };
+  }
   if (input.action === "history") {
     const r = await load(tx, s, input.taskId);
     const offset = input.offset ?? 0;
@@ -480,6 +485,9 @@ export async function runLedger(
   const wasClosed = closed(r);
   if (wasClosed !== (input.action === "reopen")) fail("invalid_task_state");
   let receipt: string | undefined;
+  let cleared: { requestId: string; status: string } | undefined;
+  if ((input.action === "close" || input.action === "reassign") &&
+      (await ownerEvidence(tx, s, [r], now))(r).pending) fail("owner_request_pending");
   if (input.action === "reopen") {
     await requireOpenParent(tx, s, r);
     await claim(tx, s, r);
@@ -536,8 +544,9 @@ export async function runLedger(
     if (input.delivery === "sent") d.lastContactAt = now.toISOString();
     if (!d.sequence && r.state === "waiting" && input.delivery === "failed") r.state = "open";
   } else {
+    const inbox = (await ownerEvidence(tx, s, [r], now, input.ownerRequestId ?? undefined))(r);
     if (input.followedUp) {
-      if (d.ownerRequestId || input.ownerRequestId || pending(r) || d.followUps >= 2 || !r.owner_agent_id)
+      if (inbox.pending || d.ownerRequestId || input.ownerRequestId || pending(r) || d.followUps >= 2 || !r.owner_agent_id)
         fail("follow_up_refused");
       delete d.pendingFollowUp;
       d.lastContactAt = now.toISOString();
@@ -582,6 +591,17 @@ export async function runLedger(
     if (input.ownerRequestId !== undefined) {
       if (d.ownerRequestId && input.ownerRequestId && d.ownerRequestId !== input.ownerRequestId)
         fail("owner_request_pending");
+      if (input.ownerRequestId && !inbox.requestedStatus) fail("owner_request_unverified");
+      if (input.ownerRequestId === null && d.ownerRequestId) {
+        const status = inbox.status;
+        if (status === "pending") fail("owner_request_pending");
+        if (!status || !["approved", "denied", "cancelled", "expired", "answered"].includes(status))
+          throw new RelayTaskError(409, "owner_request_unverified");
+        // Resolving the inbox item never resumes work or confers authority.
+        cleared = { requestId: d.ownerRequestId, status };
+        r.state = "blocked";
+        d.hold = true;
+      }
       d.ownerRequestId = input.ownerRequestId;
     }
     if (input.blocker !== undefined) d.blocker = input.blocker;
@@ -598,7 +618,7 @@ export async function runLedger(
     if (input.action === "receipt" && (r.state === "review" || r.state === "blocked")) r.next_check_at = now;
   }
   await save(tx, s, r, now);
-  await audit(tx, s, r, now, input.action, input, receipt);
+  await audit(tx, s, r, now, input.action, cleared ? { ...input, cleared } : input, receipt);
   return { task: await load(tx, s, r.id) };
 }
 
@@ -613,6 +633,7 @@ async function reserve(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date, kind:
     (r.details.dispatch && r.details.dispatch.state !== "failed")
   )
     fail("dispatch_refused");
+  if ((await ownerEvidence(tx, s, [r], now))(r).pending) fail("owner_request_pending");
   await requireOpenParent(tx, s, r);
   await requireDependencies(tx, s, r);
   if (r.details.dispatch?.state === "failed") {
@@ -641,6 +662,7 @@ export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: u
   const input = report.parse(raw);
   await lock(tx, s);
   const r = await load(tx, s, input.taskId, true);
+  if (r.details.ownerRequestId || (await ownerEvidence(tx, s, [r], now))(r).pending) fail("owner_request_pending");
   if (authorize && !await authorize(r)) throw new RelayTaskError(403, "unverified_report");
   const d = r.details;
   if (
@@ -716,6 +738,7 @@ export async function reserveFollowUp(tx: SqlExecutor, s: LedgerScope, item: Fol
       current.name !== item.name || current.parent !== item.parent) return;
   await requireOpenParent(tx, s, r);
   await requireDependencies(tx, s, r);
+  if ((await ownerEvidence(tx, s, [r], now))(r).pending) return;
   const id = r.details.pendingFollowUp = randomUUID();
   r.next_check_at = after(now, 10);
   await save(tx, s, r, now);
@@ -763,8 +786,9 @@ export async function sweepLedger(
     )
   ).rows;
   const items: Reminder[] = [];
+  const evidence = await ownerEvidence(tx, s, rows, now);
   for (const r of rows.slice(0, 50)) {
-    const action = r.broken ? "integrity" : reason(r, now);
+    const action = r.broken ? "integrity" : evidence(r).pending ? "check_owner_inbox" : reason(r, now);
     const target = followUps && action === "follow_up" ? candidate(r, now) : undefined;
     if (target) followUps?.push(target);
     const item = { taskId: r.id, reason: target ? "check_follow_up" : action, revision: r.revision };

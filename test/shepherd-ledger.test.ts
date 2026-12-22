@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { openQuestion, answerQuestion } from "../src/human-inbox/questions.js";
+import { linkTaskRequest } from "../src/human-inbox/task-ledger.js";
 import { migrate } from "../src/migrations.js";
 import { PGliteDatabase } from "./support/harness.js";
 import type { McpContext } from "../src/mcp/context.js";
@@ -11,6 +13,8 @@ import {
   ledgerInput,
   sweepLedger,
   recordLedgerReport,
+  reserveFollowUp,
+  type FollowUp,
   prepareLaunch,
   settleLaunch,
   type LedgerScope,
@@ -132,7 +136,26 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
   await run({ ...check, revision: 7, followedUp: "ping2" });
   await assert.rejects(run({ ...check, revision: 8, followedUp: "ping3" }), /follow_up_refused/);
   assert.ok((await sweep(16)).items.some((item) => item.reason === "escalate"));
-  await run({ ...check, revision: 8, ownerRequestId: "decision" });
+  const inboxOwner = { workspaceId: s.workspaceId, ownerUserId: s.userId };
+  const ask = (id: string, agentId: string) => openQuestion(db, inboxOwner, { agentId, name: s.agentName },
+    { question: "private question", severity: "normal", idempotency_key: randomUUID() },
+    () => now, { task: { task_id: id } });
+  const foreign = await ask(child.id, "other-agent");
+  const otherTask = await ask(taskId, s.agentId);
+  for (const ownerRequestId of [foreign.request_id, otherTask.request_id, "huq_unknown1", "decision"])
+    await assert.rejects(run({ ...check, revision: 8, ownerRequestId }), /owner_request_unverified/);
+  const question = await ask(child.id, s.agentId);
+  const current = () => run({ action: "get", taskId: child.id }).then(r => r.task as {
+    ownerInbox: {status?: string; pendingCount: number; pendingRequestId?: string} });
+  assert.deepEqual((await current()).ownerInbox, { status: undefined, pendingCount: 1, pendingRequestId: question.request_id });
+  await assert.rejects(run({ ...finish, taskId: child.id, revision: 8, outcome: "failed" }), /owner_request_pending/);
+  await run({ ...check, revision: 8, ownerRequestId: question.request_id });
+  assert.equal((await current()).ownerInbox.status, "pending");
+  await assert.rejects(run({ ...check, revision: 9, ownerRequestId: null, approvalRef: "claimed-go" }), /owner_request_pending/);
+  await answerQuestion(db, inboxOwner, question.request_id, "private response", "session", () => now);
+  assert.equal((await current()).ownerInbox.status, "answered");
+  assert.doesNotMatch(JSON.stringify(await run({ action: "list" })), /private question|private response/);
+  await answerQuestion(db, inboxOwner, otherTask.request_id, "another response", "session", () => now);
   await assert.rejects(run({ ...check, revision: 9, ownerRequestId: "another" }), /owner_request_pending/);
   await assert.rejects(run({ ...check, revision: 9, followedUp: "ping3" }), /follow_up_refused/);
   const ctx = {
@@ -170,8 +193,58 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
   await assert.rejects(runShepherdDispatch(ctx, s, status, now), /spawn_not_started/);
   assert.equal((await runShepherdDispatch(ctx, s, status, later(11))).task.details.dispatch?.state, "failed");
   await assert.rejects(run({ ...finish, taskId: child.id, revision: 9, outcome: "failed" }), /unresolved_dispatch/);
-  await run({ ...check, revision: 9, ownerRequestId: null, approvalRef: "decision-result" });
+  const cleared = await task({ ...check, revision: 9, ownerRequestId: null, approvalRef: "decision-result", state: "active" });
+  assert.equal(cleared.state, "blocked");
+  const history = await run({ action: "history", taskId: child.id });
+  assert.match(JSON.stringify(history.items), /"status":"answered"/);
   await run({ ...finish, taskId: child.id, revision: 10, outcome: "failed" });
+  const guarded = await task({ ...create, workKey: "approval", owner });
+  const approval = "apq_guarded123";
+  await db.query(`INSERT INTO delegation_approval_requests
+    (id,workspace_id,owner_user_id,requester_agent_id,requester_agent_name,actions,note,expires_at)
+    VALUES ($1,$2,$3,$4,$5,'[]','private approval note',$6)`,
+    [approval, s.workspaceId, s.userId, s.agentId, s.agentName, later(30)]);
+  const guardCheck = { ...check, taskId: guarded.id, ownerRequestId: approval, revision: 0 };
+  await assert.rejects(run(guardCheck), /owner_request_unverified/);
+  await db.transaction(tx => linkTaskRequest(tx, inboxOwner, { requestId: approval, task: {task_id: guarded.id},
+    createdByAgentId: s.agentId, now }));
+  await assert.rejects(run({ ...reserve, taskId: guarded.id }), /owner_request_pending/);
+  const followUps: FollowUp[] = [];
+  const reminders = await db.transaction(tx => sweepLedger(tx, s, later(16), followUps));
+  assert.equal(reminders.items.find(item => item.taskId === guarded.id)?.reason, "check_owner_inbox");
+  assert.equal(followUps.length, 0);
+  await run(guardCheck);
+  await assert.rejects(run({ ...guardCheck, revision: 1, ownerRequestId: null }), /owner_request_pending/);
+  const expired = await db.transaction(tx => runLedger(tx, s, { action: "get", taskId: guarded.id }, later(31)));
+  assert.match(JSON.stringify(expired), /"status":"expired"/);
+  assert.doesNotMatch(JSON.stringify(expired), /private approval note/);
+  assert.equal((await db.query("SELECT status FROM delegation_approval_requests WHERE id=$1", [approval])).rows[0]?.status, "pending");
+  await db.query("UPDATE delegation_approval_requests SET status='denied',decided_at=$2 WHERE id=$1", [approval, now]);
+  assert.equal((await task({ ...guardCheck, revision: 1, ownerRequestId: null })).state, "blocked");
+  await assert.rejects(run({ ...reserve, taskId: guarded.id, revision: 2 }), /dispatch_refused/);
+  await run({ ...finish, taskId: guarded.id, outcome: "failed", revision: 2 });
+  await t.test("a requester question during follow-up preparation blocks settlement, automation and stale-link clearing", async () => {
+    const candidate = await task({ ...create, workKey: "follow-up", owner });
+    const attempt = await task({ ...reserve, taskId: candidate.id });
+    await run({ ...receipt, taskId: candidate.id, dispatchId: attempt.details.dispatch.id, delivery: "sent", messageId: "117" });
+    const targets: FollowUp[] = [];
+    await db.transaction(tx => sweepLedger(tx, s, later(16), targets));
+    const target = targets.find(item => item.taskId === candidate.id);
+    assert.ok(target);
+    const waiting = await ask(candidate.id, s.agentId);
+    assert.equal(await db.transaction(tx => reserveFollowUp(tx, s, target, later(16))), undefined);
+    await assert.rejects(report({ taskId: candidate.id, messageId: "118" }), /owner_request_pending/);
+    const update = { ...check, taskId: candidate.id, revision: 2, ownerRequestId: waiting.request_id };
+    await run(update);
+    await db.query("DELETE FROM human_inbox_task_links WHERE request_id=$1", [waiting.request_id]);
+    await assert.rejects(run({ ...update, revision: 3, ownerRequestId: null }), /owner_request_unverified/);
+    assert.match(JSON.stringify(await run({action:"get",taskId:candidate.id})), /"status":"unverified"/);
+    await db.transaction(tx => linkTaskRequest(tx, inboxOwner, { requestId: waiting.request_id,
+      task: {task_id: candidate.id}, createdByAgentId: s.agentId, now }));
+    await answerQuestion(db, inboxOwner, waiting.request_id, "decline", "session", () => now);
+    await run({ ...update, revision: 3, ownerRequestId: null });
+    await run({ ...finish, taskId: candidate.id, revision: 4, outcome: "failed" });
+  });
   const patch = await task({
     ...create,
     workKey: "patch",

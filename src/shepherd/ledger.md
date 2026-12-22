@@ -31,7 +31,16 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   `everyMinutes`, `dueAt`, `priority`, `blocker`, `staleBranch`, `followedUp`
   (worker message ID), `ownerRequestId` and `approvalRef`. Link one existing
   owner inbox request, use its stable dedupe key and check for a decision
-  before clearing with null. References grant no authority. Never send
+  before clearing with null. The request and task link must belong to this
+  workspace, owner, requester agent and exact task. On `get` or `list`,
+  `ownerInbox.status` is read live for the linked request. A missing or
+  unverifiable link stays on hold. `ownerInbox.pendingCount` and
+  `pendingRequestId` also flag pending requests from this identity before
+  their ID has been recorded. These pause dispatch, follow-ups, worker
+  reports, reassignment and closure. Recheck each pending item.
+  Clearing a terminal request records the observed status and leaves a
+  blocked task. Review independently before a separate status change.
+  Even an approved status grants no authority. Never send
   repeated requests to the human. After two unanswered worker follow-ups
   investigate, unblock, reassign or escalate.
 - The lead backend handles due `follow_up` reminders for confirmed manual
