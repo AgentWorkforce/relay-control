@@ -102,7 +102,7 @@ function classifier(t: TestContext) {
     git("commit", "-q", "-m", "c");
     return git("rev-parse", "HEAD");
   };
-  const base = commit({ "src/a.ts": "export {};\n", "README.md": "x\n" });
+  const base = commit({ "src/a.ts": "export {};\n", "README.md": "x\n", "docs/old.md": "x\n" });
   function run(env: Record<string, string>, gh?: string) {
     const output = join(root, "output");
     writeFileSync(output, "");
@@ -127,10 +127,14 @@ test("docs-only classification of a pull request", (t) => {
   };
   const docsOnly = "docs_only=true";
   const full = "docs_only=false";
-  assert.equal(pr({ "README.md": "y\n" }), docsOnly);
+  assert.equal(pr({ "CHANGELOG.md": "y\n" }), docsOnly);
   assert.equal(pr({ "docs/guide.md": "y\n", "docs/specs/plan.md": "y\n", "AGENTS.md": "y\n" }), docsOnly);
   assert.equal(pr({ "examples/demo/README.md": "y\n", "scripts/cloud-import/README.md": "y\n" }), docsOnly);
-  assert.equal(pr({ "README.md": null }), docsOnly);
+  assert.equal(pr({ "docs/old.md": null }), docsOnly);
+  // README.md ships in the npm package and the image.
+  assert.equal(pr({ "README.md": "y\n" }), full);
+  assert.equal(pr({ "README.md": null }), full);
+  assert.equal(pr({ "docs/guide.md": "y\n", "README.md": "y\n" }), full);
   for (const file of ["src/a.ts", "docs/specs/x.schema.json", "docs/openapi.yaml", "agent-rules/sections/s.md",
     "agent/lead-prompt.md", "test/fixtures/x/README.md", ".github/x.md", "src/identity/NOTE.md", "package.json"]) {
     assert.equal(pr({ "docs/guide.md": "y\n", [file]: "z\n" }), full, file);
