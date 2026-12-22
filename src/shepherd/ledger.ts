@@ -315,7 +315,7 @@ async function save(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date) {
 }
 async function createTask(tx: SqlExecutor, s: LedgerScope, input: z.infer<typeof create>, now: Date) {
   const existing = (
-    await tx.query<Row>(select + " AND s.work_key=$5 AND s.next_check_at IS NOT NULL", [...params(s), input.workKey])
+    await tx.query<Row>(select + " AND s.work_key=$5", [...params(s), input.workKey])
   ).rows[0];
   if (existing) return { task: existing, created: false };
   const id: string = randomUUID();
@@ -329,6 +329,24 @@ async function createTask(tx: SqlExecutor, s: LedgerScope, input: z.infer<typeof
     parent = ancestor.parent_task_id ?? undefined;
   }
   for (const dep of input.dependencies) await load(tx, s, dep);
+  // An existing task may wait for its children or dependencies. A new
+  // child must never point back to its parent through either kind of edge.
+  if (input.parentId && input.dependencies.length) {
+    const cycle = await tx.query(
+      `WITH RECURSIVE waiting(id) AS (
+          SELECT unnest($1::uuid[])
+          UNION
+          SELECT edge.id FROM waiting w JOIN shepherd_tasks s ON s.task_id=w.id
+          CROSS JOIN LATERAL (
+            SELECT id FROM relay_tasks WHERE parent_task_id=w.id
+            UNION ALL
+            SELECT dependency::uuid FROM jsonb_array_elements_text(s.details->'dependencies') dependency
+          ) edge
+       ) SELECT 1 FROM waiting WHERE id=$2 LIMIT 1`,
+      [input.dependencies, input.parentId],
+    );
+    if (cycle.rows.length) fail("dependency_cycle");
+  }
   const resources = [
     ...new Set([
       "work:" + input.workKey,

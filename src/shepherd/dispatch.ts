@@ -15,6 +15,9 @@ export const dispatchInput = z
   .strict();
 
 export async function runShepherdDispatch(context: McpContext, scope: LedgerScope, raw: unknown, now: Date) {
+  // OAuth participants on gate-only installs cannot invoke the launch API.
+  // Refuse before reserving so the ledger does not show a phantom attempt.
+  if (context.relay.gateClient) throw new RelayTaskError(403, "gate_oauth_launch_refused");
   const input = dispatchInput.parse(raw);
   const { action, taskId, revision, ...options } = input;
   const request = action === "spawn" ? launch.parse(options) : null;

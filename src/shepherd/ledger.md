@@ -16,7 +16,7 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   `get` and `history` take `taskId`. Use `nextOffset` as the next `offset`
   until null for list and history.
 - `create` requires a stable `workKey`, `title`, `doneWhen`, `nextStep` and
-  `source` (a reference). An existing open key returns that task with
+  `source` (a reference). An existing key (including settled work) returns that task with
   `created:false`. Check its assignment and dispatch before doing anything.
   `parentId` and `dependencies` reference tasks in this scope. Use `links`
   for cross-repo references without extending access. Optional fields include

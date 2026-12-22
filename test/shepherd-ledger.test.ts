@@ -12,6 +12,7 @@ import {
   sweepLedger,
   recordLedgerReport,
   prepareLaunch,
+  settleLaunch,
   type LedgerScope,
 } from "../src/shepherd/ledger.js";
 
@@ -119,6 +120,7 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
   await assert.rejects(run({ ...accept, head: "b".repeat(40) }), /verification_required/);
   await run(accept);
   await run(finish);
+  assert.equal((await run(create)).created, false, "redelivery must not reopen closed work");
   const reopen = { action: "reopen", note: "regression", taskId: child.id, revision: 5 };
   await assert.rejects(run(reopen), /parent_closed/);
   await run({ ...reopen, taskId, revision: 1 });
@@ -192,4 +194,48 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
   await db.query("DELETE FROM shepherd_claims WHERE task_id=$1 AND resource='pr:12'", [patch.id]);
   assert.ok((await sweep(2)).items.some((x) => x.taskId === patch.id && x.reason === "integrity"));
   assert.equal((await sweep(2)).items.length, 0);
+
+  // A gate-only OAuth participant cannot send even a valid launch.
+  const gated = { ...ctx, relay: { ...ctx.relay, gateClient: {} } } as McpContext;
+  await assert.rejects(runShepherdDispatch(gated, s, status, now), /gate_oauth_launch_refused/);
+
+  // Exercise the actual journal trigger at every externally visible state.
+  // Accepted launches have a worker name before the remote ID is verified.
+  const worker = await task({ ...create, workKey: "worker" });
+  const request = { ...spawn, taskId: worker.id, revision: 0 };
+  const reservation = await db.transaction((tx) => prepareLaunch(tx, s, request, now));
+  const dispatchId = reservation.binding!.dispatchId;
+  const intermediary = await task({ ...create, workKey: "intermediary", dependencies: [worker.id] });
+  await assert.rejects(
+    run({ ...create, workKey: "cycle", parentId: worker.id, dependencies: [intermediary.id] }),
+    /dependency_cycle/,
+  );
+  const launchId = randomUUID();
+  await db.query(
+    `INSERT INTO relay_spawns(id,workspace_id,user_id,authority_hash,relaycast_workspace_id,
+      actor_id,idempotency_hash,request_hash,agent_name,cli,node_id,state,audit)
+      VALUES ($1,$2,$3,'test','rw','leader','once','request','worker','codex','node','reserved','[]')`,
+    [launchId, s.workspaceId, s.userId],
+  );
+  await db.query("UPDATE relay_tasks SET spawn_id=$1,owner_spawn_id=$1,revision=revision+1 WHERE id=$2", [
+    launchId,
+    worker.id,
+  ]);
+  const settle = () => db.transaction((tx) => settleLaunch(tx, s, worker.id, dispatchId, "status", now));
+  await db.query("UPDATE relay_spawns SET state='accepted' WHERE id=$1", [launchId]);
+  const accepted = (await settle()).task;
+  assert.equal(accepted.details.dispatch?.state, "uncertain");
+  assert.equal(accepted.owner_agent_id, null);
+  await assert.rejects(taskService(ctx).lifecycle(worker.id, "release"), /managed_task/);
+  await db.query("UPDATE relay_spawns SET state='ready',worker_id='a1' WHERE id=$1", [launchId]);
+  const ready = (await settle()).task;
+  assert.equal(ready.owner_agent_id, "a1");
+  assert.equal(ready.details.dispatch?.state, "sent");
+  await assert.rejects(run({ ...finish, taskId: worker.id, revision: ready.revision }), /unresolved_dispatch/);
+  await report({ taskId: worker.id });
+  await db.query("UPDATE relay_spawns SET state='released' WHERE id=$1", [launchId]);
+  const released = (await settle()).task;
+  assert.equal(released.state, "review");
+  assert.equal(released.owner_agent_id, null);
+  await run({ ...finish, taskId: worker.id, revision: released.revision });
 });
