@@ -26,6 +26,7 @@ type Subscription = {
   sender_filter: string | null;
   destination_ciphertext: string;
   last_error: string | null;
+  delivery_revision: string | number;
   last_delivery_at: string | Date | null;
   event_name: string;
   retired: boolean;
@@ -41,6 +42,7 @@ export type RelayEvent = {
   cursor: string;
   data: Record<string, unknown>;
   detail?: Record<string, unknown>;
+  recordRef?: { id?: string; url?: string; path?: string };
 };
 
 type EventRow = {
@@ -138,6 +140,7 @@ export class ChatEvents {
     // Default enrollment uses the existing owner lock and may call relaygate.
     // Only enroll when the in-transaction resolution actually needs it.
     let defaultInbox: ChatInbox | undefined;
+    let verifiedState: string | undefined;
     for (;;) {
       stage = "identity";
       const result = await this.withGrant(oauth, async (tx, grant, now) => {
@@ -161,8 +164,8 @@ export class ChatEvents {
         stage = "quota";
         // Expired callbacks can re-subscribe. Keep a bounded set of live and
         // superseded callbacks and their history on one grant.
-        await tx.query("DELETE FROM mcp_chat_event_subscriptions WHERE grant_id = $1 AND refresh_before < $2 AND NOT retired",
-          [grant, new Date(now.getTime() - DAY_MS)]);
+        await tx.query("DELETE FROM mcp_chat_event_subscriptions WHERE grant_id = $1 AND refresh_before < $2 AND NOT retired AND id <> $3",
+          [grant, new Date(now.getTime() - DAY_MS), id]);
         if (relayWake && binding) {
           const { count } = (await tx.query<{ count: number }>(`SELECT count(DISTINCT participant_id)::int AS count
             FROM mcp_chat_event_subscriptions WHERE grant_id = $1 AND chat_identity_id IS NOT NULL
@@ -176,11 +179,15 @@ export class ChatEvents {
             AND status <> 'cancelled' AND NOT retired AND id <> $2`, [grant, id])).rows[0]!.count;
           if (count >= MAX_CALLBACKS_PER_GRANT) return { full: true, limit: MAX_CALLBACKS_PER_GRANT } as const;
         }
-        // Hold the grant lock across the bounded challenge. A delivery error
-        // from another process cannot race cache invalidation and reactivation.
-        stage = "callback_verification";
-        if (prior?.last_error || prior?.status === "cancelled") this.verifier.forget(grant, args.url, args.secret);
-        await this.verifier.verify(grant, id, args.url, args.secret);
+        const state = JSON.stringify([prior?.destination_ciphertext ?? null, prior?.status ?? null,
+          prior?.last_error ?? null, String(prior?.delivery_revision ?? 0), prior?.participant_id ?? null,
+          prior?.chat_identity_id ?? null, binding, inbox.id, inbox.name]);
+        if (verifiedState === undefined) return { verify: true, state, invalidate: Boolean(prior?.last_error || prior?.status === "cancelled") } as const;
+        if (verifiedState !== state) {
+          this.verifier.forget(grant, args.url, args.secret);
+          throw new ChatEventsError("Subscription changed during verification. Try again.", MCP_EVENTS_ERRORS.forbidden,
+            { stage: "identity", retryable: true });
+        }
         stage = "create";
         const refreshBefore = new Date(now.getTime() + args.ttlMs);
         const moved = prior && prior.participant_id !== inbox.id;
@@ -212,6 +219,14 @@ export class ChatEvents {
           deliveryStatus: { active, lastDeliveryAt: lastDelivery ? new Date(lastDelivery).toISOString() : null, lastError: active ? null : "replaced by a newer chat on this connector" },
           _meta: { "io.agentrelay/inbox": { name: inbox.name, address: inbox.name } } };
       });
+      if (result && "verify" in result) {
+        stage = "callback_verification";
+        if (result.invalidate) this.verifier.forget(oauth.access.grantId, args.url, args.secret);
+        // No SQL transaction or tenant locks are held across callback I/O.
+        await this.verifier.verify(oauth.access.grantId, id, args.url, args.secret);
+        verifiedState = result.state;
+        continue;
+      }
       if (result) return result;
       stage = "inbox";
       defaultInbox = await openDefault();
@@ -236,32 +251,38 @@ export class ChatEvents {
 
   private async replay(tx: SqlExecutor, grant: string, id: string, participant: string,
     args: ReturnType<typeof parseSubscription>, now: Date) {
+    const window = new Date(now.getTime() - 7 * DAY_MS);
     const scan = async function* () {
       let after = args.cursor;
       for (;;) {
         const rows = (await tx.query<{ id: string; seq: string | number; created_at: string | Date; payload: RelayEvent }>(`SELECT e.id, p.seq, e.created_at, e.payload
       FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
       WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3 AND e.check_subscription_id IS NULL
+        AND e.created_at >= $7
       AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message'))
       AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries d WHERE d.event_id = e.id AND d.subscription_id = $5
         AND (d.status <> 'failed' OR d.disposition IS DISTINCT FROM 'handed_over' OR d.attempts >= $6
           OR EXISTS (SELECT 1 FROM mcp_chat_event_deliveries receipt WHERE receipt.event_id = e.id AND receipt.status = 'delivered')))
-      ORDER BY p.seq LIMIT 500`, [grant, participant, after, args.name, id, MAX_DELIVERY_ATTEMPTS])).rows;
+      ORDER BY p.seq LIMIT 500`, [grant, participant, after, args.name, id, MAX_DELIVERY_ATTEMPTS, window])).rows;
         for (const row of rows) { after = Number(row.seq); yield row; }
         if (rows.length < 500) return;
       }
     };
-    const window = now.getTime() - 7 * DAY_MS;
     const deleted = (await tx.query(`SELECT 1 FROM mcp_chat_event_retention
       WHERE grant_id = $1 AND participant_id = $2 AND last_deleted_seq > $3
         AND (event_name = $4 OR ($4 = 'relay.message' AND event_name = 'relay.channel_message')) LIMIT 1`,
     [grant, participant, args.cursor, args.name])).rows.length > 0;
-    let truncated = deleted;
+    const expired = (await tx.query(`SELECT 1 FROM mcp_chat_events e
+      JOIN mcp_chat_event_positions p ON p.event_id = e.id
+      WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3
+        AND e.check_subscription_id IS NULL AND e.created_at < $5
+        AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message')) LIMIT 1`,
+    [grant, participant, args.cursor, args.name, window])).rows.length > 0;
+    let truncated = deleted || expired;
     let count = 0;
     let ceiling: number | null = null;
     const entry = catalogEvent(args.name);
     for await (const row of scan()) {
-      if (new Date(row.created_at).getTime() < window) { truncated = true; continue; }
       if (args.name !== RELAY_MESSAGE_EVENT
         ? !entry || !matchesEvent(entry, args.filters, row.payload.data)
         : hasOtherSenderFilter(args.from, String(row.payload.data.agent))
@@ -334,7 +355,7 @@ export class ChatEvents {
         thisChat: Boolean(identityId && row.chat_identity_id === identityId),
         id: row.id, name: row.event_name, agent: row.agent_name, active: row.status === "active",
         arguments: withoutSelfSenderFilter(row.sender_filter, row.agent_name) ? { from: row.sender_filter } : {},
-        refreshBefore: row.refresh_before, status: row.status, lastError: row.last_error, lastDeliveryAt: row.last_delivery_at,
+        refreshBefore: row.refresh_before, deliveryState: row.status, lastError: row.last_error, lastDeliveryAt: row.last_delivery_at,
       })));
   }
 
@@ -357,7 +378,10 @@ export class ChatEvents {
   }
 
   private async restorePrevious(tx: SqlExecutor, prior: Subscription, now: Date) {
-    if (prior.event_name !== RELAY_MESSAGE_EVENT) return;
+    if (prior.event_name !== RELAY_MESSAGE_EVENT) {
+      await this.handover(tx, [prior.id], null, now, prior.participant_id);
+      return;
+    }
     const restored = await this.selectNewest(tx, prior.grant_id, prior.participant_id, now);
     await this.handover(tx, [prior.id], restored, now, prior.participant_id);
   }
@@ -597,7 +621,7 @@ export class ChatEvents {
       after === null ? [grant, participant, input.limit] : [grant, participant, input.limit, after])).rows;
       if (after === null) rows.reverse();
       return { events: rows.map(row => {
-        const { detail, ...event } = row.payload;
+        const { detail, recordRef: _recordRef, ...event } = row.payload;
         return { ...event, cursor: String(row.seq), text: detail?.text ?? event.data.text ?? null };
       }), cursor: rows.length ? String(rows.at(-1)!.seq) : input.since ?? null };
     });

@@ -525,7 +525,7 @@ export class ChatEventsWorker {
             WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
           [row.event_id, row.subscription_id, row.attempts, status, new Date(completedAt.getTime() + deliveryRetryDelay(row.attempts))]);
           if (attempted && updated.rows.length) await tx.query(`UPDATE mcp_chat_event_subscriptions
-            SET last_error = CASE WHEN status = 'cancelled' THEN last_error ELSE $6 END, last_delivery_at = CASE WHEN $7 THEN $8 ELSE last_delivery_at END
+            SET delivery_revision = delivery_revision + 1, last_error = CASE WHEN status = 'cancelled' THEN last_error ELSE $6 END, last_delivery_at = CASE WHEN $7 THEN $8 ELSE last_delivery_at END
             WHERE id = $1 AND grant_id = $2 AND participant_id = $3
               AND chat_identity_id IS NOT DISTINCT FROM $4::uuid AND destination_ciphertext = $5
               AND (status <> 'cancelled' OR last_error = 'http_410')`,

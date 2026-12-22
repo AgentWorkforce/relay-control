@@ -288,3 +288,20 @@ names migration. The manifest was regenerated in a fresh synthetic PostgreSQL
 retirement migration retains its original checksum. Native proof adds eight
 catalogue objects relative to main; desktop column positions reflect the
 preceding 0117 columns. No earlier migration was changed.
+
+0153 adds nullable `mcp_chat_event_subscriptions.last_error` and
+`last_delivery_at`, plus `delivery_revision bigint NOT NULL DEFAULT 0` to fence
+health changes during callback verification. The candidate was generated only
+by the documented disposable PostgreSQL15 harness on T7. Its complete diff is
+three added columns and the0153 migration hash; no existing schema object or
+migration hash changed. The focused synthetic verifier passes against it.
+
+0150 adds eleven catalogue entries for the event-position table, its sequence,
+constraints/indexes, function and insert trigger. Its candidate came from the
+isolated PostgreSQL15 harness on T7. No prior schema entry or migration hash
+changed; the focused synthetic verifier passes against the updated manifest.
+
+0154 adds eleven catalogue entries: the nullable delivery disposition column,
+the retention-watermark table and its columns/constraints/index, plus the
+retention function and delete trigger. The isolated PostgreSQL15 candidate
+changes no prior entry or migration hash. Focused synthetic verification passes.
