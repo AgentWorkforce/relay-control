@@ -21,13 +21,19 @@ export async function enqueueHistory(
   now: Date,
   keys: EncryptionKeyring,
   historyOrigin: string | undefined,
+  relay: string,
 ) {
-  if (!b.historySync) return;
+  // Pin the realm observed by the producer. A rebind between reading the
+  // original message and enqueue must not relabel it with the new realm.
+  if (!b.historySync || !relay?.trim()) return;
   const configured = canonicalRelayhistoryOrigin(historyOrigin ?? "");
   const workspace = (
     await tx.query<{ origin: string | null }>(
-      "SELECT relayhistory_origin AS origin FROM workspaces WHERE id=$1 FOR SHARE",
-      [b.workspaceId],
+      `SELECT w.relayhistory_origin AS origin FROM workspaces w
+       JOIN hosted_relay_participants p ON p.workspace_id=w.id AND p.relaycast_workspace_id=w.relaycast_workspace_id
+       WHERE w.id=$1 AND w.relaycast_workspace_id=$2 AND p.id=$3 AND p.user_id=$4 AND p.chat_grant_id=$5
+         AND p.agent_remote_id=$6 AND p.agent_name=$7 FOR SHARE OF w,p`,
+      [b.workspaceId, relay, b.participantId, b.userId, b.grantId, b.agentId, b.agentName],
     )
   ).rows[0];
   if (
@@ -50,7 +56,7 @@ export async function enqueueHistory(
         b.repoId,
         record.eventId,
         b.historySync,
-        encryptSecret(JSON.stringify(record), keys.active),
+        encryptSecret(JSON.stringify({ version: 1, relay, record }), keys.active),
         now,
         configured,
       ],
@@ -80,7 +86,7 @@ type Row = {
   repo_id: string;
   event_id: string;
   capture_mode: string;
-  payload_ciphertext: string;
+  payload_ciphertext: string | null;
   attempts: number;
   audience: string | null;
   body_digest: string | null;
@@ -106,6 +112,14 @@ async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
     b.repoId !== row.repo_id
   )
     return;
+  // Old bare records have no trustworthy realm. Never backfill them from
+  // today's workspace. This envelope is local to Control and is never sent.
+  if (!row.payload_ciphertext) return;
+  const envelope = JSON.parse(decryptSecret(row.payload_ciphertext, config.encryptionKeyring));
+  if (envelope?.version !== 1 || typeof envelope.relay !== "string" || !envelope.relay.trim()) return;
+  const record = envelope.record as RelayHistoryRecord | undefined;
+  if (!record || record.eventId !== row.event_id ||
+      (row.capture_mode !== "messages" && record.type === "relay_message")) return;
   const current = (
     await db.query<{ org: string; email: string; role: string; origin: string | null; started: Date }>(
       `SELECT g.organization_id AS org,
@@ -118,11 +132,11 @@ async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
       AND p.relaycast_workspace_id=w.relaycast_workspace_id
     JOIN mcp_chat_identities i ON i.grant_id=g.id AND i.participant_id=p.id
     WHERE g.id=$1 AND g.workspace_id=$2 AND g.user_id=$3 AND p.id=$4 AND i.id=$5 AND p.agent_remote_id=$6
-      AND p.agent_name=$7 AND m.role IN ('member','admin','owner') AND g.revoked_at IS NULL AND g.chatgpt_events
+      AND p.agent_name=$7 AND w.relaycast_workspace_id=$8 AND m.role IN ('member','admin','owner') AND g.revoked_at IS NULL AND g.chatgpt_events
       AND g.scopes @> ARRAY['relay:events','relay:mcp']::text[]
       AND EXISTS (SELECT 1 FROM mcp_oauth_sessions s WHERE s.grant_id=g.id AND s.token_family_id=g.token_family_id
         AND s.scopes @> ARRAY['relay:events','relay:mcp']::text[] AND s.revoked_at IS NULL AND s.refresh_token_expires_at>clock_timestamp() FOR SHARE) FOR SHARE OF o,g,u,w,m,p,i`,
-      [b.grantId, b.workspaceId, b.userId, b.participantId, b.identityId, b.agentId, b.agentName],
+      [b.grantId, b.workspaceId, b.userId, b.participantId, b.identityId, b.agentId, b.agentName, envelope.relay],
     )
   ).rows[0];
   if (!current) return;
@@ -149,6 +163,7 @@ async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
   )
     return;
   return {
+    record,
     owner: { ...b, organizationId: current.org },
     origin,
     email: current.email,
@@ -207,8 +222,8 @@ export async function checkHistoryToken(db: Database, config: SelfhostConfig, re
       !(
         await tx.query(
           `UPDATE shepherd_history_outbox ${change}
-    AND token_hash=$1 AND status='pending' AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING identity_id`,
-          [hash],
+    AND token_hash=$1 AND payload_ciphertext=$2 AND status='pending' AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING identity_id`,
+          [hash, row.payload_ciphertext],
         )
       ).rows.length
     )
@@ -301,29 +316,27 @@ export class HistoryPump {
     if (!row) return false;
     let status: Status = "pending";
     try {
-      const auth = await authorize(this.db, this.config, row);
-      if (!auth) status = "refused";
-      else {
-        const record = JSON.parse(
-          decryptSecret(row.payload_ciphertext, this.config.encryptionKeyring),
-        ) as RelayHistoryRecord;
-        if (
-          record.eventId !== row.event_id ||
-          (row.capture_mode !== "messages" && record.type === "relay_message")
-        ) {
-          throw new Error("Invalid outbox record");
-        }
-        const request = deliveryRequest(auth.owner, [record]);
+      // Hold the live realm and authorization locks through lease issuance.
+      // Release before network I/O. Gate and ingest each recheck independently.
+      const prepared = await this.db.transaction(async tx => {
+        const auth = await authorize(tx, this.config, row);
+        if (!auth) return;
+        const request = deliveryRequest(auth.owner, [auth.record]);
         const body = JSON.stringify(request);
         const digest = createHash("sha256").update(body).digest("hex");
-        const lease = await this.db.query(
+        const lease = await tx.query(
           `UPDATE shepherd_history_outbox SET audience=$2,body_digest=$3,
-            body_bytes=$4,expires_at=now()+interval '30 seconds'
-          WHERE token_hash=$1 AND (body_digest IS NULL OR body_digest=$3) AND due_at>now()
-          RETURNING identity_id`,
-          [hash, auth.origin, digest, Buffer.byteLength(body)],
+            body_bytes=$4,expires_at=clock_timestamp()+interval '30 seconds'
+          WHERE token_hash=$1 AND (body_digest IS NULL OR body_digest=$3) AND due_at>clock_timestamp()
+            AND payload_ciphertext=$5 RETURNING identity_id`,
+          [hash, auth.origin, digest, Buffer.byteLength(body), row.payload_ciphertext],
         );
         if (!lease.rows.length) throw new Error("History lease lost");
+        return { auth, request, body };
+      });
+      if (!prepared) status = "refused";
+      else {
+        const { auth, request, body } = prepared;
         const response = await this.send(auth.origin + "/v1/delivery/batches", {
           method: "POST",
           redirect: "error",
