@@ -153,8 +153,10 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     const pinned = assigned(service.shepherds, oauth, current);
     if (method === "tools/call" && session && !current && service.shepherds.some(b => b.wakeSubscriptionIds)) {
       const args = record(params.arguments);
-      if ((tool === "get_event" && typeof args.eventId === "string" && args.eventId.startsWith("evt_w")) ||
-          (tool === "send_relay_message" && service.shepherds.some(b => b.wakeSubscriptionIds && b.agentName === args.as))) {
+      // Only redemption may route an unclaimed session into the wake path.
+      // Sends from claimed sessions were handled above. Ordinary sends
+      // retain the workspace-specific authorization checks below.
+      if (tool === "get_event" && typeof args.eventId === "string" && args.eventId.startsWith("evt_w")) {
         return ok(await wakeTool(service,context,session,tool,args));
       }
     }
