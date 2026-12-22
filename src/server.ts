@@ -324,14 +324,17 @@ server.headersTimeout = 65_000;
 
 let introspectionTls: ReturnType<typeof createIntrospectionTlsServer>;
 
-function stopIntrospectionTls(): Promise<void> {
-  const listener = introspectionTls;
-  if (!listener?.listening) return Promise.resolve();
-  return new Promise(resolve => listener.close(() => resolve()));
-}
-
 async function start(): Promise<void> {
   introspectionTls = createIntrospectionTlsServer(app);
+  // Bind before starting delivery workers or serving public readiness.
+  if (introspectionTls) {
+    introspectionTls.listen(INTROSPECTION_TLS_PORT, config.host);
+    await once(introspectionTls, "listening");
+    if (bootstrapAbort.signal.aborted) {
+      await introspectionTls.drain();
+      return;
+    }
+  }
   telemetry.start();
   identity.start();
   amp.start();
@@ -351,15 +354,6 @@ async function start(): Promise<void> {
   }
   else if(config.mcpOAuth?.unavailable) console.warn("[selfhost-api] hosted MCP OAuth unavailable", { reason: config.mcpOAuth.unavailable.reason, detail: config.mcpOAuth.unavailable.detail });
   factory.start();
-  // The public readiness endpoint must not start if the TLS bind fails.
-  if (introspectionTls) {
-    introspectionTls.listen(INTROSPECTION_TLS_PORT, config.host);
-    await once(introspectionTls, "listening");
-    if (bootstrapAbort.signal.aborted) {
-      await stopIntrospectionTls();
-      return;
-    }
-  }
   server.listen(config.port, config.host);
   await once(server, "listening");
   if (bootstrapAbort.signal.aborted) return;
@@ -436,8 +430,7 @@ void start().catch(async (error: unknown) => {
     error: error instanceof Error ? error.message : String(error),
   });
   if (server.listening) server.close();
-  const tlsStopped = stopIntrospectionTls();
-  introspectionTls?.closeAllConnections();
+  const tlsStopped = introspectionTls?.drain();
   // The flush deadline timer holds the process open, so this completes or
   // times out (SHUTDOWN_DEADLINE_MS) before exit.
   await Promise.all([
@@ -506,12 +499,17 @@ function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
 }
 
 async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
+  if (bootstrapAbort.signal.aborted) return;
   // One 10 s budget for the whole sequence: telemetry stop, analytics flush
   // (SHUTDOWN_DEADLINE_MS, at most 8 s), server.close and database.close.
   setTimeout(() => process.exit(1), 10_000).unref();
-  console.log("[selfhost-api] shutting down", { signal });
   bootstrapAbort.abort();
-  const tlsStopped = stopIntrospectionTls();
+  // Stop admission on both listeners immediately and drain concurrently
+  // with worker shutdown. Keep the database open for in-flight requests.
+  const httpStopped = new Promise<void>(resolve => server.close(() => resolve()));
+  const tlsStopped = introspectionTls?.drain();
+  app.closeUpgrades();
+  console.log("[selfhost-api] shutting down", { signal });
   const inboxStopped = inboxMaintenance.stop();
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
   if (directoryRenewalTimer) clearInterval(directoryRenewalTimer);
@@ -537,12 +535,9 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await chatEventsWorker?.stop();
   await factory.stop();
   identity.stop();
-  await Promise.all([tlsStopped, inboxStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
-  app.closeUpgrades();
-  server.close(async () => {
-    await inboxMaintenance.close();
-    process.exit(0);
-  });
+  await Promise.all([httpStopped, tlsStopped, inboxStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
+  await inboxMaintenance.close();
+  process.exit(0);
 }
 
 process.on("SIGINT", () => void shutdown("SIGINT"));

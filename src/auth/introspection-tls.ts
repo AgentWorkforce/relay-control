@@ -1,7 +1,8 @@
 import { X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { RequestListener } from "node:http";
-import { createServer, type Server } from "node:https";
+import { createServer } from "node:https";
+import type { Duplex } from "node:stream";
 import { INTROSPECT_PATH } from "./introspect.js";
 import { MEMBERSHIP_PATH } from "./membership.js";
 import { HISTORY_CHECK } from "../shepherd/history.js";
@@ -14,7 +15,7 @@ const paths = new Set([INTROSPECT_PATH, HISTORY_CHECK, MEMBERSHIP_PATH]);
 export function createIntrospectionTlsServer(
   handle: RequestListener,
   env: NodeJS.ProcessEnv = process.env,
-): Server | undefined {
+) {
   const certFile = env.RELAYCONTROL_INTROSPECTION_TLS_CERT_FILE;
   const keyFile = env.RELAYCONTROL_INTROSPECTION_TLS_KEY_FILE;
   if (certFile === undefined && keyFile === undefined) return;
@@ -29,7 +30,7 @@ export function createIntrospectionTlsServer(
     if (now < Date.parse(leaf.validFrom) || now >= Date.parse(leaf.validTo)) throw new Error();
     // Node validates the key pair synchronously. Match the original request
     // target before any URL normalization, alias handling or body reads.
-    return createServer({
+    const listener = createServer({
       cert, key, minVersion: "TLSv1.2", handshakeTimeout: 5_000,
       headersTimeout: 10_000, requestTimeout: 15_000,
     }, (request, response) => {
@@ -39,6 +40,30 @@ export function createIntrospectionTlsServer(
         return;
       }
       handle(request, response);
+    });
+    // Track raw TCP connections too. closeAllConnections only knows sockets
+    // that made it through the TLS handshake to the HTTP parser.
+    const sockets = new Set<Duplex>();
+    listener.on("connection", socket => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+    });
+    let draining: Promise<void> | undefined;
+    return Object.assign(listener, {
+      drain(): Promise<void> {
+        if (draining) return draining;
+        if (!listener.listening) return Promise.resolve();
+        draining = new Promise<void>(resolve => {
+          const deadline = setTimeout(() => {
+            for (const socket of sockets) socket.destroy();
+          }, 2_000).unref();
+          listener.close(() => {
+            clearTimeout(deadline);
+            resolve();
+          });
+        });
+        return draining;
+      },
     });
   } catch {
     // Do not expose key paths, file content or OpenSSL diagnostics in logs.

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { connect as tcpConnect, createServer } from "node:net";
+import { connect as tlsConnect } from "node:tls";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request } from "node:https";
@@ -81,4 +84,75 @@ test("TLS forwards only exact introspection and membership POSTs, with original 
   assert.deepEqual(seen, paths.map(path => [path, "Bearer test", '{"token":"test"}']));
   await new Promise<void>(resolve => listener.close(() => resolve()));
   assert.equal(listener.listening, false);
+});
+
+test("Control rejects a TLS bind conflict and drains a slow request and handshake on SIGTERM", { timeout: 120_000 }, async t => {
+  const pair = fixture(t);
+  const host = "127.0.0.1";
+  const reserve = createServer().listen(0, host);
+  await once(reserve, "listening");
+  const address = reserve.address();
+  assert.ok(address && typeof address !== "string");
+  await new Promise<void>(resolve => reserve.close(() => resolve()));
+  const introspectSecret = randomBytes(32).toString("hex");
+  function boot(port: number) {
+    const child = spawn(process.execPath, ["--import", "tsx", "src/server.ts"], {
+      env: {
+        ...pair, PATH: process.env.PATH, HOST: host, PORT: String(port),
+        DATABASE_URL: "postgres://test@127.0.0.1:1/control",
+        SELFHOST_PUBLIC_URL: "https://control.internal.example",
+        RELAYCAST_URL: "http://127.0.0.1:1", RELAYCAST_PUBLIC_URL: "https://relaycast.selfhosted.company",
+        SESSION_READ_API_URL: "http://127.0.0.1:1", SESSION_READ_API_PUBLIC_URL: "https://history.selfhosted.company",
+        SESSION_READ_API_SECRET: randomBytes(32).toString("hex"),
+        RELAYCONTROL_INTROSPECT_SECRET: introspectSecret,
+        SELFHOST_BOOTSTRAP_TOKEN: randomBytes(32).toString("hex"),
+        SELFHOST_ENCRYPTION_KEY_ID: "test-key", SELFHOST_ENCRYPTION_KEY: randomBytes(32).toString("hex"),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill("SIGKILL"); });
+    let output = "";
+    const stopping = new Promise<void>(resolve => child.stdout.on("data", chunk => {
+      if (chunk.toString().includes("[selfhost-api] shutting down")) resolve();
+    }));
+    child.stderr.on("data", chunk => { output += chunk; });
+    const exited = once(child, "exit").then(([code]) => code);
+    const listening = new Promise<boolean>(resolve => {
+      child.stdout.on("data", chunk => {
+        output += chunk;
+        if (output.includes("[selfhost-api] listening")) resolve(true);
+      });
+      void exited.then(() => resolve(false));
+    });
+    return { child, exited, listening, stopping, output: () => output };
+  }
+
+  const primary = boot(address.port);
+  assert.ok(await primary.listening, "expected Control to start");
+  const conflict = boot(address.port);
+  assert.equal(await conflict.exited, 1);
+  assert.match(conflict.output(), /EADDRINUSE.*8443/);
+  assert.equal(await conflict.listening, false);
+
+  const target = { host, port: INTROSPECTION_TLS_PORT };
+  const slow = tlsConnect({ ...target, servername: "localhost", ca: readFileSync(pair.RELAYCONTROL_INTROSPECTION_TLS_CERT_FILE) });
+  const handshake = tcpConnect(target);
+  t.after(() => { slow.destroy(); handshake.destroy(); });
+  await Promise.all([once(slow, "secureConnect"), once(handshake, "connect")]);
+  slow.write("POST /internal/v1/auth/introspect HTTP/1.1\r\nHost: localhost\r\nContent-Length: 512\r\n" +
+    "Authorization: Bearer " + introspectSecret + "\r\nExpect: 100-continue\r\n\r\n");
+  const [ack] = await once(slow, "data");
+  assert.match(ack.toString(), /^HTTP\/1.1 100 Continue/);
+  slow.write("{");
+  handshake.write(Buffer.from([0x16, 0x03]));
+  const started = Date.now();
+  primary.child.kill("SIGTERM");
+  await primary.stopping;
+  // Check a fresh connection during the grace period, before process exit.
+  const http = tcpConnect({ host, port: address.port });
+  t.after(() => { http.destroy(); });
+  await assert.rejects(once(http, "connect"), { code: "ECONNREFUSED" });
+  assert.equal(primary.child.exitCode, null);
+  assert.equal(await primary.exited, 0);
+  assert.ok(Date.now() - started < 9_000, "TLS drain must leave time for database cleanup");
 });
