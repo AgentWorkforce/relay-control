@@ -22,7 +22,7 @@ lists, `DELETE .../{appId}` disables. Create accepts `name`, `environment`
 shows `apiKey` and `webhookSecret` once. Only a hash of the key is stored.
 Disabling stops the key, new setups, owner access and webhooks at once.
 
-The same person can do this at `/cloud/assistant-apps`, which also shows each
+The same person can do this at `/cloud/assistants/apps`, which also shows each
 application's connections, question threads and webhook deliveries. Its data
 comes from `GET .../{appId}/activity`: what the key can already read, plus
 delivery state. Drafts and private decisions never appear there.
@@ -79,13 +79,16 @@ transfer.
 Control serves two pages on the dashboard origin, so the customer's sign-in
 cookie reaches them:
 
-- `/cloud/assistant-connect/{id}`: the setup URL. Shows the application, the
+- `/cloud/assistants/connect/{id}`: the setup URL. Shows the application, the
   customer's account there and what can be shared, then connects one assistant
   after explicit consent. The secret moves from the fragment to this tab's
   session storage, so it survives sign-in.
-- `/cloud/assistant-connections`: reviews private drafts, shares exact text,
+- `/cloud/assistants`: reviews private drafts, shares exact text,
   keeps a draft private, and disconnects. **Keep private** calls no route. If the
   draft changed after it was shown, sharing is refused and the new one is shown.
+
+Every page is under `/cloud/assistants`. An edge that sends only listed dashboard
+paths to Control needs that one prefix.
 
 Both are static shells that allow only their own nonced script and load nothing
 external. Data comes from the customer routes above. To run the browser test,
