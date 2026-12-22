@@ -10,10 +10,12 @@ export const watchInput = z.strictObject({
   since: z.string().datetime({offset:true}).optional(),
 });
 const scope = (b:ShepherdBinding) => [b.workspaceId,b.userId,b.repoId,b.workflow];
-export type Checkpoint = { generation:string;cursor:WatchCursor & {partial?:boolean};fault:string|null;checked_at:Date|null;completed_at:Date|null };
+export type Checkpoint = { generation:string;cycleStartedAt?:number|null;cursor:WatchCursor & {partial?:boolean};fault:string|null;checked_at:Date|null;completed_at:Date|null };
 
 export async function checkpoint(tx:SqlExecutor,b:ShepherdBinding) {
-  return (await tx.query<Checkpoint>(`SELECT generation::text,cursor,checked_at,completed_at,fault
+  // Keep local scheduling metadata out of pagination and the GitHub cursor.
+  return (await tx.query<Checkpoint>(`SELECT generation::text,cursor - 'cycleStartedAt' AS cursor,
+    cursor->'cycleStartedAt' AS "cycleStartedAt",checked_at,completed_at,fault
     FROM shepherd_watch WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4`,scope(b))).rows[0];
 }
 
@@ -30,10 +32,10 @@ export async function observations(tx:SqlExecutor,b:ShepherdBinding,input:unknow
     guidance:"Historical observations only. An absent ref is not a closure. Recheck head and live evidence before acting. A candidate never grants approval." };
 }
 
-export type WatchBatch = { prior?:Checkpoint;scan:WatchScan;startedAt?:Date };
+export type WatchBatch = { prior?:Checkpoint;scan:WatchScan;startedAt?:Date;cycleStartedAt?:Date };
 // Must be called under the current grant and subscription lock. Compare the
 // persisted generation to discard late results from competing replicas.
-export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior,scan,startedAt=now}:WatchBatch) {
+export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior,scan,startedAt=now,cycleStartedAt=startedAt}:WatchBatch) {
   const keys=scope(b);
   await tx.query(`INSERT INTO shepherd_watch(workspace_id,user_id,repo_id,workflow)
     VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,keys);
@@ -50,7 +52,7 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   const advance=await tx.query(`UPDATE shepherd_watch SET generation=generation+1, checked_at=$5,
     cursor=$6, fault=$7, completed_at=CASE WHEN $8 THEN $5 ELSE completed_at END
     WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4 AND generation=$9 RETURNING generation`,
-    [...keys,now,JSON.stringify(cursor),fault,!incomplete&&scan.wrapped,prior?.generation??"0"]);
+    [...keys,now,JSON.stringify({...cursor,cycleStartedAt:+cycleStartedAt}),fault,!incomplete&&scan.wrapped,prior?.generation??"0"]);
   if(!advance.rows.length) return;
   const changed:string[]=[];
   const valid=denied?[]:scan.items.filter(i=>!i.errors.length);

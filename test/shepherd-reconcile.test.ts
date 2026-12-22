@@ -4,22 +4,21 @@ import test from "node:test";
 import { migrate } from "../src/migrations.js";
 import { parseShepherds } from "../src/shepherd/bindings.js";
 import { runLedger } from "../src/shepherd/ledger.js";
+import { checkpoint, saveBatch } from "../src/shepherd/watch-state.js";
 import { ShepherdReconciler } from "../src/shepherd/reconcile.js";
 import { PGliteDatabase } from "./support/harness.js";
 
-test("reconciliation validates subscription, commits a bounded wake atomically, and never impersonates a DM", async t => {
-  const db = new PGliteDatabase();
-  t.after(() => db.close());
-  await migrate(db);
+async function enroll(db:PGliteDatabase,repo="org/repo",repoId="45",sub="sub") {
+  const remote = repoId === "45" ? "remote-workspace" : "remote-workspace-" + repoId;
   const org = randomUUID(), client = "mcpc_" + randomUUID(), now = new Date();
   const b = parseShepherds(JSON.stringify([{ workspaceId:randomUUID(), userId:randomUUID(),
     grantId:randomUUID(), participantId:randomUUID(), identityId:randomUUID(), agentName:"shepherd",
-    agentId:"remote", repo:"org/repo", repoId:"45" }]))[0]!;
-  await db.query("INSERT INTO users (id,email,name) VALUES ($1,'u@example.test','User')",[b.userId]);
+    agentId:"remote", repo, repoId }]))[0]!;
+  await db.query("INSERT INTO users (id,email,name) VALUES ($1,$2,'User')",[b.userId,repoId+"@example.test"]);
   await db.query("INSERT INTO organizations (id,name) VALUES ($1,'Org')",[org]);
   await db.query("INSERT INTO organization_memberships (organization_id,user_id,role) VALUES ($1,$2,'member')",[org,b.userId]);
   await db.query(`INSERT INTO workspaces (id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext)
-    VALUES ($1,$2,'Workspace','remote-workspace','unused')`,[b.workspaceId,org]);
+    VALUES ($1,$2,'Workspace',$3,'unused')`,[b.workspaceId,org,remote]);
   await db.query("INSERT INTO mcp_oauth_clients (client_id,redirect_uris) VALUES ($1,$2)",[client,["https://chatgpt.com/connector_platform_oauth_redirect"]]);
   await db.query(`INSERT INTO mcp_oauth_grants (id,client_id,user_id,organization_id,workspace_id,agent_name,
       scopes,resource,token_family_id,chatgpt_events)
@@ -27,7 +26,7 @@ test("reconciliation validates subscription, commits a bounded wake atomically, 
   [b.grantId,client,b.userId,org,b.workspaceId,randomUUID()]);
   await db.query(`INSERT INTO hosted_relay_participants (id,workspace_id,user_id,relaycast_workspace_id,
       agent_name,agent_remote_id,token_ciphertext,chat_grant_id)
-    VALUES ($1,$2,$3,'remote-workspace',$4,$5,'unused',$6)`,[b.participantId,b.workspaceId,b.userId,b.agentName,b.agentId,b.grantId]);
+    VALUES ($1,$2,$3,$7,$4,$5,'unused',$6)`,[b.participantId,b.workspaceId,b.userId,b.agentName,b.agentId,b.grantId,remote]);
   await db.query(`INSERT INTO mcp_chat_identities (id,grant_id,session_hash,participant_id,created_at,last_seen_at)
     VALUES ($1,$2,'session',$3,$4,$4)`,[b.identityId,b.grantId,b.participantId,now]);
   const worker = new ShepherdReconciler(db,[b]);
@@ -35,8 +34,16 @@ test("reconciliation validates subscription, commits a bounded wake atomically, 
   assert.deepEqual(await worker.runOnce(now),unavailable);
   await db.query(`INSERT INTO mcp_chat_event_subscriptions (id,grant_id,chat_identity_id,participant_id,agent_name,
       callback_hash,destination_ciphertext,status,created_at,refresh_before)
-    VALUES ('sub',$1,$2,$3,$4,'hash','unused','active',$5,$6)`,
-  [b.grantId,b.identityId,b.participantId,b.agentName,now,new Date(+now+86400000)]);
+    VALUES ($7,$1,$2,$3,$4,$8,'unused','active',$5,$6)`,
+  [b.grantId,b.identityId,b.participantId,b.agentName,now,new Date(+now+86400000),sub,"hash-"+repoId]);
+  return {b,now,worker,unavailable};
+}
+
+test("reconciliation validates subscription, commits a bounded wake atomically, and never impersonates a DM", async t => {
+  const db = new PGliteDatabase();
+  t.after(() => db.close());
+  await migrate(db);
+  const {b,now,worker,unavailable}=await enroll(db);
   await db.transaction(tx => runLedger(tx,b,{action:"create",workKey:"work",title:"private",
     doneWhen:"verified",nextStep:"check",source:"fixture"},now));
   assert.deepEqual(await worker.runOnce(now),[{health:"ok",queued:0}]);
@@ -101,4 +108,63 @@ test("reconciliation validates subscription, commits a bounded wake atomically, 
   assert.deepEqual(await worker.runOnce(later),unavailable);
   await worker.stop();
   assert.deepEqual(await worker.runOnce(later),[]);
+});
+
+test("ten-minute GitHub cadence survives slow reads, variable repo ordering delays and worker replacement", async t => {
+  const db=new PGliteDatabase();
+  t.after(()=>db.close());
+  await migrate(db);
+  const start=Date.now();
+  t.mock.timers.enable({apis:["Date"],now:start});
+  const first=await enroll(db);
+  const second=await enroll(db,"org/other","46","other");
+  const bindings=[first.b,second.b].map(b=>({...b,workflow:"pulls" as const}));
+  const period=600_000;
+  const calls:string[]=[];
+  let delay=45_000;
+  const worker=()=>new ShepherdReconciler(db,bindings,scope=>({
+    allowed:true,optionalReads:[],token:async()=>"synthetic-token",
+    fetchImpl:async url=>{
+      if (String(url)!=="https://api.github.com/graphql")
+        return Response.json({id:Number(scope.repoId),node_id:"node"+scope.repoId,full_name:scope.repo});
+      calls.push(scope.repoId);
+      t.mock.timers.setTime(Date.now()+(scope.repoId==="45"?delay:5_000));
+      return Response.json({data:{node:{id:"node"+scope.repoId,nameWithOwner:scope.repo,
+        changes:{nodes:[],pageInfo:{hasNextPage:false,endCursor:null}}}}});
+    },
+  }));
+  const ok=[{health:"ok",queued:0},{health:"ok",queued:0}];
+  assert.deepEqual(await worker().runOnce(),ok);
+  const prior=await checkpoint(db,bindings[1]!);
+  assert.equal(prior!.cycleStartedAt,start);
+  assert.equal(+prior!.checked_at!,start+50_000);
+  assert.equal(+prior!.completed_at!,start+50_000);
+  assert.deepEqual(prior!.cursor,{});
+  t.mock.timers.setTime(start+period-1);
+  assert.deepEqual(await worker().runOnce(),ok);
+  assert.deepEqual(calls,["45","46"]);
+  delay=1_000;
+  t.mock.timers.setTime(start+period);
+  assert.deepEqual(await worker().runOnce(),ok);
+  assert.deepEqual(calls,["45","46","45","46"]);
+  await db.transaction(tx=>saveBatch(tx,bindings[1]!,new Date(),{prior,
+    scan:{items:[],errors:["timeout"],next:{},wrapped:false}}));
+  const current=await checkpoint(db,bindings[1]!);
+  assert.equal(current!.generation,"2");
+  assert.equal(current!.cycleStartedAt,start+period);
+  assert.equal(+current!.completed_at!,start+period+6_000);
+  assert.equal(current!.fault,null);
+  t.mock.timers.setTime(start+2*period);
+  assert.deepEqual(await worker().runOnce(),ok);
+  assert.deepEqual(calls,["45","46","45","46","45","46"]);
+  // A checkpoint from an older release has no scheduling metadata. Keep
+  // its conservative completion-based throttle until the first new commit.
+  await db.query("UPDATE shepherd_watch SET cursor=cursor-'cycleStartedAt'");
+  t.mock.timers.setTime(start+3*period);
+  assert.deepEqual(await worker().runOnce(),ok);
+  assert.equal(calls.length,6);
+  t.mock.timers.setTime(start+3*period+6_000);
+  assert.deepEqual(await worker().runOnce(),ok);
+  assert.equal(calls.length,8);
+  assert.equal((await checkpoint(db,bindings[1]!))!.cycleStartedAt,start+3*period+6_000);
 });

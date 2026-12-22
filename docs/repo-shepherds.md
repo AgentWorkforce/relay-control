@@ -77,6 +77,11 @@ One watch alert lists up to 20 changed keys. Use shepherd_changes with
 since and offset to inspect the rest. A changed base alone does not wake
 the model if the head and review signals stayed unchanged.
 
+The ten-minute interval is measured from a shared cycle start. Each committed
+checkpoint stores it in cursor metadata, separate from the GitHub page token.
+Earlier checkpoints use their last attempt time until the next scan commits.
+Each repository still checks authorization at read and commit time.
+
 lastAttempt tracks read attempts. lastComplete records the last finished
 rotation with no coverage errors. Check both before answering. Partial
 results leave earlier verified facts intact for affected entries. Incomplete
