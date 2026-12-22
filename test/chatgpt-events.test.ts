@@ -831,7 +831,12 @@ test("public GitHub events expose the published schemas and stay hidden when pro
   assert.deepEqual(listed.map(row => row.name), ["relay.message", "github.pull_request", "github.issue", "github.branch", "slack.message.created"]);
   for (const name of ["github.branch", "github.issue"]) {
     const { description, delivery, inputSchema, payloadSchema } = MCP_EVENT_REGISTRY.get(name)!;
-    assert.deepEqual(listed.find(row => row.name === name), { name, description, delivery, inputSchema, payloadSchema });
+    const advertised = listed.find(row => row.name === name)!;
+    const schema = advertised.inputSchema as { properties: Record<string, unknown> };
+    const { chat, ...properties } = schema.properties;
+    assert.deepEqual(chat, { type: "string", description: "Optional. Use the private listen_key from this named chat to bind its callback." });
+    assert.deepEqual({ ...advertised, inputSchema: { ...schema, properties } },
+      { name, description, delivery, inputSchema, payloadSchema });
   }
   const off = await fixture(t, undefined, undefined, undefined, false);
   assert.deepEqual((await off.rpc("events/list")).events.map((row: { name: string }) => row.name), ["relay.message"]);
@@ -883,6 +888,25 @@ for (const row of publicGitHubCases) {
     assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { name: row.name, sourceId: "public-0", fields: row.wanted })), [202, { queued: 0 }]);
     const status = await f.tool("relay_events_status", {}, "work");
     assert.deepEqual(status.subscriptions.find((sub: { id: string }) => sub.id === replay.id).arguments, args);
+  });
+}
+
+for (const row of publicGitHubCases) {
+  test(`provider chat routing for ${row.name} leaves the registry filter and id stable`, async t => {
+    const f = await providerFixture(t);
+    const { listen_key: chat } = await f.name("named");
+    const keyed = await f.sub(row.name, {...row.selected,chat}, "public-keyed");
+    const status = await f.tool("relay_events_status", {}, "named");
+    const subscription = status.subscriptions.find((s:{ id:string }) => s.id === keyed.id);
+    assert.equal(subscription.thisChat,true);
+    assert.deepEqual(subscription.arguments, MCP_EVENT_REGISTRY.get(row.name)!.parseFilters(row.selected));
+    assert.ok(!JSON.stringify(subscription).includes(chat));
+    assert.equal((await f.sub(row.name,row.selected,"public-keyed")).id,keyed.id);
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, {
+      name:row.name, sourceId:"routed", fields:row.wanted })), [202,{queued:1}]);
+    await f.worker.deliver();
+    assert.equal(f.callbacks.length,1);
+    assert.equal((await f.get(f.callbacks[0]!.eventId,"named")).data.agent,NAMED);
   });
 }
 
@@ -2456,6 +2480,131 @@ async function shepherdFixture(t: test.TestContext) {
   const subscription = await f.subscribe("shepherd", {}, "work");
   return { ...f, agent, binding: binding!, subscription, reconciler: new ShepherdReconciler(f.database, f.shepherds) };
 }
+
+test("provider chat routing keys bind a sessionless shepherd callback without changing its filters or id", async t => {
+  const f = await shepherdFixture(t);
+  const { listen_key: chat } = await f.tool("relay_events_status", {}, "work");
+  const name = "github.pull_request";
+  const args = { repo: "Acme/Repo" };
+  const path = "provider-default-repair";
+  const prior = await f.sub(name, args, path);
+  assert.equal((await f.status(prior.id)).chat_identity_id, null);
+  const pending = await f.post(eventEnvelope(f.owner.workspaceId, { sourceId: "before-repair" }));
+  assert.deepEqual(pending, [202, { queued: 1 }]);
+  const params = { name, arguments: args, delivery: { url: "https://connectors.api.openai.com/" + path, secret: WEBHOOK_SECRET } };
+  assert.ok((await f.requestRpc("events/subscribe", params, "work")).error, "a move into a shepherd inbox needs its key");
+  const attempts = f.verification.count;
+  f.verification.fail = true;
+  assert.ok((await f.requestRpc("events/subscribe", { ...params, arguments: { ...args, chat } })).error);
+  assert.equal((await f.status(prior.id)).chat_identity_id, null);
+  f.verification.fail = false;
+  const repaired = await f.sub(name, { ...args, chat }, path);
+  assert.equal(repaired.id, prior.id);
+  assert.equal(f.verification.count, attempts + 2, "a default destination's cached proof cannot authorize a move");
+  assert.equal((await f.status(prior.id)).chat_identity_id, f.binding.identityId);
+  const stored = async () => (await f.database.query(
+    "SELECT participant_id,arguments,destination_ciphertext FROM mcp_chat_event_subscriptions WHERE id=$1", [prior.id])).rows[0]!;
+  const row = await stored();
+  assert.equal(row.participant_id, f.binding.participantId);
+  assert.deepEqual(row.arguments, {repo:"acme/repo"});
+  assert.equal(JSON.parse(decryptSecret(row.destination_ciphertext as string, KEYRING)).previous, undefined);
+  assert.equal((await f.database.query("SELECT disposition FROM mcp_chat_event_deliveries WHERE subscription_id=$1",
+    [prior.id])).rows[0]?.disposition, "handed_over");
+  const status = await f.tool("relay_events_status", {}, "work");
+  const provider = status.subscriptions.find((s:{id:string}) => s.id === prior.id);
+  assert.equal(provider.thisChat, true);
+  assert.equal(provider.active, true);
+  assert.equal(provider.agent, f.agent);
+  assert.equal((await f.status(f.subscription.id)).status, "active");
+  f.binding.wakeSubscriptionIds = [f.subscription.id, prior.id];
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, {sourceId:"after-repair"})), [202, {queued:1}]);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1);
+  const wake = f.callbacks[0]!;
+  assert.equal(wake.subscriptionHeader, prior.id);
+  assert.match(wake.eventId, /^evt_w/);
+  assert.ok("agent" in wake.data && wake.data.agent === f.agent);
+  assert.ok(!JSON.stringify([provider,repaired,wake,row]).includes(chat));
+  const refreshed = await f.sub(name, args, path);
+  assert.equal(refreshed.id, prior.id);
+  assert.deepEqual(await stored(), row, "a keyless renewal preserves the pinned proof");
+  const read = await f.get(wake.eventId, "rotating-provider-session");
+  assert.equal(read.data.agent, f.agent);
+  assert.equal(read.name, name);
+});
+
+test("provider chat routing rejects invalid, mismatched, off-scope and sibling keys before writing", async t => {
+  const f = await shepherdFixture(t);
+  const { listen_key: chat } = await f.tool("relay_events_status", {}, "work");
+  const sibling = await f.name("sibling", "sibling");
+  const name = "github.pull_request";
+  const path = "provider-key";
+  const delivery = { url: "https://connectors.api.openai.com/" + path, secret: WEBHOOK_SECRET };
+  const args = { repo: "acme/repo" };
+  const refuse = async (key:unknown, session?:string, repo = args.repo, method="events/subscribe") => {
+    const result = await f.requestRpc(method, {name,arguments:{repo,chat:key},delivery}, session);
+    assert.ok(result.error);
+    assert.ok(!JSON.stringify(result.error).includes(chat));
+  };
+  for (const bad of ["", null, false, {}, "rck1_" + "f".repeat(32)]) await refuse(bad);
+  await refuse("rck1_" + "f".repeat(32), "work");
+  await refuse(chat, "sibling");
+  await refuse(sibling.listen_key, "work");
+  await refuse(chat, undefined, "acme/other");
+  // A second session may have joined the same name before operator enrollment.
+  f.shepherds.pop();
+  const sameName = await f.name("same-name", f.agent);
+  f.shepherds.push(f.binding);
+  await refuse(sameName.listen_key);
+  assert.equal((await f.database.query("SELECT id FROM mcp_chat_event_subscriptions WHERE event_name=$1",[name])).rows.length, 0);
+  const sub = await f.sub(name, {...args, chat}, path, "unbound-transport");
+  const snapshot = await f.status(sub.id);
+  assert.equal(snapshot.chat_identity_id, f.binding.identityId);
+  await refuse("rck1_" + "f".repeat(32));
+  await refuse(sibling.listen_key);
+  await refuse(undefined,"sibling");
+  await refuse(sibling.listen_key,undefined,args.repo,"events/unsubscribe");
+  await refuse(chat,"sibling",args.repo,"events/unsubscribe");
+  assert.deepEqual(await f.status(sub.id),snapshot);
+  await f.rpc("events/unsubscribe", {name, arguments:{...args, chat}, delivery});
+  assert.equal((await f.status(sub.id)).status,"cancelled");
+});
+
+test("provider chat routing checks the grant and resolves the key again after the challenge", async t => {
+  const f = await providerFixture(t);
+  const { listen_key: chat } = await f.name("work");
+  const args = { name: "github.pull_request", arguments: {repo:"acme/repo",chat},
+    delivery: {url:"https://connectors.api.openai.com/provider-scope",secret:WEBHOOK_SECRET} };
+  const second = await f.anotherConnection();
+  const response = await fetch(f.base + "/cloud" + PATH, { method: "POST", headers: {
+    authorization: `Bearer ${second.token}`, "content-type":"application/json",
+    "mcp-protocol-version":"2026-07-28","mcp-method":"events/subscribe",
+  }, body: JSON.stringify({jsonrpc:"2.0",id:1,method:"events/subscribe",params:args}) });
+  const denied = await response.json();
+  assert.equal(denied.error.data.stage,"identity");
+  assert.equal(f.verification.count,0);
+  f.verification.onChallenge = async () => {
+    await f.database.query("DELETE FROM mcp_chat_identities WHERE grant_id=$1",[f.owner.grantId]);
+  };
+  const lost = await f.requestRpc("events/subscribe",args);
+  assert.equal(f.verification.count,1);
+  assert.equal(lost.error.data.stage,"identity");
+  assert.equal((await f.database.query("SELECT id FROM mcp_chat_event_subscriptions")).rows.length,0);
+});
+
+test("provider chat routing is advertised only on enabled events and never becomes a Slack filter", async t => {
+  const f = await providerFixture(t);
+  const events = (await f.rpc("events/list")).events;
+  for (const event of events) assert.equal(event.inputSchema.properties.chat.type, "string");
+  const { listen_key: chat } = await f.name("work");
+  const name = "slack.message.created";
+  const args = {channelId:"C0123456789"};
+  const keyed = await f.sub(name, {...args,chat}, "keyed-slack");
+  const stored = (await f.database.query("SELECT arguments FROM mcp_chat_event_subscriptions WHERE id=$1", [keyed.id])).rows[0]!;
+  assert.deepEqual(stored.arguments,{channel:"c0123456789",channelId:"c0123456789"});
+  assert.equal((await f.sub(name,args,"keyed-slack")).id,keyed.id);
+  assert.equal((await f.status(keyed.id)).agent_name,NAMED);
+});
 
 async function wakeCiphertext(f: Awaited<ReturnType<typeof rotatingWakeFixture>>) {
   const result = await f.database.query<{ destination_ciphertext: string }>(

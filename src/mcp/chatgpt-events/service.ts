@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { ciphertextKeyReference, decryptSecret, encryptSecret, EncryptedSecretError, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
-import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
+import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, providerChatIdentity, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
 import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, deliveryAttemptLimit, isShepherdWake, RELAY_CHANNEL_MESSAGE_EVENT, RELAY_MESSAGE_EVENT, parseSubscription, hasOtherSenderFilter, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
 import { additionalGitHubEvent } from "./github-events.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
@@ -184,7 +184,13 @@ export class ChatEvents {
         if (!(await tx.query(`SELECT 1 FROM workspaces WHERE id=$1 AND nullif(btrim(relaycast_workspace_id),'')=$2`,
           [oauth.access.principal.workspaceId,relay.trim()])).rows.length) throw new ChatEventsError("Connection Relay workspace changed. Reconnect.",MCP_EVENTS_ERRORS.forbidden,{retryable:true});
         const requestIdentity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
-        const identity = await resolveStickyChatIdentity(tx, grant, relay, prior, requestIdentity, session, args.chat, this.keyring);
+        const identity = !relayWake && args.chat
+          ? await providerChatIdentity(tx, grant, relay, requestIdentity, args.chat, this.keyring)
+          : await resolveStickyChatIdentity(tx, grant, relay, prior, requestIdentity, session, args.chat, this.keyring);
+        if (!relayWake && prior?.chat_identity_id && (identity?.id !== prior.chat_identity_id ||
+            identity.participant_id !== prior.participant_id)) {
+          throw new ChatEventsError("Provider callback belongs to another chat.", MCP_EVENTS_ERRORS.forbidden);
+        }
         const protectedInbox = this.shepherds.find(b => b.participantId === identity?.participant_id || b.participantId === prior?.participant_id);
         if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox || identity?.id !== protectedInbox.identityId)) {
           throw new ChatEventsError("Only the assigned chat can bind this subscription.", -32003);
@@ -201,6 +207,13 @@ export class ChatEvents {
             ON g.agent_remote_id = p.agent_remote_id AND g.workspace_id = p.workspace_id AND g.user_id = p.user_id
             WHERE g.id = $1 AND p.id = $2 AND p.relaycast_workspace_id = $3 AND p.chat_grant_id IS NULL`, [grant, inbox.id, relay]);
           if (!current.rows.length) throw new ChatEventsError("Connection inbox changed.", MCP_EVENTS_ERRORS.forbidden, { retryable: true });
+        }
+        const providerMove = !relayWake && prior && prior.participant_id !== inbox.id;
+        // A mismatched callback cannot be taken from a sibling. Repairing a
+        // grant-default callback for a shepherd needs its explicit primary key.
+        if (providerMove && (args.chat || protectedInbox) &&
+            (!args.chat || !identity || !await this.isDefaultEvent(tx, grant, prior.participant_id))) {
+          throw new ChatEventsError("Use the current chat listen key to bind a default provider callback.", MCP_EVENTS_ERRORS.forbidden);
         }
         const legacy = prior && !prior.chat_identity_id && !requestIdentity && identity
           && prior.agent_name === inbox.name && (!args.chat || !secureEqual(args.chat, chatListenKey(this.keyring, identity.session_hash)));
@@ -232,7 +245,7 @@ export class ChatEvents {
           status: prior?.status ?? "active", error: prior?.last_error ?? null,
           revision: String(prior?.delivery_revision ?? 0),
         };
-        if (verifiedState === undefined) return { verify: true, state, invalidate: Boolean(prior?.last_error || prior?.status === "cancelled") } as const;
+        if (verifiedState === undefined) return { verify: true, state, invalidate: Boolean(providerMove || prior?.last_error || prior?.status === "cancelled") } as const;
         const healthWorsened = (state.status === "cancelled" && verifiedState.status !== "cancelled")
           || (state.error !== null && (state.error !== verifiedState.error || state.revision !== verifiedState.revision));
         if (verifiedState.binding !== state.binding || healthWorsened) {
@@ -246,7 +259,7 @@ export class ChatEvents {
         const wasExpired = prior && new Date(prior.refresh_before) <= now;
         const createdAt = prior && prior.status !== "cancelled" && !wasExpired ? prior.created_at : now;
         let previousDestination: CallbackDestination | undefined;
-        if (prior && prior.status !== "cancelled") {
+        if (prior && !providerMove && prior.status !== "cancelled") {
           let decrypted: string | undefined;
           try { decrypted = decryptSecret(prior.destination_ciphertext, this.keyring); }
           catch (error) {
@@ -282,7 +295,7 @@ export class ChatEvents {
           [id, grant, binding, inbox.id, inbox.name, callbackHash,
             keepEnvelope ? prior.destination_ciphertext : encryptSecret(JSON.stringify(destination), this.keyring.active),
             sender, createdAt, refreshBefore, args.name, args.filters, relay.trim(), now, keepEnvelope ? randomUUID() : null]);
-        if (relayWake && moved) await this.restorePrevious(tx, prior, now);
+        if (moved) await this.restorePrevious(tx, prior, now);
         if (relayWake) await this.selectNewest(tx, grant, inbox.id, now);
         if (relayWake && !identity && await this.hasUnboundChatIdentity(tx, grant, relay, now)) {
           await this.sendIdentityCheck(tx, grant, id, "subscribe", now);
@@ -389,10 +402,18 @@ export class ChatEvents {
     return { truncated, ceiling: count >= 500 && truncated ? ceiling : null };
   }
 
-  async unsubscribe(oauth: McpOAuthConnection, params: Record<string, unknown>) {
+  async unsubscribe(oauth: McpOAuthConnection, params: Record<string, unknown>, relay: string, session: string | null) {
     const args = parseSubscription(params, false);
     const { id } = subscriptionKey(oauth.access.grantId, args);
     await this.withGrant(oauth, async (tx, grant, now) => {
+      if (args.name !== RELAY_MESSAGE_EVENT && args.chat) {
+        const caller = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
+        const identity = await providerChatIdentity(tx, grant, relay, caller, args.chat, this.keyring);
+        const bound = await tx.query(`SELECT 1 FROM mcp_chat_event_subscriptions
+          WHERE grant_id=$1 AND id=$2 AND chat_identity_id=$3 AND participant_id=$4`,
+        [grant, id, identity.id, identity.participant_id]);
+        if (!bound.rows.length) throw new ChatEventsError("Provider callback does not match this chat.", MCP_EVENTS_ERRORS.forbidden);
+      }
       const old = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled', last_error = NULL
         WHERE grant_id = $1 AND id = $2 AND (status <> 'cancelled' OR last_error IS NOT NULL) RETURNING *`, [grant, id])).rows[0];
       if (old) await this.restorePrevious(tx, old, now);
