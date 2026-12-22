@@ -7,6 +7,7 @@ import { AssistantRelay, type Actor, type AssistantChange, type Binding } from "
 import { workspaceAssistants } from "./directory.js";
 import { AssistantHostError } from "./errors.js";
 import type { AssistantInboxes, Owner } from "./inbox.js";
+import { queueNotice } from "./notices.js";
 
 /** Setup links are short-lived: a partner makes a new one for every attempt. */
 export const CONNECT_MINUTES = 30;
@@ -280,6 +281,7 @@ export class HostedAssistants {
         if (!done) throw new AssistantHostError(410, "setup_expired");
       }
       await this.record(tx, app.id, actor, change, sessionId);
+      if (change.type === "request.created") await queueNotice(tx, scopeOf(app, actor));
     });
   }
 

@@ -99,6 +99,15 @@ external. Data comes from the customer routes above. To run the browser test,
 set `ASSISTANT_PLAYWRIGHT_MODULE` and `ASSISTANT_CHROMIUM` and run
 `test/assistant-pages.test.ts`.
 
+## Email notices
+
+With `SELFHOST_SMTP_*` set, a waiting question emails the person a link to
+`/cloud/assistants`. The email names no application, partner or question. It is
+sent a minute after the question, at most once every 15 minutes, and not at all
+if nothing is waiting by then. The person turns it off on that page
+(`GET`/`POST /cloud/api/v1/assistant-notices`). Partners cannot see the setting
+or whether an email was sent.
+
 ## Private inbox
 
 Control registers one Relay identity per customer and workspace and keeps its

@@ -131,6 +131,16 @@ test("a customer connects, reviews, keeps private, shares and disconnects in a b
     await first.getByText("Shared", { exact: true }).waitFor();
     assert.equal((await call(`${base}/requests/${one.id}`, { token: app.apiKey })).answer.text, "No booking");
 
+    const email = page.getByRole("checkbox", { name: "Email me when an app asks a question" });
+    assert.ok(await email.isChecked());
+    const saved = page.waitForResponse((answer: { url(): string; request(): { method(): string } }) =>
+      answer.url().endsWith("/assistant-notices") && answer.request().method() === "POST");
+    await email.click();
+    await saved;
+    assert.equal((await call("/assistant-notices", { cookie })).email, false);
+    await page.reload();
+    await email.waitFor();
+    assert.ok(!(await email.isChecked()), "the choice is saved");
     await page.getByRole("button", { name: "Disconnect" }).click();
     await shot("5-disconnect");
     await page.getByRole("button", { name: "Disconnect now" }).click();

@@ -96,6 +96,11 @@ function requestCard(link,r){
   return card;
 }
 async function act(button,run){if(working)return;working=true;try{await busy(button,run)}catch(error){if(error.status===401)return signInView('Your sign-in ended.');fail('Something went wrong. Check the current state before trying again.')}finally{working=false}shown='';await load(true)}
+function noticeRow(on){
+  const box=el('input',{type:'checkbox',id:'notice',checked:on});
+  box.addEventListener('change',()=>act(box,()=>call('/assistant-notices',{method:'POST',body:{email:box.checked}})));
+  return el('label',{class:'after',htmlFor:'notice'},box,'Email me when an app asks a question');
+}
 function connectionRow(link,c){
   const row=el('div',{class:'choice'},el('span',{},el('strong',{},names[c.provider]||c.provider)));
   const ask=el('button',{class:'btn secondary small'},'Disconnect');
@@ -110,13 +115,13 @@ function connectionRow(link,c){
 async function load(keepError){
   if(working)return;
   try{
-    const links=(await call('/assistant-links')).links,all=[];
+    const notices=await call('/assistant-notices'),links=(await call('/assistant-links')).links,all=[];
     for(const link of links){
       const me=await call('/assistant-links/'+link.id+'/v1/me');
       await Promise.all(me.requests.filter(r=>r.status==='pending').slice(0,10).map(async r=>{try{r.draft=(await call('/assistant-links/'+link.id+'/v1/me/requests/'+r.id+'/preview')).draft}catch{r.failed=true}}));
       all.push({link,me});
     }
-    const next=JSON.stringify(all);
+    const next=JSON.stringify([all,notices]);
     // Never redraw under the reader's hand when nothing changed.
     if(working||next===shown)return;
     shown=next;if(!keepError)alertBox.textContent='';
@@ -126,6 +131,7 @@ async function load(keepError){
       ...(waiting.length?waiting:[el('p',{class:'muted'},'No questions are waiting.')]),
       el('h2',{},'Connected apps'),
       ...(all.length?all.flatMap(({link,me})=>[el('h3',{},link.applicationName+(link.environmentName==='test'?' (test)':'')),...(me.connections.length?me.connections.map(c=>connectionRow(link,c)):[el('p',{class:'muted'},'Not connected. Start again from '+link.applicationName+' to reconnect.')])]):[el('p',{class:'muted'},'No apps are connected.')]),
+      notices.available&&all.length?noticeRow(notices.email):'',
       ...(past.length?[el('details',{},el('summary',{},'Earlier questions'),...past)]:[]));
   }catch(error){if(error.status===401)return signInView('Sign in to review questions for your assistant.');fail(error.status===429?'Too many checks. Trying again shortly.':'Could not load your questions. Trying again shortly.')}
 }

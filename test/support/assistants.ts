@@ -14,7 +14,7 @@ export const deadline = (ms = 60_000) => new Date(Date.now() + ms).toISOString()
 
 /** A partner workspace with opted-in assistants on a simulated Relaycast. */
 export async function assistantSetup(t: TestContext) {
-  const env = await copilotDesktopSetup(t, { features: testFeatures("assistants") }, undefined, { assistantWebhookOrigins: [WEBHOOK_ORIGIN] });
+  const env = await copilotDesktopSetup(t, { features: testFeatures("assistants"), assistantEmail: true }, undefined, { assistantWebhookOrigins: [WEBHOOK_ORIGIN] });
   const cookie = await env.browserSession();
   const origin = env.origin;
   type Options = { method?: string; body?: unknown; token?: string; cookie?: string; origin?: string };
