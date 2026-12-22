@@ -8,6 +8,24 @@ and new credentials. Original app/client IDs and the environment-specific Nango
 webhook identifier are omitted from this repository. No original secrets or
 private keys were read, exported, or changed.
 
+## Service ownership and webhook receiver
+
+This kit lives in **relay-control**, which owns the App identity, canonical
+credentials and installation-token minting. Configure the new App ID through
+`SELFHOST_GITHUB_APP_ID` and its signing key through
+`SELFHOST_GITHUB_APP_PRIVATE_KEY_FILE` (or the mutually exclusive direct-secret
+setting). See [GitHub App installation credentials](../github-app-connections.md).
+
+**relayfile-control** owns GitHub webhook ingress and event processing. Its
+receiver is `POST /api/v1/webhooks/github`, also available as
+`/cloud/api/v1/webhooks/github`. Set the new App's webhook URL to that receiver's
+public environment URL and configure its generated webhook secret as
+`GITHUB_WEBHOOK_SECRET` in relayfile-control. The captured event subscriptions
+are listed below; validate delivery of the events your integration consumes.
+See [relayfile-control webhook ingest](https://github.com/AgentWorkforce/relayfile-control/blob/main/docs/design/webhook-ingest.md).
+Deployment-specific App/installation IDs, endpoint URLs and secret-store
+locations belong in the deployment's onboarding/runbook documentation.
+
 ## Quick recreation
 
 Requires Python 3, with no extra packages. From this folder:
