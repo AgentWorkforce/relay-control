@@ -21,7 +21,7 @@ export const PUBLISHED_EVENT_FIXTURES: {name:string; args:Record<string,unknown>
  {name:"github.pull_request",args:{repo:"acme/api"},make:body=>publishedInput("pull_request.opened",{repository:{full_name:"acme/api"},action:"opened",pull_request:{number:1,title:"Change",body,html_url:"https://github.com/acme/api/pull/1"}})},
  {name:"github.issue",args:{repo:"acme/api"},make:body=>publishedInput("issues.opened",{repository:{full_name:"acme/api"},action:"opened",issue:{number:1,title:"Issue",body,labels:[],html_url:"https://github.com/acme/api/issues/1"}})},
  {name:"github.branch",args:{repo:"acme/api"},make:message=>publishedInput("push",{repository:{full_name:"acme/api"},ref:"refs/heads/topic",created:true,after:"abc",head_commit:{id:"abc",message,url:"https://github.com/acme/api/commit/abc"}})},
- {name:"github.workflow_run",args:{repo:"acme/api"},make:name=>publishedWorkflowInput({name})},
+ {name:"github.workflow_run",args:{repo:"acme/api"},make:name=>publishedWorkflowInput({}, {workflow:{id:17,name,path:".github/workflows/build.yml"}})},
  {name:"slack.message.created",args:{channel:"C12345678"},make:text=>publishedInput("message.created",{channel:"C12345678",ts:"1700000000.000001",text})},
  {name:"notion.page.updated",args:{page:PUBLISHED_PAGE},make:content=>publishedInput("page.content_updated",{id:PUBLISHED_PAGE,title:"Plan",content,url:"https://notion.so/page",last_edited_time:"2026-12-01T00:00:00Z"})},
  {name:"linear.issue",args:{issue:"i"},make:description=>publishedInput("issue.update",{type:"Issue",action:"update",data:{id:"i",identifier:"ENG-1",title:"Issue",projectId:"p",description}})},

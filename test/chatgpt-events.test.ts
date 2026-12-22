@@ -5664,7 +5664,12 @@ for (const row of PUBLISHED_EVENT_FIXTURES) for (const variant of ["oversized", 
     const read = await f.get(wake.eventId, "work");
     assert.deepEqual(read.detail, wire.detail);
     assert.deepEqual(read.recordRef, wire.recordRef);
-    if (row.name === "github.workflow_run") assert.equal(read.recordRef.id, publishedWorkflowIdentity.recordRefId);
+    if (row.name === "github.workflow_run") {
+      assert.equal(read.recordRef.id, publishedWorkflowIdentity.recordRefId);
+      assert.equal(read.detail.workflow.name, variant === "oversized" ? null : text);
+      assert.equal(read.detail.truncated === true, variant === "oversized");
+      assert.equal(read.data.truncated, undefined, "workflow-name detail omission must not mark the wake fields");
+    }
     else {
       assert.equal(read.recordRef.id, event.sourceId);
       assert.equal(read.recordRef.path, `/${entry.providerId}/record`);
