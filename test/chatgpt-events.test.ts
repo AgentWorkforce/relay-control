@@ -32,7 +32,8 @@ import { migrate } from "../src/migrations.js";
 import { beforeWorkspaceIsolation } from "./support/workspace-isolation.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { waitingQuestion } from "./support/draft-request.js";
-import { close, listen, PGliteDatabase } from "./support/harness.js";
+import { close, listen } from "./support/harness.js";
+import { freshMigratedDatabase } from "./support/migrated-database.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
 
 const ORIGIN = "https://relay.example.test";
@@ -69,10 +70,10 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
       await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
       await admin.end();
     });
+    await migrate(store);
     return store;
-  })() : new PGliteDatabase();
-  if (database instanceof PGliteDatabase) t.after(() => database.close());
-  await migrate(database);
+  })() : await freshMigratedDatabase();
+  if (!(database instanceof PostgresDatabase)) t.after(() => database.close());
   const owner = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID(), grantId: randomUUID(), tokenFamilyId: randomUUID() };
   const clientId = "mcpc_" + randomUUID();
   const protocol = createMcpOAuthProtocol({ publicOrigin: ORIGIN, enabledResources: [PATH] });
