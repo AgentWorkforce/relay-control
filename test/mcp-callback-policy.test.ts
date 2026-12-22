@@ -1,0 +1,38 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { LookupOptions } from "node:dns";
+import { chatGptCallbackHost, isPublicIpAddress, validatingCallbackLookup } from "../src/mcp/chatgpt-events/callback-policy.js";
+
+test("Cloud callback address policy rejects special-purpose IPv4 and IPv6", () => {
+  for (const address of ["127.0.0.1", "10.0.0.1", "100.64.0.1", "169.254.169.254", "192.0.2.1", "198.18.0.1", "224.0.0.1", "240.0.0.1",
+    "::", "::1", "fc00::1", "fe80::1", "ff02::1", "2001:db8::1", "2001:10::1", "2002:7f00:1::", "64:ff9b::10.0.0.1", "::ffff:127.0.0.1", "invalid"]) {
+    assert.equal(isPublicIpAddress(address), false, address);
+  }
+  for (const address of ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"]) {
+    assert.equal(isPublicIpAddress(address), true, address);
+  }
+});
+
+function resolveWith(addresses: Array<{ address: string; family: number }>, options: LookupOptions = {}) {
+  return new Promise<{ error: NodeJS.ErrnoException | null; address: unknown; family?: number }>(resolve => {
+    validatingCallbackLookup(async () => addresses)("connectors.api.openai.com", options,
+      (error, address, family) => resolve({ error, address, family }));
+  });
+}
+
+test("socket lookup rejects mixed DNS answers and pins public IPv6 answers", async () => {
+  const publicV4 = { address: "1.1.1.1", family: 4 };
+  const publicV6 = { address: "2606:4700:4700::1111", family: 6 };
+  for (const addresses of [[], [publicV4, { address: "127.0.0.1", family: 4 }],
+    [publicV6, { address: "::ffff:10.0.0.1", family: 6 }]]) {
+    assert.equal((await resolveWith(addresses)).error?.code, "EPRIVATEADDRESS");
+  }
+  assert.deepEqual(await resolveWith([publicV6]), { error: null, address: publicV6.address, family: 6 });
+  assert.deepEqual(await resolveWith([publicV4, publicV6], { all: true }), { error: null, address: [publicV4, publicV6], family: undefined });
+  assert.equal((await resolveWith([publicV6], { family: 4 })).error?.code, "ENODATA");
+});
+
+test("ChatGPT callback host restriction remains independent of public DNS policy", () => {
+  for (const host of ["chatgpt.com", "connectors.api.openai.com", "sub.chatgpt.com"]) assert.equal(chatGptCallbackHost(host), true);
+  for (const host of ["example.com", "openai.com.evil.example", "evilopenai.com"]) assert.equal(chatGptCallbackHost(host), false);
+});

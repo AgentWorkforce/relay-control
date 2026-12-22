@@ -1,32 +1,18 @@
 import { randomBytes } from "node:crypto";
-import { lookup } from "node:dns";
 import { request } from "node:https";
-import { BlockList } from "node:net";
+import { validatingCallbackLookup } from "./callback-policy.js";
 import { hashSecret, secureEqual } from "../../crypto.js";
 import { ChatEventsError, eventHeaders } from "./protocol.js";
 
-// Pin a public IPv4 address at socket creation. Keep the URL hostname for TLS.
-// Fail closed on IPv6-only destinations until their address policy is supported.
-const excluded = new BlockList();
-for (const cidr of ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
-  "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
-  "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3"]) {
-  const [address, bits] = cidr.split("/");
-  excluded.addSubnet(address!, Number(bits));
-}
-
+// Validate all A/AAAA results at socket creation, pinning the returned
+// addresses while retaining the URL hostname for certificate verification.
 export function postCallback(url: string, headers: Record<string, string>, body: string, signal: AbortSignal,
   readBody: boolean, transport?: typeof fetch): Promise<Response> {
   if (transport) return transport(url, { method: "POST", headers, body, signal, redirect: "error" });
   return new Promise((resolve, reject) => {
     const req = request(url, {
-      method: "POST", headers, signal, agent: false, family: 4,
-      lookup(host, _options, done) {
-        lookup(host, 4, (err, address, family) => {
-          if (err || excluded.check(address)) return done(new Error("Unavailable callback"), "", 4);
-          done(null, address, family);
-        });
-      },
+      method: "POST", headers, signal, agent: false,
+      lookup: validatingCallbackLookup(),
     }, res => {
       const status = res.statusCode ?? 500;
       if (!readBody || status < 200 || status >= 300 || status === 204 || status === 205) {

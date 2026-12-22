@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { chatGptCallbackHost } from "./callback-policy.js";
 import { hashSecret } from "../../crypto.js";
 import { GITHUB_PULL_REQUEST_EVENT, parseGitHubPullRequestArguments } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, parseSlackMessageCreatedArguments } from "./slack-message.js";
@@ -108,7 +109,7 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
     throw new ChatEventsError("delivery.url must be a ChatGPT HTTPS callback.");
   }
   if (url.protocol !== "https:" || url.username || url.password || url.port
-    || !/(^|\.)(chatgpt|openai)\.com$/i.test(url.hostname)) {
+    || !chatGptCallbackHost(url.hostname)) {
     throw new ChatEventsError("delivery.url must be a ChatGPT HTTPS callback.");
   }
   url.hash = "";
