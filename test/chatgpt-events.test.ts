@@ -435,7 +435,9 @@ test("verified provider envelopes deliver filtered GitHub and Slack events to th
     method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body),
   });
   assert.equal((await post(githubEnvelope, "untrusted")).status, 401);
-  assert.deepEqual(await (await post({ ...githubEnvelope, workspaceId: randomUUID() })).json(), { queued: 0 });
+  const unknown = await post({ ...githubEnvelope, workspaceId: randomUUID() });
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(await unknown.json(), { error: "workspace_not_found" });
   assert.deepEqual(await (await post({ ...githubEnvelope, payload: { ...githubEnvelope.payload, action: "closed" } })).json(), { queued: 0 });
   assert.deepEqual(await (await post(githubEnvelope)).json(), { queued: 1 });
   assert.deepEqual(await (await post(githubEnvelope)).json(), { queued: 0 });
@@ -455,6 +457,37 @@ test("verified provider envelopes deliver filtered GitHub and Slack events to th
     else assert.equal(detail.detail.text, slackEnvelope.record.text);
   }
   assert.deepEqual(Object.fromEntries(githubDetails), { opened: "full PR body", dismissed: "old review dismissed" });
+});
+
+test("a provider event names its workspace by the publisher's rw_ id and is refused unless exactly one matches", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  await f.rpc("events/subscribe", { name: "github.pull_request", arguments: { repo: "acme/repo" },
+    delivery: { url: "https://connectors.api.openai.com/rw", secret: WEBHOOK_SECRET } }, "work");
+  let delivery = 0;
+  const post = async (workspaceId: string) => {
+    const response = await fetch(f.base + PROVIDER_EVENTS_PATH, { method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` },
+      body: JSON.stringify({ name: "github.pull_request", workspaceId, eventType: "pull_request", deliveryId: `rw-${++delivery}`,
+        payload: { action: "opened", repository: { full_name: "acme/repo" }, number: 1,
+          pull_request: { number: 1, title: "Change" }, sender: { login: "developer" } } }) });
+    return [response.status, await response.json()];
+  };
+  const missing = [404, { error: "workspace_not_found" }];
+  assert.deepEqual(await post("rw_0a1b2c3d"), missing);
+  await f.database.query("UPDATE workspaces SET cloud_relay_workspace_id = 'rw_0a1b2c3d' WHERE id = $1", [f.owner.workspaceId]);
+  assert.deepEqual(await post("rw_0a1b2c3d"), [202, { queued: 1 }]);
+  assert.deepEqual(await post("fake-workspace"), [202, { queued: 1 }], "the Relaycast id also names it");
+  assert.deepEqual(await post(f.owner.workspaceId), [202, { queued: 1 }]);
+  assert.deepEqual(await post(""), [400, { error: "invalid_request" }]);
+  // Another workspace answering to the same id makes it ambiguous: deliver to neither.
+  const other = { workspace: randomUUID(), organization: randomUUID() };
+  await f.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [other.organization]);
+  await f.database.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
+    VALUES ($1, $2, 'Other', 'rw_0a1b2c3d', 'unused')`, [other.workspace, other.organization]);
+  assert.deepEqual(await post("rw_0a1b2c3d"), missing);
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.filter(row => row.name === "github.pull_request").length, 3);
 });
 
 test("the newest provider subscription cannot intercept Relay identity checks or provider retries", async t => {

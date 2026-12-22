@@ -2360,9 +2360,9 @@ export function createApp(input: {
         return json(response, 401, { error: "unauthorized" }, true);
       }
       const result = await acceptProviderEnvelope(store.database, await bodyText(request), input.now?.() ?? new Date());
-      return result === null
-        ? json(response, 400, { error: "invalid_request" }, true)
-        : json(response, 202, result, true);
+      if (result === "invalid_request") return json(response, 400, { error: result }, true);
+      if (result === "workspace_not_found") return json(response, 404, { error: result }, true);
+      return json(response, 202, result, true);
     }
 
     if (request.url === enrollmentPath || request.url === verifierPath) {
