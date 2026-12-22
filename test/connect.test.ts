@@ -2239,6 +2239,12 @@ test("claimForDesktop hands each side its own seat, only in that seat's workspac
   assert.equal(hostSeat.role, "host");
   await rooms.send(host.connect_id, { token: guest.seat_token }, "via desktop");
   assert.equal((await rooms.inbox(host.connect_id, { token: hostSeat.seat_token })).messages[0]?.text, "via desktop");
+  // A signed-in guest who leaves the organization loses the room, through the bearer and the MCP binding alike.
+  await cp.database.query(`DELETE FROM organization_memberships WHERE user_id=$1`, [tenant.memberUserId]);
+  await assert.rejects(rooms.status(host.connect_id, { token: guest.seat_token }), /connect_unauthorized/);
+  await assert.rejects(rooms.send(host.connect_id, { token: guest.seat_token }, "after removal"), /connect_unauthorized/);
+  await assert.rejects(rooms.inbox(host.connect_id, { binding: "desk-guest" }), /connect_unauthorized/);
+  assert.equal((await rooms.status(host.connect_id, { token: hostSeat.seat_token })).role, "host");
 });
 
 test("sweep retries a failed unread wake without another send and recovery requests polling", async t => {

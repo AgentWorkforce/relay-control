@@ -101,8 +101,23 @@ async function seatFor(tx: SqlExecutor, roomId: string, proof: SeatProof,
       ON m.organization_id=r.organization_id WHERE r.id=$1 AND r.host_user_id=$2 AND m.user_id=$2 AND m.role<>'guest'`,
       [roomId, row.rows[0].user_id]);
     if (!member.rows.length) throw forbidden();
-  }
+  } else if (!(await signedInGuestStillMember(tx, row.rows[0]))) throw forbidden();
   return row.rows[0];
+}
+/**
+ * A signed-in guest's seat (one with a person and workspace) works only while
+ * that person is still a non-guest member of that workspace's organization,
+ * whichever proof reaches it: the MCP binding, or a room bearer handed to the
+ * person's Desktop (claimForDesktop). An anonymous guest seat has neither.
+ */
+async function signedInGuestStillMember(tx: SqlExecutor,
+  seat: Pick<Seat, "role" | "user_id" | "guest_workspace_id">): Promise<boolean> {
+  if (seat.role !== "guest" || !seat.user_id) return true;
+  if (!seat.guest_workspace_id) return false;
+  const member = await tx.query(`SELECT 1 FROM workspaces w JOIN organization_memberships m
+    ON m.organization_id=w.organization_id WHERE w.id=$1 AND m.user_id=$2 AND m.role<>'guest'`,
+    [seat.guest_workspace_id, seat.user_id]);
+  return member.rows.length > 0;
 }
 async function guestSeatOf(tx: SqlExecutor, room: Pick<Room, "id" | "joins_closed_at">): Promise<GuestSeat> {
   const guest = await tx.query(`SELECT 1 FROM relay_connect_seats WHERE room_id=$1 AND role='guest'
@@ -239,7 +254,10 @@ export class ConnectStore {
     const rows = await this.db.query<{ id: string; role: Seat["role"]; browser_host_controlled: boolean }>(`SELECT s.id,s.role,s.browser_host_controlled FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
       WHERE s.room_id=$1 AND s.${column}=$2 ${includeLeft ? "" : "AND s.left_at IS NULL"}
       AND (s.role<>'host' OR EXISTS (SELECT 1 FROM organization_memberships m
-        WHERE m.organization_id=r.organization_id AND m.user_id=r.host_user_id AND m.role<>'guest')) LIMIT 1`,
+        WHERE m.organization_id=r.organization_id AND m.user_id=r.host_user_id AND m.role<>'guest'))
+      AND (s.role<>'guest' OR s.user_id IS NULL OR EXISTS (SELECT 1 FROM workspaces gw
+        JOIN organization_memberships gm ON gm.organization_id=gw.organization_id
+        WHERE gw.id=s.guest_workspace_id AND gm.user_id=s.user_id AND gm.role<>'guest')) LIMIT 1`,
       [roomId, hashSecret(secret)]);
     if (!rows.rows.length) throw await refusal(this.db, roomId, column, hashSecret(secret));
     return { id: rows.rows[0]!.id, role: rows.rows[0]!.role,

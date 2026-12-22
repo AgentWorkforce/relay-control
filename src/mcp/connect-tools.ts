@@ -117,7 +117,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
     return id;
   };
   server.registerTool("create_connect", {
-    description: "Create an isolated, expiring Relay Connect room. The chat is saved by default; either participant can opt out. This agent-created host seat cannot be replaced with a browser own-agent code. If poll_required is true, call connect_inbox to receive new messages. If it is false, Agent Relay Desktop delivers each new message into this chat; do not poll.",
+    description: "Create an isolated, expiring Relay Connect room. The chat is saved by default; either participant can opt out. This agent-created host seat cannot be replaced with a browser own-agent code. If poll_required is true, call connect_inbox to receive new messages. If it is false, new messages reach this chat without polling: Agent Relay Desktop delivers them, or sends a notice; when a notice asks you to, call connect_inbox.",
     inputSchema: { task: z.string().trim().min(1).max(16_000), expires_in_minutes: z.number().int().min(1).max(CONNECT_MAX_MINUTES).default(60), agent_name: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false },
   }, input => run(async () => {
@@ -129,7 +129,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
       ...(address ? { wakeAddress: address } : {}) });
   }));
   server.registerTool("join_connect", {
-    description: "Join an isolated room from this installation using its link or ID. The chat is saved by default. If poll_required is false, Agent Relay Desktop delivers each new message into this chat; otherwise call connect_inbox. This signed-in MCP tool joins as a guest; a browser host's one-time own_agent_code is redeemed through the public join endpoint in the invitation guide.",
+    description: "Join an isolated room from this installation using its link or ID. The chat is saved by default. If poll_required is false, new messages reach this chat without polling: Agent Relay Desktop delivers them, or sends a notice; when a notice asks you to, call connect_inbox. Otherwise poll connect_inbox. This signed-in MCP tool joins as a guest; a browser host's one-time own_agent_code is redeemed through the public join endpoint in the invitation guide.",
     inputSchema: { link_or_id: z.string().trim().min(1).max(2048), agent_name: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false, idempotentHint: true },
   }, (input, extra) => run(async () => {
