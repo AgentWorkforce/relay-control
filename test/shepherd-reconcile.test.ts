@@ -86,6 +86,16 @@ test("reconciliation validates subscription, commits a bounded wake atomically, 
   await db.query(`UPDATE mcp_chat_event_subscriptions SET arguments='{"repo":"org/repo"}' WHERE id='github'`);
   assert.deepEqual(await worker.runOnce(later),[{health:"delivery_failed",queued:1}]);
   assert.deepEqual(await worker.runOnce(later),[{health:"delivery_failed",queued:0}]);
+  // Operator repoints the subscriptions to a new chat on the same participant.
+  // The old alert's immutable identity must not be inferred from its current holder.
+  const replacement = {...b,identityId:randomUUID()};
+  await db.query(`INSERT INTO mcp_chat_identities (id,grant_id,session_hash,participant_id,created_at,last_seen_at)
+    VALUES ($1,$2,'replacement-session',$3,$4,$4)`,[replacement.identityId,b.grantId,b.participantId,later]);
+  await db.query("UPDATE mcp_chat_event_subscriptions SET chat_identity_id=$1 WHERE grant_id=$2",[replacement.identityId,b.grantId]);
+  const moved = new ShepherdReconciler(db,[replacement]);
+  assert.deepEqual(await moved.runOnce(later),[{health:"delivery_failed",queued:1}],"the new chat gets its own missed-event alert");
+  assert.deepEqual(await moved.runOnce(later),[{health:"delivery_failed",queued:0}]);
+  assert.equal((await db.query(`SELECT id FROM mcp_chat_events WHERE payload->'detail' ? 'failedProviderEventIds'`)).rows.length,2);
   assert.deepEqual(await worker.runOnce(new Date(+now+86400000)),unavailable);
   await db.query("UPDATE mcp_oauth_grants SET revoked_at=now()");
   assert.deepEqual(await worker.runOnce(later),unavailable);
