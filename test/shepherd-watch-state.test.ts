@@ -1,7 +1,7 @@
 import { readinessBrief } from "../src/shepherd/brief.js";
 import { runLedger, sweepLedger } from "../src/shepherd/ledger.js";
 import type { PullProof } from "../src/shepherd/github.js";
-import type { WatchScan } from "../src/shepherd/watch.js";
+import { scanGithub, type WatchScan } from "../src/shepherd/watch.js";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -300,4 +300,51 @@ test("readiness summarizes large branch rotations and preserves null and histori
     readyCandidates: 1, staleBranches: 1, unknownStaleness: 1, landedBranches: 1, unknownLanding: 1 });
   await db.query("UPDATE shepherd_observations SET evidence='null' WHERE ref_key='branch:review/1'");
   assert.equal((await read()).coverage, "unknown");
+});
+
+test("readiness rejects a clock rollback through catch-up and accepts real scan keys only after recovery", async t => {
+  const { db, b } = await setup(t);
+  const time = Date.now();
+  const head = "a".repeat(40), base = "b".repeat(40);
+  const page = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  const commit = { oid: head, statusCheckRollup: { state: "SUCCESS", contexts: page([]) } };
+  const pull = {
+    number: 4, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefOid: base,
+    isDraft: false, mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", reviewDecision: null,
+    commits: { nodes: [{ commit }] }, reviewRequests: page([]), reviewThreads: page([]),
+    latestOpinionatedReviews: page([{ state: "APPROVED", commit: { oid: head } }]),
+  };
+  const branch = { name: "review/one", prefix: "refs/heads/", target: commit,
+    compare: { headTarget: { oid: base }, baseTarget: { oid: head }, aheadBy: 0, behindBy: 1 } };
+  for (const workflow of ["pulls", "branches"] as const) {
+    const scope = { ...b, workflow };
+    const scan = await scanGithub({
+      token: async () => "fixture",
+      fetchImpl: async (_url, init) => Response.json(init?.body ?
+        { data: { node: { id: "R_12", nameWithOwner: b.repo, main: { target: { oid: base } },
+          changes: page([workflow === "pulls" ? pull : branch]) } } } :
+        { id: 12, full_name: b.repo, node_id: "R_12" }),
+    }, scope);
+    assert.equal(scan.items[0]?.key, workflow === "pulls" ? "pull:4" : "branch:review/one");
+    assert.equal(scan.items[0]?.base, base);
+    const batch = async (n: number, items: WatchScan["items"] = [], wrapped = true) => {
+      await db.transaction(async tx => saveBatch(tx, scope, new Date(time + n), {
+        scan: { ...scan, items, wrapped, next: wrapped ? {} : { after: "next" } },
+        prior: await checkpoint(tx, scope),
+      }));
+      return (await readinessBrief(db, scope, new Date(time + 200))).github;
+    };
+    assert.equal((await batch(100, scan.items)).verified?.readyCandidates, 1);
+    assert.equal((await batch(90)).coverage, "unknown");
+    assert.equal((await batch(95, [], false)).coverage, "partial");
+    assert.equal((await batch(105)).coverage, "unknown");
+    assert.equal((await batch(96)).coverage, "unknown");
+    assert.equal((await batch(100)).coverage, "unknown"); // equal to a retained timestamp
+    const recovered = await batch(106);
+    assert.equal(recovered.verified?.refs, 0);
+    assert.equal(recovered.historicalRefs, 1);
+    assert.equal((await batch(107, scan.items)).verified?.readyCandidates, 1);
+    await db.query(`UPDATE shepherd_observations SET evidence=evidence-'base' WHERE workflow=$1`, [workflow]);
+    assert.equal((await readinessBrief(db, scope, new Date(time + 200))).github.coverage, "unknown");
+  }
 });

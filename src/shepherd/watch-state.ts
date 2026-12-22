@@ -54,10 +54,17 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   // verified_at, never backfill a guessed boundary for legacy partial scans.
   const firstVerifiedAt = prior?.checked_at && +now <= +prior.checked_at ? null
     : prior?.cursor.after ? prior.firstVerifiedAt ?? null : +now;
+  // A rolled-back checkpoint can precede retained observations. Invalidate
+  // the entire new rotation before its first upsert if timestamps overlap,
+  // even if the clock catches up by the time its last page arrives.
   const advance=await tx.query(`UPDATE shepherd_watch SET generation=generation+1, checked_at=$5,
-    cursor=$6, fault=$7, completed_at=CASE WHEN $8 THEN $5 ELSE completed_at END
+    cursor=CASE WHEN $10::boolean AND EXISTS (
+      SELECT 1 FROM shepherd_observations WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3
+        AND workflow=$4 AND verified_at >= $5
+    ) THEN $6::jsonb - 'firstVerifiedAt' ELSE $6::jsonb END,
+    fault=$7, completed_at=CASE WHEN $8 THEN $5 ELSE completed_at END
     WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4 AND generation=$9 RETURNING generation`,
-    [...keys,now,JSON.stringify({...cursor,cycleStartedAt:+cycleStartedAt,firstVerifiedAt}),fault,!incomplete&&scan.wrapped,prior?.generation??"0"]);
+    [...keys,now,JSON.stringify({...cursor,cycleStartedAt:+cycleStartedAt,firstVerifiedAt}),fault,!incomplete&&scan.wrapped,prior?.generation??"0",!prior?.cursor.after]);
   if(!advance.rows.length) return;
   const changed:string[]=[];
   const valid=denied?[]:scan.items.filter(i=>!i.errors.length);
