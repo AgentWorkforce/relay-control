@@ -185,6 +185,20 @@ test("SELFHOST_RELAY_NODE_SELF_MINT defaults on and is strictly boolean", () => 
   }
 });
 
+test("SELFHOST_MESSAGING_POLICY_SYNC defaults off, is strictly boolean and needs the internal secret", () => {
+  const { RELAYCAST_INTERNAL_SECRET: _secret, ...withoutSecret } = completeEnv as Record<string, string | undefined>;
+  assert.equal(loadConfig(withoutSecret).messagingPolicySync, false);
+  for (const off of ["", "  ", "false"]) {
+    assert.equal(loadConfig({ ...withoutSecret, SELFHOST_MESSAGING_POLICY_SYNC: off }).messagingPolicySync, false, off);
+  }
+  assert.throws(() => loadConfig({ ...withoutSecret, SELFHOST_MESSAGING_POLICY_SYNC: "true" }), /RELAYCAST_INTERNAL_SECRET/);
+  const withSecret = { ...withoutSecret, RELAYCAST_INTERNAL_SECRET: "i".repeat(32) };
+  assert.equal(loadConfig({ ...withSecret, SELFHOST_MESSAGING_POLICY_SYNC: "true" }).messagingPolicySync, true);
+  for (const bad of ["1", "on", "yes", "TRUE"]) {
+    assert.throws(() => loadConfig({ ...withSecret, SELFHOST_MESSAGING_POLICY_SYNC: bad }), /SELFHOST_MESSAGING_POLICY_SYNC/, bad);
+  }
+});
+
 test("SELFHOST_ENROLLMENT_SELF_RENEWAL defaults on and is strictly boolean", () => {
   assert.equal(loadConfig(completeEnv).enrollmentSelfRenewal, true);
   for (const on of ["", "  ", "true", "1", "on", "TRUE"]) {

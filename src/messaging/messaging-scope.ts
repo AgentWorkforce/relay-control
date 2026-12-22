@@ -4,9 +4,10 @@ import type { Database, SqlExecutor } from "../database.js";
 /**
  * Who may message a person's agents (docs/messaging-scope.md).
  *
- * Settings only: nothing enforces them yet. The Relaycast engine will receive
- * `messagingPolicySnapshot` and decide; Control stores the settings, validates
- * them and keeps the generation that orders snapshots.
+ * Control stores the settings, validates them and keeps the generation that
+ * orders snapshots. With SELFHOST_MESSAGING_POLICY_SYNC=true the sync worker
+ * (messaging-policy-sync.ts) pushes `messagingPolicySnapshot`, plus the
+ * attested agent owners, to the Relaycast engine, which decides.
  */
 
 export const MESSAGING_SCOPES = ["everyone", "teams", "only"] as const;
@@ -440,10 +441,18 @@ export async function revokeMessagingGuest(
  * the person; `teams` are live teams through the primary assignment or extra
  * access membership, for internal members only. Null for an unknown workspace.
  */
-export async function messagingPolicySnapshot(db: Database, workspaceId: string): Promise<MessagingPolicySnapshot | null> {
+export async function messagingPolicySnapshot(
+  db: Database,
+  workspaceId: string,
+  options: { queryTimeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<MessagingPolicySnapshot | null> {
   if (!isMessagingUuid(workspaceId)) return null;
   return db.transaction(async (tx) => {
     await tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    if (options.queryTimeoutMs !== undefined) {
+      const deadline = `${options.queryTimeoutMs}ms`;
+      await tx.query("SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)", [deadline]);
+    }
     const workspace = await messagingWorkspace(tx, workspaceId);
     if (!workspace) return null;
     const policy = await messagingPolicy(tx, workspace.id);
@@ -501,5 +510,5 @@ export async function messagingPolicySnapshot(db: Database, workspaceId: string)
       }),
       guestGrants: grants.map((row) => ({ guestId: row.guest_id, personId: row.person_id })),
     };
-  });
+  }, options.signal);
 }

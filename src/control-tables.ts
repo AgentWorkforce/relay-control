@@ -216,6 +216,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "workspace_member_directory_groups",
   "workspace_messaging_guest_grants",
   "workspace_messaging_policy",
+  "workspace_messaging_policy_sync",
   "workspace_messaging_scopes",
   "workspace_session_audience",
   "workspace_session_audience_history",

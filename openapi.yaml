@@ -4010,7 +4010,9 @@ paths:
       operationId: getMessagingPolicy
       description: |
         The workspace's messaging rollout mode, default scope and policy generation. Any member, or
-        the bootstrap bearer. See docs/messaging-scope.md.
+        the bootstrap bearer. The bootstrap bearer and the workspace's owners and admins also get
+        `sync`, the state of the push to the Relaycast engine (SELFHOST_MESSAGING_POLICY_SYNC); members
+        never do. See docs/messaging-scope.md.
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -4029,7 +4031,8 @@ paths:
         `defaultScope`: workspace owner/admin or the bootstrap bearer. `mode`: the bootstrap bearer
         only (owner/admin get 403 `operator_only`, and the whole body is refused). Each changed field is
         audited (`messaging_policy.default_scope.set`, `messaging_policy.mode.set`) and the generation
-        advances once. Cookie callers must send JSON from an allowed Origin. See docs/messaging-scope.md.
+        advances once. Cookie callers must send JSON from an allowed Origin. The answer carries `sync`
+        as GET does. See docs/messaging-scope.md.
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -15585,6 +15588,29 @@ components:
         defaultScope: { type: string, enum: [everyone, teams] }
         generation: { type: integer, minimum: 0 }
         updatedAt: { type: [string, "null"], format: date-time }
+        sync:
+          description: |
+            The bootstrap bearer and workspace owners and admins only: what the Relaycast engine last
+            acknowledged for this workspace (docs/messaging-scope.md, "Sync to the engine").
+          type: object
+          additionalProperties: false
+          required: [enabled, relaycastWorkspaceId, ackedGeneration, ackedMode, lastPushAt, lastAttemptAt, lastError, failures, nextAttemptAt]
+          properties:
+            enabled: { type: boolean, description: SELFHOST_MESSAGING_POLICY_SYNC }
+            relaycastWorkspaceId: { type: [string, "null"], description: The Relaycast workspace the acknowledged push went to }
+            ackedGeneration: { type: [integer, "null"], minimum: 1, description: "null: never pushed" }
+            ackedMode: { type: [string, "null"], enum: ["off", audit, enforce, null] }
+            lastPushAt: { type: [string, "null"], format: date-time }
+            lastAttemptAt: { type: [string, "null"], format: date-time }
+            lastError:
+              type: [string, "null"]
+              description: |
+                null after a successful push. Otherwise a code, optionally followed by `:` and the engine's
+                error code: `engine_not_found` (404: an engine older than relaycast#787 or an unknown
+                Relaycast workspace), `unauthorized`, `rejected`, `unavailable`, `timeout`, `unreachable`,
+                `stale_generation` or `snapshot_failed`.
+            failures: { type: integer, minimum: 0, description: Consecutive failed attempts }
+            nextAttemptAt: { type: [string, "null"], format: date-time, description: "Backing off until then; null: due" }
     MessagingGuestGrant:
       type: object
       required: [guestId, personId, grantedBy, createdAt]

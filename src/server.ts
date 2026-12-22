@@ -70,6 +70,7 @@ import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
 import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_HUNG_MS, DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewalQueue, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
 import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
 import { directoryRenewalWorkspaceIds, syncTeamDirectory } from "./teams/directory-sync.js";
+import { createMessagingPolicySync, relaycastMessagingPolicyEngine } from "./messaging/messaging-policy-sync.js";
 
 const config = loadConfig();
 // An unknown SELFHOST_FEATURES name stops startup.
@@ -298,7 +299,17 @@ const audienceEngine = sessionAudienceEngine(config, database, {
   log: (event, fields) => console.error(`[session-audience] ${event}`, fields),
 });
 let audienceRecoveryTimer: ReturnType<typeof setInterval> | null = null;
+// Messaging policy push to the Relaycast engine: off unless SELFHOST_MESSAGING_POLICY_SYNC=true,
+// which config validation allows only with RELAYCAST_INTERNAL_SECRET (docs/messaging-scope.md).
+const messagingPolicySync = config.messagingPolicySync && identityConfig.relaycastInternalSecret
+  ? createMessagingPolicySync({
+    database,
+    engine: relaycastMessagingPolicyEngine({ relaycastUrl: config.relaycastUrl, internalSecret: identityConfig.relaycastInternalSecret }),
+    gateOnly: config.relaygatePublicUrl !== null && config.relaygatePublicUrl !== undefined,
+  })
+  : null;
 const app = createApp({
+  messagingPolicySync,
   sessionAudienceEngine: audienceEngine,
   skipProvider: skip,
   opAuthority: composeOpAuthority(process.env, config.publicBaseUrl, database),
@@ -367,6 +378,7 @@ async function start(): Promise<void> {
   await once(server, "listening");
   if (bootstrapAbort.signal.aborted) return;
   directoryRenewalTimer = startDirectoryRenewal();
+  messagingPolicySync?.start();
   if (audienceEngine) {
     // Recovery of open fence, revoke and default obligations (deny-only; never as the person).
     let recovering = false;
@@ -416,6 +428,7 @@ async function start(): Promise<void> {
       internalJob: amp.config.internalSecret !== null,
     },
     replicas: { enabled: replicas.config.enabled },
+    messagingPolicySync: messagingPolicySync !== null,
   });
   emitServiceStarted(analytics, {
     componentVersion: relaycontrolVersion,
@@ -522,6 +535,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   const inboxStopped = inboxMaintenance.stop();
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
   if (directoryRenewalTimer) clearInterval(directoryRenewalTimer);
+  void messagingPolicySync?.stop();
   if (audienceRecoveryTimer) clearInterval(audienceRecoveryTimer);
   if (connectExpiryTimer) clearInterval(connectExpiryTimer);
   if (connectWakeTimer) clearInterval(connectWakeTimer);
