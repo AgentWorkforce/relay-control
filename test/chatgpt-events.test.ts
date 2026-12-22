@@ -31,7 +31,7 @@ const BOOTSTRAP_TOKEN = "fake-bootstrap-token-at-least-thirty-two-bytes";
 
 type Subscription = { id: string; agent_name: string; status: string; chat_identity_id: string | null };
 type Check = { id: string; subscription_id: string; check_trigger: string };
-type Callback = { signature?: string; subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
+type Callback = { cursor?: string; signature?: string; subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
 async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"]) {
   const database = new PGliteDatabase();
@@ -1044,4 +1044,56 @@ test("unexpected RPC errors log only a safe method, stage and static error class
     assert.deepEqual(logged[0], ["[chatgpt-events] RPC failed", { method: "events/subscribe", stage: "identity", errorClass: "Error" }]);
     assert.doesNotMatch(JSON.stringify(logged), /private-callback-path|whsec_|SELECT|subscriptions/);
   } finally { console.error = original; }
+});
+
+test("event reads expose stable sequence cursors, oldest-first pages and full text", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-cursors");
+  for (const text of ["first", "second", "third"]) {
+    await f.dm(DEFAULT_AGENT, text);
+    await f.worker.runOnce();
+    f.advance();
+  }
+  const latest = await f.tool("get_recent_events", { limit: 2 });
+  assert.deepEqual(latest.events.map((event: { text: string }) => event.text), ["second", "third"]);
+  assert.match(latest.cursor, /^\d+$/);
+  const first = f.callbacks[0]!;
+  assert.match(first.cursor!, /^\d+$/);
+  const firstRead = await f.get(first.eventId);
+  assert.ok(Number(first.cursor) < Number(firstRead.cursor), "webhook cursor is a settled watermark, event read cursor is its own position");
+  const after = await f.tool("get_recent_events", { since: firstRead.cursor });
+  assert.deepEqual(after.events.map((event: { text: string }) => event.text), ["second", "third"]);
+  assert.equal(after.cursor, latest.cursor);
+  const empty = await f.tool("get_recent_events", { since: latest.cursor });
+  assert.deepEqual(empty, { events: [], cursor: latest.cursor });
+  const scheduled = await f.tool("get_recent_events", { scheduled: true, since: latest.cursor });
+  assert.equal(scheduled.polling_active, false);
+  assert.deepEqual(scheduled.events, []);
+  assert.equal(scheduled.cursor, latest.cursor);
+  for (const args of [{ since: "not-a-cursor" }, { agent: "someone-else" }]) {
+    const refused = await f.rpc("tools/call", { name: "get_recent_events", arguments: args });
+    assert.equal(refused.isError, true);
+  }
+
+});
+
+
+test("webhook cursors never pass an older delivery that is still retrying", async t => {
+  const f = await fixture(t);
+  await f.subscribe("safe-cursor");
+  f.callback.status = 503;
+  await f.dm(DEFAULT_AGENT, "first is still owed");
+  await f.worker.runOnce();
+  const first = f.callbacks.at(-1)!;
+  f.callback.status = 202;
+  await f.dm(DEFAULT_AGENT, "second arrives");
+  await f.worker.runOnce();
+  const second = f.callbacks.at(-1)!;
+  assert.equal(second.cursor, first.cursor);
+  const after = await f.tool("get_recent_events", { since: second.cursor });
+  assert.equal(after.events.length, 2);
+  assert.equal(after.events[0].eventId, first.eventId, "resuming at the webhook watermark includes the owed event");
+  f.advance(5_000);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.at(-1)!.eventId, first.eventId);
 });

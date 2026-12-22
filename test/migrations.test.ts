@@ -355,3 +355,19 @@ test("the runtime role cannot read or write owner-only tables", async (t) => {
     await database.exec("RESET ROLE");
   }
 });
+
+test("MCP event positions backfill retained events in order and journal rolling-upgrade inserts", async () => {
+  const database = new PGliteDatabase();
+  try {
+    await database.exec("CREATE TABLE mcp_chat_events (id text PRIMARY KEY, created_at timestamptz NOT NULL, payload jsonb NOT NULL)");
+    await database.query(`INSERT INTO mcp_chat_events VALUES
+      ('later', '2026-12-22T02:00:00Z', '{"cursor":"old-later"}'),
+      ('earlier', '2026-12-22T01:00:00Z', '{"cursor":"old-earlier"}')`);
+    await database.exec(await readFile(join(defaultMigrationsDirectory(), "0150_chat_event_positions.sql"), "utf8"));
+    assert.deepEqual((await database.query("SELECT event_id FROM mcp_chat_event_positions ORDER BY seq")).rows.map(row => row.event_id), ["earlier", "later"]);
+    assert.equal((await database.query("SELECT payload->>'cursor' AS cursor FROM mcp_chat_events WHERE id = 'earlier'")).rows[0]?.cursor, "old-earlier");
+    await database.query("INSERT INTO mcp_chat_events VALUES ('new', now(), '{}')");
+    await database.query("INSERT INTO mcp_chat_events VALUES ('new', now(), '{}') ON CONFLICT DO NOTHING");
+    assert.deepEqual((await database.query("SELECT event_id FROM mcp_chat_event_positions ORDER BY seq")).rows.map(row => row.event_id), ["earlier", "later", "new"]);
+  } finally { await database.close(); }
+});
