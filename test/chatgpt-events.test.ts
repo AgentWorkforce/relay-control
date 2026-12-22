@@ -4664,9 +4664,18 @@ test("only an authenticated queued receipt for this batch extends the History re
   const sent = requests.length;
   assert.equal(await pump.runOnce(), false, "no new lease between hourly sweeps");
   assert.equal(requests.length, sent);
+  // New leases require age < 24h, but the hourly purge requires age > 24h.
+  // Several PGlite queries can share a millisecond. Move this pending row
+  // strictly past the cutoff without waiting for the wall clock to tick.
+  const expired = await f.database.query(`UPDATE shepherd_history_outbox SET created_at=created_at-interval '1 second'
+    WHERE status='pending' AND attempts=12 AND payload_ciphertext IS NOT NULL RETURNING event_id`);
+  assert.equal(expired.rows.length, 1);
   const sweep = new HistoryPump(f.database, f.config, async () => { throw new Error("unexpected send"); });
   assert.equal(await sweep.runOnce(), false);
   assert.deepEqual(await rows(), []);
+  assert.deepEqual((await f.database.query(`SELECT status,attempts,settled_at IS NOT NULL AS settled,
+    token_hash IS NULL AND payload_ciphertext IS NULL AS cleared FROM shepherd_history_outbox WHERE event_id=$1`,
+    [expired.rows[0]!.event_id])).rows, [{ status: "failed", attempts: 12, settled: true, cleared: true }]);
   await sweep.stop();
 });
 
