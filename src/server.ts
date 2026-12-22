@@ -67,7 +67,7 @@ import { createDelegationRetention } from "./delegation/retention.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { sessionAccessConfigured } from "./sessions/access.js";
 import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
-import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewalQueue, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
+import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_HUNG_MS, DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewalQueue, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
 import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
 import { directoryRenewalWorkspaceIds, syncTeamDirectory } from "./teams/directory-sync.js";
 
@@ -473,9 +473,13 @@ function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
         // Team sync first (a no-op when the workspace has it off), so a team change reaches the gate
         // within one renewal interval. A failed sync fails this workspace's renewal; its lease stays.
         snapshot: async (id) => {
-          await syncTeamDirectory(database, id, { queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2 });
+          await syncTeamDirectory(database, id, {
+            queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2,
+            signal: AbortSignal.timeout(DIRECTORY_RENEW_HUNG_MS),
+          });
           return workspaceDirectory(database, id).snapshot({
             queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2,
+            signal: AbortSignal.timeout(DIRECTORY_RENEW_HUNG_MS),
           });
         },
         publish: (snapshot) => publishWorkspaceDirectory(config, snapshot, { leaseOnly: true }),
@@ -490,6 +494,8 @@ function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
       try {
         // Enabled directories, plus team-synced workspaces whose first sync has not run yet.
         queue.enqueue(await directoryRenewalWorkspaceIds(database));
+        // A backlog that outlasts a tick means renewal is falling behind the leases.
+        if (queue.waiting > 0) console.warn("[directory] renewal backlog", { waiting: queue.waiting, active: queue.active });
       } catch {
         console.error("[directory] lease renewal failed");
       }

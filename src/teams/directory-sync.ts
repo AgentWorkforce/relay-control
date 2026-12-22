@@ -135,7 +135,7 @@ async function createGroup(tx: SqlExecutor, workspaceId: string, base: string): 
 export async function syncTeamDirectory(
   db: Database,
   workspaceId: string,
-  options: { queryTimeoutMs?: number } = {},
+  options: { queryTimeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<TeamSyncResult> {
   return db.transaction(async (tx) => {
     if (options.queryTimeoutMs !== undefined) {
@@ -290,7 +290,7 @@ export async function syncTeamDirectory(
       [workspaceId],
     );
     return { synced: true, teamGroups, retiredGroups, memberGroupId };
-  });
+  }, options.signal);
 }
 
 /** Directory groups this sync manages in the workspace; administrators may not edit them by hand. */

@@ -77,7 +77,10 @@ without anyone turning anything on.
   with team sync on, at most `DIRECTORY_RENEW_CONCURRENCY` (4) at a time
   from a first-come queue, so renewal holds at most a few of the database
   pool's connections however many workspaces there are; a workspace still
-  queued or running is not queued again. A new workspace has no directory
+  queued or running is not queued again. A renewal transaction on a
+  connection that died silently is cut off after 30 s
+  (`DIRECTORY_RENEW_HUNG_MS`): the connection is destroyed and its slot
+  freed. A backlog left at a tick is logged as `[directory] renewal backlog`. A new workspace has no directory
   until its first sync, which runs at its first renewal and creates the
   directory, the internal-members group and a group per live team. Until
   then `teams` is 404 `unknown_team` and `workspace` is

@@ -15,6 +15,15 @@ export const DIRECTORY_RENEW_WORKSPACE_MS = 12_000;
 export const DIRECTORY_RENEW_CONCURRENCY = 4;
 
 /**
+ * A backstop for a renewal transaction whose connection died silently (the
+ * server-side statement and lock timeouts cannot end it): past this the
+ * connection is destroyed, PostgreSQL rolls back, and the queue slot is freed.
+ * Well above the server-side deadline, so a live but slow transaction is never
+ * cut short by it.
+ */
+export const DIRECTORY_RENEW_HUNG_MS = 30_000;
+
+/**
  * A FIFO of workspaces waiting to renew, drained by at most `limit` runs at a
  * time. A workspace already queued or running is not queued again, so a slow
  * one never runs twice, and a finished one goes to the back of the line at the

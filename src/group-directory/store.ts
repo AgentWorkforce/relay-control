@@ -310,7 +310,7 @@ export class WorkspaceGroupDirectory {
    * Members whose organization role is `guest` are removed first (advancing the
    * version) and excluded from the published list.
    */
-  async snapshot(options: { queryTimeoutMs?: number } = {}): Promise<WorkspaceDirectory> {
+  async snapshot(options: { queryTimeoutMs?: number; signal?: AbortSignal } = {}): Promise<WorkspaceDirectory> {
     return this.db.transaction(async tx => {
       if (options.queryTimeoutMs !== undefined) {
         const deadline = `${options.queryTimeoutMs}ms`;
@@ -349,7 +349,7 @@ export class WorkspaceGroupDirectory {
         groups: groups.rows.map(row => ({ groupId: row.group_id, state: row.active ? "active" : "tombstoned" })),
         members: members.rows.map(row => ({ userId: row.user_id, state: "active", groupRefs: row.refs })),
       };
-    });
+    }, options.signal);
   }
 }
 

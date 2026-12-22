@@ -276,3 +276,19 @@ test("the identity store passes the new-workspace option through; without it not
     assert.equal((await workspaceAudienceSettings(db, ws.id)).teamSync, want);
   }
 });
+
+test("the renewal's backstop signal reaches the sync and snapshot transactions", async (t) => {
+  const w = await world(t);
+  const ws = await w.newWorkspace();
+  const seen: Array<AbortSignal | undefined> = [];
+  const watched = Object.create(w.db) as typeof w.db;
+  watched.transaction = ((run: Parameters<typeof w.db.transaction>[0], signal?: AbortSignal) => {
+    seen.push(signal);
+    return w.db.transaction(run);
+  }) as typeof w.db.transaction;
+  const signal = AbortSignal.timeout(60_000);
+  await syncTeamDirectory(watched, ws, { signal });
+  await new WorkspaceGroupDirectory(watched, ws).snapshot({ signal });
+  assert.ok(seen.length >= 2);
+  assert.ok(seen.every((s) => s === signal));
+});
