@@ -333,7 +333,7 @@ test("a joined hosted requester redeems through MCP with exact identity and envi
     ["consumed", "consumed", "consumed"]);
 });
 
-// The 2026-12-21 incident: every merge approval with PR conditions answered condition_unavailable.
+// Control once had no GitHub reader, so a merge approval with any PR condition could never be redeemed.
 test("an approved merge with every PR condition redeems once GitHub reports them true, and says why when it cannot", async (t) => {
   const github = githubPull();
   const f = await setup(t, true, github.fetchImpl);
