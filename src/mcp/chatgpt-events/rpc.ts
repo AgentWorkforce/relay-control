@@ -1,5 +1,5 @@
 import { registerShepherdTools } from "../../shepherd/tools.js";
-import { enqueueHistory } from "../../shepherd/history.js";
+import { enqueueHistory, historyProgress } from "../../shepherd/history.js";
 import { historySessionId, noteRecord, toolRecords, type RelayHistoryRecord } from "../../shepherd/history-records.js";
 import { assigned } from "../../shepherd/bindings.js";
 import { replyStatus, type ReplyChoice } from "./replies.js";
@@ -260,7 +260,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         } } : {}),
         ...(pinned && identity?.id === current?.id && assigned(service.shepherds, oauth, identity) === pinned
           ? { session_history: history ? {
-            mode: history.historySync, session_id: historySessionId(history), save_tool: "save_shepherd_history",
+            mode: history.historySync, delivery: await historyProgress(service.database,history), session_id: historySessionId(history), save_tool: "save_shepherd_history",
             captures: history.historySync === "messages"
               ? ["tool_status", "explicit_notes", "verified_direct_messages", "verified_automatic_replies"]
               : ["tool_status", "explicit_notes"],

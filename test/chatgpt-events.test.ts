@@ -149,7 +149,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
-  return { shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
+  return { config, shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -1419,4 +1419,69 @@ test("pinned history captures explicit notes and opted-in trusted DMs before cal
   assert.equal(stored.filter(row => row.includes(incoming)).length, 1);
   assert.equal(stored.filter(row => row.includes("Verified response")).length, 1);
   assert.doesNotMatch(stored.join(" "), /activity mode excluded|unverified excluded|manual send excluded/);
+});
+
+test("history requires gate and one body-bound ingest check, rechecks authorization and waits for admission",async t=>{
+  const {HistoryPump,HISTORY_CHECK}=await import("../src/shepherd/history.js");
+  const {createHash}=await import("node:crypto");
+  const f=await fixture(t);
+  const aud=f.config.relayhistoryPublicUrl;
+  f.config.relayhistoryAudiences=[aud];
+  f.config.introspectSecret=randomUUID();
+  await f.name("lead","gpt-repo-history");
+  const {enrollment}=await f.tool("relay_events_status",{},"lead");
+  const [pin]=parseShepherds(JSON.stringify([{...enrollment,repo:"example/repo",repoId:"12",historySync:"activity"}]));
+  f.shepherds.push(pin!);
+  const save=(key:string)=>f.tool("save_shepherd_history",{kind:"decision",summary:"Use exact receipts",source:"test",key},"lead");
+  await save("decision-123");
+  const check=async (token:string, stage?:string, audience=aud, path=HISTORY_CHECK)=>{
+    const res=await fetch(f.base+path,{method:"POST",headers:{"content-type":"application/json",
+      authorization:"Bearer "+f.config.introspectSecret},body:JSON.stringify({token,aud:audience,stage})});
+    return res.json() as Promise<Record<string,unknown>>;
+  };
+  const attempts:{body:string;token:string}[]=[];
+  const outcomes:unknown[]=[];
+  const pump=new HistoryPump(f.database,f.config,async (url,init)=>{
+    const token=new Headers(init?.headers).get("authorization")!.slice(7);
+    const body=String(init?.body);
+    attempts.push({body,token});
+    const {batch}=JSON.parse(body);
+    if(attempts.length===3) {
+      // A matching receipt without redemption must not settle the outbox.
+      return Response.json({protocolVersion:1,receiptId:"rhr_"+"1".repeat(64),batchId:batch.batch_id,
+        acceptedRevisionIds:[batch.records[0].revision_id],unsupportedRevisionIds:[],acceptanceLevel:"durable"},
+        {headers:{"x-relay-admission":JSON.stringify({version:1,state:"admitted"})}});
+    }
+    const wrong=await check(token,"gate","https://wrong.example");
+    const early=await check(token);
+    const gate=await check(token,"gate");
+    const used=await check(token);
+    const replay=await check(token);
+    outcomes.push([url,wrong.active,early.active,gate.active,used.active,replay.active,
+      gate.sha256===createHash("sha256").update(body).digest("hex"),used.bytes===Buffer.byteLength(body),
+      used.sub===pin!.userId,used.workspace===pin!.workspaceId,used.scope]);
+    return Response.json({protocolVersion:1,receiptId:"rhr_"+"1".repeat(64),batchId:batch.batch_id,
+      acceptedRevisionIds:[batch.records[0].revision_id],unsupportedRevisionIds:[],acceptanceLevel:"durable"},
+      {status:attempts.length===1?202:200,headers:{"x-relay-admission":JSON.stringify({version:1,state:attempts.length===1?"queued":"admitted"})}});
+  });
+  const stored=async()=> (await f.database.query("SELECT status,payload_ciphertext,token_hash FROM shepherd_history_outbox ORDER BY created_at")).rows;
+  await pump.runOnce();
+  const expected=[aud+"/v1/delivery/batches",false,false,true,true,false,true,true,true,true,"shepherd:batch"];
+  assert.deepEqual(outcomes,[expected]);
+  assert.equal((await stored())[0]?.status,"pending");
+  await f.database.query("UPDATE shepherd_history_outbox SET due_at=now()");
+  await pump.runOnce();
+  assert.deepEqual(outcomes,[expected,expected]);
+  assert.equal(attempts[0]?.body,attempts[1]?.body);
+  assert.ok(attempts[0]?.token!==attempts[1]?.token);
+  assert.deepEqual(await stored(),[{status:"delivered",payload_ciphertext:null,token_hash:null}]);
+  await save("decision-456");
+  await pump.runOnce();
+  assert.equal((await stored()).filter(r=>r.status==="pending" && !r.token_hash).length,1);
+  await f.database.query("UPDATE shepherd_history_outbox SET due_at=now()");
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now()");
+  await pump.runOnce();
+  assert.equal(attempts.length,3);
+  assert.equal((await stored()).filter(r=>r.status==="refused").length,1);
+  await pump.stop();
 });
