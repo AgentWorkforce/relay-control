@@ -5,7 +5,7 @@ import { migrate } from "../src/migrations.js";
 import { PGliteDatabase } from "./support/harness.js";
 import type { McpContext } from "../src/mcp/context.js";
 import { taskService } from "../src/mcp/relay-tasks.js";
-import { runShepherdDispatch } from "../src/shepherd/dispatch.js";
+import { dispatchReceipt, runShepherdDispatch } from "../src/shepherd/dispatch.js";
 import {
   runLedger,
   ledgerInput,
@@ -49,7 +49,8 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
       id: string;
       revision: number;
       state: string;
-      details: { dispatch: { id: string }; generation: number };
+      details: { dispatch: { id: string; receipt?: string }; generation: number; approvalRef?: string };
+      ci_state: string | null;
     };
   const sweep = (minutes: number) => db.transaction((tx) => sweepLedger(tx, s, later(minutes)));
   const create = {
@@ -238,4 +239,72 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
   assert.equal(released.state, "review");
   assert.equal(released.owner_agent_id, null);
   await run({ ...finish, taskId: worker.id, revision: released.revision });
+
+  await t.test("the same dispatch can confirm an uncertain receipt, even when a report arrived first", async () => {
+    const work = await task({ ...create, workKey: "early", owner });
+    const reserved = await task({ ...reserve, taskId: work.id });
+    const send = { ...receipt, taskId: work.id, dispatchId: reserved.details.dispatch.id, messageId: "send-1" };
+    await run(send);
+    await assert.rejects(report({ taskId: work.id, messageId: "send-1" }), /duplicate_receipt/);
+    await report({ taskId: work.id, messageId: "reply-1" });
+    await assert.rejects(run({ ...send, revision: 3, delivery: "failed" }), /worker_already_reported/);
+    await assert.rejects(run({ ...send, revision: 3, delivery: "sent", messageId: "other" }), /receipt_mismatch/);
+    const confirmed = await task({ ...send, revision: 3, delivery: "sent" });
+    assert.equal(confirmed.state, "review");
+    assert.equal(confirmed.details.dispatch.receipt, "send-1");
+    const events = (await run({ action: "history", taskId: work.id })).items as {
+      action: string;
+      receipt_id: string | null;
+    }[];
+    assert.equal(events.filter((e) => e.action === "receipt").length, 2);
+    assert.equal(events.filter((e) => e.receipt_id === "send-1").length, 1);
+    await run({ ...finish, taskId: work.id, revision: 4 });
+  });
+
+  await t.test("proven non-delivery allows a fresh dispatch without recycling the old message", async () => {
+    const work = await task({ ...create, workKey: "retry", owner });
+    const initial = await task({ ...reserve, taskId: work.id });
+    const send = { ...receipt, taskId: work.id, dispatchId: initial.details.dispatch.id, messageId: "first-attempt" };
+    await run(send);
+    const failed = await task({ ...send, delivery: "failed", revision: 2, note: "confirmed non-delivery" });
+    assert.equal(failed.state, "open");
+    await assert.rejects(report({ taskId: work.id }), /invalid_report/);
+    const retry = await task({ ...reserve, taskId: work.id, revision: 3 });
+    assert.notEqual(retry.details.dispatch.id, initial.details.dispatch.id);
+    assert.equal(retry.details.generation, 2);
+    await assert.rejects(report({ taskId: work.id }), /invalid_report/);
+    const confirm = { ...send, dispatchId: retry.details.dispatch.id, revision: 4, delivery: "sent" };
+    await assert.rejects(run(confirm), /duplicate_receipt/);
+    await run({ ...confirm, messageId: "second-attempt" });
+  });
+
+  await t.test("a new PR head invalidates old readiness without erasing a hold", async () => {
+    const work = await task({ ...create, workKey: "hold", owner });
+    const refresh = { ...check, taskId: work.id, revision: 0 };
+    const passing = { ...review, pullNumber: 100, ciState: "passing", unresolvedFeedback: 0 };
+    await run({ ...refresh, review: passing, approvalRef: "approved", state: "review" });
+    const next = "b".repeat(40);
+    const held = await task({ ...refresh, head: next, revision: 1, state: "blocked" });
+    assert.equal(held.state, "blocked");
+    assert.equal(held.ci_state, null);
+    assert.equal(held.details.approvalRef, undefined);
+    assert.equal((await report({ taskId: work.id, status: "active" })).state, "blocked");
+    await assert.rejects(run({ ...reserve, taskId: work.id, revision: 3 }), /dispatch_refused/);
+    const newest = "c".repeat(40);
+    assert.equal((await task({ ...refresh, head: newest, revision: 3 })).state, "blocked");
+    await run({ ...refresh, state: "active", revision: 4 });
+    const complete = { ...finish, taskId: work.id, head: newest };
+    await assert.rejects(run({ ...complete, revision: 5 }), /verification_blocked/);
+    await run({ ...refresh, review: { ...passing, head: newest }, revision: 5 });
+    await run({ ...complete, revision: 6 });
+  });
+});
+
+test("dispatch exposes the redacted receipt and marks only definitive failures as errors", () => {
+  const error = { code: "capacity", message: "no capacity" };
+  const failed = { status: "failed", spawn_id: "id", owner: null, error };
+  assert.deepEqual(dispatchReceipt(failed, "failed"), { spawn: failed, error });
+  const unknown = { status: "unknown", note: "unconfirmed", owner: null };
+  assert.deepEqual(dispatchReceipt(unknown, "uncertain"), { spawn: unknown });
+  assert.deepEqual(dispatchReceipt(unknown, "failed"), { spawn: unknown, error: "spawn_failed" });
 });

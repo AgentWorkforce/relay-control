@@ -181,6 +181,8 @@ type Details = {
   staleBranch?: boolean;
   approvalRef?: string;
   unresolvedFeedback?: number;
+  reviewRequired?: boolean;
+  hold?: boolean;
 };
 type Row = {
   id: string;
@@ -314,9 +316,7 @@ async function save(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date) {
   r.revision++;
 }
 async function createTask(tx: SqlExecutor, s: LedgerScope, input: z.infer<typeof create>, now: Date) {
-  const existing = (
-    await tx.query<Row>(select + " AND s.work_key=$5", [...params(s), input.workKey])
-  ).rows[0];
+  const existing = (await tx.query<Row>(select + " AND s.work_key=$5", [...params(s), input.workKey])).rows[0];
   if (existing) return { task: existing, created: false };
   const id: string = randomUUID();
   let parent = input.parentId,
@@ -433,6 +433,7 @@ function freshAssignment(r: Row) {
   delete d.dispatch;
   delete d.lastHeardAt;
   delete d.blocker;
+  delete d.hold;
   delete d.verifiedAt;
   delete d.approvalRef;
   delete d.evidence;
@@ -491,6 +492,8 @@ export async function runLedger(
         r.state === "blocked" ||
         d.blocker ||
         d.unresolvedFeedback ||
+        d.reviewRequired ||
+        d.hold ||
         d.staleBranch ||
         r.ci_state === "failing" ||
         r.ci_state === "pending"
@@ -514,11 +517,19 @@ export async function runLedger(
       fail("manual_owner_required");
     await reserve(tx, s, r, now, "manual");
   } else if (input.action === "receipt") {
-    if (d.dispatch?.kind !== "manual" || d.dispatch.id !== input.dispatchId || !pending(r)) fail("dispatch_changed");
+    const dispatch = d.dispatch;
+    if (dispatch?.kind !== "manual" || dispatch.id !== input.dispatchId || !pending(r))
+      throw new RelayTaskError(409, "dispatch_changed");
     if (input.delivery === "sent" && !input.messageId) fail("missing_message_id");
-    receipt = input.messageId;
-    d.dispatch = { ...d.dispatch!, state: input.delivery, receipt };
-    if (!d.sequence) r.state = input.delivery === "sent" ? "waiting" : "blocked";
+    if (dispatch.receipt && input.messageId && dispatch.receipt !== input.messageId) fail("receipt_mismatch");
+    // The first observation owns the unique message ID. Later transitions
+    // for this dispatch retain that binding without claiming the ID twice.
+    if (!dispatch.receipt) receipt = dispatch.receipt = input.messageId;
+    // An authenticated report can race the send response. Never replace
+    // progress with a receipt or authorize redelivery after a worker replied.
+    if (input.delivery === "failed" && d.sequence) fail("worker_already_reported");
+    dispatch.state = input.delivery;
+    if (!d.sequence && r.state === "waiting" && input.delivery === "failed") r.state = "open";
   } else {
     if (input.followedUp) {
       if (d.ownerRequestId || input.ownerRequestId || pending(r) || d.followUps >= 2 || !r.owner_agent_id)
@@ -529,12 +540,17 @@ export async function runLedger(
     if (input.head && input.review && input.head !== input.review.head) fail("head_mismatch");
     const head = input.review?.head ?? input.head;
     if (head && head !== d.head) {
+      if (r.pr_url && d.head) d.reviewRequired = true;
       d.head = head;
       delete d.approvalRef;
-      r.state = "active";
+      if (r.state !== "blocked") r.state = "active";
       r.ci_state = null;
       await tx.query("UPDATE relay_tasks SET ci_state=NULL,pr_state=NULL,pr_checked_at=NULL WHERE id=$1", [r.id]);
-    } else if (input.state) r.state = input.state;
+    }
+    if (input.state) {
+      r.state = input.state;
+      d.hold = input.state === "blocked";
+    }
     if (input.review) {
       const review = input.review;
       const url = `https://github.com/${s.repo}/pull/${review.pullNumber}`;
@@ -544,6 +560,7 @@ export async function runLedger(
         await claim(tx, s, r, [resource]);
         d.resources.push(resource);
       }
+      delete d.reviewRequired;
       d.unresolvedFeedback = review.unresolvedFeedback;
       await tx.query("UPDATE relay_tasks SET pr_url=$2,pr_state=$3,ci_state=$4,pr_checked_at=$5 WHERE id=$1", [
         r.id,
@@ -571,7 +588,7 @@ export async function runLedger(
     r.next_check_at =
       input.action === "check" && input.nextCheckAt ? new Date(input.nextCheckAt) : after(now, d.everyMinutes);
     if (+r.next_check_at <= +now) fail("future_checkpoint_required");
-    if (r.state === "review" && input.action === "receipt") r.next_check_at = now;
+    if (input.action === "receipt" && (r.state === "review" || r.state === "blocked")) r.next_check_at = now;
   }
   await save(tx, s, r, now);
   await audit(tx, s, r, now, input.action, input, receipt);
@@ -583,6 +600,7 @@ async function reserve(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date, kind:
     closed(r) ||
     r.state === "review" ||
     r.state === "blocked" ||
+    r.details.hold ||
     r.details.ownerRequestId ||
     r.details.blocker ||
     (r.details.dispatch && r.details.dispatch.state !== "failed")
@@ -590,6 +608,12 @@ async function reserve(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date, kind:
     fail("dispatch_refused");
   await requireOpenParent(tx, s, r);
   await requireDependencies(tx, s, r);
+  if (r.details.dispatch?.state === "failed") {
+    r.details.generation++;
+    r.details.sequence = 0;
+    r.details.followUps = 0;
+    delete r.details.lastHeardAt;
+  }
   r.details.dispatch = { kind, id: randomUUID(), state: "sending", startedAt: now.toISOString() };
   r.state = "waiting";
 }
@@ -613,6 +637,7 @@ export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: u
   const d = r.details;
   if (
     closed(r) ||
+    d.dispatch?.state === "failed" ||
     r.owner_agent_id !== input.senderId ||
     d.generation !== input.generation ||
     input.sequence <= d.sequence
@@ -621,7 +646,7 @@ export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: u
   d.sequence = input.sequence;
   d.followUps = 0;
   d.lastHeardAt = now.toISOString();
-  r.state = input.status === "done" ? "review" : input.status === "active" ? "active" : "blocked";
+  r.state = d.hold ? "blocked" : input.status === "done" ? "review" : input.status === "active" ? "active" : "blocked";
   r.next_check_at = r.state === "active" ? after(now, d.everyMinutes) : now;
   await save(tx, s, r, now);
   await audit(tx, s, r, now, "report", input, input.messageId, input.senderId);
@@ -636,6 +661,7 @@ function reason(r: Row, now: Date): string {
   if (r.spawn_state === "failed" && d.dispatch?.kind === "spawn") return "worker_failed";
   if (d.dispatch?.state === "failed") return "dispatch_failed";
   if (r.task_unconfirmed && r.spawn_state === "ready") return "confirm_task";
+  if (d.reviewRequired) return "refresh_pull";
   if (r.ci_state === "failing") return "ci_failed";
   if (d.unresolvedFeedback) return "address_feedback";
   if (d.staleBranch) return "stale_branch";

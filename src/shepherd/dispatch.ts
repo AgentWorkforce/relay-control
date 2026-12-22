@@ -34,19 +34,32 @@ export async function runShepherdDispatch(context: McpContext, scope: LedgerScop
     await taskService(context).authorizeShepherd(tx, scope);
     return prepareLaunch(tx, scope, input, now);
   });
-  if (!prepared.binding) return { task: prepared.task };
+  if (!prepared.binding) return { task: prepared.task, error: "expired_reservation" };
   const service = taskService(context, undefined, prepared.binding);
   const settle = () =>
     db.transaction(async (tx) => {
       await service.authorizeShepherd(tx, scope);
       return settleLaunch(tx, scope, taskId, prepared.binding.dispatchId, action, now);
     });
+  let receipt: Record<string, unknown>;
   try {
-    if (action === "spawn") await service.spawn(taskId, { ...request, approval_profile: "interactive" });
-    else await service.lifecycle(taskId, action);
+    const result =
+      action === "spawn"
+        ? await service.spawn(taskId, { ...request, approval_profile: "interactive" })
+        : await service.lifecycle(taskId, action);
+    receipt = result.spawn;
   } catch (error) {
     await settle();
     throw error;
   }
-  return settle();
+  const { task } = await settle();
+  return { task, ...dispatchReceipt(receipt, task.details.dispatch?.state) };
+}
+
+// taskService has already applied the session visibility policy to this
+// receipt. Never substitute a raw relay_spawns row in the tool response.
+export function dispatchReceipt(spawn: Record<string, unknown>, settledState?: string) {
+  return spawn.status === "failed" || settledState === "failed"
+    ? { spawn, error: spawn.error || "spawn_failed" }
+    : { spawn };
 }
