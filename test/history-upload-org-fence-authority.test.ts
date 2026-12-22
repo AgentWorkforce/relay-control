@@ -9,6 +9,7 @@ import { loadHistoryUploadConfig } from "../src/config.js";
 import {
   fenceAuthorityStopKey,
   FenceAuthorityStoreError,
+  listingHasHistory,
   OrgFenceAuthorityProvisioner,
   OrgFenceAuthorityUncertainError,
   orgFenceAuthorityKey,
@@ -502,21 +503,72 @@ test("S3: GET maps 404 to absent and other statuses to errors; listing counts ve
   await assert.rejects(store.get(markerKey(), 1024, signal), FenceAuthorityStoreError);
 
   const prefix = `${KEY_ROOT}/.admission-inbox/${ORG}/`;
-  next = { status: 200, body: `<?xml version="1.0"?><ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>` };
+  next = { status: 200, body: emptyListing(prefix) };
   assert.equal(await store.anyUnder(prefix, signal), false);
   const list = new URL(requests.at(-1)!.url, "http://x");
   assert.equal(list.pathname, `/${BUCKET}/`);
   assert.equal(list.searchParams.get("prefix"), prefix);
   assert.equal(list.searchParams.get("max-keys"), "1");
   assert.ok(list.searchParams.has("versions"));
-  next = { status: 200, body: `<ListVersionsResult><DeleteMarker><Key>${prefix}x</Key></DeleteMarker></ListVersionsResult>` };
+  next = { status: 200, body: listing(prefix, "false", `<DeleteMarker><Key>${prefix}x</Key></DeleteMarker>`) };
   assert.equal(await store.anyUnder(prefix, signal), true);
-  next = { status: 200, body: `<ListVersionsResult><Version><Key>${prefix}x</Key></Version></ListVersionsResult>` };
+  next = { status: 200, body: listing(prefix, "true", `<Version><Key>${prefix}x</Key></Version>`) };
   assert.equal(await store.anyUnder(prefix, signal), true);
-  next = { status: 200, body: "not xml" };
-  await assert.rejects(store.anyUnder(prefix, signal), FenceAuthorityStoreError);
   next = { status: 403 };
   await assert.rejects(store.anyUnder(prefix, signal), FenceAuthorityStoreError);
+  next = { status: 200, body: `<ListVersionsResult><Prefix>${prefix}</Prefix><IsTruncated>false</IsTruncated>${"<Name>x</Name>".repeat(30_000)}</ListVersionsResult>` };
+  await assert.rejects(store.anyUnder(prefix, signal), FenceAuthorityStoreError, "an oversized listing is not judged");
+});
+
+const listing = (prefix: string, truncated: string, entries = "") =>
+  `<?xml version="1.0" encoding="UTF-8"?>\n<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${BUCKET}</Name>`
+  + `<Prefix>${prefix}</Prefix><KeyMarker></KeyMarker><VersionIdMarker></VersionIdMarker><MaxKeys>1</MaxKeys>`
+  + `<IsTruncated>${truncated}</IsTruncated>${entries}</ListVersionsResult>`;
+const emptyListing = (prefix: string) => listing(prefix, "false");
+
+test("listing: empty only for a complete result for exactly the prefix with IsTruncated false and no entries", () => {
+  const prefix = `${KEY_ROOT}/${ORG}/`;
+  assert.equal(listingHasHistory(emptyListing(prefix), prefix), false);
+  assert.equal(listingHasHistory(listing(prefix, "true"), prefix), true, "truncated with no entry shown is history");
+  assert.equal(listingHasHistory(listing(prefix, "false", "<Version><Key>k</Key></Version>"), prefix), true);
+  assert.equal(listingHasHistory(listing(prefix, "false", "<DeleteMarker><Key>k</Key></DeleteMarker>"), prefix), true);
+  const malformed: [string, string][] = [
+    ["only an opening tag", "<ListVersionsResult>"],
+    ["opening tag with attributes only", `<?xml version="1.0"?><ListVersionsResult xmlns="x">`],
+    ["cut off mid-document", emptyListing(prefix).slice(0, -25)],
+    ["no closing tag", emptyListing(prefix).replace("</ListVersionsResult>", "")],
+    ["trailing junk", `${emptyListing(prefix)}<x/>`],
+    ["nested result", `<ListVersionsResult><ListVersionsResult></ListVersionsResult><Prefix>${prefix}</Prefix><IsTruncated>false</IsTruncated></ListVersionsResult>`],
+    ["an error document", "<Error><Code>InternalError</Code></Error>"],
+    ["empty body", ""],
+    ["no IsTruncated", emptyListing(prefix).replace("<IsTruncated>false</IsTruncated>", "")],
+    ["IsTruncated not a boolean", emptyListing(prefix).replace("<IsTruncated>false</IsTruncated>", "<IsTruncated>no</IsTruncated>")],
+    ["IsTruncated twice", emptyListing(prefix).replace("<IsTruncated>false</IsTruncated>", "<IsTruncated>false</IsTruncated><IsTruncated>false</IsTruncated>")],
+    ["no Prefix", emptyListing(prefix).replace(`<Prefix>${prefix}</Prefix>`, "")],
+    ["another prefix", emptyListing(`${KEY_ROOT}/`)],
+    ["a nested prefix", emptyListing(`${prefix}v1/`)],
+    ["two prefixes", emptyListing(prefix).replace("<MaxKeys>", `<Prefix>${prefix}</Prefix><MaxKeys>`)],
+    ["empty prefix", emptyListing(prefix).replace(`<Prefix>${prefix}</Prefix>`, "<Prefix/>")],
+    ["another root element", emptyListing(prefix).replaceAll("ListVersionsResult", "ListBucketResult")],
+  ];
+  for (const [name, body] of malformed) assert.throws(() => listingHasHistory(body, prefix), FenceAuthorityStoreError, name);
+});
+
+test("a malformed or truncated 200 listing through the real S3 store fails closed with zero PUTs", async (t) => {
+  const prefix = `${KEY_ROOT}/${ORG}/`;
+  for (const [name, body, outcome] of [
+    ["opening tag only", "<ListVersionsResult>", "failed"],
+    ["truncated document", emptyListing(prefix).slice(0, 120), "failed"],
+    ["no IsTruncated", emptyListing(prefix).replace("<IsTruncated>false</IsTruncated>", ""), "failed"],
+    ["truncated listing", listing(prefix, "true"), "skipped_not_empty"],
+  ] as const) {
+    const { requests, store } = await fakeS3(t, (req) => req.method === "GET" && req.url.includes("versions") ? { status: 200, body } : { status: 404 });
+    const p = new OrgFenceAuthorityProvisioner({
+      store, keyRoot: KEY_ROOT, rearm: { expectation: EXPECTATION, maxAgeMs: MAX_AGE_MS }, now: () => NOW, log: () => {}, readbackDelayMs: 0,
+    });
+    assert.equal(await p.provision(ORG), outcome, name);
+    assert.equal(requests.filter((req) => req.method === "PUT").length, 0, name);
+  }
 });
 
 // ---- the creation paths ---------------------------------------------------------------------
@@ -573,7 +625,61 @@ test("createOrganization provisions the new id before COMMIT; uncertain rolls th
     OrgFenceAuthorityUncertainError);
   assert.equal(uncertain.calls.length, 1);
   assert.deepEqual(await db.organizations(), before, "the id was never committed");
-  await db.raw.close?.();
+  await db.raw.close();
+});
+
+test("late PUT after rollback: the dead id is never committed and the retry gets a new id and its own marker", async () => {
+  const db = await trackedDatabase();
+  const bucket = eligible();
+  let deadKey: string | undefined;
+  bucket.beforePut = (key) => {
+    deadKey = key;
+    throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
+  };
+  const { p } = provisioner(bucket);
+  const store = new ControlPlaneStore(db.database, KEYRING, 0, { tenancy: "multi", orgFenceAuthority: p });
+  await assert.rejects(store.createOrganization({ name: "Late", ownerEmail: "late@acme.test", ownerName: "Late" }),
+    OrgFenceAuthorityUncertainError);
+  const deadId = /fence-authority\/(.+)\.json$/.exec(deadKey!)![1]!;
+  assert.deepEqual(await db.organizations(), []);
+  // The timed-out PUT lands after the rollback.
+  bucket.objects.set(deadKey!, enc(orgMarkerDoc(deadId, NOW)));
+
+  bucket.beforePut = undefined;
+  const retried = await store.createOrganization({ name: "Late", ownerEmail: "late@acme.test", ownerName: "Late" });
+  assert.notEqual(retried.id, deadId, "an orphaned id is never reused");
+  assert.deepEqual(await db.organizations(), [retried.id]);
+  assert.equal(dec(bucket.objects.get(markerKey(retried.id))), expectedBytes(retried.id));
+  assert.equal(dec(bucket.objects.get(deadKey!)), expectedBytes(deadId), "the late marker names only the dead id");
+  await db.raw.close();
+});
+
+test("commit failure after a successful PUT: the orphaned marker names an id that never exists; the retry gets a new id", async () => {
+  const db = await trackedDatabase();
+  const bucket = eligible();
+  const { p } = provisioner(bucket);
+  const failing: typeof db.database = Object.create(db.database);
+  failing.transaction = (async (run: Parameters<typeof db.database.transaction>[0]) => db.database.transaction(async (tx) => {
+    await run(tx);
+    throw Object.assign(new Error("could not serialize access due to read/write dependencies"), { code: "40001" });
+  })) as typeof db.database.transaction;
+  const doomed = new ControlPlaneStore(failing, KEYRING, 0, { tenancy: "multi", orgFenceAuthority: p });
+  await assert.rejects(doomed.createOrganization({ name: "Doomed", ownerEmail: "doomed@acme.test", ownerName: "Doomed" }),
+    (error: { code?: string }) => error.code === "40001");
+  const orphans = bucket.puts.filter((put) => put.result === "created").map((put) => put.key);
+  assert.equal(orphans.length, 1, "the marker was written before COMMIT failed");
+  assert.deepEqual(await db.organizations(), [], "the org never exists");
+
+  const ids = new Set<string>();
+  const store = new ControlPlaneStore(db.database, KEYRING, 0, { tenancy: "multi", orgFenceAuthority: p });
+  for (let i = 0; i < 5; i++) {
+    const created = await store.createOrganization({ name: `Retry ${i}`, ownerEmail: `retry${i}@acme.test`, ownerName: "Retry" });
+    assert.ok(!orphans.includes(markerKey(created.id)), "an orphaned id is never reused");
+    ids.add(created.id);
+  }
+  assert.equal(ids.size, 5);
+  assert.deepEqual((await db.organizations()).sort(), [...ids].sort());
+  await db.raw.close();
 });
 
 test("the bootstrap organization is provisioned once, when created; an existing one never is", async () => {
@@ -592,7 +698,7 @@ test("the bootstrap organization is provisioned once, when created; an existing 
   const again = await identity.ensureOrganization(bootstrap);
   assert.equal(again.organizationId, first.organizationId);
   assert.equal(calls.length, 1, "an existing organization takes the protected path");
-  await db.raw.close?.();
+  await db.raw.close();
 });
 
 test("without the flag no store calls a provisioner", async () => {
@@ -600,7 +706,7 @@ test("without the flag no store calls a provisioner", async () => {
   const store = new ControlPlaneStore(db.database, KEYRING, 0, { tenancy: "multi" });
   await store.createOrganization({ name: "Plain", ownerEmail: "plain@acme.test", ownerName: "Plain" });
   assert.equal((await db.organizations()).length, 1);
-  await db.raw.close?.();
+  await db.raw.close();
 });
 
 // ---- config ---------------------------------------------------------------------------------

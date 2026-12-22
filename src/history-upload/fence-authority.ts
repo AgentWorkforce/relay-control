@@ -237,11 +237,33 @@ export class S3FenceAuthorityStore implements FenceAuthorityStore {
       throw new FenceAuthorityStoreError("list", response.status);
     }
     const bytes = await limitedBytes(response, 256 * 1024);
-    if (bytes === null) return true;
-    const text = Buffer.from(bytes).toString("utf8");
-    if (!/<ListVersionsResult[\s>]/.test(text)) throw new FenceAuthorityStoreError("list", response.status);
-    return /<(Version|DeleteMarker)>/.test(text) || /<IsTruncated>\s*true\s*<\/IsTruncated>/.test(text);
+    if (bytes === null) throw new FenceAuthorityStoreError("list", response.status);
+    return listingHasHistory(Buffer.from(bytes).toString("utf8"), prefix);
   }
+}
+
+const unescapeXml = (value: string) => value.replace(/&(lt|gt|quot|apos|amp);/g, (_, name: string) =>
+  ({ lt: "<", gt: ">", quot: "\"", apos: "'", amp: "&" })[name]!);
+
+/**
+ * Judge a ListObjectVersions body for `prefix`. Empty (false) ONLY for a
+ * complete ListVersionsResult document that echoes exactly the requested
+ * prefix, says IsTruncated false and holds no Version or DeleteMarker. Any
+ * entry, or IsTruncated true, is history (true). Anything else (a partial
+ * or malformed body, another prefix, a missing or repeated field) throws:
+ * the caller then sends nothing and the org stays gated.
+ */
+export function listingHasHistory(text: string, prefix: string): boolean {
+  const document = /^\s*(?:<\?xml[^>]*\?>\s*)?<ListVersionsResult(?:\s[^>]*)?>([\s\S]*)<\/ListVersionsResult>\s*$/.exec(text);
+  if (!document) throw new FenceAuthorityStoreError("list", 200);
+  const body = document[1]!;
+  if (/<\/?ListVersionsResult[\s>]/.test(body)) throw new FenceAuthorityStoreError("list", 200);
+  const prefixes = [...body.matchAll(/<Prefix>([^<]*)<\/Prefix>|<Prefix\s*\/>/g)];
+  if (prefixes.length !== 1 || unescapeXml(prefixes[0]![1] ?? "") !== prefix) throw new FenceAuthorityStoreError("list", 200);
+  const truncated = [...body.matchAll(/<IsTruncated>\s*(true|false)\s*<\/IsTruncated>/g)];
+  if (truncated.length !== 1 || (body.match(/<IsTruncated[\s>]/g) ?? []).length !== 1) throw new FenceAuthorityStoreError("list", 200);
+  if (/<(Version|DeleteMarker)[\s>]/.test(body)) return true;
+  return truncated[0]![1] === "true";
 }
 
 /**

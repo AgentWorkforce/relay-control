@@ -309,7 +309,9 @@ protected process) on any doubt:
 1. the marker key: a valid marker for the org is verified and kept; anything
    else is left alone;
 2. no object version or delete marker under `<keyRoot>/<org>/`,
-   `<keyRoot>/.admission-inbox/<org>/` or `<keyRoot>/.upload-inbox/<org>/`;
+   `<keyRoot>/.admission-inbox/<org>/` or `<keyRoot>/.upload-inbox/<org>/`,
+   judged only from a complete ListVersionsResult that echoes the requested
+   prefix with an explicit `IsTruncated` false (anything else fails closed);
 3. no deployment-wide stop (`.ledger/fence-authority/.stop.json`);
 4. a fresh, clean, full pass receipt of the configured sweeper
    (`SELFHOST_HISTORY_UPLOAD_REARM_*`) in the org's own scope or `.all`,
@@ -326,20 +328,32 @@ attempt logs `history_upload.org_fence_authority` with the outcome
 (`written`, `present`, `skipped_*`, `failed`, `uncertain`), the organization
 id and a reason code.
 
-Before an operator turns it on, the pipeline owners attest what Control
-cannot check: `INGEST_S3_FENCE_MIRROR` on in every serving Worker
-(`controlMirror`), and the Worker's legacy HTTP admission refusing any org
-that has a marker (`workerHttpAdmission`). Rollback: set the flag `off`.
-Markers already written stay (nothing deletes them); those organizations
-keep uploading directly.
+Before an operator turns it on (pipeline owners' review on
+relayhistory-pipeline#627; none of this is done yet):
+
+- evidence, from serving revisions and config, that `INGEST_S3_FENCE_MIRROR`
+  is on in every serving Worker (`controlMirror`; it defaults off), and that
+  every legacy admission route refuses an org that has a marker
+  (`workerHttpAdmission`). Control cannot check either;
+- the sessions-account bucket and KMS key policy statements, in a
+  relayhistory-pipeline `stacks/aws/transcript-store.ts` companion change with
+  tests, plus the Control-side grant (enterprise-onboarding);
+- an isolated end-to-end proof: a Control-written marker through first
+  admission, the re-arm sweeper, legacy refusal and the mirror and reset
+  checks.
+
+Rollback: set the flag `off`. Markers already written stay (nothing deletes
+them); those organizations keep uploading directly. Org ids are random UUIDs
+minted per attempt; an id from a rolled-back attempt is never reused.
 
 Control's process role needs, on the Locker bucket only: `s3:PutObject` on
 `<keyRoot>/.ledger/fence-authority/*.json` with `s3:if-none-match` present
 and the SSE-KMS key pinned (deny the dot-named `.stop.json` and
 `.ledger-home.json`); `s3:GetObject` there and on
 `<keyRoot>/.ledger/rearm-sweeper/passes/*`; `s3:ListBucket` and
-`s3:ListBucketVersions` limited by `s3:prefix` to the marker and receipt
-prefixes and the three org prefixes above; `kms:GenerateDataKey` (marker
+`s3:ListBucketVersions` limited by `s3:prefix` to exactly the three org
+prefixes above with a UUID-shaped org id (refusing any nested or dot-leading
+prefix); `kms:GenerateDataKey` (marker
 ARNs, via S3) and `kms:Decrypt` (via S3). No `DeleteObject`, no write under
 `.ledger/rearm-sweeper/`, no write anywhere else.
 
