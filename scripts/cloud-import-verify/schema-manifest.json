@@ -147,6 +147,7 @@
     {"name":"0148_owner_inbox_choices.sql","sha256":"f7402205e3cdfb397c4418f0202f57ff25ce869f4543f8cbd3de0900489569e1"},
     {"name":"0149_assistant_partner_api.sql","sha256":"e89115e646ac8d021c11de7726b511b4e66e2dea866ff44f3219537157ae8872"},
     {"name":"0151_shepherds.sql","sha256":"98f9b0a4511b6d4b8a66be4f76403815de3783ecaa502304f4dbe5d838b5892f"},
+    {"name":"0153_mcp_chat_subscription_health.sql","sha256":"aa9bb526b8da222da9f0c1acf077d9aa15851b2167103ca9e6650cdd72a029c0"},
     {"name":"0155_shepherd_watch.sql","sha256":"01ff09f3141ecc6667b02f0b14321808d1c719e296971cd5f67f6b352ef723b6"},
     {"name":"0156_mcp_chat_event_failure_age.sql","sha256":"acc4f90b51782393515693656b38cb14392e3937fd7e4590c0db2f172265fec2"}
   ],
@@ -1241,10 +1242,13 @@
     {"kind":"column","name":"public.mcp_chat_event_subscriptions.callback_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_event_subscriptions.chat_identity_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_chat_event_subscriptions.created_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":13,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.mcp_chat_event_subscriptions.delivery_revision","definition":{"collation":null,"default":"0","generated":"","identity":"","not_null":true,"position":17,"type":"bigint"}},
     {"kind":"column","name":"public.mcp_chat_event_subscriptions.destination_ciphertext","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_event_subscriptions.event_name","definition":{"collation":"pg_catalog.default","default":"'relay.message'::text","generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_event_subscriptions.grant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_chat_event_subscriptions.id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
+    {"kind":"column","name":"public.mcp_chat_event_subscriptions.last_delivery_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":16,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.mcp_chat_event_subscriptions.last_error","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":15,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_event_subscriptions.participant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_chat_event_subscriptions.refresh_before","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":14,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.mcp_chat_event_subscriptions.retired","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":11,"type":"boolean"}},
@@ -3995,5 +3999,5 @@
   "optional":{
 
   },
-  "sha256":"68b17f9a59c27d5c26e89a9dcb5c8cb796698c3bff1f78ce394a6e9061e140df"
+  "sha256":"2bf39950308a1f23acc9abad1f3f197142f9bf7afd7b74adc027eaee2348a6a6"
 }

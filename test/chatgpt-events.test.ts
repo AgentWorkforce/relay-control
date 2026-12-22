@@ -8,6 +8,7 @@ import { MCP_EVENT_REGISTRY } from "@relayfile/mcp-events";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, hashSecret } from "../src/crypto.js";
+import { CHATGPT_CALLBACK_REFUSED } from "../src/mcp/chatgpt-events/callback.js";
 import { deliveryAttemptLimit, deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS, SHEPHERD_DELIVERY_ALERT_MS } from "../src/mcp/chatgpt-events/protocol.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
 import { ShepherdReconciler } from "../src/shepherd/reconcile.js";
@@ -19,6 +20,7 @@ import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
+import type { SqlExecutor } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
@@ -63,7 +65,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     [owner.grantId, new Date(now.getTime() + 7 * 24 * 60 * 60_000)]);
   const world = createRelaycastWorld([]);
   const signing = { key: WEBHOOK_KEY };
-  const verification = { count: 0, fail: false, id: "" };
+  const verification = { count: 0, fail: false, id: "", onChallenge: async () => {} };
   const relayFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     const headers = new Headers(init?.headers);
@@ -77,6 +79,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
       const signature = createHmac("sha256", signing.key)
         .update(`${id}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
       assert.equal(headers.get("webhook-signature"), `v1,${signature}`);
+      await verification.onChallenge();
       verification.count++;
       verification.id = headers.get("x-mcp-subscription-id")!;
       return Response.json({ challenge: verification.fail ? "wrong" : challenge });
@@ -119,7 +122,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const server = createServer(createApp({ config, store, messagingFetch: relayFetch, taskGithubFetch, now: () => now }));
   const base = await listen(server);
   t.after(() => close(server));
-  const requestRpc = async (method: string, params: Record<string, unknown> = {}, session?: string) => {
+  const requestRpc = async (method: string, params: Record<string, unknown> = {}, session?: string, serverError = false) => {
     const response = await fetch(base + "/cloud" + PATH, { method: "POST", headers: {
       authorization: `Bearer ${pair.accessToken}`, "content-type": "application/json",
       "mcp-protocol-version": "2026-07-28", "mcp-method": method,
@@ -127,7 +130,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
       _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", ...(session ? { "openai/session": session } : {}) },
     } }) });
     const payload = await response.json();
-    assert.equal(response.status, 200, JSON.stringify(payload));
+    assert.equal(response.status, serverError ? 500 : 200, JSON.stringify(payload));
     return payload;
   };
   const rpc = async (method: string, params: Record<string, unknown> = {}, session?: string) => {
@@ -1471,7 +1474,7 @@ test("a signed challenge must succeed before subscription and only verified call
     name: "relay.message", arguments: {},
     delivery: { url: "https://connectors.api.openai.com/probe", secret: WEBHOOK_SECRET },
   });
-  assert.deepEqual(refused.error, { code: -32015, message: "CallbackEndpointError", data: { reason: "challenge_failed" } });
+  assert.deepEqual(refused.error, { code: -32015, message: "The callback answered the verification request without echoing its challenge, so no subscription was created. " + CHATGPT_CALLBACK_REFUSED, data: { reason: "challenge_failed", stage: "callback_verification", retryable: false, fallback: "get_recent_events" } });
   assert.equal((await f.database.query("SELECT id FROM mcp_chat_event_subscriptions")).rows.length, 0);
   f.verification.fail = false;
   const sub = await f.subscribe("probe");
@@ -1491,6 +1494,8 @@ test("MCP Events subscription errors match the Cloud protocol fixtures", async t
     const response = await f.requestRpc("events/subscribe", item.params);
     assert.equal(response.error?.code, item.error.code, item.label);
     assert.equal(response.error?.message, item.error.message, item.label);
+    assert.equal(response.error?.data?.stage, item.label.includes("delivery") ? "delivery" : "arguments", item.label);
+    assert.equal(response.error?.data?.retryable, false, item.label);
     for (const [key, value] of Object.entries(item.error.data)) {
       assert.deepEqual(response.error?.data?.[key], value, `${item.label}: ${key}`);
     }
@@ -1663,6 +1668,152 @@ test("reconnecting a cancelled callback does not retain its old signing secret",
   await f.dm(DEFAULT_AGENT, "fresh key after cancellation");
   await f.worker.runOnce();
   assert.equal(f.callbacks.at(-1)!.signature!.split(" ").length, 1);
+});
+
+
+test("a receiver stop persists its reason and forces a fresh challenge across verifier instances", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("health");
+  await f.dm(DEFAULT_AGENT, "receiver has gone");
+  f.callback.status = 410;
+  await f.worker.runOnce();
+  const status = await f.tool("relay_events_status");
+  assert.equal(status.subscriptions.find((row: { id: string }) => row.id === sub.id)?.lastError, "http_410");
+  const verified = f.verification.count;
+  await f.subscribe("health");
+  assert.equal(f.verification.count, verified + 1, "endpoint cache must observe the worker's persisted failure");
+  f.callback.status = 202;
+  await f.dm(DEFAULT_AGENT, "healthy again");
+  await f.worker.runOnce();
+  const row = (await f.database.query<{ last_error: string | null; last_delivery_at: Date }>(
+    "SELECT last_error, last_delivery_at FROM mcp_chat_event_subscriptions WHERE id = $1", [sub.id])).rows[0]!;
+  assert.equal(row.last_error, null);
+  assert.equal(new Date(row.last_delivery_at).toISOString(), f.clock().toISOString());
+  f.callback.status = 410;
+  await f.dm(DEFAULT_AGENT, "receiver stops again");
+  await f.worker.runOnce();
+  await f.unsubscribe("health");
+  assert.equal((await f.tool("relay_events_status")).subscriptions.length, 0, "explicit unsubscribe hides receiver-stopped health too");
+});
+
+test("ChatGPT challenge refusals include Cloud's on-request inbox fallback", async t => {
+  const f = await fixture(t);
+  f.verification.fail = true;
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/refused", secret: WEBHOOK_SECRET } });
+  assert.equal(out.error.code, -32015);
+  assert.equal(out.error.data.fallback, "get_recent_events");
+  assert.equal(out.error.data.retryable, false);
+  assert.match(out.error.message, /ChatGPT did not verify this conversation's callback/);
+});
+
+test("unexpected RPC errors log only a safe method, stage and static error class", async t => {
+  const f = await fixture(t);
+  await f.database.query("DROP TABLE mcp_chat_event_subscriptions CASCADE");
+  const logged: unknown[][] = [];
+  const original = console.error;
+  console.error = (...args) => { logged.push(args); };
+  try {
+    const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+      url: "https://connectors.api.openai.com/private-callback-path", secret: WEBHOOK_SECRET } }, undefined, true);
+    assert.equal(out.error.code, -32603);
+    assert.equal(logged.length, 1);
+    assert.deepEqual(logged[0], ["[chatgpt-events] RPC failed", { method: "events/subscribe", stage: "identity", errorClass: "Error" }]);
+    assert.doesNotMatch(JSON.stringify(logged), /private-callback-path|whsec_|SELECT|subscriptions/);
+  } finally { console.error = original; }
+});
+
+
+test("callback verification holds no SQL transaction and refuses an in-flight subscription change", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("outside-lock");
+  const original = f.database.transaction.bind(f.database);
+  let active = 0;
+  f.database.transaction = <T>(work: (tx: SqlExecutor) => Promise<T>) => original(async tx => {
+    active++;
+    try { return await work(tx); } finally { active--; }
+  });
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET last_error = 'http_503' WHERE id = $1", [sub.id]);
+  f.verification.onChallenge = async () => {
+    assert.equal(active, 0, "no transaction is open during the challenge");
+    await f.database.query(`UPDATE mcp_chat_event_subscriptions SET last_error = 'http_410',
+      delivery_revision = delivery_revision + 1, status = 'cancelled' WHERE id = $1`, [sub.id]);
+  };
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/outside-lock", secret: WEBHOOK_SECRET } });
+  assert.equal(out.error.code, -32012);
+  assert.equal(out.error.data.retryable, true);
+  assert.equal((await f.status(sub.id)).status, "cancelled", "the old proof cannot reactivate changed health");
+  f.verification.onChallenge = async () => { assert.equal(active, 0); };
+  await f.subscribe("outside-lock");
+  assert.equal((await f.status(sub.id)).status, "active");
+});
+
+
+test("a successful in-flight delivery does not refuse callback renewal", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("renew-during-success");
+  let release!: () => void;
+  const answer = new Promise<void>(resolve => { release = resolve; });
+  let sent!: () => void;
+  const entered = new Promise<void>(resolve => { sent = resolve; });
+  t.after(() => release());
+  f.callback.onSend = async () => { sent(); await answer; };
+  await f.dm(DEFAULT_AGENT, "successful in-flight delivery");
+  const delivery = f.worker.runOnce();
+  await entered;
+  const nextKey = Buffer.alloc(32, 13);
+  f.signing.key = nextKey;
+  f.verification.onChallenge = async () => { release(); await delivery; };
+  const renewed = await f.rpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/renew-during-success", secret: "whsec_" + nextKey.toString("base64") } });
+  assert.equal(renewed.id, sub.id);
+  assert.equal((await f.status(sub.id)).status, "active");
+  assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries")).rows[0]?.status, "delivered");
+});
+
+test("overlapping identical first subscriptions both succeed", { timeout: 10_000 }, async t => {
+  const f = await fixture(t);
+  await f.tool("relay_events_status");
+  let release!: () => void;
+  const answer = new Promise<void>(resolve => { release = resolve; });
+  t.after(() => release());
+  let challenges = 0;
+  f.verification.onChallenge = async () => { if (++challenges === 2) release(); await answer; };
+  const [first, second] = await Promise.all([f.subscribe("concurrent-first"), f.subscribe("concurrent-first")]);
+  assert.equal(challenges, 2);
+  assert.equal(first.id, second.id);
+  assert.equal((await f.status(first.id)).status, "active");
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_subscriptions")).rows[0]?.count, 1);
+});
+
+test("a changed chat binding still refuses an in-flight callback proof", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  await f.subscribe("renew-binding", {}, "work");
+  const nextKey = Buffer.alloc(32, 14);
+  f.signing.key = nextKey;
+  f.verification.onChallenge = async () => { await f.name("work", "renamed-chat"); };
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/renew-binding", secret: "whsec_" + nextKey.toString("base64") } }, "work");
+  assert.equal(out.error.code, -32012);
+  assert.equal(out.error.data.retryable, true);
+});
+
+
+test("a repeated delivery error during verification still requires a fresh proof", async t => {
+  const f = await fixture(t);
+  await f.subscribe("renew-repeated-error");
+  f.callback.status = 503;
+  await f.dm(DEFAULT_AGENT, "failed delivery");
+  await f.worker.runOnce();
+  f.advance(5_000);
+  f.verification.onChallenge = async () => { await f.worker.deliver(); };
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/renew-repeated-error", secret: WEBHOOK_SECRET } });
+  assert.equal(out.error.code, -32012);
+  assert.equal(out.error.data.retryable, true);
+  assert.equal(f.callbacks.length, 2);
 });
 
 async function shepherdFixture(t: test.TestContext) {

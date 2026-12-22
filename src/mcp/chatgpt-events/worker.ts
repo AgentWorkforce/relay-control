@@ -528,6 +528,8 @@ export class ChatEventsWorker {
       let status = row.attempts < deliveryAttemptLimit(row.payload) ? "pending" : "failed";
       const now = this.now();
       let gone = false;
+      let attempted = false;
+      let lastError: string | null = null;
       let deliveryFailed = false;
       try {
         // Release can retire a claimed callback before any network write.
@@ -550,13 +552,17 @@ export class ChatEventsWorker {
         const body = JSON.stringify({ ...event, data });
         if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BODY_BYTES) {
           status = "failed";
+          attempted = true;
+          lastError = "event_body_too_large";
           deliveryFailed = true;
           return;
         }
+        attempted = true;
         const response = await postCallback(destination.url,
           { ...destinationHeaders(destination, row.event_id, now, body),
             "X-MCP-Subscription-Id": row.subscription_id },
           body, this.requestSignal(), false, this.options.fetchImpl);
+        lastError = response.ok ? null : `http_${response.status}`;
         deliveryFailed = !response.ok;
         if (response.ok) status = "delivered";
         else if (isShepherdWake(row.payload)) {
@@ -570,6 +576,7 @@ export class ChatEventsWorker {
         }
         await response.body?.cancel();
       } catch (error) {
+        lastError = "connection_refused";
         deliveryFailed = true;
         throw error;
       } finally {
@@ -580,6 +587,13 @@ export class ChatEventsWorker {
           const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
             WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
           [row.event_id, row.subscription_id, row.attempts, status, new Date((isShepherdWake(row.payload) ? now : completedAt).getTime() + deliveryRetryDelay(row.attempts, row.payload))]);
+          if (attempted && updated.rows.length) await tx.query(`UPDATE mcp_chat_event_subscriptions
+            SET delivery_revision = delivery_revision + 1, last_error = CASE WHEN status = 'cancelled' THEN last_error ELSE $6 END, last_delivery_at = CASE WHEN $7 THEN $8 ELSE last_delivery_at END
+            WHERE id = $1 AND grant_id = $2 AND participant_id = $3
+              AND chat_identity_id IS NOT DISTINCT FROM $4::uuid AND destination_ciphertext = $5
+              AND (status <> 'cancelled' OR last_error = 'http_410')`,
+          [row.subscription_id, row.grant_id, row.participant_id, row.chat_identity_id, row.destination_ciphertext,
+            lastError, status === "delivered", completedAt]);
           if (deliveryFailed && updated.rows.length) await tx.query(`INSERT INTO mcp_chat_event_failures (event_id, first_failed_at)
             VALUES ($1, $2) ON CONFLICT DO NOTHING`, [row.event_id, completedAt]);
           if (status === "pending" && updated.rows.length) {
