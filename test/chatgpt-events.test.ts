@@ -2992,6 +2992,42 @@ test("PostgreSQL wake recovery rechecks a read committed while its reservation w
   assert.equal((await f.database.query("SELECT recovery_attempted_at FROM shepherd_wake_claims WHERE event_id=$1", [canonical])).rows[0]!.recovery_attempted_at, null);
 });
 
+test("PostgreSQL wake recovery 410 waits for renewal's grant lock and preserves the new generation", {
+  skip: !process.env.TEST_DATABASE_URL, timeout: 30_000,
+}, async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias } = await f.deliver("renewal wins over recovery refusal");
+  f.advance(5 * 60_000);
+  let release!: () => void;
+  let locked!: () => void;
+  const ready = new Promise<void>(resolve => { locked = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const renewing = f.database.transaction(async tx => {
+    await tx.query("SELECT id FROM mcp_oauth_grants WHERE id=$1 FOR UPDATE", [f.binding.grantId]);
+    locked();
+    await gate;
+    await tx.query("UPDATE mcp_chat_event_subscriptions SET renewal_id=$2 WHERE id=$1", [f.subscription.id, randomUUID()]);
+  });
+  await ready;
+  f.callback.status = 410;
+  const recovery = f.worker.recoverUnreadWakes();
+  try {
+    let waiting = false;
+    for (let i = 0; i < 200 && !waiting; i++) {
+      waiting = (await f.database.query(`SELECT 1 FROM pg_stat_activity
+        WHERE wait_event_type='Lock' AND query LIKE 'SELECT id FROM mcp_oauth_grants%FOR UPDATE'`)).rows.length > 0;
+      if (!waiting) await delay(10);
+    }
+    assert.ok(waiting, "recovery cancellation waits for the same grant lock as renewal");
+  } finally {
+    release();
+    await renewing;
+    await recovery;
+  }
+  assert.equal((await f.status(f.subscription.id)).status, "active");
+  assert.equal((await f.get(alias, "renewed-receiver")).data.text, "renewal wins over recovery refusal");
+});
+
 test("expired lost wakes remain visible after claim cleanup and never gain a fresh proof", async t => {
   const f = await rotatingWakeFixture(t);
   const { alias, canonical } = await f.deliver("no wake turn");

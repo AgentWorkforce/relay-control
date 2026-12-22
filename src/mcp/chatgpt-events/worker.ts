@@ -986,7 +986,10 @@ export class ChatEventsWorker {
           body, this.requestSignal(), false, this.options.fetchImpl);
         await response.body?.cancel().catch(() => {});
         if (response.status === 410 && row.payload.name === "relay.message" && !isShepherdWake(row.payload)) {
-          await database.transaction(tx => this.events.stopCallback(tx, row, row.renewal_id, this.now()));
+          await database.transaction(async tx => {
+            await tx.query("SELECT id FROM mcp_oauth_grants WHERE id=$1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
+            await this.events.stopCallback(tx, row, row.renewal_id, this.now());
+          });
         }
         console.info("[shepherd-wake] recovery", { outcome: response.ok ? "accepted_unread" : "refused" });
       } catch {
