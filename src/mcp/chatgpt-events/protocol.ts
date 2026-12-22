@@ -115,3 +115,10 @@ export function eventHeaders(secret: string, id: string, timestamp: number, body
     "webhook-signature": `v1,${signature}`,
   };
 }
+
+// As for identity checks, use the event ID itself with no sender. Task
+// references stay in the authenticated get_event detail, off the webhook.
+export function shepherdWakeData(messageId: string, agent: string, count: number) {
+  return { messageId, agent, from: null, shepherdWake: true, count,
+    summary: "Repository reconciliation alert. Call get_event and check the ledger. Do not reply." };
+}
