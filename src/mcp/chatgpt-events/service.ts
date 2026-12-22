@@ -2,7 +2,8 @@ import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { CallbackVerifier } from "./callback.js";
 import { randomUUID } from "node:crypto";
-import { decryptSecret, encryptSecret, EncryptedSecretError, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
+import { isDeepStrictEqual } from "node:util";
+import { ciphertextKeyReference, decryptSecret, encryptSecret, EncryptedSecretError, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
@@ -17,7 +18,7 @@ import { withinChannelLimit } from "./channel-policy.js";
 import { providerEventDeliveredToGrant } from "./provider-read.js";
 import { retireChatCallbacks } from "./retire.js";
 
-import { rotateDestination, type CallbackDestination } from "./destination.js";
+import { rotateDestination, unchangedDestination, type CallbackDestination } from "./destination.js";
 
 export type ChatInbox = { id: string; name: string };
 type Subscription = {
@@ -28,6 +29,8 @@ type Subscription = {
   agent_name: string;
   sender_filter: string | null;
   destination_ciphertext: string;
+  relay_workspace_id: string | null;
+  relay_left_at: Date | string | null;
   last_error: string | null;
   delivery_revision: string | number;
   last_delivery_at: string | Date | null;
@@ -252,6 +255,17 @@ export class ChatEvents {
           }
           if (decrypted !== undefined) previousDestination = JSON.parse(decrypted) as CallbackDestination;
         }
+        const destination = rotateDestination(args.url, args.secret, previousDestination, now);
+        const sender = withoutSelfSenderFilter(args.from, inbox.name);
+        const ref = prior && ciphertextKeyReference(prior.destination_ciphertext);
+        // Pinned wake audiences include the randomized ciphertext. Preserve it
+        // only for an identical, healthy renewal under the active wrapping key.
+        const keepEnvelope = prior && protectedInbox?.wakeSubscriptionIds?.includes(id)
+          && prior.status === "active" && prior.last_error === null && !wasExpired && !moved
+          && binding === protectedInbox.identityId && prior.chat_identity_id === binding && prior.agent_name === inbox.name
+          && prior.relay_workspace_id === relay.trim() && prior.relay_left_at === null
+          && prior.sender_filter === sender && prior.event_name === args.name && isDeepStrictEqual(prior.arguments, args.filters)
+          && ref?.kind === "key" && ref.keyId === this.keyring.active.id && unchangedDestination(previousDestination, destination);
         await tx.query(`INSERT INTO mcp_chat_event_subscriptions
           (id, grant_id, chat_identity_id, participant_id, agent_name, callback_hash, destination_ciphertext, sender_filter,
            status, created_at, refresh_before, event_name, arguments, relay_workspace_id)
@@ -262,8 +276,8 @@ export class ChatEvents {
             relay_rebound_at = CASE WHEN mcp_chat_event_subscriptions.relay_left_at IS NOT NULL OR (mcp_chat_event_subscriptions.relay_workspace_id IS NOT NULL AND mcp_chat_event_subscriptions.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id)
               THEN $14 ELSE mcp_chat_event_subscriptions.relay_rebound_at END, relay_workspace_id = EXCLUDED.relay_workspace_id, relay_left_at = NULL`,
           [id, grant, binding, inbox.id, inbox.name, callbackHash,
-            encryptSecret(JSON.stringify(rotateDestination(args.url, args.secret, previousDestination, now)), this.keyring.active),
-            withoutSelfSenderFilter(args.from, inbox.name), createdAt, refreshBefore, args.name, args.filters, relay.trim(), now]);
+            keepEnvelope ? prior.destination_ciphertext : encryptSecret(JSON.stringify(destination), this.keyring.active),
+            sender, createdAt, refreshBefore, args.name, args.filters, relay.trim(), now]);
         if (relayWake && moved) await this.restorePrevious(tx, prior, now);
         if (relayWake) await this.selectNewest(tx, grant, inbox.id, now);
         if (relayWake && !identity && await this.hasUnboundChatIdentity(tx, grant, relay, now)) {

@@ -2334,6 +2334,94 @@ async function shepherdFixture(t: test.TestContext) {
   return { ...f, agent, binding: binding!, subscription, reconciler: new ShepherdReconciler(f.database, f.shepherds) };
 }
 
+async function wakeCiphertext(f: Awaited<ReturnType<typeof rotatingWakeFixture>>) {
+  const result = await f.database.query<{ destination_ciphertext: string }>(
+    "SELECT destination_ciphertext FROM mcp_chat_event_subscriptions WHERE id=$1", [f.subscription.id]);
+  return result.rows[0]!.destination_ciphertext;
+}
+
+test("a healthy shepherd renewal keeps an unclaimed alias and its original deadline", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, canonical } = await f.deliver("unclaimed before renewal");
+  const before = await wakeCiphertext(f);
+  const expires = async () => (await f.database.query(
+    "SELECT expires_at FROM shepherd_wake_claims WHERE event_id=$1", [canonical])).rows[0]!.expires_at;
+  const original = await expires();
+  f.advance(60_000);
+  const renewed = await f.subscribe("shepherd", {}, "work");
+  assert.equal(renewed.id, f.subscription.id);
+  assert.ok(renewed.refreshBefore > f.subscription.refreshBefore);
+  assert.equal((await f.get(alias, "same-binding")).data.text, "unclaimed before renewal");
+  assert.equal(await wakeCiphertext(f), before);
+  assert.deepEqual(await expires(), original);
+  await f.deny("other-session", "get_event", { eventId: alias });
+});
+
+test("a shepherd key change invalidates the alias while equivalent encoding preserves overlap", async t => {
+  const f = await rotatingWakeFixture(t);
+  const first = await f.deliver("before signing rotation");
+  f.signing.key = Buffer.alloc(32, 76);
+  const encoded = "whsec_" + f.signing.key.toString("base64");
+  const refresh = (secret: string) => f.rpc("events/subscribe", { name: "relay.message",
+    delivery: { url: "https://connectors.api.openai.com/shepherd", secret } }, "work");
+  assert.equal((await refresh(encoded)).id, f.subscription.id);
+  await f.deny("old-key", "get_event", { eventId: first.alias });
+  const before = await wakeCiphertext(f);
+  const previous = JSON.parse(decryptSecret(before, KEYRING)).previous;
+  assert.equal(previous.secret, WEBHOOK_SECRET);
+  const next = await f.deliver("before equivalent spelling");
+  assert.equal((await refresh(encoded.replace(/=+$/, ""))).id, f.subscription.id);
+  assert.equal(await wakeCiphertext(f), before);
+  assert.equal((await f.get(next.alias, "same-key")).data.text, "before equivalent spelling");
+  f.advance(Date.parse(previous.expiresAt) - f.clock().getTime());
+  await refresh(encoded);
+  assert.equal(JSON.parse(decryptSecret(await wakeCiphertext(f), KEYRING)).previous, undefined);
+});
+
+test("a shepherd renewal rewraps an unchanged destination under the active encryption key", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias } = await f.deliver("before wrapping key rotation");
+  const active = { id: "next", key: Buffer.alloc(32, 20) };
+  const service = new ChatEvents(f.database, { active, previous: KEYRING.active }, f.clock, true,
+    async (_url, init) => Response.json({ challenge: JSON.parse(String(init?.body)).challenge }), f.shepherds);
+  const session = chatSessionHash({}, new Headers({ "x-openai-session": "work" }));
+  await service.subscribe(await f.connection(), { name: "relay.message",
+    delivery: { url: "https://connectors.api.openai.com/shepherd", secret: WEBHOOK_SECRET } },
+    "fake-workspace", session, async () => assert.fail("unexpected default enrollment"));
+  assert.equal(JSON.parse(decryptSecret(await wakeCiphertext(f), { active })).secret, WEBHOOK_SECRET);
+  await f.deny("retired-envelope", "get_event", { eventId: alias });
+});
+
+for (const change of ["url", "realm", "removed key", "unhealthy"] as const) {
+  test(`a shepherd renewal rejects stale wake evidence (${change})`, async t => {
+    const f = await rotatingWakeFixture(t);
+    const { alias } = await f.deliver("stale audience");
+    const before = await wakeCiphertext(f);
+    if (change === "url") {
+      f.advance();
+      const changed = await f.subscribe("other-shepherd", {}, "work");
+      assert.notEqual(changed.id, f.subscription.id);
+      assert.equal((await f.status(f.subscription.id)).status, "superseded");
+    } else {
+      if (change === "realm") {
+        f.messaging.relayWorkspaceId = "other-realm";
+        await f.database.query("UPDATE workspaces SET relaycast_workspace_id='other-realm' WHERE id=$1", [f.owner.workspaceId]);
+        await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='other-realm' WHERE workspace_id=$1", [f.owner.workspaceId]);
+      } else if (change === "removed key") {
+        const unreadable = encryptSecret(decryptSecret(before, KEYRING), {id:"removed", key:Buffer.alloc(32, 29)});
+        await f.database.query("UPDATE mcp_chat_event_subscriptions SET destination_ciphertext=$2 WHERE id=$1", [f.subscription.id, unreadable]);
+      } else {
+        await f.database.query("UPDATE mcp_chat_event_subscriptions SET last_error='http_503' WHERE id=$1", [f.subscription.id]);
+      }
+      assert.equal((await f.subscribe("shepherd", {}, "work")).id, f.subscription.id);
+      const after = await wakeCiphertext(f);
+      assert.notEqual(after, before);
+      assert.equal(JSON.parse(decryptSecret(after, KEYRING)).secret, WEBHOOK_SECRET);
+    }
+    await f.deny("changed-audience", "get_event", {eventId: alias});
+  });
+}
+
 async function rotatingWakeFixture(t: test.TestContext) {
   const f = await shepherdFixture(t);
   f.binding.wakeSubscriptionIds = [f.subscription.id];
