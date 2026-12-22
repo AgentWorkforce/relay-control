@@ -1,0 +1,83 @@
+# Repo shepherd ledger
+
+`relay_tasks` is the workspace task tree. Each managed task has one
+`shepherd_tasks` extension for work identity, checkpoints and workflow state.
+Keep task titles, expected outcomes, next steps and results suitable for
+workspace visibility. Store references to restricted evidence, never secrets.
+The ordinary Relay Tasks APIs can display managed tasks. They cannot edit,
+reparent, dispatch, release or settle them.
+
+## Tool contract
+
+Use `shepherd_ledger`. The server chooses the workspace, user, immutable
+orchestrator agent ID and GitHub repository ID. Pass no scope fields.
+
+- `list` returns open items. Set `includeClosed` to include settled work.
+  `get` and `history` take `taskId`. Use `nextOffset` as the next `offset`
+  until null for list and history.
+- `create` requires a stable `workKey`, `title`, `doneWhen`, `nextStep` and
+  `source` (a reference). An existing key (including settled work) returns that task with
+  `created:false`. Check its assignment and dispatch before doing anything.
+  `parentId` and `dependencies` reference tasks in this scope. Use `links`
+  for cross-repo references without extending access. Optional fields include
+  `project`, `owner:{id,name}`, `priority`, `branch`, `pullNumber`, `head`
+  (40 lowercase hex characters), `claims` (exclusive resource names), `dueAt`
+  and `everyMinutes`. Use UTC ISO timestamps. Active defaults to 15 minutes.
+  `slow:true` sets 60 minutes. Branches, PRs, work keys and resources are
+  exclusive across all active assignments in this workspace and repository.
+- All further changes take `taskId` and the current `revision`. Reload on
+  conflict. `check` records a `note` and `nextStep`. Optional fields include
+  `state` (active, waiting, blocked or review), `nextCheckAt`, `head`,
+  `everyMinutes`, `dueAt`, `priority`, `blocker`, `staleBranch`, `followedUp`
+  (worker message ID), `ownerRequestId` and `approvalRef`. Link one existing
+  owner inbox request, use its stable dedupe key and check for a decision
+  before clearing with null. References grant no authority. Never send
+  repeated requests to the human. After two unanswered worker follow-ups
+  investigate, unblock, reassign or escalate.
+- During PR reconciliation read current provider evidence. Include
+  `review:{pullNumber,head,prState,ciState,unresolvedFeedback,source}`
+  in `check` to bind or refresh the PR. A changed head invalidates prior CI
+  and approval references. Recheck on every relevant wake. The service
+  persists the shepherd's observations and does not certify GitHub evidence.
+- To delegate to an existing verified worker, `reserve_dispatch` first.
+  Send once, including task ID, generation and reporting instructions.
+  Record `receipt` with `dispatchId` from `task.details.dispatch.id`,
+  `delivery` (sent, failed or uncertain), `note` and `messageId` for sent.
+  For a timeout or interrupted send inspect original delivery evidence.
+  Record failed only on proof of non-delivery. A pending reservation blocks
+  blind retries, reassignment and closure.
+- To launch an unassigned task use the dispatch tool with `action:spawn`,
+  `taskId`, `revision`, `target_node`, `worker_cwd`, `cli` and optional
+  `model` and `reasoning_effort`. Only configured targets and interactive
+  approvals are permitted. Use `status` or `release` with ID and revision.
+  Status reconciles the durable Relay launch journal. A reservation with
+  no journal may be fenced off by status after ten minutes. Each task has
+  one journal identity. Release before closing or moving work. Create a
+  child for a new launch while the parent is open.
+- The worker DMs one JSON object per report to the shepherd. Example
+
+  ```json
+  {"taskId":"bebb2778-fd07-4074-a681-56965c9c789b","generation":1,"sequence":1,"status":"active","note":"Investigating the failing check"}
+  ```
+
+  Use increasing sequence numbers and status active, blocked, done or
+  failed. Apply via `shepherd_report` with the original event ID. The
+  verified sender and message IDs come from Relay. Done moves into review.
+- `reassign` takes a verified `owner` and `note`. It increments generation.
+  `close` takes `outcome` (done, failed or dropped) and `note`. For done,
+  independently verify the definition of done and record `evidence` as a
+  nonempty array of references. Include the exact current `head` when
+  tracked. Close children first. `reopen` takes a `note`, reacquires
+  claims and increments generation. Reopen ancestors first.
+
+## Hosting
+
+Run ledger operations in a transaction after validating the named chat,
+grant, membership and assignment. Propagate errors out of the transaction
+so partial claims and receipt conflicts roll back. `runShepherdDispatch`
+owns separate reserve, launch and settlement transactions. Call it outside
+the binding transaction. A ten-minute worker runs `sweepLedger` and enqueues
+its batch in one transaction. Up to 50 actionable items are emitted per
+batch. Subsequent polls pick up backlog. An unacknowledged checkpoint is
+eligible again after one hour. A wake is an instruction to investigate
+the current state, never a permission to send or start another assignment.

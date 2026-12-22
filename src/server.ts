@@ -48,6 +48,7 @@ import { createCapyRuntime } from "./capy/runtime.js";
 import { buildProviderProbes } from "./providers/probes.js";
 import { McpOAuthTeardown,mcpOAuthTeardownFetch } from "./mcp/oauth/teardown.js";
 import { LaunchRetirement } from "./mcp/launch-retirement.js";
+import { ShepherdReconciler } from "./shepherd/reconcile.js";
 import { mcpOAuthActive } from "./mcp/oauth/config.js";
 import { mcpOAuthActiveNotice } from "./mcp/oauth/routes.js";
 import { GrokRoutines, grokRoutinesOptions } from "./mcp/grok-routines.js";
@@ -197,8 +198,21 @@ const launchRetirement = new LaunchRetirement({
 const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
   database, tenancyMode: store.tenancy, client: createRelaycastClient({ internalOrigin: config.relaycastUrl }),
 }));
+const shepherdReconciler = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
+  config.mcpOAuth.pumpEnabled && config.mcpOAuth.shepherds?.length
+  ? new ShepherdReconciler(database, config.mcpOAuth.shepherds, {
+    fetchImpl: globalThis.fetch,
+    token: async workspaceId => {
+      if (!admin) return null;
+      try {
+        return (await admin.connections.runtimeToken({workspaceId,provider:"github",
+          actor:{kind:"service",subject:"relay-task-pr-state"}})).accessToken;
+      } catch { return null; }
+    },
+  }) : null;
 const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
   pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
+  shepherds: config.mcpOAuth?.shepherds,
   database, keyring: config.encryptionKeyring,
   client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }),
   ...(config.relaygatePublicUrl ? { gate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }) } : {}),
@@ -317,6 +331,7 @@ async function start(): Promise<void> {
     mcpOAuthTeardown.start();
     grokRoutines.start();
     chatEventsWorker?.start();
+    shepherdReconciler?.start();
   }
   else if(config.mcpOAuth?.unavailable) console.warn("[selfhost-api] hosted MCP OAuth unavailable", { reason: config.mcpOAuth.unavailable.reason, detail: config.mcpOAuth.unavailable.detail });
   factory.start();
@@ -400,6 +415,7 @@ void start().catch(async (error: unknown) => {
   // times out (SHUTDOWN_DEADLINE_MS) before exit.
   await Promise.all([
     inboxMaintenance.stop(),
+    shepherdReconciler?.stop(),
     emitStopping(analytics, "startup_failed", analyticsConfig.shutdownDeadlineMs),
   ]);
   await inboxMaintenance.close();
@@ -486,6 +502,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await mcpOAuthTeardown.stop();
   await launchRetirement.stop();
   await grokRoutines.stop();
+  await shepherdReconciler?.stop();
   await chatEventsWorker?.stop();
   await factory.stop();
   identity.stop();
