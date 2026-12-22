@@ -441,13 +441,16 @@ AgentWorkforce/relay-control#581.
   limit, and is never cut.
 - One exception: a string over 1,024 bytes in a field that no filter reads,
   such as a long `url`, is left out. Put the full value in `detail` or
-  `recordRef` (whose `url` holds up to 4,096 characters), because Control does
+  `recordRef` (whose `url` holds up to 4,096 UTF-16 code units), because Control does
   not keep it otherwise.
 - `truncated: true` (optional, beside `fields`) says the publisher left out or
   cut something in `fields` or `summary`. The chat gets `data.truncated: true`
   when the publisher sends it, or when Control leaves a field out or cuts the
   summary to 200 characters, and no such key otherwise. It does not count towards the limits. A `truncated` inside
   `detail` is separate and is about `detail` only.
+- The complete JSON envelope has at most 64 levels from its root (depth zero).
+  A deeper value or a reserved `fields.truncated` is a permanent `400 invalid_request`,
+  even if the event name is unknown.
 - `occurredAt` may be `null` when the provider gives no time.
 - `catalogVersion` is logged when it differs from Control's. It is never a
   reason to refuse an event. A retry may carry a newer version.
@@ -455,12 +458,19 @@ AgentWorkforce/relay-control#581.
   publisher must retry it.
 
 The catalogue and the limits come from `@relayfile/mcp-events`, pinned to one
-exact version in `package.json`. Control accepts every event in it, but a chat
+exact version in `package.json` (currently 0.3.1). Published reference projection
+leaves out an oversized URL and marks the root; the full URL can remain in
+`detail`. Detail-only truncation does not mark the root. The URL and depth
+guards use the package constants, with independent numerical boundary tests.
+Control accepts every event in it, but a chat
 can only subscribe to the events that `events/list` offers. To move the pin:
 
 1. Run `npm install --save-exact --ignore-scripts @relayfile/mcp-events@<version>`
    and commit `package.json` and `package-lock.json` together.
-2. Run `node --import tsx --test test/mcp-event-catalog.test.ts`. It fails when
+2. Run `node --import tsx --test test/mcp-event-catalog.test.ts test/mcp-published-output.test.ts`,
+   then the `published 0.3.1` cases in `test/chatgpt-events.test.ts`. These use the
+   installed package, never skip a missing export, and cover normalized output,
+   delivery, deduplication and full reads. The catalogue comparison fails when
    a limit or the list of events changed. Update the numbers there, here and in
    `openapi.yaml` only after checking that the publisher can keep to them.
 3. Compare the filter rules of the events chats can already subscribe to. A

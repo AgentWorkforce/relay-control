@@ -1,7 +1,7 @@
 import type { ShepherdBinding } from "../../shepherd/bindings.js";
 import { z } from "zod";
 import type { Database } from "../../database.js";
-import { catalogEvent, EVENT_CATALOG, exceededDetailLimit, exceededFieldLimit, exceededFixedLimit, omitLongFields, type EventCatalog } from "./event-catalog.js";
+import { catalogEvent, EVENT_CATALOG, EVENT_LIMITS, exceededDetailLimit, exceededFieldLimit, exceededFixedLimit, omitLongFields, type EventCatalog } from "./event-catalog.js";
 import { jsonbText, truncateEventText } from "./event-text.js";
 import { GITHUB_PULL_REQUEST_EVENT, githubPullRequestEventFrom } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, slackMessageCreatedEventFrom } from "./slack-message.js";
@@ -29,7 +29,7 @@ const providerEnvelope = z.discriminatedUnion("name", [
   }),
 ]);
 
-const MAX_DEPTH = 64;
+const MAX_DEPTH = EVENT_LIMITS.jsonDepth;
 
 /** Version 2 (relay-control#581): any catalogue event, already normalized. Unknown keys are ignored, so additions stay version 2. */
 const eventEnvelope = z.object({
@@ -51,7 +51,7 @@ const eventEnvelope = z.object({
   truncated: z.boolean().optional(),
   detail: z.record(z.string(), z.unknown()).optional(),
   recordRef: z.object({
-    id: z.string().max(512).optional(), url: z.string().max(4_096).optional(), path: z.string().max(4_096).optional(),
+    id: z.string().max(512).optional(), url: z.string().max(EVENT_LIMITS.recordRefUrlChars).optional(), path: z.string().max(4_096).optional(),
   }).optional(),
 });
 

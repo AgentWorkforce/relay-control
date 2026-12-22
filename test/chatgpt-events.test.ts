@@ -7,6 +7,7 @@ import dns from "node:dns/promises";
 import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { MCP_EVENT_REGISTRY } from "@relayfile/mcp-events";
+import { PUBLISHED_CONNECTION, PUBLISHED_WORKSPACE, PUBLISHED_EVENT_FIXTURES, publishedEnvelope } from "./support/published-mcp-events.js";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { decryptSecret, encryptSecret, hashSecret } from "../src/crypto.js";
@@ -4194,3 +4195,129 @@ test("workspace isolation connection cutoff records actual moves and survives un
  await move("");await move("cutoff-B");const left=await state();assert.equal(left.mcp_relay_last_workspace_id,"cutoff-B");assert.ok(left.mcp_relay_wake_after);
  await move(null);await move("fake-workspace");const back=await state();assert.equal(back.mcp_relay_last_workspace_id,"fake-workspace");assert.ok(+new Date(back.mcp_relay_wake_after!)>=+new Date(left.mcp_relay_wake_after!));
 });
+
+// The real publisher package builds these V2 envelopes. Storage setup below covers
+// all catalogue events without claiming the separately staged public subscribe port.
+async function publishedProviderFixture(t: test.TestContext, name: string, args: Record<string, unknown>) {
+  const f = await providerFixture(t);
+  await f.name("work");
+  await f.subscribe("published", {}, "work");
+  const entry = MCP_EVENT_REGISTRY.get(name)!;
+  await f.database.query(`UPDATE mcp_chat_event_subscriptions SET event_name = $2, arguments = $3,
+    created_at = '2020-01-01T00:00:00Z' WHERE grant_id = $1`, [f.owner.grantId, name, entry.parseFilters(args)]);
+  await f.database.query("UPDATE workspaces SET cloud_relay_workspace_id = $2 WHERE id = $1", [f.owner.workspaceId, PUBLISHED_WORKSPACE]);
+  await f.database.query(`INSERT INTO integration_connections (id, workspace_id, provider, auth_mode, status, credentials_ciphertext, account_id)
+    VALUES ($1, $2, $3, 'oauth2', 'ready', 'v2.unused', $4)`, [PUBLISHED_CONNECTION, f.owner.workspaceId, entry.providerId, PUBLISHED_CONNECTION]);
+  return f;
+}
+
+const publishedIdentities = JSON.parse(readFileSync(new URL("./fixtures/mcp-events/published-030-identities.json", import.meta.url), "utf8")) as { version: string; cases: Record<string, { sourceId: string; match: Record<string, unknown>; arguments: Record<string, unknown> }> };
+
+for (const row of PUBLISHED_EVENT_FIXTURES) for (const variant of ["oversized", "degenerate"]) {
+  test(`published 0.3.1 ${row.name} ${variant} crosses Control's verified V2 seam`, async t => {
+    const text = variant === "oversized" ? '文😀"\\\n'.repeat(30_000) : row.name === "slack.message.created" ? " \t\n " : "";
+    const { entry, event, wire } = await publishedEnvelope(row.name, row.make(text));
+    const f = await publishedProviderFixture(t, row.name, row.args);
+    assert.equal(publishedIdentities.version, "0.3.0");
+    assert.deepEqual(entry.parseFilters(row.args), publishedIdentities.cases[row.name]!.arguments, "patch preserves canonical subscription arguments");
+    assert.equal(event.sourceId, publishedIdentities.cases[row.name]!.sourceId, "patch preserves published source identity");
+    for (const field of new Set(entry.filters.flatMap(rule => rule.fields)))
+      assert.deepEqual(event.match[field], publishedIdentities.cases[row.name]!.match[field], `patch preserves match field ${field}`);
+    assert.ok(entry.matches(entry.parseFilters(row.args), wire.fields));
+    assert.deepEqual(await f.post(wire), [202, { queued: 1 }]);
+    assert.deepEqual(await f.post(wire), [202, { queued: 0 }], "transport retry deduplicates");
+    await f.worker.deliver();
+    assert.equal(f.callbacks.length, 1);
+    const wake = f.callbacks[0]!;
+    assert.equal(wake.name, row.name);
+    assert.equal("detail" in wake, false);
+    assert.equal("recordRef" in wake, false);
+    assert.deepEqual(wake.data, { ...wire.fields, summary: wire.summary, agent: NAMED, ...(wire.truncated ? { truncated: true } : {}) });
+    const read = await f.get(wake.eventId, "work");
+    assert.deepEqual(read.detail, wire.detail);
+    assert.deepEqual(read.recordRef, wire.recordRef);
+    assert.equal(read.recordRef.id, event.sourceId);
+    assert.equal(read.recordRef.path, `/${entry.providerId}/record`);
+    assert.equal(Buffer.from(JSON.stringify(read)).toString("utf8"), JSON.stringify(read), "no malformed UTF-16 reaches jsonb");
+    if (row.name === "slack.message.created" && variant === "degenerate") assert.equal(wire.summary, "New Slack message");
+  });
+}
+
+for (const name of ["github.pull_request", "slack.message.created"]) for (const over of [false, true]) {
+  test(`published 0.3.1 ${name} exact UTF-8 detail boundary ${over ? "above" : "at"} 65536 reaches reads`, async t => {
+    const row = PUBLISHED_EVENT_FIXTURES.find(row => row.name === name)!;
+    const entry = MCP_EVENT_REGISTRY.get(name)!;
+    let actor = "";
+    const source = (text: string) => {
+      const input = row.make(text);
+      if (actor) input.payload.sender = { login: actor };
+      return input;
+    };
+    const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+    const copies = name === "github.pull_request" ? 2 : 1;
+    let baseline = (await publishedEnvelope(name, source("x"))).wire.detail;
+    if ((65_536 - bytes(baseline)) % copies) {
+      actor = "k";
+      baseline = (await publishedEnvelope(name, source("x"))).wire.detail;
+    }
+    const size = 1 + (65_536 - bytes(baseline)) / copies;
+    assert.ok(Number.isInteger(size));
+    const text = "文".repeat(Math.floor(size / 3)) + "x".repeat(size % 3) + (over ? "文" : "");
+    const { wire } = await publishedEnvelope(name, source(text));
+    assert.ok(bytes(wire.detail) <= 65_536);
+    if (!over) assert.equal(bytes(wire.detail), 65_536);
+    assert.ok(text.startsWith(String(wire.detail.text)));
+    const f = await publishedProviderFixture(t, name, row.args);
+    assert.ok(entry.matches(entry.parseFilters(row.args), wire.fields));
+    assert.deepEqual(await f.post(wire), [202, { queued: 1 }]);
+    await f.worker.deliver();
+    assert.equal(f.callbacks.length, 1);
+    assert.deepEqual((await f.get(f.callbacks[0]!.eventId, "work")).detail, wire.detail);
+  });
+}
+
+test("published 0.3.1 seam preserves reference/depth limits and permanent malformed-field errors", async t => {
+  const row = PUBLISHED_EVENT_FIXTURES.find(row => row.name === "github.pull_request")!;
+  const { wire } = await publishedEnvelope(row.name, row.make("Body"));
+  const f = await publishedProviderFixture(t, row.name, row.args);
+  const nested = (depth: number): unknown => depth ? { value: nested(depth - 1) } : "leaf";
+  // Envelope root at zero: `detail` is at one, then 63 object edges reach the leaf at 64.
+  assert.deepEqual(await f.post({ ...wire, detail: nested(64) }), [400, { error: "invalid_request" }]);
+  assert.deepEqual(await f.post({ ...wire, name: "future.event", detail: nested(64) }), [400, { error: "invalid_request" }], "permanent depth error wins over retryable unknown event");
+  assert.deepEqual(await f.post({ ...wire, fields: { ...wire.fields, truncated: true } }), [400, { error: "invalid_request" }]);
+  assert.deepEqual(await f.post({ ...wire, recordRef: { url: "x".repeat(4_097) } }), [400, { error: "invalid_request" }]);
+  const recordRef = { id: "i".repeat(512), url: "x".repeat(4_094) + "😀", path: "/original/path" };
+  assert.equal(recordRef.url.length, 4_096);
+  assert.deepEqual(await f.post({ ...wire, detail: nested(63), recordRef }), [202, { queued: 1 }]);
+  await f.worker.deliver();
+  const read = await f.get(f.callbacks[0]!.eventId, "work");
+  assert.deepEqual(read.recordRef, recordRef);
+  assert.deepEqual(read.detail, nested(63));
+});
+
+for (const name of ["jira.issue", "jira.comment", "notion.page.updated"]) {
+  test(`published 0.3.1 ${name} projected deep content or reference loss remains readable`, async t => {
+    const row = PUBLISHED_EVENT_FIXTURES.find(row => row.name === name)!;
+    let nested: Record<string, unknown> = { type: "text", text: "Deep note" };
+    for (let i = 0; i < 16; i++) nested = { type: "bulletList", content: [{ type: "listItem", content: [nested] }] };
+    const input = row.make({ type: "doc", version: 1, content: [nested] });
+    const url = "https://notion.so/" + "文😀".repeat(1_500);
+    if (name === "notion.page.updated") input.payload.url = url;
+    const { wire } = await publishedEnvelope(name, input);
+    const f = await publishedProviderFixture(t, name, row.args);
+    assert.deepEqual(await f.post(wire), [202, { queued: 1 }]);
+    await f.worker.deliver();
+    const read = await f.get(f.callbacks[0]!.eventId, "work");
+    assert.deepEqual(read.detail, wire.detail);
+    assert.deepEqual(read.recordRef, wire.recordRef);
+    if (name === "notion.page.updated") {
+      assert.equal(read.recordRef.url, undefined);
+      assert.equal(read.data.truncated, true);
+      assert.ok(JSON.stringify(read.detail).includes(url));
+    } else {
+      assert.equal(read.detail.text, "Deep note");
+      assert.equal(read.detail.truncated, true);
+      assert.equal(read.data.truncated, undefined, "detail-only loss does not mark the wake");
+    }
+  });
+}

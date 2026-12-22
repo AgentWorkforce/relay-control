@@ -422,7 +422,7 @@ paths:
   /internal/v1/mcp/events/provider:
     post:
       summary: Enqueue a verified provider event for hosted MCP
-      description: The trusted publisher verifies the provider delivery and names the workspace. Version 2 carries any event in the provider event catalogue, already normalized. The two shapes without a version are kept until the publisher sends version 2. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
+      description: The trusted publisher verifies the provider delivery and names the workspace. Version 2 carries any event in the provider event catalogue, already normalized. The two shapes without a version are kept until the publisher sends version 2. The complete JSON envelope is limited to depth 64 from root depth zero; deeper values receive 400 invalid_request. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
       requestBody:
         required: true
         content:
@@ -459,7 +459,7 @@ paths:
                       description: "Where the full provider record is. Returned by get_event only."
                       properties:
                         id: { type: string, maxLength: 512 }
-                        url: { type: string, maxLength: 4096 }
+                        url: { type: string, maxLength: 4096, description: "At most 4096 UTF-16 code units." }
                         path: { type: string, maxLength: 4096 }
                 - type: object
                   required: [workspaceId, name, eventType, payload]

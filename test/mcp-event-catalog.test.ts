@@ -89,7 +89,7 @@ test("a rule never widens a subscription", () => {
 });
 
 // Written out, not read from the package: moving the pin must fail here until docs, openapi.yaml and publishers agree.
-const LIMITS = { fieldKeys: 32, fieldsBytes: 8_192, stringBytes: 1_024, listItems: 128, listItemBytes: 256, detailBytes: 65_536 };
+const LIMITS = { fieldKeys: 32, fieldsBytes: 8_192, stringBytes: 1_024, listItems: 128, listItemBytes: 256, detailBytes: 65_536, recordRefUrlChars: 4_096, jsonDepth: 64 };
 
 test("the pinned package has the limits Control enforces and documents", () => {
   assert.deepEqual({ ...published.EVENT_LIMITS }, LIMITS);
@@ -114,7 +114,11 @@ test("the pinned package has the limits Control enforces and documents", () => {
   const detail = (size: number) => ({ text: "x".repeat(size - 11) });
   for (const check of [exceededDetailLimit, published.exceededMcpEventDetailLimit])
     assert.deepEqual([check(detail(65_536)), check(detail(65_537))], [null, "detail: 65536 bytes"]);
-  const schema = parse(readFileSync("openapi.yaml", "utf8")).paths["/internal/v1/mcp/events/provider"].post.requestBody.content["application/json"].schema.oneOf[0].properties;
+  const route = parse(readFileSync("openapi.yaml", "utf8")).paths["/internal/v1/mcp/events/provider"].post;
+  assert.match(route.description, /depth 64 from root depth zero/);
+  const schema = route.requestBody.content["application/json"].schema.oneOf[0].properties;
+  assert.equal(schema.recordRef.properties.url.maxLength, 4_096);
+  assert.equal(published.EVENT_LIMITS.jsonDepth, 64);
   assert.equal(schema.fields.maxProperties, LIMITS.fieldKeys);
   assert.equal(schema.fields.additionalProperties.oneOf[1].maxItems, LIMITS.listItems);
   assert.match(schema.fields.description, /At most 8 KiB in total, 1024 bytes per string, 128 items per list and 256 bytes per list item\./);
