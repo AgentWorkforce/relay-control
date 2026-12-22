@@ -158,6 +158,8 @@ import { disconnectReplicas, purgeMemberReplicas, releaseMemberReplicas, Replica
 import { isAmpPath } from "./amp/routes.js";
 import { createEventsShimRoutes, isEventsShimPath } from "./events-shim/routes.js";
 import { createAgentWakeHandler, isAgentWakePath } from "./agent-wake/routes.js";
+import { createAssistantRoutes, isAssistantPath } from "./assistants/routes.js";
+import { createHostedAssistants } from "./assistants/setup.js";
 import type { AgentLinkDeps } from "./events-shim/agent-link.js";
 import { PostgresEventsShimStore } from "./events-shim/store.js";
 import { purgeMemberAmp, releaseMemberAmp } from "./amp/service.js";
@@ -998,6 +1000,9 @@ export function createApp(input: {
       now: input.now ?? (() => new Date()),
     } : null,
   });
+  // Personal assistant partner API (docs/assistant-partner-api.md): off unless the assistants feature is selected.
+  const assistants = features.assistants ? createAssistantRoutes({ browserOrigins,
+    hosted: createHostedAssistants(store, config, { relaycast: input.messagingFetch }) }) : null;
   const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx), store.tenancy);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
   // Off unless the events_shim feature is selected; then every route but
@@ -2522,6 +2527,16 @@ export function createApp(input: {
     // Agent wake webhooks: 404 before any authentication while off.
     if (isAgentWakePath(path)) {
       if (await agentWake(request, response, path, method, { workspaceAccess, bearer, json })) return;
+    }
+    // Personal assistant API: 404 before any authentication while the feature is off.
+    if (isAssistantPath(path)) {
+      if (!assistants) return json(response, 404, { error: "Not found" }, true);
+      return assistants(request, response, path, method, { bearer, json, clientKey: incoming => limiterKey(clientIp(incoming)),
+        limit: (answer, key, perMinute) => rateLimit(answer, key, { limit: perMinute, windowMs: 60_000 }, "rate_limited", "Too many requests"),
+        person: async incoming => {
+          const auth = await authenticate(incoming);
+          return auth.kind === "user" ? auth.principal : null;
+        } });
     }
     // Events shim: 404 before any authentication while the feature is off.
     if (isEventsShimPath(path)) {
