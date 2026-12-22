@@ -340,7 +340,7 @@ export function createRelaycastWorld(roster: unknown[]) {
     }
     if (method === "GET" && path === "/v1/dm/conversations" && caller) {
       return ok(conversations.filter(item => item.participants.includes(caller.name)).map(item => ({
-        id: item.id, type: "1:1", participants: item.participants.map(agent_name => ({ agent_name })) })));
+        id: item.id, type: "1:1", participants: item.participants.map(agent_name => ({ agent_name, agent_id: agents.get(agent_name)?.id })) })));
     }
     if ((match = /^\/v1\/dm\/([^/]+)\/messages$/.exec(path)) && method === "GET" && caller) {
       const conversation = conversations.find(item => item.id === match![1] && item.participants.includes(caller.name));

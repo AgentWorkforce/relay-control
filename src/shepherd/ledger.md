@@ -34,6 +34,25 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   before clearing with null. References grant no authority. Never send
   repeated requests to the human. After two unanswered worker follow-ups
   investigate, unblock, reassign or escalate.
+- The lead backend handles due `follow_up` reminders for confirmed manual
+  assignments with an active pinned wake subscription and workspace reply
+  consent. It only replies on the original two-party DM between this named
+  shepherd and the same verified workspace agent. It sends a fixed progress
+  request with task ID, generation and sequence. It cannot contact people,
+  use a channel or start a conversation. Observe mode and launch receipts
+  alone never authorize a DM. A review, blocker, pending owner decision,
+  overdue task or provider check takes precedence.
+- On `check_follow_up`, inspect ledger history before acting. The wake can
+  arrive before delivery. It identifies a candidate, not a receipt.
+  Recheck the reservation and original thread before any manual action.
+  If the checks refused contact, investigate the refusal. Do not bypass it. `reserve_follow_up`
+  commits before the send and `follow_up_sent` records the message ID.
+  On `reconcile_follow_up`, delivery is uncertain. Inspect the original
+  thread and record a confirmed message ID with `check.followedUp`. Never
+  retry an ambiguous send. A verified progress report clears uncertainty
+  and resets the unanswered count. If no receipt can be confirmed,
+  investigate or escalate. The backend waits at least the configured
+  interval after contact, with at most two unanswered requests.
 - During PR reconciliation read current provider evidence. Include
   `review:{pullNumber,head,prState,ciState,unresolvedFeedback,source}`
   in `check` to bind or refresh the PR. A changed head invalidates prior CI
@@ -61,8 +80,23 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   ```
 
   Use increasing sequence numbers and status active, blocked, done or
-  failed. Apply via `shepherd_report` with the original event ID. The
-  verified sender and message IDs come from Relay. Done moves into review.
+  failed. Relay supplies the sender and message IDs. Leave those fields
+  out of the JSON. Done moves into review and never closes work.
+
+  In lead mode with an explicitly pinned rotating wake subscription, Control
+  processes a fresh report during DM intake. Both Relay scopes must be live.
+  A manual assignment requires a sent receipt and a verified workspace
+  member or agent. Threaded reports must reply to that dispatch. A launched
+  worker must own the same confirmed, ready spawn. Uncertain sends, holds,
+  pending owner decisions and tasks already in review require an interactive
+  check. Lead mode suppresses automatic replies to reports. Observe mode
+  retains the ordinary DM reply policy and never imports reports automatically.
+
+  Check `shepherd_evidence` for the recorded report before taking action.
+  An early, rejected or unprocessed message remains in the inbox. The pinned
+  interactive chat can review it and invoke `shepherd_report` with the
+  original canonical event ID. Duplicate receipts and stale assignments
+  are refused. A rotating session cannot operate the ledger.
 - `reassign` takes a verified `owner` and `note`. It increments generation.
   `close` takes `outcome` (done, failed or dropped) and `note`. For done,
   independently verify the definition of done and record `evidence` as a

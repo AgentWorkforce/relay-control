@@ -171,6 +171,8 @@ type Details = {
   generation: number;
   sequence: number;
   followUps: number;
+  lastContactAt?: string;
+  pendingFollowUp?: string;
   blocker?: string | null;
   ownerRequestId?: string | null;
   lastCheckedAt?: string;
@@ -431,6 +433,8 @@ function freshAssignment(r: Row) {
   d.sequence = 0;
   d.followUps = 0;
   delete d.dispatch;
+  delete d.lastContactAt;
+  delete d.pendingFollowUp;
   delete d.lastHeardAt;
   delete d.blocker;
   delete d.hold;
@@ -529,11 +533,14 @@ export async function runLedger(
     // progress with a receipt or authorize redelivery after a worker replied.
     if (input.delivery === "failed" && d.sequence) fail("worker_already_reported");
     dispatch.state = input.delivery;
+    if (input.delivery === "sent") d.lastContactAt = now.toISOString();
     if (!d.sequence && r.state === "waiting" && input.delivery === "failed") r.state = "open";
   } else {
     if (input.followedUp) {
       if (d.ownerRequestId || input.ownerRequestId || pending(r) || d.followUps >= 2 || !r.owner_agent_id)
         fail("follow_up_refused");
+      delete d.pendingFollowUp;
+      d.lastContactAt = now.toISOString();
       d.followUps++;
       receipt = input.followedUp;
     }
@@ -617,23 +624,24 @@ async function reserve(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date, kind:
   r.details.dispatch = { kind, id: randomUUID(), state: "sending", startedAt: now.toISOString() };
   r.state = "waiting";
 }
-const report = z
+export const workerProgress = z
   .object({
     taskId: uuid,
-    senderId: key,
-    messageId: key,
     generation: z.number().int().positive(),
     sequence: z.number().int().positive(),
     status: z.enum(["active", "blocked", "done", "failed"]),
     note,
   })
   .strict();
+const report = workerProgress.extend({ senderId: key, messageId: key });
 /** Private ingestion only. The router supplies the original message and
  * immutable sender IDs from a verified event, never from report text. */
-export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: unknown, now: Date) {
+export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: unknown, now: Date,
+  authorize?: (assignment: Readonly<Row>) => Promise<boolean>) {
   const input = report.parse(raw);
   await lock(tx, s);
   const r = await load(tx, s, input.taskId, true);
+  if (authorize && !await authorize(r)) throw new RelayTaskError(403, "unverified_report");
   const d = r.details;
   if (
     closed(r) ||
@@ -645,6 +653,7 @@ export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: u
     fail("invalid_report");
   d.sequence = input.sequence;
   d.followUps = 0;
+  delete d.pendingFollowUp;
   d.lastHeardAt = now.toISOString();
   r.state = d.hold ? "blocked" : input.status === "done" ? "review" : input.status === "active" ? "active" : "blocked";
   r.next_check_at = r.state === "active" ? after(now, d.everyMinutes) : now;
@@ -658,6 +667,7 @@ function reason(r: Row, now: Date): string {
   const d = r.details;
   if (pending(r)) return "reconcile_dispatch";
   if (d.ownerRequestId) return "check_owner_inbox";
+  if (d.pendingFollowUp) return "reconcile_follow_up";
   if (r.spawn_state === "failed" && d.dispatch?.kind === "spawn") return "worker_failed";
   if (d.dispatch?.state === "failed") return "dispatch_failed";
   if (r.task_unconfirmed && r.spawn_state === "ready") return "confirm_task";
@@ -673,12 +683,70 @@ function reason(r: Row, now: Date): string {
   if (d.branch) return "check_branch";
   return r.owner_agent_id ? "follow_up" : "check";
 }
+export type FollowUp = {
+  taskId: string; revision: number; recipient: string; name: string; parent: string;
+};
+
+function nextContact(r: Row) {
+  const d = r.details;
+  const start = d.dispatch?.startedAt ?? "";
+  const last = Math.max(Date.parse(d.lastContactAt ?? start), Date.parse(d.lastHeardAt ?? start));
+  return new Date(last + d.everyMinutes * 60000);
+}
+
+function candidate(r: Row, now: Date): FollowUp | undefined {
+  const d = r.details;
+  const dispatch = d.dispatch;
+  if (dispatch?.kind !== "manual" || dispatch.state !== "sent" || !dispatch.receipt ||
+      !/^[1-9]\d{0,19}$/.test(dispatch.receipt) || !r.owner_agent_id || !r.owner_agent_name ||
+      r.status !== "in_progress" || !["waiting", "active"].includes(r.state) || d.hold ||
+      !r.next_check_at || +r.next_check_at > +now || reason(r, now) !== "follow_up") return;
+  // An early explicit check is not permission to shorten the contact interval.
+  if (!(nextContact(r) <= now)) return;
+  return {taskId:r.id, revision:r.revision, recipient:r.owner_agent_id, name:r.owner_agent_name, parent:dispatch.receipt};
+}
+
+// Commit this reservation BEFORE the network write. A crash at any later
+// point leaves a visible reconciliation item, never a retryable send.
+export async function reserveFollowUp(tx: SqlExecutor, s: LedgerScope, item: FollowUp, now: Date) {
+  await lock(tx, s);
+  const r = await load(tx, s, item.taskId, true);
+  const current = candidate(r, now);
+  if (!current || current.revision !== item.revision || current.recipient !== item.recipient ||
+      current.name !== item.name || current.parent !== item.parent) return;
+  await requireOpenParent(tx, s, r);
+  await requireDependencies(tx, s, r);
+  const id = r.details.pendingFollowUp = randomUUID();
+  r.next_check_at = after(now, 10);
+  await save(tx, s, r, now);
+  const attempt = {id, generation:r.details.generation, sequence:r.details.sequence + 1};
+  await audit(tx, s, r, now, "reserve_follow_up", attempt);
+  return attempt;
+}
+
+export async function completeFollowUp(tx: SqlExecutor, s: LedgerScope, taskId: string,
+  attempt: {id: string; generation: number}, receipt: string, now: Date) {
+  await lock(tx, s);
+  const r = await load(tx, s, taskId, true);
+  // Never overwrite a concurrent report, change of assignment or manual receipt.
+  if (r.details.pendingFollowUp === attempt.id && !closed(r)) {
+    delete r.details.pendingFollowUp;
+    r.details.lastContactAt = now.toISOString();
+    r.details.followUps++;
+    if (reason(r, now) === "follow_up" || reason(r, now) === "escalate")
+      r.next_check_at = after(now, r.details.everyMinutes);
+    await save(tx, s, r, now);
+  }
+  await audit(tx, s, r, now, "follow_up_sent", {attempt}, receipt);
+}
+
 /** Schedule insertion of the wake in the same transaction. Roll back when
  * enqueue fails. A bounded retry makes missed callbacks recoverable. */
 export async function sweepLedger(
   tx: SqlExecutor,
   s: LedgerScope,
   now: Date,
+  followUps?: FollowUp[],
 ): Promise<{ items: Reminder[]; more: boolean }> {
   await lock(tx, s);
   const broken = `(t.status='done' OR s.next_wake_at IS NULL OR EXISTS (
@@ -697,9 +765,14 @@ export async function sweepLedger(
   const items: Reminder[] = [];
   for (const r of rows.slice(0, 50)) {
     const action = r.broken ? "integrity" : reason(r, now);
-    const item = { taskId: r.id, reason: action, revision: r.revision };
+    const target = followUps && action === "follow_up" ? candidate(r, now) : undefined;
+    if (target) followUps?.push(target);
+    const item = { taskId: r.id, reason: target ? "check_follow_up" : action, revision: r.revision };
     items.push(item);
-    await tx.query("UPDATE shepherd_tasks SET next_wake_at=$2 WHERE task_id=$1", [r.id, after(now, 60)]);
+    const contact = nextContact(r);
+    const next = followUps && action === "follow_up" && contact > now && contact < after(now, 60)
+      ? contact : after(now, 60);
+    await tx.query("UPDATE shepherd_tasks SET next_wake_at=$2 WHERE task_id=$1", [r.id, next]);
     await audit(tx, s, r, now, action === "integrity" ? "integrity" : "wake", item);
   }
   return { items, more: rows.length > 50 };

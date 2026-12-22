@@ -1,3 +1,4 @@
+import { ingestWorkerReport } from "../../shepherd/reports.js";
 import { issueWake } from "./shepherd-wake.js";
 import { EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorkspace, withholdDelivery } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
@@ -507,9 +508,11 @@ export class ChatEventsWorker {
             // The callback and durable capture become visible together. On
             // failure roll back before either callback or Relay acknowledgement.
             const binding = !channel && sub.callback?.can_capture && this.events.shepherds.find(
-              b => b.historySync === "messages" && b.grantId === sub.grant_id && b.participantId === row.id,
+              b => b.grantId === sub.grant_id && b.participantId === row.id,
             );
-            if (binding) {
+            if (binding && sub.callback && sub.callback.relaycast_workspace_id === row.relaycast_workspace_id)
+              await ingestWorkerReport(tx, binding, row.relaycast_workspace_id, sub.id, full, now);
+            if (binding && binding.historySync === "messages") {
               const steps = await messageSteps(tx, sub.grant_id, row.id, {
                 userId: binding.userId, workspaceId: binding.workspaceId, relaycastWorkspaceId: row.relaycast_workspace_id,
               }, full.data, true);
