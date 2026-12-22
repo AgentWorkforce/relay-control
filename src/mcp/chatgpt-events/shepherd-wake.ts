@@ -274,7 +274,7 @@ export async function wakeTool(
             now,
             binding.historySync === "messages",
           );
-          await enqueueHistory(tx, binding, records, now, service.keyring, service.historyOrigin);
+          await enqueueHistory(tx, binding, records, now, service.keyring, service.historyOrigin, row.relaycast_workspace_id);
         });
       } catch {
         console.warn("[shepherd-history] wake reply capture unavailable");

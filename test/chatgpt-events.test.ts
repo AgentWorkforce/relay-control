@@ -3020,6 +3020,69 @@ test("direct recent reads refuse a changed shepherd assignment without advancing
   assert.equal((await read()).events.length, 1);
 });
 
+test("history binds encrypted messages to the original Relaycast realm at capture, send, gate and ingest", async t => {
+  const { enqueueHistory, HistoryPump, HISTORY_CHECK } = await import("../src/shepherd/history.js");
+  const { eventRecord, deliveryRequest } = await import("../src/shepherd/history-records.js");
+  const f = await shepherdFixture(t);
+  const aud = f.config.relayhistoryPublicUrl;
+  f.config.relayhistoryAudiences = [aud];
+  f.config.introspectSecret = randomUUID();
+  const secrets = { gate: randomUUID(), ingest: randomUUID() };
+  f.config.shepherdHistorySecrets = secrets;
+  f.binding.historySync = "messages";
+  const owner = { ...f.binding, organizationId: f.owner.organizationId };
+  const original = "fake-workspace";
+  const moved = "replacement-workspace";
+  const rebind = async (realm:string) => f.database.transaction(async tx => {
+    await tx.query("UPDATE workspaces SET relaycast_workspace_id=$1 WHERE id=$2", [realm, owner.workspaceId]);
+    await tx.query("UPDATE hosted_relay_participants SET relaycast_workspace_id=$1 WHERE id=$2", [realm, owner.participantId]);
+  });
+  const capture = async (messageId:string) => {
+    const record = eventRecord(owner, { name:"relay.message", trustedSender:true, timestamp:f.clock().toISOString(),
+      data:{messageId, agent:owner.agentName, senderAgentId:"verified", text:"Realm-specific status"} })!;
+    await f.database.transaction(tx => enqueueHistory(tx, f.binding, [record], f.clock(), KEYRING, aud, original));
+    return record;
+  };
+  const rows = async () => (await f.database.query<{status:string; payload_ciphertext:string|null; consumed_at:Date|null}>(
+    "SELECT status,payload_ciphertext,consumed_at FROM shepherd_history_outbox")).rows;
+  const check = async (token:string, stage:"gate"|"ingest") => {
+    const res = await fetch(f.base+HISTORY_CHECK, {method:"POST", headers:{"content-type":"application/json",
+      authorization:"Bearer "+secrets[stage]}, body:JSON.stringify({token,aud,stage:stage==="gate" ? "gate" : undefined})});
+    return (await res.json() as {active:boolean}).active;
+  };
+  const checks:boolean[] = [], bodies:string[] = [];
+  const pump = new HistoryPump(f.database, f.config, async (_url, init) => {
+    const token = new Headers(init?.headers).get("authorization")!.slice(7);
+    bodies.push(String(init?.body));
+    if (bodies.length === 1) await rebind(moved);
+    checks.push(await check(token, "gate"));
+    await rebind(moved);
+    checks.push(await check(token, "ingest"));
+    return new Response(null, {status:403});
+  });
+  await capture("before-move");
+  await rebind(moved);
+  await capture("stale-producer");
+  assert.equal((await rows()).length, 1);
+  await pump.runOnce();
+  assert.deepEqual(await rows(), [{status:"refused", payload_ciphertext:null, consumed_at:null}]);
+  await rebind(original);
+  const legacy = await capture("missing-binding");
+  await f.database.query("UPDATE shepherd_history_outbox SET payload_ciphertext=$1 WHERE event_id=$2",
+    [encryptSecret(JSON.stringify(legacy), KEYRING.active), legacy.eventId]);
+  await pump.runOnce();
+  assert.equal(bodies.length, 0);
+  const beforeGate = await capture("before-gate");
+  await pump.runOnce();
+  await rebind(original);
+  const beforeIngest = await capture("before-ingest");
+  await pump.runOnce();
+  assert.deepEqual(bodies, [beforeGate, beforeIngest].map(record => JSON.stringify(deliveryRequest(owner,[record]))));
+  assert.deepEqual(checks, [false,false,true,false]);
+  assert.equal((await rows()).length, 4);
+  assert.ok((await rows()).every(r => r.status==="refused" && !r.payload_ciphertext && !r.consumed_at));
+});
+
 test("pinned history captures explicit notes and opted-in trusted DMs before callback", async t => {
   const f = await fixture(t);
   const agent = "gpt-repo-history";
