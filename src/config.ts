@@ -138,6 +138,7 @@ export type SelfhostConfig = {
    * relayfile pods only). loadConfig requires it. Unset or null turns the endpoint off (404).
    */
   introspectSecret?: string | null;
+  shepherdHistorySecrets?: { gate: string; ingest: string };
   /**
    * General service origins accepted as the introspection `aud`, from
    * SELFHOST_INTROSPECT_AUDIENCES. Defaults to []; History is separate.
@@ -670,6 +671,8 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
     ...introspection,
+    shepherdHistorySecrets: mcpOAuth?.shepherds?.some(binding => binding.historySync)
+      ? loadShepherdHistorySecrets(env, introspection.introspectSecret) : undefined,
     relayhistoryAudiences,
     acquisitionIssuer: loadAcquisitionIssuerConfig(env, introspection),
     bootstrapToken,
@@ -1812,4 +1815,14 @@ export function configFingerprint(config: SelfhostConfig): string {
     ].join("\n"))
     .digest("hex")
     .slice(0, 12);
+}
+
+export function loadShepherdHistorySecrets(env: Env, general: string | null) {
+  const gate = readSecret(env, "RELAYGATE_SHEPHERD_HISTORY_SECRET");
+  const ingest = readSecret(env, "RELAYHISTORY_SELFHOST_SHEPHERD_SECRET");
+  if (!gate || !ingest || !/^[!-~]{32,}$/.test(gate) || !/^[!-~]{32,}$/.test(ingest) ||
+      gate === ingest || gate === general || ingest === general) {
+    throw new Error("Shepherd History requires separate gate and ingest credentials distinct from general introspection");
+  }
+  return { gate, ingest };
 }

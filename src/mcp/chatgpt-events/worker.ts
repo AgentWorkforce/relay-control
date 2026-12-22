@@ -1,4 +1,7 @@
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
+import { enqueueHistory } from "../../shepherd/history.js";
+import { eventRecord } from "../../shepherd/history-records.js";
+import { messageSteps } from "./replies.js";
 import { postCallback } from "./callback.js";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
@@ -191,7 +194,7 @@ export class ChatEventsWorker {
   private readonly events: ChatEvents;
 
   constructor(readonly options: { database: Database; keyring: EncryptionKeyring; client: RelaycastClient;
-    shepherds?: readonly ShepherdBinding[]; gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean }) {
+    historyOrigin?: string; shepherds?: readonly ShepherdBinding[]; gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean }) {
     this.events = new ChatEvents(options.database, options.keyring, options.now, false, undefined, options.shepherds);
   }
 
@@ -448,9 +451,10 @@ export class ChatEventsWorker {
         "SELECT chat_event_cursor FROM hosted_relay_participants WHERE id = $1", [row.id])).rows[0]?.chat_event_cursor ?? 0)
         : Number(row.chat_event_cursor ?? 0);
       const subscriptions: { id: string | null; grant_id: string; sender_filter: string | null;
-        created_at: string | Date; callback?: CallbackScope }[] = (await tx.query<CallbackScope & {
-          id: string; sender_filter: string | null; created_at: string | Date }>(`SELECT DISTINCT ON (g.id)
-        s.id, ${CALLBACK_SCOPE}, s.sender_filter, s.created_at FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
+        created_at: string | Date; callback?: CallbackScope & { can_capture: boolean } }[] = (await tx.query<CallbackScope & {
+          id: string; sender_filter: string | null; created_at: string | Date; can_capture: boolean }>(`SELECT DISTINCT ON (g.id)
+        s.id, ${CALLBACK_SCOPE}, s.sender_filter, s.created_at,
+        (g.scopes @> ARRAY['relay:events','relay:mcp']::text[] AND NOT s.retired) AS can_capture FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
         AND p.agent_remote_id = $3 AND g.id = ANY($4::uuid[]) AND s.event_name = 'relay.message'
         ORDER BY g.id, s.created_at DESC, s.id DESC`,
       [now, row.id, row.agent_remote_id, grants])).rows.filter(sub => callbackAllowed(this.events.shepherds, sub))
@@ -485,6 +489,20 @@ export class ChatEventsWorker {
           if (freshForWake && sub.id && inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
             && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
             || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
+            // The callback and durable capture become visible together. On
+            // failure roll back before either callback or Relay acknowledgement.
+            const binding = !channel && sub.callback?.can_capture && this.events.shepherds.find(
+              b => b.historySync === "messages" && b.grantId === sub.grant_id && b.participantId === row.id,
+            );
+            if (binding) {
+              const steps = await messageSteps(tx, sub.grant_id, row.id, {
+                userId: binding.userId, workspaceId: binding.workspaceId, relaycastWorkspaceId: row.relaycast_workspace_id,
+              }, full.data, true);
+              if (steps.trustedSender) {
+                const record = eventRecord({ ...binding, organizationId: row.organization_id }, { ...full, trustedSender: true, timestamp: delivery.created_at ?? full.timestamp });
+                if (record) await enqueueHistory(tx, binding, [record], now, this.options.keyring, this.options.historyOrigin);
+              }
+            }
             await tx.query("INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at) VALUES ($1, $2, $3)", [id, sub.id, now]);
           }
         }

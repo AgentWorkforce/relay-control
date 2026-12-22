@@ -1,3 +1,4 @@
+import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
@@ -2457,6 +2458,11 @@ export function createApp(input: {
 
     // The sessions pipeline and relayfile verify relaycontrol access tokens here.
     // Internal only: never reachable through the /cloud alias.
+    if (method === "POST" && publicPath === HISTORY_CHECK) {
+      const outcome = await checkHistoryToken(store.database, config, request);
+      json(response, outcome.status, outcome.body, true);
+      return;
+    }
     if (method === "POST" && publicPath === INTROSPECT_PATH) {
       const outcome = await handleIntrospection(
         config, store, request, undefined, admin?.apiTokens, flowRelayfileCredentials, relayLaunchCredentialStore, introspectionHold,

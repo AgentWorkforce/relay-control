@@ -1,0 +1,107 @@
+# Relay History for pinned Work chats
+
+This optional producer replaces the dormant proof in Control #446 for assigned
+repository shepherds. It uses the native self-hosted History origin only.
+Ordinary ChatGPT turns are invisible to the connector. A model can save a
+short decision or handoff explicitly. It cannot fetch a full thread through
+this feature. The task ledger and memory remain authoritative.
+
+## Deployment order
+
+1. Obtain approval for the exact audience, content and sharing policy. Check
+   workspace membership, existing session sharing and retention first. A
+   History record may be visible to other permitted workspace readers.
+2. Deploy the compatible Sessions Pipeline and Relaygate builds with
+   RELAYHISTORY_SELFHOST_SHEPHERD_BATCH=true and RELAYGATE_SHEPHERD_HISTORY=1
+   on their respective services. Require normal claim checking, capture policy
+   and session ownership. Verify the configured HTTPS History host and audience
+   exactly match Control. Do not enable this for a hosted or foreign origin.
+3. Apply additive migration 0158 with Control's normal release and check that
+   Events and its pump are active. Keep general introspection configured
+   on Control. The History endpoint rejects that credential. Each service
+   must use its dedicated secret as described below. Never provision a Desktop
+   credential or a general History bearer for this flow.
+4. Add historySync to only the independently verified Control binding in
+   SELFHOST_REPO_SHEPHERDS. Omit the field to keep capture off. The value
+   "activity" records allowlisted tool name, status and duration plus explicit
+   save_shepherd_history notes. The value "messages" also permits scrubbed
+   top-level Relay DMs with verified sender and reply consent and matching
+   verified automatic replies. Ordinary outbound message text, provider
+   payloads, raw tool arguments and results, and owner-approval tools are
+   excluded. Scrubbing is defense in depth. Never put secrets in a note.
+5. Confirm relay_events_status.session_history in the actual chat and an
+   unattended wake. Check mode, session_id, delivery.pending, delivery.failed
+   and delivery.last_admitted_at. A configured mode only confirms capture.
+   Record a unique synthetic note twice with the same key, kind, source and
+   summary. Reuse a key only for the same logical note. Check the native
+   session and search for one record, then verify summary visibility, denied
+   foreign access, and stable identity across an automation wake. Verify
+   receipt time, session ID and summary time separately. Enable the second
+   pilot only after the first has passed. Never copy private notes between
+   pilots for testing.
+
+## Delivery contract
+
+A session ID is derived from the organization, workspace, user, grant,
+participant, pinned primary chat identity and repository ID, plus the UTC date of the record. Sessions rotate daily to limit manifest growth. Idempotency keys span days. Verified
+automation aliases use that primary identity. Each event stores one encrypted
+outbox record. A duplicate native message or explicit key retains the first
+capture. Only the live configured identity can authorize an attempt. Grant
+revocation, loss of membership, a different assigned repository, changed
+mode or History origin stops that delivery. Incoming capture is transactional.
+
+Delivery checks the current caller’s effective capture policy. Only organization
+owners and admins whose roles appear in `SELFHOST_SHARING_MODE_OVERRIDE_ROLES`
+omit `sharing_mode` and `sharing_mode_since`, including deployment defaults.
+An unset override exempts nobody. For everyone else, selected-only blocks
+delivery and new-only requires a known policy start with the primary identity
+created at or after that cutoff. A positive `oops_window_seconds` blocks
+every role. The override does not grant consent to capture additional content.
+
+Tool metadata capture failure after a completed call is logged without
+changing its result. A failure at that point can lose that activity record.
+
+Each POST to /v1/delivery/batches has a separate 30-second opaque sh_hb_
+credential bound to one body digest and length. Only a hash is stored.
+Authenticated services use POST /internal/v1/auth/shepherd-history-introspect
+with token, aud and stage "gate" for the gateway, then token and aud for
+single consumption by ingest. Both check live authority and policy. A gate
+check may happen once. No read, general sync, CLI, deployment or device
+session is issued. Never send the credential through a chat or a log.
+
+A 202 response means queued. Only HTTP 200 with an admitted version-1
+x-relay-admission header, exact durable batch and revision receipt, and
+consumed credential counts as delivered. No positive response substitutes
+for proving search visibility. Timeouts and queued results retry the same
+body with fresh authority and exponential backoff, at most twelve attempts
+under ordinary retry conditions. During operation the pump expires pending
+payloads older than 24 hours on its hourly sweep. Terminal settlement clears
+the encrypted text and leaves identifiers for deduplication. Removing all
+bindings stops the pump, including cleanup. Drain before planned disablement.
+For an emergency, stop capture immediately, block the gateway path and
+review outstanding encrypted records with an authorized operator. Never
+resend messages to recover a failed History upload.
+
+## Service isolation and rollout
+
+Control requires both RELAYGATE_SHEPHERD_HISTORY_SECRET and
+RELAYHISTORY_SELFHOST_SHEPHERD_SECRET for active capture. Supply independent
+random secrets (at least 32 visible ASCII bytes) through secret references.
+Mount the former only on Control and Relaygate and the latter only on Control
+and ingest. Neither can be the general introspection credential. The endpoint
+rejects a service attempting the other transition.
+
+A binding edit rolls out gradually. Treat activation as effective only after
+all Events workers and Control replicas have converged. An old worker may
+still journal a DM without capture before that point. Record a fresh test
+message after convergence. A History write failure deliberately rolls back
+the journal and wake scheduling for the poll batch so source acknowledgment
+cannot discard the record. Monitor poll failures and restore storage before
+retrying. Do not replay messages manually.
+
+For withdrawal, block new batches at the gateway first, verify the block on
+all replicas and wait for inflight admission to settle before removing the
+binding. Revoke the live grant for emergency withdrawal if authorized.
+Editing a ConfigMap alone cannot revoke access on an old replica. Verify
+the old pods have exited before restoring gateway intake for remaining
+pilots. Never reassign a primary identity to a different repository.

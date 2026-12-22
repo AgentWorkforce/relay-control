@@ -97,7 +97,7 @@ export function eventAllowed(binding: ShepherdBinding | undefined, event: Pick<R
 
 export class ChatEvents {
   constructor(readonly database: Database, readonly keyring: EncryptionKeyring, readonly clock = () => new Date(),
-    readonly providerEventsEnabled = false, transport?: typeof fetch, readonly shepherds: readonly ShepherdBinding[] = []) { this.verifier = new CallbackVerifier(transport); }
+    readonly providerEventsEnabled = false, transport?: typeof fetch, readonly shepherds: readonly ShepherdBinding[] = [], readonly historyOrigin?: string) { this.verifier = new CallbackVerifier(transport); }
   private readonly verifier: CallbackVerifier;
 
   async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>) {

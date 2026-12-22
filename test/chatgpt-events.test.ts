@@ -7,7 +7,7 @@ import test from "node:test";
 import { MCP_EVENT_REGISTRY } from "@relayfile/mcp-events";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
-import { encryptSecret, hashSecret } from "../src/crypto.js";
+import { decryptSecret, encryptSecret, hashSecret } from "../src/crypto.js";
 import { CHATGPT_CALLBACK_REFUSED } from "../src/mcp/chatgpt-events/callback.js";
 import { chatSessionHash, deliveryAttemptLimit, deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS, SHEPHERD_DELIVERY_ALERT_MS } from "../src/mcp/chatgpt-events/protocol.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
@@ -99,7 +99,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const callbacks: Callback[] = [];
   const callback = { status: 202, onSend: async (_event: Callback) => {} };
   const shepherds: ShepherdBinding[] = [];
-  const worker = new ChatEventsWorker({ database, shepherds, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
+  const worker = new ChatEventsWorker({ database, shepherds, historyOrigin: "https://history.example.test", keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
     const path = new URL(String(input)).pathname;
     const headers = new Headers(init?.headers);
     const body = String(init?.body);
@@ -177,7 +177,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     assert.ok(access);
     return new McpOAuthConnection(access, pair.accessToken, { tenancyMode: "multi", requiredScope: "relay:events", now: () => now });
   };
-  return { messaging, anotherConnection, signing, shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base, connection,
+  return { config, messaging, anotherConnection, signing, shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base, connection,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -2502,4 +2502,172 @@ test("direct recent reads refuse a changed shepherd assignment without advancing
   }
   f.shepherds[0] = f.binding;
   assert.equal((await read()).events.length, 1);
+});
+
+test("pinned history captures explicit notes and opted-in trusted DMs before callback", async t => {
+  const f = await fixture(t);
+  const agent = "gpt-repo-history";
+  await f.name("lead", agent);
+  await f.name("peer", "test-peer");
+  const status = () => f.tool("relay_events_status", {}, "lead");
+  const { enrollment, inboxId } = await status();
+  const [binding] = parseShepherds(JSON.stringify([{ ...enrollment, repo: "example/repo", repoId: "12" }]));
+  assert.ok(binding);
+  f.shepherds.push(binding);
+  const tool = "save_shepherd_history";
+  const available = async (session: string) => (await f.rpc("tools/list", {}, session)).tools.some(
+    (entry: { name: string }) => entry.name === tool,
+  );
+  assert.deepEqual((await status()).session_history, { mode: "disabled" });
+  assert.equal(await available("lead"), false);
+  const rows = async () => (await f.database.query<{ payload_ciphertext: string }>(
+    "SELECT payload_ciphertext FROM shepherd_history_outbox WHERE workspace_id=$1 AND identity_id=$2",
+    [binding.workspaceId, binding.identityId],
+  )).rows.map(row => decryptSecret(row.payload_ciphertext, KEYRING));
+  assert.deepEqual(await rows(), []);
+  binding.historySync = "activity";
+  assert.equal(await available("lead"), true);
+  assert.equal(await available("peer"), false);
+  assert.equal((await f.tool("relay_events_status", {}, "peer")).session_history, undefined);
+  const activity = (await status()).session_history;
+  assert.equal(activity.mode, "activity");
+  assert.ok(activity.session_id);
+  const note = { kind: "decision", key: "repo-decision-1", summary: "Preserve branch order", source: "review 17" };
+  assert.ok((await f.rpc("tools/call", { name: tool, arguments: note }, "peer")).isError);
+  const first = await f.tool(tool, note, "lead");
+  assert.equal(first.queued, true);
+  assert.equal(first.session_id, activity.session_id);
+  assert.deepEqual(await f.tool(tool, note, "lead"), first);
+  assert.equal((await rows()).filter(row => row.includes(note.summary)).length, 1);
+  await f.tool("answer_reply_question", { inboxId, reply: true, audience: "workspace" }, "lead");
+  await f.subscribe("history", {}, "lead");
+  const send = (text: string) => f.tool("send_relay_message", { to: agent, text }, "peer");
+  await send("activity mode excluded");
+  await f.worker.runOnce();
+  binding.historySync = "messages";
+  assert.equal((await status()).session_history.mode, "messages");
+  await f.dm(agent, "unverified excluded");
+  f.advance();
+  await f.worker.runOnce();
+  const incoming = "Verified test update";
+  let queuedAtCallback = false;
+  f.callback.onSend = async event => {
+    if (event.data.messageId) queuedAtCallback = (await rows()).some(row => row.includes(incoming));
+  };
+  await send(incoming);
+  f.advance();
+  await f.worker.runOnce();
+  assert.equal(queuedAtCallback, true);
+  const id = f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId;
+  const verified = await f.get(id, "lead");
+  assert.equal(verified.trustedSender, true);
+  await f.tool("send_relay_message", {
+    as: agent, automatic_event_id: id, to: verified.data.from, reply_to: verified.data.messageId, text: "Verified response",
+  }, "lead");
+  await f.tool("send_relay_message", { to: "test-peer", text: "manual send excluded" }, "lead");
+  const stored = await rows();
+  assert.equal(stored.filter(row => row.includes(incoming)).length, 1);
+  assert.equal(stored.filter(row => row.includes("Verified response")).length, 1);
+  assert.doesNotMatch(stored.join(" "), /activity mode excluded|unverified excluded|manual send excluded/);
+});
+
+test("history requires gate and one body-bound ingest check, rechecks authorization and waits for admission",async t=>{
+  const {HistoryPump,HISTORY_CHECK}=await import("../src/shepherd/history.js");
+  const {createHash}=await import("node:crypto");
+  const f=await fixture(t);
+  const aud=f.config.relayhistoryPublicUrl;
+  f.config.relayhistoryAudiences=[aud];
+  f.config.introspectSecret=randomUUID();
+  const secrets={gate:randomUUID(),ingest:randomUUID()};
+  f.config.shepherdHistorySecrets=secrets;
+  await f.name("lead","gpt-repo-history");
+  const {enrollment}=await f.tool("relay_events_status",{},"lead");
+  const [pin]=parseShepherds(JSON.stringify([{...enrollment,repo:"example/repo",repoId:"12",historySync:"activity"}]));
+  f.shepherds.push(pin!);
+  const save=(key:string)=>f.tool("save_shepherd_history",{kind:"decision",summary:"Use exact receipts",source:"test",key},"lead");
+  await save("decision-123");
+  const otherPump=new HistoryPump(f.database,{...f.config,mcpOAuth:{...f.config.mcpOAuth!,shepherds:[{...pin!,identityId:randomUUID()}]}});
+  assert.equal(await otherPump.runOnce(),false);
+  await otherPump.stop();
+  const check=async (token:string, stage?:string, audience=aud, path=HISTORY_CHECK, credential:string=stage==="gate"?secrets.gate:secrets.ingest)=>{
+    const res=await fetch(f.base+path,{method:"POST",headers:{"content-type":"application/json",
+      authorization:"Bearer "+credential},body:JSON.stringify({token,aud:audience,stage})});
+    return res.json() as Promise<Record<string,unknown>>;
+  };
+  const attempts:{body:string;token:string}[]=[];
+  const outcomes:unknown[]=[];
+  const pump=new HistoryPump(f.database,f.config,async (url,init)=>{
+    const token=new Headers(init?.headers).get("authorization")!.slice(7);
+    const body=String(init?.body);
+    attempts.push({body,token});
+    const {batch}=JSON.parse(body);
+    if(attempts.length===3) {
+      // A matching receipt without redemption must not settle the outbox.
+      return Response.json({protocolVersion:1,receiptId:"rhr_"+"1".repeat(64),batchId:batch.batch_id,
+        acceptedRevisionIds:[batch.records[0].revision_id],unsupportedRevisionIds:[],acceptanceLevel:"durable"},
+        {headers:{"x-relay-admission":JSON.stringify({version:1,state:"admitted"})}});
+    }
+    assert.equal((await check(token,"gate",aud,HISTORY_CHECK,secrets.ingest)).error,"forbidden");
+    assert.equal((await check(token,"gate",aud,HISTORY_CHECK,f.config.introspectSecret!)).error,"unauthorized");
+    const wrong=await check(token,"gate","https://wrong.example");
+    const early=await check(token);
+    const gate=await check(token,"gate");
+    assert.equal((await check(token,undefined,aud,HISTORY_CHECK,secrets.gate)).error,"forbidden");
+    const used=await check(token);
+    const replay=await check(token);
+    outcomes.push([url,wrong.active,early.active,gate.active,used.active,replay.active,
+      gate.sha256===createHash("sha256").update(body).digest("hex"),used.bytes===Buffer.byteLength(body),
+      used.sub===pin!.userId,used.workspace===pin!.workspaceId,typeof gate.email,used.email,used.scope]);
+    return Response.json({protocolVersion:1,receiptId:"rhr_"+"1".repeat(64),batchId:batch.batch_id,
+      acceptedRevisionIds:[batch.records[0].revision_id],unsupportedRevisionIds:[],acceptanceLevel:"durable"},
+      {status:attempts.length===1?202:200,headers:{"x-relay-admission":JSON.stringify({version:1,state:attempts.length===1?"queued":"admitted"})}});
+  });
+  const stored=async()=> (await f.database.query("SELECT status,payload_ciphertext,token_hash FROM shepherd_history_outbox ORDER BY created_at")).rows;
+  await pump.runOnce();
+  const expected=[aud+"/v1/delivery/batches",false,false,true,true,false,true,true,true,true,"string",undefined,"shepherd:batch"];
+  assert.deepEqual(outcomes,[expected]);
+  assert.equal((await stored())[0]?.status,"pending");
+  await f.database.query("UPDATE shepherd_history_outbox SET due_at=now()");
+  await pump.runOnce();
+  assert.deepEqual(outcomes,[expected,expected]);
+  assert.equal(attempts[0]?.body,attempts[1]?.body);
+  assert.ok(attempts[0]?.token!==attempts[1]?.token);
+  assert.deepEqual(await stored(),[{status:"delivered",payload_ciphertext:null,token_hash:null}]);
+  for (const mode of ["selected","new"] as const) {
+    f.config.defaultSharingMode=mode;
+    await save("restricted-"+mode);
+    await pump.runOnce();
+    assert.equal(attempts.length,2);
+  }
+  delete f.config.defaultSharingMode;
+  const refused = await f.rpc("tools/call", {name:"save_shepherd_history",arguments:{
+    kind:"decision",key:"restricted-selected",summary:"Use exact receipts",source:"test"}}, "lead");
+  assert.equal(refused.isError,true);
+  await save("changed-site");
+  f.config.relayhistoryPublicUrl="https://new.example.test";
+  f.config.relayhistoryAudiences=[f.config.relayhistoryPublicUrl];
+  await pump.runOnce();
+  assert.equal(attempts.length,2);
+  f.config.relayhistoryPublicUrl=aud;
+  f.config.relayhistoryAudiences=[aud];
+  await save("decision-456");
+  await pump.runOnce();
+  assert.equal((await stored()).filter(r=>r.status==="pending" && !r.token_hash).length,1);
+  await f.database.query("UPDATE shepherd_history_outbox SET due_at=now()");
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now()");
+  await pump.runOnce();
+  assert.equal(attempts.length,3);
+  assert.equal((await stored()).filter(r=>r.status==="refused").length,4);
+  await pump.stop();
+});
+
+test("History service credentials must be present and independent", async () => {
+  const {loadShepherdHistorySecrets: load}=await import("../src/config.js");
+  const general=randomUUID(),gate=randomUUID(),ingest=randomUUID();
+  const env={RELAYGATE_SHEPHERD_HISTORY_SECRET:gate,RELAYHISTORY_SELFHOST_SHEPHERD_SECRET:ingest};
+  assert.deepEqual(load(env,general),{gate,ingest});
+  for(const value of [undefined, "", "short", general, gate, " "+general+" ", ingest+" invalid"]) {
+    assert.throws(()=>load({...env,RELAYHISTORY_SELFHOST_SHEPHERD_SECRET:value},general),/separate gate/);
+  }
+  assert.throws(()=>load(env,gate),/separate gate/);
 });

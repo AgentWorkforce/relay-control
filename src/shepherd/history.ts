@@ -1,0 +1,393 @@
+import { z } from "zod";
+import { createHash } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import { boundedBody, presentedSecret, secretMatches } from "../auth/introspect.js";
+import { capturePolicyForCaller, readCapturePolicy, sharingDeployment } from "../capture-policy.js";
+import type { SelfhostConfig } from "../config.js";
+import { encryptSecret, decryptSecret, hashSecret, opaqueToken, type EncryptionKeyring } from "../crypto.js";
+import type { Database, SqlExecutor } from "../database.js";
+import { canonicalRelayhistoryOrigin } from "../relayhistory-origin.js";
+import { mcpOAuthActive } from "../mcp/oauth/config.js";
+import type { ShepherdBinding } from "./bindings.js";
+import { deliveryRequest, validReceipt, type RelayHistoryRecord } from "./history-records.js";
+
+export const HISTORY_CHECK = "/internal/v1/auth/shepherd-history-introspect";
+
+export async function enqueueHistory(
+  tx: SqlExecutor,
+  b: ShepherdBinding,
+  records: RelayHistoryRecord[],
+  now: Date,
+  keys: EncryptionKeyring,
+  historyOrigin: string | undefined,
+) {
+  if (!b.historySync) return;
+  const configured = canonicalRelayhistoryOrigin(historyOrigin ?? "");
+  const workspace = (
+    await tx.query<{ origin: string | null }>(
+      "SELECT relayhistory_origin AS origin FROM workspaces WHERE id=$1 FOR SHARE",
+      [b.workspaceId],
+    )
+  ).rows[0];
+  if (
+    !workspace ||
+    !configured?.startsWith("https://") ||
+    canonicalRelayhistoryOrigin(workspace.origin ?? configured) !== configured
+  )
+    return;
+  for (const record of records) {
+    await tx.query(
+      `INSERT INTO shepherd_history_outbox
+      (workspace_id,user_id,grant_id,participant_id,identity_id,repo_id,event_id,capture_mode,payload_ciphertext,created_at,due_at,audience)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11) ON CONFLICT (identity_id,event_id) DO NOTHING`,
+      [
+        b.workspaceId,
+        b.userId,
+        b.grantId,
+        b.participantId,
+        b.identityId,
+        b.repoId,
+        record.eventId,
+        b.historySync,
+        encryptSecret(JSON.stringify(record), keys.active),
+        now,
+        configured,
+      ],
+    );
+  }
+}
+
+export async function historyProgress(tx: SqlExecutor, b: ShepherdBinding) {
+  return (
+    await tx.query(
+      `SELECT count(*) FILTER (WHERE status='pending')::int AS pending,
+    count(*) FILTER (WHERE status IN ('refused','failed'))::int AS failed,
+    max(settled_at) FILTER (WHERE status='delivered') AS last_admitted_at
+    FROM shepherd_history_outbox WHERE identity_id=$1 AND workspace_id=$2 AND user_id=$3
+      AND grant_id=$4 AND participant_id=$5 AND repo_id=$6`,
+      [b.identityId, b.workspaceId, b.userId, b.grantId, b.participantId, b.repoId],
+    )
+  ).rows[0];
+}
+
+type Row = {
+  user_id: string;
+  workspace_id: string;
+  grant_id: string;
+  identity_id: string;
+  participant_id: string;
+  repo_id: string;
+  event_id: string;
+  capture_mode: string;
+  payload_ciphertext: string;
+  attempts: number;
+  audience: string | null;
+  body_digest: string | null;
+  body_bytes: number;
+  expires_at: Date;
+};
+
+// Require the same primary identity and live family even for an automation alias.
+// No general access token, Desktop machine or caller-supplied origin is involved.
+async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
+  const b = config.mcpOAuth?.shepherds?.find((pin) => pin.identityId === row.identity_id);
+  if (
+    !b?.historySync ||
+    !mcpOAuthActive(config) ||
+    !config.mcpOAuth?.pumpEnabled ||
+    !config.mcpOAuth.eventsEnabled ||
+    !config.introspectSecret ||
+    b.historySync !== row.capture_mode ||
+    b.workspaceId !== row.workspace_id ||
+    b.userId !== row.user_id ||
+    b.grantId !== row.grant_id ||
+    b.participantId !== row.participant_id ||
+    b.repoId !== row.repo_id
+  )
+    return;
+  const current = (
+    await db.query<{ org: string; email: string; role: string; origin: string | null; started: Date }>(
+      `SELECT g.organization_id AS org,
+    u.email,m.role,i.created_at AS started,w.relayhistory_origin AS origin FROM mcp_oauth_grants g
+    JOIN organizations o ON o.id=g.organization_id
+    JOIN users u ON u.id=g.user_id
+    JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
+    JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id
+    JOIN hosted_relay_participants p ON p.chat_grant_id=g.id AND p.user_id=g.user_id AND p.workspace_id=w.id
+      AND p.relaycast_workspace_id=w.relaycast_workspace_id
+    JOIN mcp_chat_identities i ON i.grant_id=g.id AND i.participant_id=p.id
+    WHERE g.id=$1 AND g.workspace_id=$2 AND g.user_id=$3 AND p.id=$4 AND i.id=$5 AND p.agent_remote_id=$6
+      AND p.agent_name=$7 AND m.role IN ('member','admin','owner') AND g.revoked_at IS NULL AND g.chatgpt_events
+      AND g.scopes @> ARRAY['relay:events','relay:mcp']::text[]
+      AND EXISTS (SELECT 1 FROM mcp_oauth_sessions s WHERE s.grant_id=g.id AND s.token_family_id=g.token_family_id
+        AND s.scopes @> ARRAY['relay:events','relay:mcp']::text[] AND s.revoked_at IS NULL AND s.refresh_token_expires_at>clock_timestamp() FOR SHARE) FOR SHARE OF o,g,u,w,m,p,i`,
+      [b.grantId, b.workspaceId, b.userId, b.participantId, b.identityId, b.agentId, b.agentName],
+    )
+  ).rows[0];
+  if (!current) return;
+  const origin = canonicalRelayhistoryOrigin(current.origin ?? config.relayhistoryPublicUrl);
+  if (
+    !origin?.startsWith("https://") ||
+    origin !== canonicalRelayhistoryOrigin(config.relayhistoryPublicUrl) ||
+    !config.relayhistoryAudiences?.includes(origin) ||
+    origin !== row.audience
+  )
+    return;
+  const policy = capturePolicyForCaller(
+    await readCapturePolicy(db, current.org),
+    current.role,
+    sharingDeployment(config),
+  );
+  // A session_event has no session start or per-session selection proof.
+  // Fail closed here even if ingest only reports violations. No undo UI yet.
+  const mode = policy.settings.sharing_mode;
+  if (mode === "selected" || (policy.settings.oops_window_seconds ?? 0) > 0) return;
+  if (
+    mode === "new" &&
+    !(policy.sharing_mode_since && +new Date(current.started) >= Date.parse(policy.sharing_mode_since))
+  )
+    return;
+  return {
+    owner: { ...b, organizationId: current.org },
+    origin,
+    email: current.email,
+    role: current.role,
+    policy,
+  };
+}
+
+const checkRequest = z.strictObject({
+  token: z.string().regex(/^sh_hb_[A-Za-z0-9_-]{43}$/),
+  aud: z.string().min(1).max(2048),
+  stage: z.literal("gate").optional(),
+});
+
+export async function checkHistoryToken(db: Database, config: SelfhostConfig, request: IncomingMessage) {
+  const secret = config.shepherdHistorySecrets;
+  if (!secret || !config.mcpOAuth?.shepherds?.some((b) => b.historySync)) {
+    request.resume();
+    return { status: 404, body: { error: "not_found" } };
+  }
+  const credential = presentedSecret(request);
+  const gate = credential && secretMatches(credential, secret.gate);
+  const ingest = credential && secretMatches(credential, secret.ingest);
+  if ((!gate && !ingest) || (gate && ingest)) {
+    request.resume();
+    return { status: 401, body: { error: "unauthorized" } };
+  }
+  const inactive = { status: 200, body: { active: false } };
+  let input;
+  try {
+    input = checkRequest.parse(JSON.parse((await boundedBody(request)) ?? "null"));
+  } catch {
+    return inactive;
+  }
+  if (input.stage === "gate" ? !gate : !ingest) return { status: 403, body: { error: "forbidden" } };
+  // Hold grant, live session, role and policy writer locks through redemption.
+  return db.transaction(async (tx) => {
+    const hash = hashSecret(input.token);
+    const row = (
+      await tx.query<Row>(
+        `SELECT * FROM shepherd_history_outbox WHERE token_hash=$1 AND status='pending'
+    AND consumed_at IS NULL AND expires_at>now() AND audience=$2`,
+        [hash, input.aud],
+      )
+    ).rows[0];
+    if (!row) return inactive;
+    const auth = await authorize(tx, config, row);
+    if (!auth || auth.origin !== input.aud) return inactive;
+    // The gateway checks before admitting a body. Only the ingest service redeems.
+    const change =
+      input.stage === "gate"
+        ? "SET gate_checked_at=now() WHERE gate_checked_at IS NULL"
+        : "SET consumed_at=now() WHERE gate_checked_at IS NOT NULL";
+    if (
+      !(
+        await tx.query(
+          `UPDATE shepherd_history_outbox ${change}
+    AND token_hash=$1 AND status='pending' AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING identity_id`,
+          [hash],
+        )
+      ).rows.length
+    )
+      return inactive;
+    return {
+      status: 200,
+      body: {
+        active: true,
+        scope: "shepherd:batch",
+        sub: row.user_id,
+        org: auth.owner.organizationId,
+        workspace: row.workspace_id,
+        role: auth.role,
+        // Only Gate uses email for person policy rules. Never include it in a batch.
+        ...(input.stage === "gate" ? { email: auth.email } : {}),
+        capture_policy: auth.policy,
+        exp: Math.floor(+new Date(row.expires_at) / 1000),
+        sha256: row.body_digest,
+        bytes: row.body_bytes,
+        aud: auth.origin,
+      },
+    };
+  });
+}
+
+type Status = "pending" | "delivered" | "refused" | "failed";
+
+async function accepted(response: Response, request: ReturnType<typeof deliveryRequest>) {
+  if (response.status !== 200) {
+    await response.body?.cancel();
+    return false;
+  }
+  const admission = JSON.parse(response.headers.get("x-relay-admission") ?? "null");
+  if (admission?.version !== 1 || admission.state !== "admitted" || !response.body) {
+    await response.body?.cancel();
+    return false;
+  }
+  const reader = response.body.getReader();
+  const parts: Buffer[] = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if ((size += value.byteLength) > 65536) {
+      await reader.cancel();
+      return false;
+    }
+    parts.push(Buffer.from(value));
+  }
+  return validReceipt(request, JSON.parse(Buffer.concat(parts).toString("utf8")));
+}
+
+/** The lease also fences late HTTP results. Only the hash is persisted.
+ * One record per POST keeps retries stable even if the backlog changes. */
+export class HistoryPump {
+  private readonly controller = new AbortController();
+  private nextPurge = 0;
+  private active?: Promise<void>;
+  private timer?: NodeJS.Timeout;
+  constructor(
+    private db: Database,
+    private config: SelfhostConfig,
+    private send: typeof fetch = globalThis.fetch,
+  ) {}
+
+  async runOnce() {
+    // Do not retain encrypted prose indefinitely during a prolonged outage.
+    if (this.nextPurge <= Date.now()) {
+      await this.db.query(`UPDATE shepherd_history_outbox SET status='failed',settled_at=now(),
+        token_hash=NULL,payload_ciphertext=NULL WHERE status='pending' AND (token_hash IS NULL OR due_at<=now()) AND created_at<now()-interval '24 hours'`);
+      this.nextPurge = Date.now() + 3600000;
+    }
+    const pins = this.config.mcpOAuth?.shepherds?.filter(b => b.historySync) ?? [];
+    if (!pins.length) return false;
+    const token = opaqueToken("sh_hb_"),
+      hash = hashSecret(token);
+    const row = (
+      await this.db.query<Row>(
+        `WITH candidate AS (
+      SELECT identity_id,event_id FROM shepherd_history_outbox
+      WHERE status='pending' AND due_at<=now()
+        AND (identity_id::text,capture_mode) IN (SELECT * FROM unnest($2::text[], $3::text[]))
+      ORDER BY due_at,identity_id,event_id LIMIT 1 FOR UPDATE SKIP LOCKED
+    ) UPDATE shepherd_history_outbox o SET attempts=attempts+1,token_hash=$1,
+      gate_checked_at=NULL,consumed_at=NULL,expires_at=NULL,due_at=now()+interval '45 seconds'
+      FROM candidate c WHERE c.identity_id=o.identity_id AND c.event_id=o.event_id RETURNING o.*`,
+        [hash, pins.map(b => b.identityId), pins.map(b => b.historySync)],
+      )
+    ).rows[0];
+    if (!row) return false;
+    let status: Status = "pending";
+    try {
+      const auth = await authorize(this.db, this.config, row);
+      if (!auth) status = "refused";
+      else {
+        const record = JSON.parse(
+          decryptSecret(row.payload_ciphertext, this.config.encryptionKeyring),
+        ) as RelayHistoryRecord;
+        if (
+          record.eventId !== row.event_id ||
+          (row.capture_mode !== "messages" && record.type === "relay_message")
+        ) {
+          throw new Error("Invalid outbox record");
+        }
+        const request = deliveryRequest(auth.owner, [record]);
+        const body = JSON.stringify(request);
+        const digest = createHash("sha256").update(body).digest("hex");
+        const lease = await this.db.query(
+          `UPDATE shepherd_history_outbox SET audience=$2,body_digest=$3,
+            body_bytes=$4,expires_at=now()+interval '30 seconds'
+          WHERE token_hash=$1 AND (body_digest IS NULL OR body_digest=$3) AND due_at>now()
+          RETURNING identity_id`,
+          [hash, auth.origin, digest, Buffer.byteLength(body)],
+        );
+        if (!lease.rows.length) throw new Error("History lease lost");
+        const response = await this.send(auth.origin + "/v1/delivery/batches", {
+          method: "POST",
+          redirect: "error",
+          credentials: "omit",
+          signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(15_000)]),
+          headers: {
+            authorization: "Bearer " + token,
+            "content-type": "application/json",
+            "X-Agent-Relay-Capture-Policy-Revision": String(auth.policy.revision),
+          },
+          body,
+        });
+        if (await accepted(response, request)) status = "delivered";
+        else if ([400, 403, 404, 409, 413, 422].includes(response.status)) status = "refused";
+      }
+    } catch {
+      // Never log a payload, credential, upstream response or exception.
+    }
+    if (status === "pending" && row.attempts >= 12) status = "failed";
+    const delay = Math.min(3600, 5 * 2 ** Math.min(10, row.attempts - 1));
+    // A successful response alone does not prove the token was consumed.
+    const result = await this.db.query(
+      `UPDATE shepherd_history_outbox SET status=$2,
+      payload_ciphertext=CASE WHEN $2='pending' THEN payload_ciphertext ELSE NULL END,
+      settled_at=CASE WHEN $2='pending' THEN NULL ELSE now() END,
+      token_hash=NULL,due_at=now()+($3::int * interval '1 second')
+      WHERE token_hash=$1 AND ($2<>'delivered' OR consumed_at IS NOT NULL) RETURNING identity_id`,
+      [hash, status, delay],
+    );
+    if (!result.rows.length && status === "delivered") {
+      // A forged or premature 200 cannot mark delivery or cause infinite retries.
+      await this.db.query(
+        `UPDATE shepherd_history_outbox SET token_hash=NULL,
+        status=CASE WHEN attempts>=12 THEN 'failed' ELSE 'pending' END,
+        payload_ciphertext=CASE WHEN attempts>=12 THEN NULL ELSE payload_ciphertext END
+        WHERE token_hash=$1 AND consumed_at IS NULL`,
+        [hash],
+      );
+    }
+    if (!result.rows.length || status === "failed" || status === "refused")
+      console.warn("[shepherd-history] delivery not confirmed");
+    return true;
+  }
+
+  start() {
+    if (this.timer || this.active || this.controller.signal.aborted) return;
+    const cycle = () => {
+      this.timer = undefined;
+      let delay = 3000;
+      this.active = this.runOnce()
+        .then((work) => {
+          if (work) delay = 100;
+        })
+        .catch(() => {
+          console.warn("[shepherd-history] delivery deferred");
+        })
+        .finally(() => {
+          this.active = undefined;
+          if (!this.controller.signal.aborted) this.timer = setTimeout(cycle, delay).unref();
+        });
+    };
+    cycle();
+  }
+  async stop() {
+    this.controller.abort();
+    clearTimeout(this.timer);
+    await this.active;
+  }
+}

@@ -49,6 +49,7 @@ import { createCapyRuntime } from "./capy/runtime.js";
 import { buildProviderProbes } from "./providers/probes.js";
 import { McpOAuthTeardown,mcpOAuthTeardownFetch } from "./mcp/oauth/teardown.js";
 import { LaunchRetirement } from "./mcp/launch-retirement.js";
+import { HistoryPump } from "./shepherd/history.js";
 import { ShepherdReconciler } from "./shepherd/reconcile.js";
 import { mcpOAuthActive } from "./mcp/oauth/config.js";
 import { mcpOAuthActiveNotice } from "./mcp/oauth/routes.js";
@@ -199,6 +200,9 @@ const launchRetirement = new LaunchRetirement({
 const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
   database, tenancyMode: store.tenancy, client: createRelaycastClient({ internalOrigin: config.relaycastUrl }),
 }));
+const historyPump = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
+  config.mcpOAuth.pumpEnabled && config.mcpOAuth.shepherds?.some(b => b.historySync)
+  ? new HistoryPump(database, config) : null;
 const shepherdReconciler = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
   config.mcpOAuth.pumpEnabled && config.mcpOAuth.shepherds?.length
   ? new ShepherdReconciler(database, config.mcpOAuth.shepherds, config.shepherdReadApp ? shepherdGithub(config.shepherdReadApp, globalThis.fetch) : {
@@ -213,7 +217,7 @@ const shepherdReconciler = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnab
   }) : null;
 const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
   pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
-  shepherds: config.mcpOAuth?.shepherds,
+  shepherds: config.mcpOAuth?.shepherds, historyOrigin: config.relayhistoryPublicUrl,
   database, keyring: config.encryptionKeyring,
   client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }),
   ...(config.relaygatePublicUrl ? { gate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }) } : {}),
@@ -332,6 +336,7 @@ async function start(): Promise<void> {
     mcpOAuthTeardown.start();
     grokRoutines.start();
     chatEventsWorker?.start();
+    historyPump?.start();
     shepherdReconciler?.start();
   }
   else if(config.mcpOAuth?.unavailable) console.warn("[selfhost-api] hosted MCP OAuth unavailable", { reason: config.mcpOAuth.unavailable.reason, detail: config.mcpOAuth.unavailable.detail });
@@ -416,6 +421,7 @@ void start().catch(async (error: unknown) => {
   // times out (SHUTDOWN_DEADLINE_MS) before exit.
   await Promise.all([
     inboxMaintenance.stop(),
+    historyPump?.stop(),
     shepherdReconciler?.stop(),
     emitStopping(analytics, "startup_failed", analyticsConfig.shutdownDeadlineMs),
   ]);
@@ -503,6 +509,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await mcpOAuthTeardown.stop();
   await launchRetirement.stop();
   await grokRoutines.stop();
+  await historyPump?.stop();
   await shepherdReconciler?.stop();
   await chatEventsWorker?.stop();
   await factory.stop();
