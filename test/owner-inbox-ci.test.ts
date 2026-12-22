@@ -235,6 +235,8 @@ esac
   // A run for an older commit started while the tip's run was live: it superseded it.
   assert.deepEqual(reruns(cancelled, [old + " 2026-12-22T07:01:00Z", own]), rerun);
   assert.deepEqual(reruns(cancelled, [old + " " + ended, own]), rerun);
+  // run_started_at has one-second resolution: the same second as the tip run's start counts.
+  assert.deepEqual(reruns(cancelled, [old + " " + started, own]), rerun);
   // A re-run of an old main run keeps its old record, beyond the newest runs: found while it
   // is still queued or running, or as the run whose completion triggered the repair.
   const inside = old + " 2026-12-22T07:01:00Z";

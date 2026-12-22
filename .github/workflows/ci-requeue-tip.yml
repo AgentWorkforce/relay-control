@@ -10,7 +10,7 @@
 # so if a second stale run cancels that re-run, the repair is triggered by the stale
 # run's own completion instead. It re-runs the tip's latest CI run only when the run
 # is completed and cancelled, and a CI run for another commit started while the tip's
-# run was live (after it started, no later than when it finished cancelling): the
+# run was live (no earlier than it started, no later than when it finished cancelling): the
 # stale run that superseded it. A tip run cancelled by hand, with no such run, stays
 # cancelled. It only ever re-runs the current tip, so it cannot loop.
 name: Re-run superseded main tip CI
@@ -57,6 +57,8 @@ jobs:
           if [ "$status $conclusion" != "completed cancelled" ]; then
             echo "CI run $id for main tip $tip is $status $conclusion; nothing to do."; exit 0
           fi
+          # Timestamps have one-second resolution, so a run in the same second as the tip's
+          # run's start counts.
           # Candidates: the newest runs, every run still queued or running (a re-run of an
           # old main run keeps its old record, so it may be far down the newest list), and
           # the run whose completion triggered this.
@@ -67,7 +69,7 @@ jobs:
           queued=$(gh api "$list&status=queued" --jq "$fields")
           runs=$(printf '%s\n%s\n%s\n%s %s\n' "$newest" "$running" "$queued" "$TRIGGER_SHA" "$TRIGGER_STARTED")
           stale=$(printf '%s\n' "$runs" | awk -v tip="$tip" -v started="$started" -v ended="$ended" \
-            '$1 != tip && $2 > started && $2 <= ended { n++ } END { print n + 0 }')
+            '$1 != tip && $2 >= started && $2 <= ended { n++ } END { print n + 0 }')
           if [ "$stale" = 0 ]; then
             echo "No run for another commit started while CI run $id was live; leaving it cancelled."; exit 0
           fi
