@@ -13,6 +13,7 @@ import { messageSteps, replyPreference, type ReplyChoice } from "./replies.js";
 import { jsonbEventFields } from "./event-text.js";
 import { catalogEvent, matchesEvent } from "./event-catalog.js";
 import { withinChannelLimit } from "./channel-policy.js";
+import { providerEventDeliveredToGrant } from "./provider-read.js";
 import { retireChatCallbacks } from "./retire.js";
 
 import { rotateDestination, type CallbackDestination } from "./destination.js";
@@ -460,7 +461,7 @@ export class ChatEvents {
       if (!byEvent.size) continue;
       await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at, attempts)
         SELECT id, $2::text, $3::timestamptz, attempts FROM unnest($1::text[], $4::int[]) AS delivery(id, attempts)
-        ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending', disposition = NULL,
+        ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending', disposition = NULL, send_started_at = NULL,
           next_attempt_at = EXCLUDED.next_attempt_at,
           attempts = GREATEST(mcp_chat_event_deliveries.attempts, EXCLUDED.attempts)
         WHERE mcp_chat_event_deliveries.status = 'failed' AND mcp_chat_event_deliveries.attempts < $5`,
@@ -628,7 +629,13 @@ export class ChatEvents {
         return done(await this.bindChatSubscription(tx, grant, event.check_subscription_id, candidate ?? identity, now));
       }
       const own = identity ? event.participant_id === identity.participant_id : await this.isDefaultEvent(tx, grant, event.participant_id);
-      if (own) {
+      const readerBinding = assigned(this.shepherds, oauth, identity);
+      if (readerBinding && !eventAllowed(readerBinding, event.payload)) return null;
+      const providerDelivery = !own && !forReply && await providerEventDeliveredToGrant(tx, eventId, {
+        grantId: grant, userId: oauth.access.principal.userId, workspaceId: oauth.access.principal.workspaceId, relayWorkspaceId: relay,
+      });
+      if (providerDelivery) event.payload = { ...event.payload, data: { ...event.payload.data, agent: identity?.agent_name ?? oauth.access.agentName } };
+      if (own || providerDelivery) {
         if (event.payload.name === RELAY_MESSAGE_EVENT) {
           if ("shepherdWake" in event.payload.data && event.payload.data.shepherdWake === true) {
             const scope = assigned(this.shepherds,oauth,identity);

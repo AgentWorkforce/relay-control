@@ -317,8 +317,25 @@ becoming a cursor-replay wake. Regeneration used the same isolated PostgreSQL15
 harness. Relative to the preceding candidate, exactly one new column entry and
 the unmerged0152 hash change; all earlier migration hashes/entries are unchanged.
 
+0157 adds nullable `mcp_chat_event_deliveries.send_started_at`, one column
+object. It records this delivery row's own dispatch, is never inherited by a
+handover copy, and is not backfilled from ambiguous legacy attempt counts.
+
+0159 adds nullable `mcp_chat_events.provider_relay_workspace_id`, one column
+object. Provider ingestion sets it from the bound participant when the fact is
+first stored; a repeat cannot rebind it. It is outside payload JSON, so old
+serializers cannot expose it. Unknown legacy origins are not backfilled. The
+isolated PostgreSQL15 candidate preserves every prior object and migration hash.
+
 0156 adds first-known delivery failure age in `mcp_chat_event_failures`: six
 catalogue objects (one table, two columns, two constraints and one index).
 Its event foreign key cascades on journal retention or grant deletion. The
 isolated PostgreSQL15 candidate changes no prior object or migration hash.
 The separate table preserves migration ordering for the staged replay column.
+
+The #607 integration keeps0158_shepherd_history_outbox unchanged, preserves
+this PR's already reviewed0157 send-proof migration, and allocates0159 to
+provider origin after checking main and all open PR file lists. The single
+PostgreSQL15 regeneration adds exactly the two nullable columns above and
+the0157/0159 ledger hashes relative to that base; every existing required
+object, optional definition and migration hash is unchanged.

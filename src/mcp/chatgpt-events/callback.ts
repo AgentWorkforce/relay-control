@@ -4,35 +4,53 @@ import { assertPublicCallbackUrl, chatGptCallbackHost, validatingCallbackLookup 
 import { hashSecret, secureEqual } from "../../crypto.js";
 import { ChatEventsError, eventHeaders } from "./protocol.js";
 
+// Preserve the original transport error/code for callback verification while
+// identifying refusals that cannot be evidence of a dispatched HTTPS request.
+const notSent = new WeakSet<object>();
+function beforeSend(error: unknown): object {
+  const failure = error && typeof error === "object" ? error : new Error("Callback failed before send", { cause: error });
+  notSent.add(failure);
+  return failure;
+}
+export function callbackWasNotSent(error: unknown): boolean {
+  return !!error && typeof error === "object" && notSent.has(error);
+}
+
 // Validate all A/AAAA results at socket creation, pinning the returned
 // addresses while retaining the URL hostname for certificate verification.
 export function postCallback(url: string, headers: Record<string, string>, body: string, signal: AbortSignal,
   readBody: boolean, transport?: typeof fetch): Promise<Response> {
-  try { assertPublicCallbackUrl(url); } catch (error) { return Promise.reject(error); }
+  try { assertPublicCallbackUrl(url); } catch (error) { return Promise.reject(beforeSend(error)); }
+  if (signal.aborted) return Promise.reject(beforeSend(signal.reason));
   if (transport) return transport(url, { method: "POST", headers, body, signal, redirect: "error" });
   return new Promise((resolve, reject) => {
-    const req = request(url, {
-      method: "POST", headers, signal, agent: false,
-      lookup: validatingCallbackLookup(),
-    }, res => {
-      const status = res.statusCode ?? 500;
-      if (!readBody || status < 200 || status >= 300 || status === 204 || status === 205) {
-        res.destroy();
-        resolve(new Response(null, { status }));
-        return;
-      }
-      let size = 0;
-      const chunks: Buffer[] = [];
-      res.on("error", reject);
-      res.on("data", (chunk: Buffer) => {
-        size += chunk.length;
-        if (size > 8192) res.destroy(new Error("Oversized callback response"));
-        else chunks.push(chunk);
+    let connected = false;
+    const fail = (error: unknown) => reject(connected ? error : beforeSend(error));
+    try {
+      const req = request(url, {
+        method: "POST", headers, signal, agent: false,
+        lookup: validatingCallbackLookup(),
+      }, res => {
+        const status = res.statusCode ?? 500;
+        if (!readBody || status < 200 || status >= 300 || status === 204 || status === 205) {
+          res.destroy();
+          resolve(new Response(null, { status }));
+          return;
+        }
+        let size = 0;
+        const chunks: Buffer[] = [];
+        res.on("error", reject);
+        res.on("data", (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > 8192) res.destroy(new Error("Oversized callback response"));
+          else chunks.push(chunk);
+        });
+        res.on("end", () => resolve(new Response(Buffer.concat(chunks), { status })));
       });
-      res.on("end", () => resolve(new Response(Buffer.concat(chunks), { status })));
-    });
-    req.on("error", reject);
-    req.end(body);
+      req.on("socket", socket => socket.once("secureConnect", () => { connected = true; }));
+      req.on("error", fail);
+      req.end(body);
+    } catch (error) { fail(error); }
   });
 }
 
