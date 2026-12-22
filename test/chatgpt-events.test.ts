@@ -58,6 +58,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const world = createRelaycastWorld([]);
   const signing = { key: WEBHOOK_KEY };
   const verification = { count: 0, fail: false, id: "" };
+  const messaging = { fail: false, onRequest: async (_path: string) => {} };
   const relayFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     const headers = new Headers(init?.headers);
@@ -75,6 +76,8 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
       verification.id = headers.get("x-mcp-subscription-id")!;
       return Response.json({ challenge: verification.fail ? "wrong" : challenge });
     }
+    await messaging.onRequest(url.pathname);
+    if (messaging.fail) throw new Error("private-upstream-diagnostic");
     const result = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
       (headers.get("authorization") ?? "").replace(/^Bearer /, ""), init?.body ? JSON.parse(String(init.body)) : null, headers.get("idempotency-key"));
     if (url.pathname === "/v1/agent" && result?.status === 200) {
@@ -157,7 +160,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     const pair = await database.transaction(tx => sessions.issue(tx, { ...owner, grantId, tokenFamilyId, scopes }));
     return { grantId, token: pair.accessToken };
   };
-  return { anotherConnection, signing, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
+  return { messaging, anotherConnection, signing, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -1074,7 +1077,7 @@ test("event reads expose stable sequence cursors, oldest-first pages and full te
   assert.deepEqual(after.events.map((event: { text: string }) => event.text), ["second", "third"]);
   assert.equal(after.cursor, latest.cursor);
   const empty = await f.tool("get_recent_events", { since: latest.cursor });
-  assert.deepEqual(empty, { events: [], cursor: latest.cursor });
+  assert.deepEqual(empty, { events: [], cursor: latest.cursor, refresh: { status: "ok" } });
   const scheduled = await f.tool("get_recent_events", { scheduled: true, since: latest.cursor });
   assert.equal(scheduled.polling_active, false);
   assert.deepEqual(scheduled.events, []);
@@ -1227,4 +1230,63 @@ test("manual event reads ingest without a webhook and keep independent connectio
   assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_pull_positions")).rows[0]?.count, 2);
   const actor = f.world.agents.get(DEFAULT_AGENT)!;
   assert.equal((await f.cast.readHostedInbox(actor.token)).length, 2, "manual reads leave the shared native inbox unacknowledged");
+});
+
+
+test("manual reads cannot re-wake an already delivered event after journal deletion", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-no-rewake");
+  await f.dm(DEFAULT_AGENT, "already received");
+  await f.worker.runOnce();
+  const original = f.callbacks.at(-1)!;
+  await f.database.query("DELETE FROM mcp_chat_events WHERE id = $1", [original.eventId]);
+  const saved = await f.tool("get_recent_events");
+  assert.equal(saved.events[0].eventId, original.eventId);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1);
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_deliveries")).rows[0]?.count, 0);
+});
+
+test("manual reads save pre-subscription messages without queueing old wakes", async t => {
+  const f = await fixture(t);
+  await f.tool("relay_events_status");
+  await f.dm(DEFAULT_AGENT, "sent before subscription");
+  f.advance();
+  await f.subscribe("read-old");
+  const saved = await f.tool("get_recent_events");
+  assert.equal(saved.events[0].text, "sent before subscription");
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 0);
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_deliveries")).rows[0]?.count, 0);
+  await f.dm(DEFAULT_AGENT, "sent after subscription");
+  f.world.messages.get(f.world.deliveries.at(-1)!.message.id)!.created_at = f.clock().toISOString();
+  await f.tool("get_recent_events");
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1, "a fresh read can still wake eligible new messages");
+});
+
+test("upstream refresh outages preserve saved events and explain freshness", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-outage");
+  await f.dm(DEFAULT_AGENT, "saved before outage");
+  await f.worker.runOnce();
+  f.messaging.fail = true;
+  const saved = await f.tool("get_recent_events");
+  assert.equal(saved.events[0].text, "saved before outage");
+  assert.equal(saved.refresh.status, "failed");
+  assert.match(saved.refresh.message, /do not interpret an empty list as no new messages/);
+  assert.doesNotMatch(JSON.stringify(saved), /private-upstream-diagnostic/);
+});
+
+test("revocation during refresh still refuses saved event reads", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-revoked");
+  await f.dm(DEFAULT_AGENT, "private saved event");
+  await f.worker.runOnce();
+  f.messaging.onRequest = async path => {
+    if (path === "/v1/deliveries") await f.database.query("UPDATE mcp_oauth_grants SET revoked_at = $2 WHERE id = $1", [f.owner.grantId, f.clock()]);
+  };
+  const out = await f.rpc("tools/call", { name: "get_recent_events", arguments: {} });
+  assert.equal(out.isError, true);
+  assert.doesNotMatch(JSON.stringify(out), /private saved event/);
 });

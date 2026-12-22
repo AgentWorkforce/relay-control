@@ -342,13 +342,16 @@ export class ChatEventsWorker {
         if (!await this.pullStillBound(tx, pull, row)) throw new ChatEventsError("Stream authorization changed. Reconnect.", MCP_EVENTS_ERRORS.forbidden);
       }
       if (!grants.length) return null;
-      const subscriptions = (await tx.query<{ id: string | null; grant_id: string; sender_filter: string | null }>(`SELECT DISTINCT ON (g.id)
-        s.id, g.id AS grant_id, s.sender_filter FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
+      const liveCursor = pull ? Number((await tx.query<{ chat_event_cursor: string | number | null }>(
+        "SELECT chat_event_cursor FROM hosted_relay_participants WHERE id = $1", [row.id])).rows[0]?.chat_event_cursor ?? 0)
+        : Number(row.chat_event_cursor ?? 0);
+      const subscriptions = (await tx.query<{ id: string | null; grant_id: string; sender_filter: string | null; created_at: string | Date }>(`SELECT DISTINCT ON (g.id)
+        s.id, g.id AS grant_id, s.sender_filter, s.created_at FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
         AND p.agent_remote_id = $3 AND g.id = ANY($4::uuid[]) AND s.event_name = 'relay.message'
         ORDER BY g.id, s.created_at DESC, s.id DESC`,
       [now, row.id, row.agent_remote_id, grants])).rows;
       if (pull && !subscriptions.some(sub => sub.grant_id === pull.oauth.access.grantId)) {
-        subscriptions.push({ id: null, grant_id: pull.oauth.access.grantId, sender_filter: null });
+        subscriptions.push({ id: null, grant_id: pull.oauth.access.grantId, sender_filter: null, created_at: now });
       }
       if (!subscriptions.length) return null;
       const acknowledged: string[] = [];
@@ -360,14 +363,18 @@ export class ChatEventsWorker {
         for (const sub of subscriptions) {
           const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, row.id, delivery.message_id])).slice(0, 32)}`;
           const sourceTime = delivery.created_at ? new Date(delivery.created_at) : now;
-          const full = relayEvent(id, Number.isNaN(sourceTime.getTime()) ? now : sourceTime, {
+          const occurredAt = Number.isNaN(sourceTime.getTime()) ? now : sourceTime;
+          const full = relayEvent(id, occurredAt, {
             messageId: delivery.message_id, from: delivery.sender, senderAgentId: delivery.sender_id, agent: remote.name, text: delivery.text,
             summary: truncateEventText(delivery.text, 200), conversationId: delivery.conversation_id, threadId: delivery.thread_id,
             ...channel,
           }, channel ? RELAY_CHANNEL_MESSAGE_EVENT : undefined);
           const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING id`, [id, sub.grant_id, row.id, remote.name, now, full]);
-          if (sub.id && inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
+          // Pulling retained history journals it for reads, but cannot revive
+          // a wake already passed by the live worker or predating a callback.
+          const freshForWake = !pull || (delivery.seq > liveCursor && occurredAt >= new Date(sub.created_at));
+          if (freshForWake && sub.id && inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
             && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
             || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
             await tx.query("INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at) VALUES ($1, $2, $3)", [id, sub.id, now]);

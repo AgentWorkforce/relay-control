@@ -268,17 +268,26 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       annotations: { readOnlyHint: true },
     }, async input => {
       try {
+        let refresh: { status: "ok" | "failed"; message?: string } | undefined;
         if (!input.scheduled) {
-          const identity = session ? await service.resolveSession(oauth, session, relay) : null;
-          const inbox = identity ? { id: identity.participant_id, name: identity.agent_name } : await openDefault();
-          if (input.agent !== undefined && input.agent !== inbox.name) throw new ChatEventsError("This connection can read only its own Relay identity.", MCP_EVENTS_ERRORS.forbidden);
-          const worker = new ChatEventsWorker({ database: context.relay.database, keyring: context.relay.keyring,
-            client: context.relay.client, gate: context.relay.gateClient, now: service.clock });
-          await worker.refresh(oauth, session, relay, inbox.id);
+          try {
+            const identity = session ? await service.resolveSession(oauth, session, relay) : null;
+            const inbox = identity ? { id: identity.participant_id, name: identity.agent_name } : await openDefault();
+            if (input.agent !== undefined && input.agent !== inbox.name) throw new ChatEventsError("This connection can read only its own Relay identity.", MCP_EVENTS_ERRORS.forbidden);
+            const worker = new ChatEventsWorker({ database: context.relay.database, keyring: context.relay.keyring,
+              client: context.relay.client, gate: context.relay.gateClient, now: service.clock });
+            await worker.refresh(oauth, session, relay, inbox.id);
+            refresh = { status: "ok" };
+          } catch (error) {
+            if (error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused) throw error;
+            refresh = { status: "failed", message: "The upstream inbox could not be fully refreshed. These are saved events; do not interpret an empty list as no new messages." };
+          }
         }
-        return toolResult(await service.recent(oauth, session, relay, input));
+        return toolResult({ ...await service.recent(oauth, session, relay, input), ...(refresh ? { refresh } : {}) });
+      } catch (error) {
+        return identityError(error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused
+          ? error.message : "Could not list events.");
       }
-      catch (error) { return identityError(error instanceof ChatEventsError ? error.message : "Could not list events."); }
     });
 
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
