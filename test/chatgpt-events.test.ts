@@ -3919,6 +3919,7 @@ test("only an authenticated queued receipt for this batch extends the History re
     ...enrollment, repo: "example/repo", repoId: "12", historySync: "activity",
   }])));
   let mode = "queued";
+  let agedRedemption: boolean | undefined;
   const requests: string[] = [];
   const tokens = new Set<string>();
   const pump = new HistoryPump(f.database, f.config, async (_url, init) => {
@@ -3930,11 +3931,17 @@ test("only an authenticated queued receipt for this batch extends the History re
     const receiptId = historyReceiptId(f.owner, request);
     for (const stage of ["gate", "ingest"] as const) {
       if (mode === "gate-only" && stage === "ingest") break;
+      if (mode === "aged-lease" && stage === "ingest") {
+        // A legacy lease may still be live after the capture window closes.
+        await f.database.query("UPDATE shepherd_history_outbox SET created_at=now()-interval '24 hours' WHERE status='pending'");
+      }
       const response = await fetch(f.base + HISTORY_CHECK, {
         method: "POST", headers: { authorization: "Bearer " + secrets[stage], "content-type": "application/json" },
         body: JSON.stringify({ token, aud, ...(stage === "gate" ? { stage } : {}) }),
       });
-      if (!(await response.json() as { active: boolean }).active) throw new Error("inactive");
+      const active = (await response.json() as { active: boolean }).active;
+      if (mode === "aged-lease" && stage === "ingest") agedRedemption = active;
+      if (!active) throw new Error("inactive");
     }
     if (mode === "delivered") return Response.json({
       protocolVersion: 1, receiptId, batchId: request.batch.batch_id, acceptanceLevel: "durable",
@@ -3973,11 +3980,27 @@ test("only an authenticated queued receipt for this batch extends the History re
   for (const invalid of ["gate-only", "bad-state", "other-batch", "bad-header", "unavailable", "oversized"]) {
     mode = invalid;
     await enqueue("invalid-" + invalid);
+    if (mode === "gate-only") {
+      await f.database.query("UPDATE shepherd_history_outbox SET attempts=9 WHERE status='pending'");
+      const before = (await f.database.query("SELECT now() AS start_at")).rows[0]!.start_at;
+      assert.ok(await pump.runOnce());
+      const proof = await f.database.query(`SELECT attempts, gate_checked_at IS NOT NULL AS checked,
+        consumed_at IS NULL AS unconsumed, token_hash IS NULL AS cleared,
+        due_at BETWEEN $1::timestamptz + interval '2560 seconds' AND now() + interval '2560 seconds' AS ordinary
+        FROM shepherd_history_outbox WHERE status='pending'`, [before]);
+      assert.deepEqual(proof.rows, [{ attempts: 10, checked: true, unconsumed: true, cleared: true, ordinary: true }]);
+      await f.database.query("UPDATE shepherd_history_outbox SET attempts=11,due_at=now() WHERE status='pending'");
+    }
     assert.ok(await pump.runOnce());
     assert.deepEqual(await rows(), [], invalid);
     assert.equal((await f.database.query(`SELECT 1 FROM shepherd_history_outbox WHERE status='failed' AND attempts=12
       AND token_hash IS NULL AND payload_ciphertext IS NULL AND settled_at IS NOT NULL`)).rows.length, ++failures);
   }
+  mode = "aged-lease";
+  await enqueue("expired-during-lease");
+  assert.ok(await pump.runOnce());
+  assert.equal(agedRedemption, false);
+  assert.deepEqual(await rows(), []);
   mode = "queued";
   await enqueue("age-limit");
   await pump.runOnce();

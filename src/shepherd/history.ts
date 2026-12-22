@@ -206,7 +206,8 @@ export async function checkHistoryToken(db: Database, config: SelfhostConfig, re
     const row = (
       await tx.query<Row>(
         `SELECT * FROM shepherd_history_outbox WHERE token_hash=$1 AND status='pending'
-    AND consumed_at IS NULL AND expires_at>now() AND audience=$2`,
+    AND consumed_at IS NULL AND expires_at>now() AND audience=$2
+    AND created_at>now()-interval '24 hours'`,
         [hash, input.aud],
       )
     ).rows[0];
@@ -222,7 +223,8 @@ export async function checkHistoryToken(db: Database, config: SelfhostConfig, re
       !(
         await tx.query(
           `UPDATE shepherd_history_outbox ${change}
-    AND token_hash=$1 AND payload_ciphertext=$2 AND status='pending' AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING identity_id`,
+    AND token_hash=$1 AND payload_ciphertext=$2 AND status='pending' AND consumed_at IS NULL AND expires_at>clock_timestamp()
+    AND created_at>clock_timestamp()-interval '24 hours' RETURNING identity_id`,
           [hash, row.payload_ciphertext],
         )
       ).rows.length
@@ -372,7 +374,8 @@ export class HistoryPump {
       // Never log a payload, credential, upstream response or exception.
     }
     if (!queued && status === "pending" && row.attempts >= 12) status = "failed";
-    const delay = Math.min(queued ? 900 : 3600, 5 * 2 ** Math.min(10, row.attempts - 1));
+    const ordinaryDelay = Math.min(3600, 5 * 2 ** Math.min(10, row.attempts - 1));
+    const delay = queued ? Math.min(900, ordinaryDelay) : ordinaryDelay;
     // A successful response alone does not prove the token was consumed.
     const result = await this.db.query(
       `UPDATE shepherd_history_outbox SET status=$2,
@@ -389,9 +392,10 @@ export class HistoryPump {
         `UPDATE shepherd_history_outbox SET token_hash=NULL,
         status=CASE WHEN attempts>=12 THEN 'failed' ELSE 'pending' END,
         payload_ciphertext=CASE WHEN attempts>=12 THEN NULL ELSE payload_ciphertext END,
-        settled_at=CASE WHEN attempts>=12 THEN now() ELSE NULL END
+        settled_at=CASE WHEN attempts>=12 THEN now() ELSE NULL END,
+        due_at=now()+($2::int * interval '1 second')
         WHERE token_hash=$1 AND (gate_checked_at IS NULL OR consumed_at IS NULL)`,
-        [hash],
+        [hash, ordinaryDelay],
       );
     }
     if (!result.rows.length || status === "failed" || status === "refused")
