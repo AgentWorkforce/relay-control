@@ -56,7 +56,9 @@ automation has been verified independently.
    A shepherdWake is never a message to answer. Missed provider IDs in
    alert details can be investigated with get_event.
 6. Follow the [handoff checks](shepherd-handoff.md) before changing writers.
-   Only after separate authorization can lead mode enable dispatch.
+   Only after separate authorization can lead mode enable real dispatch.
+   The [synthetic worker exercise](shepherd-worker-pilot.md) is an optional,
+   time-limited test for the two staging observers. It grants no native launch.
    Lead also enables [bounded follow-ups](../src/shepherd/ledger.md)
    for confirmed manual assignments with a pinned wake subscription and
    workspace reply consent. Review uncertain receipts before handoff.

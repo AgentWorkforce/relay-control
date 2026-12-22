@@ -1,3 +1,4 @@
+import { pilotOpen, requirePilotWorker } from "./worker-pilot.js";
 import { decryptSecret } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
 import type { ChatEventsWorker } from "../mcp/chatgpt-events/worker.js";
@@ -8,8 +9,10 @@ import { completeFollowUp, reserveFollowUp, type FollowUp } from "./ledger.js";
 
 export type FollowUpTransport = Pick<ChatEventsWorker["options"], "client" | "gate" | "keyring">;
 
-async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp) {
-  if (b.mode !== "lead" || !b.wakeSubscriptionIds?.length || b.agentId === item.recipient ||
+async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp, at:Date) {
+  if (item.pilotRoot) await requirePilotWorker(tx,b,at,item.recipient,item.name);
+  else if (b.mode!=="lead") return;
+  if (!b.wakeSubscriptionIds?.length || b.agentId === item.recipient ||
       b.agentName === item.name || await replyPreference(tx, b.grantId, b.participantId) !== "workspace") return;
   const row = (await tx.query<{token_ciphertext:string; relaygate_agent_id:string|null; relaycast_workspace_id:string}>(
     `SELECT p.token_ciphertext,p.relaygate_agent_id,p.relaycast_workspace_id
@@ -24,10 +27,9 @@ async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp) {
 
 // Internal only. The worker cannot select a recipient, supply text or mint
 // approval, and has no workspace credential or fallback sender.
-export async function deliverFollowUp(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp,
-  pinnedSubscription: (tx:SqlExecutor,b:ShepherdBinding,now:Date) => Promise<string | undefined>,
+async function dispatchRoot(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp,
   signal: AbortSignal, now?: Date) {
-  const row = await authorize(db, b, item);
+  const row = await authorize(db, b, item, now ?? new Date());
   if (!row) return;
   const via = row.relaygate_agent_id ? transport.gate : transport.client;
   if (!via) return;
@@ -48,16 +50,34 @@ export async function deliverFollowUp(db: Database, transport: FollowUpTransport
   const conversation = conversations[0];
   if (!conversation || conversations.length !== 1) return;
   const page = await via.listMessages(token, conversation.id, {signal, limit:1, before:String(BigInt(item.parent)+1n)});
-  if (!page.messages.some(m => m.id === item.parent && m.sender === b.agentName)) return;
+  if (!page.messages.some(m => m.id === item.parent && m.sender === b.agentName &&
+    (!item.pilotRoot || m.text===item.pilotRoot))) return;
+  return {row,via,token,conversation};
+}
+
+export async function verifiedPilotReceipt(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp) {
+  return !!item.pilotRoot && !!await dispatchRoot(db,transport,b,item,AbortSignal.timeout(5000));
+}
+
+export async function deliverFollowUp(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp,
+  pinnedSubscription: (tx:SqlExecutor,b:ShepherdBinding,now:Date) => Promise<string | undefined>,
+  signal: AbortSignal, now?: Date) {
+  const root=await dispatchRoot(db,transport,b,item,signal,now);
+  if (!root) return;
+  const {row,via,token,conversation}=root;
   const attempt = await db.transaction(async tx => {
     const at = now ?? new Date();
     if (!await pinnedSubscription(tx, b, at)) return;
-    const current = await authorize(tx, b, item);
+    const current = await authorize(tx, b, item, at);
     if (!current || current.token_ciphertext !== row.token_ciphertext || current.relaygate_agent_id !== row.relaygate_agent_id ||
         current.relaycast_workspace_id !== row.relaycast_workspace_id) return;
     return reserveFollowUp(tx, b, item, at);
   }, signal);
   if (!attempt) return;
+  if (item.pilotRoot && b.workerPilot) {
+    if (!pilotOpen(b,new Date())) return;
+    signal=AbortSignal.any([signal,AbortSignal.timeout(Math.max(0,Date.parse(b.workerPilot.expiresAt)-Date.now()))]);
+  }
   signal.throwIfAborted();
   const sent = await via.replyToMessage({token, signal, parentId:item.parent, idempotencyKey:"shepherd-follow-up:"+attempt.id,
     text:`Please report progress or blockers on task ${item.taskId}, generation ${attempt.generation}. Reply with the next status report (sequence ${attempt.sequence} or later). Omit private details.`});

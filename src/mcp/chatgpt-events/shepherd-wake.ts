@@ -180,7 +180,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
           { ...principal, relaycastWorkspaceId: relay },
           payload.data,
           true,
-          binding.mode === "lead",
+          binding.mode === "lead" || !!binding.workerPilot?.workers.some(w=>w.id===payload.data.senderAgentId),
         )
       : { trustedSender: false, replyMode: "never", nextSteps: "Observation only. Do not reply or take actions." };
   const event = { ...payload, eventId: row.wake_event_id, cursor: String(row.seq), ...steps };

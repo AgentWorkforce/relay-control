@@ -1,3 +1,4 @@
+import { pilotOpen } from "./worker-pilot.js";
 import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "../mcp/chatgpt-events/workspace.js";
 import { replyPreference } from "../mcp/chatgpt-events/replies.js";
 import type { ShepherdGithub } from "./read-app.js";
@@ -78,7 +79,7 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
     const change=await saveBatch(tx,b,now,batch);
     if(change) await enqueue(["github",b.workflow,batch.prior?.generation??"0"],Math.max(1,change.count),{github:change});
   }
-  const canContact = targets && b.mode === "lead" && b.wakeSubscriptionIds?.includes(subscriptionId)
+  const canContact = targets && (b.mode === "lead" || pilotOpen(b,now)) && b.wakeSubscriptionIds?.includes(subscriptionId)
     && await replyPreference(tx, b.grantId, b.participantId) === "workspace";
   const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined);
   if (sweep.items.length) {
@@ -157,7 +158,7 @@ export class ShepherdReconciler {
       try {
         const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10_000)]);
         const at=now??new Date();
-        const targets: FollowUp[] | undefined = this.transport && binding.mode === "lead" &&
+        const targets: FollowUp[] | undefined = this.transport && (binding.mode === "lead" || pilotOpen(binding,at)) &&
           binding.wakeSubscriptionIds?.length ? [] : undefined;
         const result=await this.database.transaction(tx => reconcile(tx, binding, at, undefined, targets), signal);
         if (this.transport && targets) for (const item of targets) {
