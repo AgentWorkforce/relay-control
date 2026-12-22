@@ -48,9 +48,15 @@ outbox record. A duplicate native message or explicit key retains the first
 capture. Only the live configured identity can authorize an attempt. Grant
 revocation, loss of membership, a different assigned repository, changed
 mode or History origin stops that delivery. Incoming capture is transactional.
-A selected-only sharing policy or a positive undo window blocks delivery.
-New-only requires the primary identity to have been created at or after the
-known policy start. An unknown cutoff blocks new-only delivery.
+
+Delivery checks the current caller’s effective capture policy. Only organization
+owners and admins whose roles appear in `SELFHOST_SHARING_MODE_OVERRIDE_ROLES`
+omit `sharing_mode` and `sharing_mode_since`, including deployment defaults.
+An unset override exempts nobody. For everyone else, selected-only blocks
+delivery and new-only requires a known policy start with the primary identity
+created at or after that cutoff. A positive `oops_window_seconds` blocks
+every role. The override does not grant consent to capture additional content.
+
 Tool metadata capture failure after a completed call is logged without
 changing its result. A failure at that point can lose that activity record.
 
