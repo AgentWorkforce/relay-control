@@ -17,11 +17,16 @@ automation has been verified independently.
    For rotating wake sessions, verify the interactive enrollment twice
    and pin only the exact active thisChat subscription IDs in wakeSubscriptionIds.
    Never approve a name alone. Treat evt_w callback values as credentials.
-   In the fresh wake, call get_event first with that value. Never log,
+   In each wake, call get_event first with that value. Never log,
    quote or save it. The first session to redeem it can read that single
    delivered event for ten minutes from dispatch. Only a verified DM with
    replyMode answer allows one threaded send_relay_message attempt. Use
-   the returned canonical eventId for automatic_event_id. Never fall back
+   the returned eventId for automatic_event_id and keep both values private.
+   The wake eventId is specific to this delivery. It differs from the journal
+   ID in the interactive chat, which remains the deduplication key. A reused
+   host session still needs a fresh callback proof for each new event.
+   During upgrade, drain outstanding wakes before changing versions since
+   the previous reply identifier will be rejected. Never fall back
    to a manual send. A failed send may already have reached the recipient.
    Reconcile delivery in the interactive chat. Recheck pins after renewal.
 3. Set SELFHOST_REPO_SHEPHERDS through the operator deployment configuration

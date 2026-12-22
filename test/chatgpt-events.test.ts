@@ -2395,11 +2395,12 @@ test("rotating shepherd wake diagnostics contain only static outcomes, even for 
   await f.deny(session, "get_event", {eventId:alias});
   expect("read_request", "read_fresh_session", "read_error");
   await f.database.query("ALTER TABLE shepherd_wake_sessions DROP CONSTRAINT test_private_failure");
-  assert.equal((await f.get(alias, session)).eventId, canonical);
+  reply.automatic_event_id = (await f.get(alias, session)).eventId;
+  assert.notEqual(reply.automatic_event_id, canonical);
   expect("read_request", "read_fresh_session", "read_success");
   const other = await f.deliver("private second prompt");
   expect("callback_attempt", "callback_accepted");
-  await f.deny(session, "get_event", {eventId:other.alias});
+  await f.deny(session, "get_event", {eventId:"evt_w"+"0".repeat(32)});
   expect("read_request", "read_claimed_session", "read_unavailable");
   await f.deny(session, "send_relay_message", {...reply, owner_approval:{secret:"private"}});
   expect("reply_claimed_session", "reply_invalid");
@@ -2433,6 +2434,32 @@ test("rotating shepherd wake diagnostics distinguish lost and refused callbacks 
   ]);
 });
 
+test("rotating shepherd wake isolates simultaneous events on one reused transport session", async t => {
+  const f = await rotatingWakeFixture(t);
+  const session = "shared-transport";
+  const first = await f.deliver("first");
+  const second = await f.deliver("second");
+  const a = (await f.get(first.alias, session)).eventId;
+  const b = (await f.get(second.alias, session)).eventId;
+  assert.notEqual(a, b);
+  assert.equal((await f.get(first.alias, session)).eventId, a);
+  for (const id of [first.canonical, second.canonical, a, b]) {
+    await f.deny(session, "get_event", { eventId: id });
+  }
+  await f.deny(session, "send_relay_message", first.reply);
+  await f.deny(session, "send_relay_message", second.reply);
+  await f.deny(session, "send_relay_message", { ...second.reply, automatic_event_id: a });
+  await f.deny(session, "send_relay_message", { ...first.reply, automatic_event_id: b });
+  await f.deny(session, "send_relay_message", { ...first.reply, automatic_event_id: a, text: b });
+  await f.deny("different", "send_relay_message", { ...first.reply, automatic_event_id: a });
+  await f.deny("different", "get_event", { eventId: second.alias });
+  await f.tool("send_relay_message", { ...second.reply, automatic_event_id: b }, session);
+  await f.tool("send_relay_message", { ...first.reply, automatic_event_id: a }, session);
+  await f.deny(session, "send_relay_message", { ...first.reply, automatic_event_id: a });
+  await f.deny(session, "shepherd_ledger", { action: "list" });
+  await f.noNewIdentity();
+});
+
 test("rotating shepherd wake claims a single DM for one session without granting an identity", async t => {
   const f = await rotatingWakeFixture(t);
   const { alias, canonical, reply } = await f.deliver("ping");
@@ -2440,7 +2467,9 @@ test("rotating shepherd wake claims a single DM for one session without granting
   await f.deny(session, "get_event", { eventId: canonical });
   await f.deny(session, "send_relay_message", reply);
   const event = await f.get(alias, session);
-  assert.equal(event.eventId, canonical);
+  assert.notEqual(event.eventId, canonical);
+  await f.deny(session, "send_relay_message", reply);
+  reply.automatic_event_id = event.eventId;
   assert.equal(event.data.text, "ping");
   assert.equal(event.trustedSender, true);
   assert.ok(!JSON.stringify(event).includes(alias));
@@ -2475,18 +2504,18 @@ test("rotating shepherd wake claims a single DM for one session without granting
 test("rotating shepherd wake enforces expiry and rechecks consent and subscription before sending", async t => {
   const f = await rotatingWakeFixture(t);
   const expired = await f.deliver("expired claim");
-  await f.get(expired.alias, "first");
+  expired.reply.automatic_event_id = (await f.get(expired.alias, "first")).eventId;
   const stale = await f.deliver("expired callback");
   f.advance(10 * 60_000);
   await f.deny("first", "send_relay_message", expired.reply);
   await f.deny("late", "get_event", { eventId: stale.alias });
   const revoked = await f.deliver("consent changed");
-  await f.get(revoked.alias, "second");
+  revoked.reply.automatic_event_id = (await f.get(revoked.alias, "second")).eventId;
   await f.consent(false);
   await f.deny("second", "send_relay_message", revoked.reply);
   await f.consent(true);
   const stopped = await f.deliver("subscription revoked");
-  await f.get(stopped.alias, "third");
+  stopped.reply.automatic_event_id = (await f.get(stopped.alias, "third")).eventId;
   const pending = await f.deliver("unclaimed");
   await f.unsubscribe("shepherd");
   await f.deny("third", "send_relay_message", stopped.reply);
@@ -2503,6 +2532,7 @@ test("rotating shepherd wake can read untrusted or notes-only DMs but cannot rep
     const { alias, reply } = await f.deliver(session, trusted);
     const event = await f.get(alias, session);
     assert.equal(event.data.text, session);
+    reply.automatic_event_id = event.eventId;
     assert.equal(event.trustedSender, false);
     if (trusted) assert.equal(event.replyMode, "notes-only");
     await f.deny(session, "send_relay_message", reply);
@@ -3415,7 +3445,8 @@ test("rotating shepherd wake survives a lost callback ACK without granting early
   assert.equal(retries.length, 2);
   assert.equal(retries[0]!.body, retries[1]!.body);
   assert.deepEqual(await claim(), { ...first, attempt: 2 });
-  assert.equal((await f.get(alias, session)).eventId, canonical);
+  reply.automatic_event_id = (await f.get(alias, session)).eventId;
+  assert.notEqual(reply.automatic_event_id, canonical);
   f.advance(10 * 60_000 - 5_000);
   await f.deny(session, "send_relay_message", reply);
   await f.noNewIdentity();
@@ -3458,7 +3489,7 @@ test("rotating shepherd wake does not revive an old alias if the event is ingest
   const newAlias = JSON.parse(copies[1]!.body).eventId;
   assert.notEqual(newAlias, alias);
   await f.deny("retained", "get_event", { eventId: alias });
-  assert.equal((await f.get(newAlias, "new-receiver")).eventId, canonical);
+  assert.notEqual((await f.get(newAlias, "new-receiver")).eventId, canonical);
 });
 
 test("rotating shepherd wake waits for a replacement pin without burning attempts and reads mentions only", async t => {
@@ -3659,10 +3690,11 @@ for (const route of ["after send", "queued then refresh", "never refreshed", "sa
   const message=[...f.world.messages.values()].find(row=>row.text===text)!;message.created_at=f.clock().toISOString();
   await f.tool("get_recent_events",{},"work");
   const canonical=(await f.database.query("SELECT id FROM mcp_chat_events WHERE payload->'data'->>'messageId'=$1",[message.id])).rows[0]!.id as string;
-  let alias:string|undefined;
+  let alias:string|undefined, replyId:string|undefined;
   if(route==="after send"){
    await f.worker.deliver();alias=f.callbacks.at(-1)!.eventId;
-   assert.equal((await f.get(alias,"moving-wake-receiver")).eventId,canonical);
+   replyId=(await f.get(alias,"moving-wake-receiver")).eventId;
+   assert.notEqual(replyId,canonical);
   }
   const before=f.callbacks.length;
   f.messaging.relayWorkspaceId="wake-B";await f.database.query("UPDATE workspaces SET relaycast_workspace_id='wake-B' WHERE id=$1",[f.owner.workspaceId]);
@@ -3672,7 +3704,7 @@ for (const route of ["after send", "queued then refresh", "never refreshed", "sa
   await f.deny("work","get_event",{eventId:canonical});
   if(alias){
    await f.deny("moving-wake-receiver","get_event",{eventId:alias});
-   await f.deny("moving-wake-receiver","send_relay_message",{automatic_event_id:canonical,as:f.agent,to:"test-peer",reply_to:message.id,text:"must stay closed"});
+   await f.deny("moving-wake-receiver","send_relay_message",{automatic_event_id:replyId,as:f.agent,to:"test-peer",reply_to:message.id,text:"must stay closed"});
   }else assert.equal((await f.database.query("SELECT count(*)::int AS n FROM shepherd_wake_claims WHERE event_id=$1",[canonical])).rows[0]!.n,0);
   await f.database.query("UPDATE workspaces SET relaycast_workspace_id='fake-workspace' WHERE id=$1",[f.owner.workspaceId]);
   await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='fake-workspace' WHERE workspace_id=$1",[f.owner.workspaceId]);f.messaging.relayWorkspaceId="fake-workspace";
@@ -3687,7 +3719,7 @@ test("workspace isolation rotating aliases refuse unknown-origin reads and repli
  await f.deny("origin-receiver","get_event",{eventId:alias});
  assert.equal((await f.database.query("SELECT session_hash FROM shepherd_wake_claims WHERE event_id=$1",[canonical])).rows[0]!.session_hash,null);
  await f.database.query("UPDATE mcp_chat_events SET relay_workspace_id='fake-workspace' WHERE id=$1",[canonical]);
- await f.get(alias,"origin-receiver");
+ reply.automatic_event_id=(await f.get(alias,"origin-receiver")).eventId;
  await f.database.query("UPDATE mcp_chat_events SET relay_workspace_id=NULL WHERE id=$1",[canonical]);
  await f.deny("origin-receiver","send_relay_message",reply);
  assert.equal((await f.database.query("SELECT replied_at FROM shepherd_wake_claims WHERE event_id=$1",[canonical])).rows[0]!.replied_at,null);
@@ -3746,7 +3778,7 @@ test("worker report ingestion verifies assignment before callback, keeps rotatin
   assert.equal(wake.trustedSender, false);
   assert.equal(wake.replyMode, "notes-only");
   assert.equal((await f.get(canonical, "work")).trustedSender, false);
-  await f.deny("worker-wake", "send_relay_message", reply);
+  await f.deny("worker-wake", "send_relay_message", { ...reply, automatic_event_id: wake.eventId });
   await f.deny("work", "send_relay_message", reply);
   await f.deny("worker-wake", "shepherd_report", { eventId: canonical });
   await f.deny("worker-wake", "shepherd_ledger", { action: "get", taskId: f.taskId });
