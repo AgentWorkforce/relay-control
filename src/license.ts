@@ -10,6 +10,7 @@ export type LicenseWarning = "invalid" | "grace" | "expired" | "over-cap";
 type Deployment = {
   org: string;
   activeHumanIds: Iterable<string>;
+  activeAgentIds?: Iterable<string>;
   token?: string;
 };
 
@@ -19,10 +20,11 @@ function decode(part: string): Buffer {
   return bytes;
 }
 
-// The caller supplies canonical human IDs from the control plane. No feature
-// gates, mutations, outbound requests or logging of token contents.
+// The caller supplies canonical human IDs (and optionally active production
+// agent IDs) from the control plane. No feature gates, mutations, outbound
+// requests or logging of token contents.
 export function licenseWarnings(
-  { org, activeHumanIds, token }: Deployment,
+  { org, activeHumanIds, activeAgentIds, token }: Deployment,
   now = Math.floor(Date.now() / 1000),
   publicKey: KeyObject = issuer,
 ): LicenseWarning[] {
@@ -37,6 +39,7 @@ export function licenseWarnings(
       !org.trim() || claims.org !== org ||
       !Number.isSafeInteger(claims.expiry) || claims.expiry <= 0 ||
       !Number.isSafeInteger(claims.seats) || claims.seats < 0 ||
+      (claims.agents !== undefined && (!Number.isSafeInteger(claims.agents) || claims.agents < 0)) ||
       !Array.isArray(claims.features) ||
       !claims.features.every((feature: unknown) => typeof feature === "string" && feature.trim())
     ) return ["invalid"];
@@ -45,7 +48,12 @@ export function licenseWarnings(
     if (now >= claims.expiry) {
       warnings.push(now < claims.expiry + graceSeconds ? "grace" : "expired");
     }
-    if (new Set(activeHumanIds).size > claims.seats) warnings.push("over-cap");
+    const overSeats = new Set(activeHumanIds).size > claims.seats;
+    const overAgents =
+      claims.agents !== undefined &&
+      activeAgentIds !== undefined &&
+      new Set(activeAgentIds).size > claims.agents;
+    if (overSeats || overAgents) warnings.push("over-cap");
     return warnings;
   } catch {
     return ["invalid"];
