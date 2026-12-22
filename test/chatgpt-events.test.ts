@@ -2439,8 +2439,9 @@ test("rotating shepherd wake isolates simultaneous events on one reused transpor
   const session = "shared-transport";
   const first = await f.deliver("first");
   const second = await f.deliver("second");
-  const a = (await f.get(first.alias, session)).eventId;
-  const b = (await f.get(second.alias, session)).eventId;
+  const [{ eventId: a }, { eventId: b }] = await Promise.all([
+    f.get(first.alias, session), f.get(second.alias, session),
+  ]);
   assert.notEqual(a, b);
   // The legacy reply predicate matches neither new claim on rollback.
   const rows = await f.database.query(`SELECT c.session_hash=w.session_hash AS legacy,
