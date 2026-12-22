@@ -172,6 +172,11 @@ Configuration (all read once at start-up; errors name the variable only):
 | `SELFHOST_HISTORY_UPLOAD_KMS_KEY_ARN` | KMS key every object must be encrypted with; required on AWS; optional key id with an endpoint |
 | `SELFHOST_HISTORY_UPLOAD_WITNESS_KEY` (or `_FILE`) | witness HMAC key: base64url of 32 random bytes, shared with the pipeline consumer (must decode to at least 32 bytes) |
 | `SELFHOST_HISTORY_UPLOAD_MAX_OBJECT_BYTES` | per-object cap reported to clients (default 2097152, 1024 to 104857600) |
+| `SELFHOST_HISTORY_UPLOAD_ORG_FENCE_AUTHORITY` | `off` (default) or `on`: write a new organization's fence-authority marker while creating it (below); needs `SELFHOST_HISTORY_UPLOAD_DIRECT` and the `_REARM_*` settings |
+| `SELFHOST_HISTORY_UPLOAD_REARM_NAMESPACE` / `_CRONJOB` | the serving re-arm sweeper's namespace and CronJob a pass receipt must name |
+| `SELFHOST_HISTORY_UPLOAD_REARM_IMAGE_DIGESTS` / `_GIT_SHAS` | comma lists of trusted sweeper builds (`sha256:<64 hex>` / 40 hex); at least one entry |
+| `SELFHOST_HISTORY_UPLOAD_REARM_LEDGER_BUCKET` | the sweeper's separate ledger bucket, when it has one |
+| `SELFHOST_HISTORY_UPLOAD_REARM_MAX_AGE_SECONDS` | freshness of the sweeper pass, 60 to 1800 (default 1800) |
 
 Request: `{ originId, kind: "sts" | "presigned", keys? }`. `keys` is 1 to 64
 `{ key, sha256 }` objects with unique keys, required for `presigned` and
@@ -281,6 +286,62 @@ to the ingest edge).
 Open item: the `s3:if-none-match` session-policy condition must be proven
 against AWS before an operator sets `SELFHOST_HISTORY_UPLOAD_DIRECT=on`; run
 `allowlist` first.
+
+#### New-organization fence authority
+
+The ingest edge admits an organization's direct uploads only once its
+marker `<keyRoot>/.ledger/fence-authority/<org>.json` exists. Existing
+organizations get it from the protected backlog-ops `marker-execute` run.
+With `SELFHOST_HISTORY_UPLOAD_ORG_FENCE_AUTHORITY=on`, Control writes the
+marker of an organization it creates (bootstrap, self-serve, personal at
+sign-in, and `POST /api/v1/organizations`) inside the creating transaction,
+after the INSERT and before COMMIT
+(`src/history-upload/fence-authority.ts`, relayhistory-pipeline#627).
+Imported and existing organizations never get one this way.
+
+Until COMMIT the new id exists only in that transaction, so no desktop,
+credential, privacy journal, legacy admission, queued work, erase or reset
+can name it: that, not a SQL snapshot, is the empty-ledger proof, and it
+holds through publication. On top of it Control checks, in order, and skips
+(commits the organization without a marker, so it stays gated and takes the
+protected process) on any doubt:
+
+1. the marker key: a valid marker for the org is verified and kept; anything
+   else is left alone;
+2. no object version or delete marker under `<keyRoot>/<org>/`,
+   `<keyRoot>/.admission-inbox/<org>/` or `<keyRoot>/.upload-inbox/<org>/`;
+3. no deployment-wide stop (`.ledger/fence-authority/.stop.json`);
+4. a fresh, clean, full pass receipt of the configured sweeper
+   (`SELFHOST_HISTORY_UPLOAD_REARM_*`) in the org's own scope or `.all`,
+   judged exactly as the pipeline's `freshSweeperPass` judges it and re-judged
+   at the instant the doc carries. Control only reads receipts.
+
+Then one create-only PUT (`If-None-Match: *`, SSE-KMS with the configured
+key) of the pipeline's exact doc, read back byte for byte. A PUT whose result
+is unknown (timeout, 5xx, unreadable or mismatched readback, an unexplained
+lost race) refuses the creation with 503 (`not_ready` on identity routes,
+`org_fence_authority_uncertain` on `POST /api/v1/organizations`) and rolls
+it back, because the write could still land after writers exist. Each
+attempt logs `history_upload.org_fence_authority` with the outcome
+(`written`, `present`, `skipped_*`, `failed`, `uncertain`), the organization
+id and a reason code.
+
+Before an operator turns it on, the pipeline owners attest what Control
+cannot check: `INGEST_S3_FENCE_MIRROR` on in every serving Worker
+(`controlMirror`), and the Worker's legacy HTTP admission refusing any org
+that has a marker (`workerHttpAdmission`). Rollback: set the flag `off`.
+Markers already written stay (nothing deletes them); those organizations
+keep uploading directly.
+
+Control's process role needs, on the Locker bucket only: `s3:PutObject` on
+`<keyRoot>/.ledger/fence-authority/*.json` with `s3:if-none-match` present
+and the SSE-KMS key pinned (deny the dot-named `.stop.json` and
+`.ledger-home.json`); `s3:GetObject` there and on
+`<keyRoot>/.ledger/rearm-sweeper/passes/*`; `s3:ListBucket` and
+`s3:ListBucketVersions` limited by `s3:prefix` to the marker and receipt
+prefixes and the three org prefixes above; `kms:GenerateDataKey` (marker
+ARNs, via S3) and `kms:Decrypt` (via S3). No `DeleteObject`, no write under
+`.ledger/rearm-sweeper/`, no write anywhere else.
 
 ## Served views
 

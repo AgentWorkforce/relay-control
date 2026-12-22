@@ -15,6 +15,7 @@ import { loginPage } from "../src/identity/pages.js";
 import { bootstrapOnce, relaycastProvisioner, startBootstrap, type RelaycastProvisioner } from "../src/identity/bootstrap.js";
 import type { Mailer, OutgoingEmail } from "../src/identity/mailer.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
+import type { OrgFenceAuthorityHook, ProvisionOutcome } from "../src/history-upload/fence-authority.js";
 import { encryptSecret } from "../src/crypto.js";
 import { signupSourceFromNext } from "../src/identity/signup-source.js";
 
@@ -233,6 +234,8 @@ async function setup(t: test.TestContext, options: {
    * common/organizations and to the tenant issuer otherwise.
    */
   microsoft?: { tenant?: string; discoveryIssuer?: string };
+  /** The new-organization fence-authority hook (src/history-upload/fence-authority.ts). */
+  orgFenceAuthority?: OrgFenceAuthorityHook;
 } = {}) {
   const database = new PGliteDatabase();
   await migrate(database);
@@ -296,6 +299,7 @@ async function setup(t: test.TestContext, options: {
     autoJoinDomains: identityConfig.autoJoinDomains,
     ...(options.multi ? { tenancy: identityConfig.tenancy, provisioner } : {}),
     issueSession: (tx, session) => store.issueBrowserSession(tx, session),
+    ...(options.orgFenceAuthority ? { orgFenceAuthority: options.orgFenceAuthority } : {}),
   });
   const identity = createIdentityModule({
     config: identityConfig,
@@ -1698,6 +1702,45 @@ async function currentOrganization(origin: string, cookie: string): Promise<stri
   assert.equal(session.status, 200, session.text);
   return session.body.currentOrganization.id;
 }
+
+test("multi: personal and self-serve organizations get their fence-authority marker before COMMIT; uncertain refuses the creation", async (t) => {
+  let outcome: ProvisionOutcome = "written";
+  const calls: string[] = [];
+  const ctx = await setup(t, { multi: true, orgFenceAuthority: { provision: async (organizationId) => { calls.push(organizationId); return outcome; } } });
+  const organizationIds = async () =>
+    (await ctx.database.query<{ id: string }>("SELECT id FROM organizations")).rows.map((row) => row.id);
+  // The bootstrap organization setup created was provisioned too.
+  assert.deepEqual(calls, await organizationIds());
+  calls.length = 0;
+
+  // Personal organization at first sign-in.
+  const person = await oidcSignIn(ctx, { email: "maker@elsewhere.test", name: "Maker" });
+  assert(person.cookie, person.callback.text);
+  const personal = (await call(ctx.origin, "/cloud/api/auth/session", { cookie: person.cookie })).body.currentOrganization.id;
+  assert.deepEqual(calls, [personal]);
+
+  // Self-serve.
+  const created = await call(ctx.origin, "/cloud/api/v1/organizations", { method: "POST", cookie: person.cookie, json: { name: "Second" } });
+  assert.equal(created.status, 201, created.text);
+  assert.deepEqual(calls, [personal, created.body.id ?? created.body.organization?.id]);
+
+  // A gated outcome still creates the organization.
+  outcome = "skipped_sweeper";
+  const gated = await call(ctx.origin, "/cloud/api/v1/organizations", { method: "POST", cookie: person.cookie, json: { name: "Gated" } });
+  assert.equal(gated.status, 201, gated.text);
+
+  // Uncertain: refused and rolled back, so the id is never committed.
+  outcome = "uncertain";
+  const before = await organizationIds();
+  const refused = await call(ctx.origin, "/cloud/api/v1/organizations", { method: "POST", cookie: person.cookie, json: { name: "Doomed" } });
+  assert.equal(refused.status, 503, refused.text);
+  assert.equal(calls.length, 4);
+  assert.ok(!(await organizationIds()).includes(calls[3]!), "the uncertain id was never committed");
+  assert.deepEqual((await organizationIds()).sort(), before.sort());
+  const stranger = await oidcSignIn(ctx, { email: "stranger@elsewhere.test", name: "Stranger" });
+  assert.equal(stranger.cookie, null, "no personal organization either");
+  assert.deepEqual((await organizationIds()).sort(), before.sort());
+});
 
 test("multi: personalOrgSignupEnabled kill switch overrides the env default; null restores it", async (t) => {
   const ctx = await setup(t, { multi: true });

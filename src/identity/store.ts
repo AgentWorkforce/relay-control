@@ -15,6 +15,7 @@ import {
 } from "../tenancy.js";
 import type { RelaycastProvisioner } from "./bootstrap.js";
 import type { SignupSource } from "./signup-source.js";
+import { provisionBeforeCommit, type OrgFenceAuthorityHook } from "../history-upload/fence-authority.js";
 
 /** `guest` is the limited role: a member of the organization with the least authority. */
 export type Role = "owner" | "admin" | "member" | "guest";
@@ -28,6 +29,10 @@ export class IdentityError extends Error {
     super(message);
   }
 }
+
+/** An unconfirmed fence-authority marker write rolls the creation back (src/history-upload/fence-authority.ts). */
+const fenceAuthorityUncertain = () =>
+  new IdentityError(503, "not_ready", "Agent Relay couldn't finish setting up your organization. Try again in a minute.");
 
 export type Invitation = {
   id: string;
@@ -247,6 +252,11 @@ export class IdentityStore {
       adminEmails?: string[];
       /** How a workspace this store creates starts (src/workspace-create.ts). */
       newWorkspace?: NewWorkspaceOptions;
+      /**
+       * Writes a new organization's fence-authority marker before COMMIT
+       * (src/history-upload/fence-authority.ts). Never throws.
+       */
+      orgFenceAuthority?: OrgFenceAuthorityHook | null;
     },
   ) {}
 
@@ -400,6 +410,8 @@ export class IdentityStore {
           action: "organization.self_serve_create",
           target: name,
         });
+        // Before COMMIT: nothing outside this transaction knows the id yet.
+        await provisionBeforeCommit(this.options.orgFenceAuthority, id, fenceAuthorityUncertain);
         const created = { id, name, owner: { id: input.userId, email: input.email }, workspace: { id: workspaceId, name: "Default" } };
         bodyCompleted = true;
         return created;
@@ -586,6 +598,8 @@ export class IdentityStore {
         await tx.query("INSERT INTO organizations (id, name) VALUES ($1, $2)", [organizationId, bootstrap.organizationName]);
         created = true;
         await recordAudit(tx, { organizationId, actor: BOOTSTRAP_ACTOR, action: "organization.bootstrap", target: bootstrap.organizationName });
+        // Before COMMIT: nothing outside this transaction knows the id yet.
+        await provisionBeforeCommit(this.options.orgFenceAuthority, organizationId, fenceAuthorityUncertain);
       }
       let adminGranted = false;
       if (bootstrap.adminEmail && (created || state.rows[0]?.admin_email !== bootstrap.adminEmail)) {
@@ -1005,6 +1019,8 @@ export class IdentityStore {
           action: "organization.personal_create",
           target: `${organizationName} via=${input.method}`,
         });
+        // Before COMMIT: nothing outside this transaction knows the id yet.
+        await provisionBeforeCommit(this.options.orgFenceAuthority, organizationId, fenceAuthorityUncertain);
         const result = await this.finishSignIn(tx, context, organizationId, input.method, input.onSignedIn);
         bodyCompleted = true;
         return result;

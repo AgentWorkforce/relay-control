@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { createHash, createPrivateKey, type KeyObject } from "node:crypto";
 import { isIP } from "node:net";
 import type { EncryptionKey, EncryptionKeyring } from "./crypto.js";
+import { validRearmExpectation, type RearmPassExpectation } from "./history-upload/rearm-receipt.js";
 import { trustedProxyHops } from "./auth/device-approval.js";
 import {
   isAcquisitionIdentifier,
@@ -287,6 +288,15 @@ export interface HistoryUploadConfig {
   /** HMAC key bytes for the privacy witness, shared with the pipeline consumer. Never logged. */
   witnessKey: Buffer;
   maxObjectBytes: number;
+  /**
+   * SELFHOST_HISTORY_UPLOAD_ORG_FENCE_AUTHORITY (off | on, default off): on,
+   * Control writes a new organization's fence-authority marker while it
+   * creates the organization (src/history-upload/fence-authority.ts,
+   * relayhistory-pipeline#627), once it has proved a fresh pass of the
+   * expected re-arm sweeper (SELFHOST_HISTORY_UPLOAD_REARM_*) covers it.
+   * Absent means off.
+   */
+  orgFenceAuthority?: { rearm: { expectation: RearmPassExpectation; maxAgeMs: number } };
 }
 
 export type DesktopFeedSignerConfig =
@@ -1696,9 +1706,58 @@ export function loadSharingModeOverrideRoles(env: Env = process.env): readonly (
   return Object.freeze([...roles]);
 }
 
+/**
+ * The serving re-arm sweeper a pass receipt must match before Control writes
+ * a new organization's marker (src/history-upload/rearm-receipt.ts), from
+ * protected deployment config, never from the store. The same facts as the
+ * pipeline's BACKLOG_OPS_REARM_* variables:
+ * SELFHOST_HISTORY_UPLOAD_REARM_NAMESPACE and _CRONJOB (the CronJob),
+ * _IMAGE_DIGESTS and/or _GIT_SHAS (comma lists; at least one entry),
+ * _LEDGER_BUCKET (its INGEST_REARM_LEDGER_BUCKET, when separate) and
+ * _MAX_AGE_SECONDS (60 to 1800, default 1800).
+ */
+function loadRearmExpectation(env: Env, bucket: string): { expectation: RearmPassExpectation; maxAgeMs: number } {
+  const list = (name: string) => (env[name] ?? "").split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
+  const imageDigests = list("SELFHOST_HISTORY_UPLOAD_REARM_IMAGE_DIGESTS");
+  const gitShas = list("SELFHOST_HISTORY_UPLOAD_REARM_GIT_SHAS");
+  const expectation: RearmPassExpectation = {
+    bucket,
+    ledgerBucket: env.SELFHOST_HISTORY_UPLOAD_REARM_LEDGER_BUCKET?.trim() || null,
+    writer: {
+      namespace: env.SELFHOST_HISTORY_UPLOAD_REARM_NAMESPACE?.trim() ?? "",
+      cronJobName: env.SELFHOST_HISTORY_UPLOAD_REARM_CRONJOB?.trim() ?? "",
+    },
+    revisions: {
+      ...(imageDigests.length > 0 ? { imageDigests } : {}),
+      ...(gitShas.length > 0 ? { gitShas } : {}),
+    },
+  };
+  if (!validRearmExpectation(expectation)) {
+    throw new Error("SELFHOST_HISTORY_UPLOAD_ORG_FENCE_AUTHORITY=on requires SELFHOST_HISTORY_UPLOAD_REARM_NAMESPACE, "
+      + "SELFHOST_HISTORY_UPLOAD_REARM_CRONJOB and SELFHOST_HISTORY_UPLOAD_REARM_IMAGE_DIGESTS (sha256:<64 hex>) or "
+      + "SELFHOST_HISTORY_UPLOAD_REARM_GIT_SHAS (40 hex); SELFHOST_HISTORY_UPLOAD_REARM_LEDGER_BUCKET, when set, must be "
+      + "another bucket");
+  }
+  const rawAge = env.SELFHOST_HISTORY_UPLOAD_REARM_MAX_AGE_SECONDS?.trim();
+  const seconds = !rawAge ? 1800 : /^\d+$/.test(rawAge) ? Number(rawAge) : Number.NaN;
+  if (!Number.isInteger(seconds) || seconds < 60 || seconds > 1800) {
+    throw new Error("SELFHOST_HISTORY_UPLOAD_REARM_MAX_AGE_SECONDS must be an integer from 60 to 1800");
+  }
+  return { expectation, maxAgeMs: seconds * 1000 };
+}
+
 export function loadHistoryUploadConfig(env: Env = process.env): HistoryUploadConfig | null {
   const mode = env.SELFHOST_HISTORY_UPLOAD_DIRECT?.trim() || "off";
-  if (mode === "off") return null;
+  const fenceAuthority = env.SELFHOST_HISTORY_UPLOAD_ORG_FENCE_AUTHORITY?.trim() || "off";
+  if (fenceAuthority !== "off" && fenceAuthority !== "on") {
+    throw new Error("SELFHOST_HISTORY_UPLOAD_ORG_FENCE_AUTHORITY must be off or on");
+  }
+  if (mode === "off") {
+    if (fenceAuthority === "on") {
+      throw new Error("SELFHOST_HISTORY_UPLOAD_ORG_FENCE_AUTHORITY requires SELFHOST_HISTORY_UPLOAD_DIRECT allowlist or on");
+    }
+    return null;
+  }
   if (mode !== "allowlist" && mode !== "on") {
     throw new Error("SELFHOST_HISTORY_UPLOAD_DIRECT must be off, allowlist or on");
   }
@@ -1777,6 +1836,7 @@ export function loadHistoryUploadConfig(env: Env = process.env): HistoryUploadCo
     storeCredentials,
     witnessKey,
     maxObjectBytes,
+    ...(fenceAuthority === "on" ? { orgFenceAuthority: { rearm: loadRearmExpectation(env, bucket) } } : {}),
   };
 }
 
