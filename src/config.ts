@@ -1,3 +1,4 @@
+import { loadShepherdReadApp, type ShepherdReadApp } from "./shepherd/read-app.js";
 import { MemoryPolicyError, parseMemoryPolicy, type MemoryPolicy } from "@agent-relay/spawn-placement";
 import { loadMcpOAuthConfig, type McpOAuthConfig } from "./mcp/oauth/config.js";
 import { loadCursorCloudConfig, type CursorCloudConfig } from "./mcp/cursor-cloud.js";
@@ -22,6 +23,7 @@ import { issuingApprovalEnvironment } from "./delegation/scope.js";
 export type ExtraSite = { dashboardOrigin: string; apiOrigin: string };
 
 export type SelfhostConfig = {
+  shepherdReadApp?: ShepherdReadApp | null;
   githubApp?: GithubAppConfig | null;
   databaseUrl: string;
   publicBaseUrl: string;
@@ -644,6 +646,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
   }
   const introspection = { ...loadedIntrospection, introspectAudiences };
   assertHistoryIntrospection(introspection, relayhistoryAudiences, sessionReadApi.publicUrl);
+  const mcpOAuth = loadMcpOAuthConfig(env, name => readSecret(env, name), serviceUrl(env, "SELFHOST_PUBLIC_URL"));
   return {
     databaseUrl: loadDatabaseUrl(env),
     publicBaseUrl: serviceUrl(env, "SELFHOST_PUBLIC_URL"),
@@ -673,7 +676,8 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     encryptionKeyring: loadEncryptionKeyring(env),
     ...loadAdminConfig(env, serviceUrl(env, "SELFHOST_PUBLIC_URL")),
     factory: loadFactoryConfig(env, introspection),
-    mcpOAuth: loadMcpOAuthConfig(env, name => readSecret(env, name), serviceUrl(env, "SELFHOST_PUBLIC_URL")),
+    mcpOAuth,
+    shepherdReadApp: loadShepherdReadApp(env, mcpOAuth.shepherds),
     cursorCloud: loadCursorCloudConfig(env),
     historyUpload: loadHistoryUploadConfig(env),
     capturePolicyUploads: loadCapturePolicyUploads(env),

@@ -153,7 +153,14 @@ export async function runShepherdGithub(
   if (!parsed.success) return { error: "invalid_github_request" };
   const request = route(parsed.data);
   if (!request) return { error: "invalid_github_request" };
-  const github = context.taskGithub;
+  const scoped = context.shepherdGithub?.({ ...scope, workspaceId: context.workspace.id });
+  if (scoped && ["run", "runs", "jobs"].includes(parsed.data.action) && !scoped.optionalReads.includes("actions")) {
+    return { error: "github_actions_unavailable" };
+  }
+  if (scoped && ["deployments", "deployment_statuses"].includes(parsed.data.action) && !scoped.optionalReads.includes("deployments")) {
+    return { error: "github_deployments_unavailable" };
+  }
+  const github = scoped ?? context.taskGithub;
   if (!github || !/^[1-9]\d{0,15}$/.test(scope.repoId)) return { error: "github_unavailable" };
   const { action, number, cursor, page } = parsed.data;
   try {

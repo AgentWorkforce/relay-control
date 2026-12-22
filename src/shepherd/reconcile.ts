@@ -1,3 +1,4 @@
+import type { ShepherdGithub } from "./read-app.js";
 import { checkpoint, saveBatch, type WatchBatch } from "./watch-state.js";
 import { scanGithub, type WatchScan } from "./watch.js";
 import type { TaskGithub } from "../mcp/relay-task-github.js";
@@ -79,10 +80,10 @@ export class ShepherdReconciler {
   private readonly controller = new AbortController();
 
   constructor(private readonly database: Database, private readonly bindings: readonly ShepherdBinding[],
-    private readonly github?:TaskGithub) {}
+    private readonly github?:TaskGithub | ShepherdGithub) {}
 
   private async poll(b:ShepherdBinding, at:Date) {
-    const github=this.github;
+    const github=typeof this.github === "function" ? this.github(b) : this.github;
     if(!github || !b.workflow) return 0;
     const prior=await checkpoint(this.database,b);
     if(prior?.checked_at && +new Date(prior.checked_at)>+at-PERIOD) return 0;
