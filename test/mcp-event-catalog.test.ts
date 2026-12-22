@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { catalogEvent, EVENT_CATALOG, matchesEvent, type EventFilterRule } from "../src/mcp/chatgpt-events/event-catalog.js";
+import * as published from "@relayfile/mcp-events";
+import { parse } from "yaml";
+import { catalogEvent, EVENT_CATALOG, exceededDetailLimit, exceededFieldLimit, matchesEvent, omitLongFields, type EventFilterRule } from "../src/mcp/chatgpt-events/event-catalog.js";
 import { matchesGitHubPullRequestFilter, parseGitHubPullRequestArguments } from "../src/mcp/chatgpt-events/github-pull-request.js";
 import { matchesSlackMessageCreatedFilter, parseSlackMessageCreatedArguments } from "../src/mcp/chatgpt-events/slack-message.js";
 
@@ -85,15 +88,61 @@ test("a rule never widens a subscription", () => {
   assert.ok(matchesEvent({ filters, matches: (args, fields) => args.id === fields.other }, { id: 1 }, { other: 1 }), "an entry's own matcher wins");
 });
 
-test("the vendored catalogue equals the published package", async t => {
-  const name = "@relayfile/adapter-core/mcp-events";
-  const published = await import(name).catch((error: { code?: string }) => {
-    if (["ERR_MODULE_NOT_FOUND", "ERR_PACKAGE_PATH_NOT_EXPORTED"].includes(error.code ?? "")) return null;
-    throw error;
-  }) as { MCP_EVENT_CATALOG: { providerId: string; definition: { name: string }; filters?: unknown }[] } | null;
-  if (!published) return t.skip("no published @relayfile/adapter-core carries the catalogue yet (relay-control#587)");
-  for (const event of EVENT_CATALOG.events) {
-    const entry: { providerId: string; filters?: unknown } | undefined = published.MCP_EVENT_CATALOG.find(candidate => candidate.definition.name === event.name);
-    assert.deepEqual({ providerId: entry?.providerId, filters: entry?.filters }, { providerId: event.providerId, filters: event.filters }, event.name);
+// Written out, not read from the package: moving the pin must fail here until docs, openapi.yaml and publishers agree.
+const LIMITS = { fieldKeys: 32, fieldsBytes: 8_192, stringBytes: 1_024, listItems: 128, listItemBytes: 256, detailBytes: 65_536 };
+
+test("the pinned package has the limits Control enforces and documents", () => {
+  assert.deepEqual({ ...published.EVENT_LIMITS }, LIMITS);
+  assert.equal(published.MCP_EVENT_SUMMARY_MAX_CHARS, 200);
+  const list = (count: number, item = "x") => ({ list: Array(count).fill(item) });
+  const keys = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`f${index}`, 1]));
+  // `{"f0":"…"}`: seven full strings, then one that brings the JSON to `size` bytes.
+  const total = (size: number) => {
+    const fields: Record<string, string> = { ...Object.fromEntries(Array.from({ length: 7 }, (_, index) => [`f${index}`, "x".repeat(1_024)])), pad: "" };
+    return { ...fields, pad: "x".repeat(size - JSON.stringify(fields).length) };
+  };
+  for (const [fits, over, limit] of [
+    [keys(32), keys(33), "fields: 32 keys"], [total(8_192), total(8_193), "fields: 8192 bytes"],
+    [{ a: "é".repeat(512) }, { a: "é".repeat(513) }, "fields: 1024 bytes per string"], [list(128), list(129), "fields: 128 items per list"],
+    [list(1, "é".repeat(128)), list(1, "é".repeat(129)), "fields: 256 bytes per list item"],
+    // Several at once: the first limit named must be the same on both sides.
+    [{}, { ...list(129), a: "x".repeat(1_025) }, "fields: 1024 bytes per string"], [{}, { b: ["x".repeat(257)], ...list(129) }, "fields: 128 items per list"],
+  ] as const) {
+    assert.deepEqual([exceededFieldLimit(fits), published.exceededMcpEventFieldLimit(fits)], [null, null], limit);
+    assert.deepEqual([exceededFieldLimit(over), published.exceededMcpEventFieldLimit(over)], [limit, limit]);
+  }
+  const detail = (size: number) => ({ text: "x".repeat(size - 11) });
+  for (const check of [exceededDetailLimit, published.exceededMcpEventDetailLimit])
+    assert.deepEqual([check(detail(65_536)), check(detail(65_537))], [null, "detail: 65536 bytes"]);
+  const schema = parse(readFileSync("openapi.yaml", "utf8")).paths["/internal/v1/mcp/events/provider"].post.requestBody.content["application/json"].schema.oneOf[0].properties;
+  assert.equal(schema.fields.maxProperties, LIMITS.fieldKeys);
+  assert.equal(schema.fields.additionalProperties.oneOf[1].maxItems, LIMITS.listItems);
+  assert.match(schema.fields.description, /At most 8 KiB in total, 1024 bytes per string, 128 items per list and 256 bytes per list item\./);
+  assert.match(schema.detail.description, /At most 64 KiB\./);
+  assert.match(schema.summary.description, /Cut to 200 characters/);
+});
+
+test("Control knows every published event, by the published rules", () => {
+  assert.equal(EVENT_CATALOG.version, published.MCP_EVENT_CATALOG_VERSION);
+  assert.deepEqual(EVENT_CATALOG.events.map(event => event.name), ["github.branch", "github.issue", "github.pull_request", "gitlab.merge_request",
+    "jira.comment", "jira.issue", "linear.comment", "linear.issue", "notion.page.updated", "slack.message.created"]);
+  for (const entry of published.MCP_EVENT_REGISTRY.list()) {
+    const event = catalogEvent(entry.name)!;
+    assert.deepEqual([event.providerId, event.filters, event.upgradable], [entry.providerId, entry.filters, entry.upgradable], entry.name);
+    // The first value of each argument selects the event, the second does not, on both sides.
+    for (const rule of entry.filters) {
+      const required = Object.fromEntries(entry.filters.filter(other => other.required).map(other => [other.argument, "same"]));
+      const fields = Object.fromEntries(entry.filters.flatMap(other => other.fields.map(field => [field, other.default?.[0] ?? "same"])));
+      const value = String(fields[rule.fields[0]!]);
+      for (const [wanted, expected] of [[value, true], ["other", false]] as const) {
+        const args = { ...required, [rule.argument]: wanted };
+        assert.deepEqual([matchesEvent(event, args, fields), entry.matches(args, fields)], [expected, expected], `${entry.name} ${JSON.stringify(args)}`);
+      }
+    }
+    // What the package leaves out of an event is what Control would.
+    const long = Object.fromEntries([...entry.filters.flatMap(rule => rule.fields), "url"].map(field => [field, field === "url" ? "x".repeat(1_025) : "same"]));
+    const ours = omitLongFields(event, long), theirs = entry.projectFields(long);
+    assert.deepEqual([{ ...ours.fields }, ours.truncated], [{ ...theirs.fields }, theirs.truncated], entry.name);
+    assert.ok(ours.truncated && !("url" in ours.fields));
   }
 });
