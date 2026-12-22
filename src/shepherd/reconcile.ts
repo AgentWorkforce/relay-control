@@ -35,6 +35,9 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
   const sub = subscriptions.rows[0];
   if (!sub || subscriptions.rows.length !== 1 || hasOtherSenderFilter(sub.sender_filter, b.agentName)) return unavailable;
 
+  // A replacement callback needs explicit enrollment before advancing
+  // checkpoints or recording that a missed delivery has been reported.
+  if (b.wakeSubscriptionIds && !b.wakeSubscriptionIds.includes(sub.id)) return unavailable;
   const subscriptionId = sub.id;
   const failed = (await tx.query<{id:string; name:string; data:Record<string,unknown>; arguments:Record<string,unknown>}>(`
     SELECT e.id,s.event_name AS name,s.arguments,e.payload->'data' AS data FROM mcp_chat_events e

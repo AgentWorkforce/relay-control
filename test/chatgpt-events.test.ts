@@ -2419,7 +2419,11 @@ test("provider failures alert once after the old failure window while delivery s
   f.advance(SHEPHERD_DELIVERY_ALERT_MS - 1);
   assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "ok", queued: 0 }]);
   f.advance(1);
+  f.binding.wakeSubscriptionIds = ["sub_" + "a".repeat(32)];
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "subscription_unavailable", queued: 0 }]);
+  f.binding.wakeSubscriptionIds = [f.subscription.id];
   assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "delivery_failed", queued: 1 }]);
+  delete f.binding.wakeSubscriptionIds;
   assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries WHERE event_id = $1", [provider])).rows[0]?.status, "pending");
   assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "delivery_failed", queued: 0 }]);
   await f.worker.deliver(); // Both the provider and the alert fail again.
