@@ -24,7 +24,7 @@ const parse=(row:unknown)=>parseShepherds(JSON.stringify([row]))[0]!;
 function binding(app=false){
   return parse({workspaceId:randomUUID(),userId:randomUUID(),grantId:randomUUID(),participantId:randomUUID(),identityId:randomUUID(),
     agentName:app?"gpt-repo-relay-app-shepherd":"gpt-repo-relay-control-shepherd",agentId:"test-shepherd",
-    repo:app?"AgentWorkforce/relay-app":"AgentWorkforce/relay-control",repoId:app?"1455893451":"1450141592",
+    repo:app?"AgentWorkforce/relay-app":"AgentWorkforce/relay-control",repoId:app?"46":"45",
     workflow:app?"branches":"pulls",wakeSubscriptionIds:[sub],workerPilot:{
       startsAt:at(-1).toISOString(),expiresAt:at(119).toISOString(),workers}});
 }
@@ -33,7 +33,7 @@ test("only explicit observer pilots with fixed workers and at most two hours are
   for(const b of [binding(),binding(true)]) {
     const p=b.workerPilot!;
     for(const changes of [{mode:"lead"},{wakeSubscriptionIds:undefined},{targets:[{node:"n",harness:"h",cwd:"/tmp"}]},
-      {repoId:"5"},{repo:"AgentWorkforce/other"},{agentName:"anonymous"},{slackChannelIds:["C0123456789"]}])
+      {repoId:"0"},{workflow:b.workflow==="pulls"?"branches":"pulls"},{repo:"AgentWorkforce/other"},{agentName:"anonymous"},{slackChannelIds:["C0123456789"]}])
       assert.throws(()=>parse({...b,...changes}));
     for(const changes of [{expiresAt:at(120).toISOString()},{expiresAt:p.startsAt},{startsAt:"bad"},{workers:[workers[0]]},
       {workers:[...workers].reverse()},{workers:[{...workers[0],id:workers[1].id},workers[1]]},
@@ -86,14 +86,14 @@ async function enroll(db:PGliteDatabase,b:ShepherdBinding) {
   const tools:Record<string,Tool>={};
   registerShepherdTools({registerTool:(name:string,_schema:unknown,fn:Tool)=>{tools[name]=fn}} as never,context,service,b.agentId);
   const call=async(arg:object)=> (await tools.shepherd_ledger!(arg)).structuredContent;
-  return {call,root,sends,reconcile:new ShepherdReconciler(db,[b],undefined,transport as never)};
+  return {call,root,sends,transport};
 }
 
 for (const app of [false,true]) test("pilot verifies exact DM roots, fences real work and expires: "+(app?"App":"Control"),async t=>{
   const db=new PGliteDatabase();
   t.after(()=>db.close());
   await migrate(db);
-  const b=binding(app), {call,root,sends,reconcile}=await enroll(db,b);
+  const b=binding(app), {call,root,sends,transport}=await enroll(db,b);
   const create={action:"create",workKey:pilotKeys(b)[0]!,title:"Synthetic",source:"offline",doneWhen:"verified",nextStep:"wait",owner:workers[0]};
   const ordinary={...b,workerPilot:undefined};
   const real=(await db.transaction(tx=>runLedger(tx,ordinary,{...create,workKey:"real"},now))).task as {id:string};
@@ -139,8 +139,25 @@ for (const app of [false,true]) test("pilot verifies exact DM roots, fences real
   await report(event);
   await report(event);
   assert.equal((await read()).details.sequence,1);
-  const later=at(16);
-  await reconcile.runOnce(later);
+  // The first ledger sweep finishes just before the reminder is due. The
+  // GitHub pass crosses that boundary and must deliver in this same cycle.
+  t.mock.timers.enable({apis:["Date"],now:+at(15)-5000});
+  let scanned=false;
+  const reconcile=new ShepherdReconciler(db,[b],()=>({
+    allowed:true,optionalReads:[],token:async()=>"fixture",
+    fetchImpl:async url=>{
+      if (String(url)!=="https://api.github.com/graphql")
+        return Response.json({id:Number(b.repoId),node_id:"node",full_name:b.repo});
+      scanned=true;
+      t.mock.timers.setTime(+at(15)+5000);
+      return Response.json({data:{node:{id:"node",nameWithOwner:b.repo,main:{target:{oid:"a".repeat(40)}},
+        changes:{nodes:[],pageInfo:{hasNextPage:false,endCursor:null}}}}});
+    },
+  }),transport as never);
+  await reconcile.runOnce();
+  assert.ok(scanned);
+  assert.deepEqual(sends,[root.id]);
+  await reconcile.runOnce();
   assert.deepEqual(sends,[root.id]);
   const reassigned=await call({action:"reassign",taskId:task.id,revision:(await read()).revision,owner:workers[1],note:"handover"});
   assert.equal(reassigned.task.details.generation,2);

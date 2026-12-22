@@ -39,10 +39,10 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
     const used = new Set<string>();
     for (const row of rows) {
       if (row.workerPilot) {
-        const pilot = row.repoId==="1450141592" ? ["relay-control","pulls"] :
-          row.repoId==="1455893451" ? ["relay-app","branches"] : undefined;
+        const pilot = row.repo==="AgentWorkforce/relay-control" ? ["relay-control","pulls"] :
+          row.repo==="AgentWorkforce/relay-app" ? ["relay-app","branches"] : undefined;
         if (!pilot || row.mode!=="observe" || !row.wakeSubscriptionIds?.length || row.slackChannelIds.length ||
-            row.repo!=="AgentWorkforce/"+pilot[0] || row.workflow!==pilot[1] || row.agentName!=="gpt-repo-"+pilot[0]+"-shepherd" ||
+            row.workflow!==pilot[1] || row.agentName!=="gpt-repo-"+pilot[0]+"-shepherd" ||
             row.workerPilot.workers.some(worker=>rows.some(other=>other.agentId===worker.id || other.agentName===worker.name)))
           throw Error();
       }
