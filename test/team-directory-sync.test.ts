@@ -227,3 +227,20 @@ test("a live team whose group was retired gets a new group, never the old one ba
   assert.ok(second.memberGroupId && second.memberGroupId !== first.memberGroupId);
   assert.deepEqual(await w.membersOf(replacement), [w.people.dana, w.people.dev, w.people.dual].sort());
 });
+
+test("team sync removes a guest from every group, manual ones too, and advances the version", async (t) => {
+  const w = await world(t);
+  await w.directory.enable();
+  const manual = await w.directory.createNamedGroup("Founders", [w.people.nora!, w.people.dana!]);
+  await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: true });
+  await syncTeamDirectory(w.db, w.ws);
+  // A role change that reached no directory write (a stray row).
+  await w.db.query("UPDATE organization_memberships SET role = 'guest' WHERE organization_id = $1 AND user_id = $2", [w.org, w.people.dana]);
+  const before = await w.version();
+  await syncTeamDirectory(w.db, w.ws);
+  assert.ok((await w.version()) > before);
+  assert.deepEqual(await w.membersOf(manual.id), [w.people.nora]);
+  assert.equal((await w.db.query("SELECT 1 FROM workspace_directory_members WHERE user_id = $1", [w.people.dana])).rows.length, 0);
+  const snapshot = await w.directory.snapshot();
+  assert.equal(snapshot.members.some((m) => m.userId === w.people.dana), false);
+});

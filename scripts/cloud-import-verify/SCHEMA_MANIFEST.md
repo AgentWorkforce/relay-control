@@ -305,3 +305,9 @@ changed; the focused synthetic verifier passes against the updated manifest.
 the retention-watermark table and its columns/constraints/index, plus the
 retention function and delete trigger. The isolated PostgreSQL15 candidate
 changes no prior entry or migration hash. Focused synthetic verification passes.
+
+0156 adds first-known delivery failure age in `mcp_chat_event_failures`: six
+catalogue objects (one table, two columns, two constraints and one index).
+Its event foreign key cascades on journal retention or grant deletion. The
+isolated PostgreSQL15 candidate changes no prior object or migration hash.
+The separate table preserves migration ordering for the staged replay column.

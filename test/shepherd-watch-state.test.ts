@@ -54,4 +54,25 @@ test("GitHub watch preserves checkpoints, isolates repositories and rejects stal
   await verdictScan(11,[]);
   assert.deepEqual((await verdictScan(12,["APPROVED@"+item.head]))?.changed,["pull:4"]);
   assert.equal(await verdictScan(13,["APPROVED@"+item.head]),undefined);
+
+  const denied = "shepherd_repo_denied";
+  await batch(14,{after:"pending"},false);
+  const refuse = async (n:number) => saveBatch(db,b,new Date(now+n),{
+    scan:{items:[],errors:[denied],wrapped:false,next:{after:"pending"}},prior:await checkpoint(db,b)});
+  assert.equal((await refuse(15))?.fault,denied);
+  assert.equal(await refuse(16),undefined);
+  assert.deepEqual((await checkpoint(db,b))?.cursor,{});
+  assert.equal((await observations(db,b,{})).fault,denied);
+  assert.equal((await observations(db,b,{})).items?.length,1);
+  assert.equal(await batch(17,{},false,["github_unavailable"]),undefined);
+  assert.equal((await checkpoint(db,b))?.fault,denied);
+  assert.equal(await batch(18,{after:"partial"},false,["graphql_partial"]),undefined);
+  assert.equal(await batch(19,{},true),undefined);
+  assert.equal((await checkpoint(db,b))?.fault,denied);
+  assert.equal(await batch(20,{after:"restarted"},false),undefined);
+  assert.equal((await checkpoint(db,b))?.fault,denied);
+  assert.equal(+(await checkpoint(db,b))!.completed_at!,now+13);
+  assert.equal((await batch(21,{},true))?.fault,null);
+  assert.equal((await observations(db,b,{})).fault,null);
+  assert.equal(+(await checkpoint(db,b))!.completed_at!,now+21);
 });
