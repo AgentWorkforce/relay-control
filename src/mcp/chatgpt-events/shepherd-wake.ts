@@ -103,14 +103,15 @@ type Operation = { token: string } | { eventId: string };
 // delivery-specific event ID derived from the private proof, usable only in
 // the redeeming session. Keep the journal ID for Relay send deduplication.
 const wakeEventId = "('evt_' || left(encode(sha256(convert_to('wake-reply-v1:' || c.token_hash,'UTF8')),'hex'),32))";
-async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext, session: string, op: Operation) {
+async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext, session: string, op: Operation, primaryId?: string) {
   const { grantId, principal } = context.oauth!.access;
   const relay = context.workspace.relaycastWorkspaceId;
   const claim = "token" in op;
   // Old binaries match unprefixed session hashes and accept journal IDs.
   // Keep the permanent restriction unversioned, but never let an old
   // binary authorize a reply against a pooled claim (or vice versa).
-  const pooledSession = "v2:" + session;
+  // A named primary must never inherit an unbound claim, or vice versa.
+  const claimSession = (primaryId ? "v3:primary:" : "v2:") + session;
   const rows = await tx.query<Row>(
     `SELECT ${wakeEventId} AS wake_event_id,c.token_hash,c.event_id,c.subscription_id,c.audience_hash,
       s.destination_ciphertext,e.payload,pos.seq,i.id,i.session_hash,i.participant_id,
@@ -132,12 +133,17 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       AND d.status='delivered' AND d.attempts=c.attempt AND d.send_started_at IS NOT NULL
       AND d.disposition IS DISTINCT FROM 'handed_over' AND NOT e.history_only AND e.check_subscription_id IS NULL
       AND ${READABLE_EVENT_WORKSPACE} AND ${EVENT_WORKSPACE}=nullif(btrim(s.relay_workspace_id),'')
-      AND c.replied_at IS NULL AND ${
+      AND NOT EXISTS (SELECT 1 FROM shepherd_wake_claims prior
+        WHERE prior.event_id=c.event_id AND prior.replied_at IS NOT NULL)
+      AND ${
         claim
           ? "c.token_hash=$6 AND (c.session_hash IS NULL OR c.session_hash=$8)"
           : `${wakeEventId}=$6 AND c.session_hash=$8`
       }
-      AND NOT EXISTS(SELECT 1 FROM mcp_chat_identities other WHERE other.grant_id=g.id AND other.session_hash=$7)
+      AND ($9::uuid IS NULL OR (i.id=$9 AND i.session_hash=$7 AND NOT EXISTS(
+        SELECT 1 FROM shepherd_wake_sessions pooled WHERE pooled.grant_id=g.id AND pooled.session_hash=$7)))
+      AND NOT EXISTS(SELECT 1 FROM mcp_chat_identities other
+        WHERE other.grant_id=g.id AND other.session_hash=$7 AND other.id IS DISTINCT FROM $9::uuid)
     FOR UPDATE OF c`,
     [
       grantId,
@@ -147,7 +153,8 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       service.clock(),
       claim ? hashSecret(op.token) : op.eventId,
       session,
-      pooledSession,
+      claimSession,
+      primaryId ?? null,
     ],
   );
   const row = rows.rows[0];
@@ -184,13 +191,13 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
         )
       : { trustedSender: false, replyMode: "never", nextSteps: "Observation only. Do not reply or take actions." };
   const event = { ...payload, eventId: row.wake_event_id, cursor: String(row.seq), ...steps };
-  if (claim)
+  if (claim && !primaryId)
     await tx.query("INSERT INTO shepherd_wake_sessions(grant_id,session_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING", [
       grantId,
       session,
     ]);
   if (claim)
-    await tx.query("UPDATE shepherd_wake_claims SET session_hash=$2 WHERE token_hash=$1", [row.token_hash, pooledSession]);
+    await tx.query("UPDATE shepherd_wake_claims SET session_hash=$2 WHERE token_hash=$1", [row.token_hash, claimSession]);
   return { binding, row, event };
 }
 
@@ -215,6 +222,7 @@ export async function wakeTool(
   tool: string,
   args: Record<string, unknown>,
   diagnose: boolean,
+  primaryId?: string,
 ) {
   const oauth = context.oauth!;
   oauth.requireRelayScope = true;
@@ -224,7 +232,7 @@ export async function wakeTool(
       const input = z.strictObject({ eventId: z.string().regex(/^evt_w[a-f0-9]{32}$/) }).parse(args);
       failure = "read_error";
       const read = await service.withGrant(oauth, (tx) =>
-        lookup(tx, service, context, session, { token: input.eventId }),
+        lookup(tx, service, context, session, { token: input.eventId }, primaryId),
       );
       if (!read) {
         if (diagnose) wakeDiagnostic("read_unavailable");
@@ -238,7 +246,15 @@ export async function wakeTool(
           ],
         };
       }
-      const { event } = read;
+      // Grant-locked snapshot, rechecked under the sender lock before the
+      // external write. replied_at records a reservation, not a receipt.
+      // Relay's DM list cannot prove whether someone replied manually.
+      const event = read.event.trustedSender && read.event.replyMode === "answer"
+        ? { ...read.event,
+            wakeReply: { scope: "retained_event", hasPriorAutomaticAttempt: false, manualReplies: "unknown", singleUse: true },
+            nextSteps: "No prior automatic wake reply attempt is recorded for this retained event. " +
+              "The server rechecks and reserves one attempt before sending. Manual replies are unknown. " + read.event.nextSteps }
+        : read.event;
       if (diagnose) wakeDiagnostic("read_success");
       return { structuredContent: event, content: [{ type: "text", text: JSON.stringify(event) }] };
     }
@@ -246,7 +262,7 @@ export async function wakeTool(
     failure = "reply_error";
     const op = { eventId: input.automatic_event_id };
     const check = async (tx: SqlExecutor) => {
-      const found = await lookup(tx, service, context, session, op);
+      const found = await lookup(tx, service, context, session, op, primaryId);
       const data = found?.event.data;
       if (
         !found?.event.trustedSender ||
