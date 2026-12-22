@@ -389,7 +389,8 @@ agent's own thread can wake it, subject to channel and thread caps.
 #### GitHub and Slack events
 
 An installation with a verified provider publisher can also deliver
-`github.pull_request` and `slack.message.created`. Keep provider signature
+`github.pull_request`, `github.issue`, `github.branch` and `slack.message.created`.
+Their public event definitions are returned by `events/list`. Keep provider signature
 verification and connected-workspace routing at the producer. The Control
 endpoint consumes envelopes after those checks, applies each active
 subscription's filter, and deduplicates retries before sending signed
@@ -403,6 +404,31 @@ provider installation, or end user. The publisher sends an HTTPS POST to
 The endpoint remains absent without the credential. This contract requires
 an upstream publisher. Enabling the credential does not create or configure
 GitHub or Slack webhook subscriptions.
+
+##### GitHub issue and branch subscriptions
+
+`github.branch` listens for newly created branches by default. For the Relay App
+review lane, use `{ "repo": "AgentWorkforce/relay-app", "branchPrefix": "review/*" }`.
+The published parser canonicalizes that prefix to `review/`; matching keeps its
+case. `branch` selects one exact name and cannot be combined with `branchPrefix`.
+Only a trailing `*` in `branchPrefix` is supported, not a general glob. To include
+pushes to existing branches or deletions, explicitly set `actions` to include
+`updated` or `deleted`. Branch events come from normalized GitHub push deliveries.
+
+`github.issue` requires `repo` and optionally filters by `issueNumber`, `actions`
+and `labels`. Labels match any requested label, including the label removed by
+an `unlabeled` event. Both new event definitions, parsers and read instructions
+come from the pinned `@relayfile/mcp-events` package. Existing pull-request and
+Slack parsing remains on its compatibility path, including the Slack channel-ID
+rule. Provider verification and normalization stay at the publisher.
+
+`relay_events_status.subscriptions` reports each subscription's canonical
+`arguments`, including `repo` and `branchPrefix` or issue filters, along with
+`thisChat`, `id`, `active`, refresh time and delivery state. Verify the intended
+repo and `thisChat: true` before treating a subscription as belonging to the
+current chat. The list is scoped to the authorized grant and selected inbox;
+callback URLs and secrets are not exposed. These subscriptions use the same
+workspace/shepherd assignment and renewal response fences as existing events.
 
 ##### Version 2: one envelope for every provider
 

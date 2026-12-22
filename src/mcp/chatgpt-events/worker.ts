@@ -705,6 +705,7 @@ export class ChatEventsWorker {
       let dispatchAt: Date | undefined;
       let stampedOwnReceipt = false;
       let postingWake = false;
+      let renewalId: string | null = null;
       const clearUnsentReceipt = async () => {
         if (!stampedOwnReceipt) return;
         await database.query(`UPDATE mcp_chat_event_deliveries SET send_started_at = NULL
@@ -713,7 +714,7 @@ export class ChatEventsWorker {
       };
       try {
         // Release can retire a claimed callback before any network write.
-        const current = await database.query<CallbackScope & { send_started_at: Date | null }>(`SELECT ${CALLBACK_SCOPE}, d.send_started_at FROM mcp_chat_event_deliveries d
+        const current = await database.query<CallbackScope & { send_started_at: Date | null; renewal_id: string | null }>(`SELECT ${CALLBACK_SCOPE}, d.send_started_at, s.renewal_id FROM mcp_chat_event_deliveries d
           JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id ${AVAILABLE_INBOX}
           ${EVENT_ORIGIN_ALLOWED}
           AND d.event_id = $2 AND d.subscription_id = $3 AND d.attempts = $4
@@ -722,6 +723,7 @@ export class ChatEventsWorker {
         [now, row.event_id, row.subscription_id, row.attempts, row.destination_ciphertext, row.participant_id, row.chat_identity_id]);
         const sub = current.rows[0];
         if (!sub) return;
+        renewalId = sub.renewal_id;
         if (!callbackAllowed(this.events.shepherds, sub, row.payload)) {
           status = "failed";
           return;
@@ -747,15 +749,18 @@ export class ChatEventsWorker {
         // Record this row's own dispatch, before the callback can read the event.
         // Handover copies inherit attempts, but never this nullable receipt.
         dispatchAt = this.now();
-        const started = await database.query<CallbackScope>(`UPDATE mcp_chat_event_deliveries d
+        const started = await database.query<CallbackScope & { renewal_id: string | null }>(`UPDATE mcp_chat_event_deliveries d
           SET send_started_at = COALESCE(d.send_started_at, $1)
           FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX}
           ${EVENT_ORIGIN_ALLOWED}
           AND s.id = d.subscription_id AND d.event_id = $2 AND d.subscription_id = $3 AND d.attempts = $4
           AND d.status = 'sending' AND NOT s.retired AND s.destination_ciphertext = $5 AND p.id = $6
-          AND s.chat_identity_id IS NOT DISTINCT FROM $7::uuid RETURNING ${CALLBACK_SCOPE}`,
+          AND s.chat_identity_id IS NOT DISTINCT FROM $7::uuid RETURNING ${CALLBACK_SCOPE}, s.renewal_id`,
         [dispatchAt, row.event_id, row.subscription_id, row.attempts, row.destination_ciphertext, row.participant_id, row.chat_identity_id]);
         if (!started.rows.length) return;
+        // The queue claim may predate a renewal. Fence responses against the
+        // subscription observed at dispatch, not the generation at enqueue.
+        renewalId = started.rows[0]!.renewal_id;
         // COALESCE may retain an older real send, even at this same timestamp.
         stampedOwnReceipt = sub.send_started_at === null;
         if (!callbackAllowed(this.events.shepherds, started.rows[0]!, row.payload)) {
@@ -813,7 +818,6 @@ export class ChatEventsWorker {
         await database.transaction(async tx => {
           await tx.query("SELECT id FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
           const completedAt = this.now();
-          if (gone) await this.events.stopCallback(tx, row, completedAt);
           const realm = !attempted || definitelyUnsent ? await deliveryWorkspace(tx, row.event_id, row.subscription_id, completedAt, row.attempts) : "current";
           if (realm === "moved") {
             return;
@@ -832,6 +836,7 @@ export class ChatEventsWorker {
           const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
             WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
           [row.event_id, row.subscription_id, row.attempts, status, new Date((isShepherdWake(row.payload) ? now : completedAt).getTime() + deliveryRetryDelay(row.attempts, row.payload))]);
+          if (gone && updated.rows.length) await this.events.stopCallback(tx, row, renewalId, completedAt);
           if (status === "delivered" && updated.rows.length) await tx.query(`UPDATE mcp_chat_events
             SET provider_delivered_at=coalesce(provider_delivered_at,$2) WHERE id=$1
               AND payload->>'name' NOT IN ('relay.message','relay.channel_message')`,[row.event_id,completedAt]);
@@ -839,9 +844,10 @@ export class ChatEventsWorker {
             SET delivery_revision = delivery_revision + 1, last_error = CASE WHEN status = 'cancelled' THEN last_error ELSE $6 END, last_delivery_at = CASE WHEN $7 THEN $8 ELSE last_delivery_at END
             WHERE id = $1 AND grant_id = $2 AND participant_id = $3
               AND chat_identity_id IS NOT DISTINCT FROM $4::uuid AND destination_ciphertext = $5
+              AND renewal_id IS NOT DISTINCT FROM $9::uuid
               AND (status <> 'cancelled' OR last_error = 'http_410')`,
           [row.subscription_id, row.grant_id, row.participant_id, row.chat_identity_id, row.destination_ciphertext,
-            lastError, status === "delivered", completedAt]);
+            lastError, status === "delivered", completedAt, renewalId]);
           if (deliveryFailed && updated.rows.length) await tx.query(`INSERT INTO mcp_chat_event_failures (event_id, first_failed_at)
             VALUES ($1, $2) ON CONFLICT DO NOTHING`, [row.event_id, completedAt]);
           if (status === "pending" && updated.rows.length) {

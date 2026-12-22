@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { chatGptCallbackHost } from "./callback-policy.js";
 import { hashSecret } from "../../crypto.js";
+import { additionalGitHubEvent } from "./github-events.js";
 import { GITHUB_PULL_REQUEST_EVENT, parseGitHubPullRequestArguments } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, parseSlackMessageCreatedArguments } from "./slack-message.js";
 
@@ -99,7 +100,8 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
   try {
   const name = params.name;
   if (typeof name !== "string") throw new ChatEventsError("name is required.");
-  if (name !== RELAY_MESSAGE_EVENT && name !== GITHUB_PULL_REQUEST_EVENT && name !== SLACK_MESSAGE_CREATED_EVENT) {
+  const github = additionalGitHubEvent(name);
+  if (name !== RELAY_MESSAGE_EVENT && name !== GITHUB_PULL_REQUEST_EVENT && name !== SLACK_MESSAGE_CREATED_EVENT && !github) {
     throw new ChatEventsError("No event by that name. events/list returns the events this server offers.",
       MCP_EVENTS_ERRORS.notFound, { kind: "event", name });
   }
@@ -108,7 +110,9 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
   let filters: Record<string, unknown> = {};
   if (name !== RELAY_MESSAGE_EVENT) {
     try {
-      filters = name === GITHUB_PULL_REQUEST_EVENT ? parseGitHubPullRequestArguments(args) : parseSlackMessageCreatedArguments(args, !requireSecret);
+      filters = name === GITHUB_PULL_REQUEST_EVENT ? parseGitHubPullRequestArguments(args)
+        : name === SLACK_MESSAGE_CREATED_EVENT ? parseSlackMessageCreatedArguments(args, !requireSecret)
+        : github!.parseFilters(args);
     } catch (error) {
       throw new ChatEventsError(error instanceof Error ? error.message : "Invalid subscription arguments.");
     }
