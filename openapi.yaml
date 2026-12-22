@@ -7244,14 +7244,16 @@ paths:
         user who owns the session, to read this card. An administrator may
         manage a session they cannot read. Anyone else gets 403 whether or not
         the session exists. Per-person entries name current members by email and name; a user
-        who is no longer a member is `member: false`.
+        who is no longer a member is `member: false`. `viewer` is the caller's
+        own powers on this card, from relaygate's `actor`, so a client offers
+        only what relaygate will accept; null when relaygate does not say.
       responses:
         "200":
           description: OK
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SessionAccessAnswer"
+                $ref: "#/components/schemas/SessionAccessCard"
         "400": { $ref: "#/components/responses/SessionAccessFailure" }
         "403": { $ref: "#/components/responses/SessionAccessFailure" }
         "404": { $ref: "#/components/responses/SessionAccessFailure" }
@@ -17259,6 +17261,27 @@ components:
       properties:
         access:
           $ref: "#/components/schemas/SessionAccessPolicy"
+    SessionAccessCard:
+      type: object
+      required: [access, viewer]
+      properties:
+        access:
+          $ref: "#/components/schemas/SessionAccessPolicy"
+        viewer:
+          type: [string, "null"]
+          enum: [admin, owner, narrower, null]
+          description: |
+            The caller's own powers on this session's access, as relaygate
+            reports them (its card's `actor`; not a history row's `actor`).
+            `admin` is a session access administrator (an installation
+            operator, `sessionAccessAdmins`): change, reset and read the
+            history. `owner` is the session's owner: narrow it and share it by
+            read with workspace groups and people, but not reset it or read
+            the history. `narrower` is a workspace owner or admin: only remove
+            or reduce grants and clear group or other bits. null when
+            relaygate did not say (an older relaygate) or named anything
+            else; a client treats it as unknown and keeps its earlier
+            behaviour. Only the card carries it: write answers do not.
     SessionGroupShareChange:
       type: object
       additionalProperties: false

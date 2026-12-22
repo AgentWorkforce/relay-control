@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
   accessHistory,
-  getAccess,
+  getAccessCard,
   resetAccess,
   setAccess,
   type AccessActor,
@@ -87,10 +87,10 @@ function answer<T>(result: AccessResult<T>, render: (value: T) => Record<string,
 export function registerSessionAccessTools(server: McpServer, deps: AccessDeps): void {
   server.registerTool("get_session_access", {
     title: "Get session access",
-    description: "Show who may read one session: its mode, group entries (gid and perm), per-person entries (email and name for current members; member:false for a former member, who can then be removed) and the version to change it from. Only session access administrators may use this.",
+    description: "Show who may read one session: its mode, group entries (gid and perm), per-person entries (email and name for current members; member:false for a former member, who can then be removed) and the version to change it from. viewer is what you may do with it: admin (change, reset and read history), owner (narrow, and share by read with groups and people) or narrower (only remove or reduce access); null means relaygate did not say. Only session access administrators may use this.",
     inputSchema: { session_id: sessionId },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, async input => answer(await getAccess(deps, input.session_id), value => ({ access: policy(value) })));
+  }, async input => answer(await getAccessCard(deps, input.session_id), value => ({ access: policy(value.access), viewer: value.viewer })));
 
   server.registerTool("set_session_access", {
     title: "Set session access",

@@ -9,7 +9,7 @@ import {
   accessAdministratorProbe,
   accessHistory,
   confirmsAccessAdministrator,
-  getAccess,
+  getAccessCard,
   resetAccess,
   sessionAccessConfigured,
   setAccess,
@@ -335,6 +335,7 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
     }, sessionId, body), (policy) => ({ access: policy }));
     return true;
   }
-  reply(ctx, await getAccess(deps, sessionId), (policy) => ({ access: policy }));
+  // The card says what the caller may do (viewer), so the dashboard offers only that.
+  reply(ctx, await getAccessCard(deps, sessionId), (card) => ({ access: card.access, viewer: card.viewer }));
   return true;
 }

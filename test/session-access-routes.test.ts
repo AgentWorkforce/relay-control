@@ -56,6 +56,8 @@ function relaygateStub() {
    * history or a reset (relaygate's narrowerAccessChange).
    */
   const role = { value: "admin" as "admin" | "narrower" };
+  /** The `actor` relaygate's GET card names (the caller's own powers); undefined leaves it out, as an older relaygate does. */
+  const cardActor = { value: undefined as string | undefined };
   const tokenWorkspace = new Map<string, string>();
   const directory = new Map<string, { version: number; body: string; groups: Map<string, { groupId: string; gid: number; state: "active" | "tombstoned" }> }>();
   const directoryTrace: string[] = [];
@@ -232,7 +234,7 @@ function relaygateStub() {
       return;
     }
     if (req.method === "GET") {
-      res.end(JSON.stringify(answer(sessionId)));
+      res.end(JSON.stringify({ ...answer(sessionId), ...(cardActor.value !== undefined ? { actor: cardActor.value } : {}) }));
       return;
     }
     if (body.expectedVersion !== policy.version) {
@@ -290,7 +292,7 @@ function relaygateStub() {
   const directoryVersion = (workspaceId: string) => directory.get(workspaceId)?.version;
   return {
     server, mints, access, forced, replies, policies, history, actor, metadata, unreadable, directoryTrace, directoryWrite, noteDirectory,
-    role, directoryVersion,
+    role, cardActor, directoryVersion,
   };
 }
 
@@ -582,6 +584,35 @@ test("dashboard: the four routes for a device, with the person's own read token"
     assert.match(call.bearer!, /^Bearer rth_at_read_/);
     assert.notEqual(call.bearer, `Bearer ${env.pair.accessToken}`);
   }
+});
+
+test("the card says the caller's own powers as viewer, on both dashboard paths and the MCP tool", async (t) => {
+  const env = await setup(t);
+  // relaygate's `actor`, and what Control passes on: an older relaygate says
+  // nothing, and an unknown value is not trusted as a power.
+  const cases: Array<[string | undefined, string | null]> = [
+    ["admin", "admin"], ["owner", "owner"], ["narrower", "narrower"], [undefined, null], ["deny", null], ["root", null],
+  ];
+  for (const [actor, viewer] of cases) {
+    env.gate.cardActor.value = actor;
+    const device = await env.http("GET", env.route(""));
+    assert.equal(device.status, 200);
+    assert.equal(device.body.viewer, viewer, `bearer, actor ${actor}`);
+    assert.equal(device.body.access.version, 1);
+    assert.ok(!("viewer" in device.body.access) && !("actor" in device.body.access), "the policy carries no viewer");
+    const browser = await env.http("GET", env.route(""), { cookie: true });
+    assert.equal(browser.status, 200);
+    assert.equal(browser.body.viewer, viewer, `/cloud, actor ${actor}`);
+    const tool = await env.tool("get_session_access", { session_id: SESSION });
+    assert.equal(tool.structuredContent.outcome, "ok");
+    assert.equal(tool.structuredContent.viewer, viewer, `MCP, actor ${actor}`);
+    assert.equal(tool.structuredContent.access.version, 1);
+  }
+  // Writes answer with the policy alone: relaygate says the caller's powers only on the card.
+  env.gate.cardActor.value = "admin";
+  const set = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "restrict" } });
+  assert.equal(set.status, 200);
+  assert.equal(set.body.viewer, undefined);
 });
 
 test("dashboard: answers for each outcome", async (t) => {
