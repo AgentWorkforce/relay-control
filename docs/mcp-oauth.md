@@ -592,6 +592,20 @@ It refuses every call. The tool stays registered, so a client that cached it
 gets that refusal, and `describe_capabilities` reports it as restricted. The
 switch is read on every request and is on when unset.
 
+#### Callback signing-key rotation
+
+A verified callback-secret change signs deliveries with the current key and the
+immediately previous key for 24 hours. Renewing with an equivalent base64 encoding
+of the current key preserves that previous key and its original expiry. When an
+old destination cannot be decrypted with the configured encryption keyring, a
+freshly verified renewal replaces it using the current encryption key, without
+retaining an unreadable overlap key. Other destination errors still surface.
+
+Avoid rotating callback secrets while old and new instances run together during
+a rollout or rollback. An older instance can overwrite the stored destination
+with only its current key, erasing the remaining previous-key overlap. If rotation
+overlaps that period, the receiver must accept the new key immediately.
+
 #### Event delivery retries and rollback
 
 Ordinary MCP event deliveries make at most twelve attempts, waiting after each

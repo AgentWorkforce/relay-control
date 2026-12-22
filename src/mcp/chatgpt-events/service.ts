@@ -1,7 +1,7 @@
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { CallbackVerifier } from "./callback.js";
 import { randomUUID } from "node:crypto";
-import { decryptSecret, encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
+import { decryptSecret, encryptSecret, EncryptedSecretError, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
@@ -238,6 +238,17 @@ export class ChatEvents {
         const moved = prior && prior.participant_id !== inbox.id;
         const wasExpired = prior && new Date(prior.refresh_before) <= now;
         const createdAt = prior && prior.status !== "cancelled" && !wasExpired ? prior.created_at : now;
+        let previousDestination: CallbackDestination | undefined;
+        if (prior && prior.status !== "cancelled") {
+          let decrypted: string | undefined;
+          try { decrypted = decryptSecret(prior.destination_ciphertext, this.keyring); }
+          catch (error) {
+            // The challenged replacement repairs an unreadable destination,
+            // but an unavailable old key cannot provide overlap evidence.
+            if (!(error instanceof EncryptedSecretError)) throw error;
+          }
+          if (decrypted !== undefined) previousDestination = JSON.parse(decrypted) as CallbackDestination;
+        }
         await tx.query(`INSERT INTO mcp_chat_event_subscriptions
           (id, grant_id, chat_identity_id, participant_id, agent_name, callback_hash, destination_ciphertext, sender_filter,
            status, created_at, refresh_before, event_name, arguments)
@@ -246,9 +257,7 @@ export class ChatEvents {
             agent_name = EXCLUDED.agent_name, destination_ciphertext = EXCLUDED.destination_ciphertext, sender_filter = EXCLUDED.sender_filter,
             status = 'active', last_error = NULL, created_at = EXCLUDED.created_at, refresh_before = EXCLUDED.refresh_before, arguments = EXCLUDED.arguments`,
           [id, grant, binding, inbox.id, inbox.name, callbackHash,
-            encryptSecret(JSON.stringify(rotateDestination(args.url, args.secret,
-              prior && prior.status !== "cancelled"
-                ? JSON.parse(decryptSecret(prior.destination_ciphertext, this.keyring)) as CallbackDestination : undefined, now)), this.keyring.active),
+            encryptSecret(JSON.stringify(rotateDestination(args.url, args.secret, previousDestination, now)), this.keyring.active),
             withoutSelfSenderFilter(args.from, inbox.name), createdAt, refreshBefore, args.name, args.filters]);
         if (relayWake && moved) await this.restorePrevious(tx, prior, now);
         if (relayWake) await this.selectNewest(tx, grant, inbox.id, now);
