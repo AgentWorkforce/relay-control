@@ -2569,6 +2569,24 @@ test("provider chat routing starts a new delivery window on repair and keeps the
   assert.ok("agent" in f.callbacks[1]!.data && f.callbacks[1]!.data.agent===f.agent);
 });
 
+test("provider chat routing does not readdress an undated retry after a default callback moves", async t => {
+  const f = await shepherdFixture(t);
+  const { listen_key: chat } = await f.tool("relay_events_status", {}, "work");
+  const name = "github.pull_request";
+  const args = {repo:"acme/repo"};
+  const moved = await f.sub(name,args,"undated-move");
+  const untouched = await f.sub(name,{...args,chat},"separate-inbox");
+  const before = eventEnvelope(f.owner.workspaceId,{sourceId:"undated",occurredAt:null});
+  assert.deepEqual(await f.post(before), [202,{queued:2}]);
+  f.advance();
+  assert.equal((await f.sub(name,{...args,chat},"undated-move")).id,moved.id);
+  f.advance();
+  assert.deepEqual(await f.post(before), [202,{queued:0}]);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(c => c.subscriptionHeader),[untouched.id]);
+  assert.deepEqual(await f.post({...before,sourceId:"fresh-undated"}), [202,{queued:2}]);
+});
+
 test("provider chat routing rejects invalid, mismatched, off-scope and sibling keys before writing", async t => {
   const f = await shepherdFixture(t);
   const { listen_key: chat } = await f.tool("relay_events_status", {}, "work");
