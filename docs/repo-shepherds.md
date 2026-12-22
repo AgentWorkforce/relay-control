@@ -145,3 +145,32 @@ on a workload. Control keeps existing service authorization, and additionally
 requires the matching client on the History verifier, even when the caller
 knows a valid service secret. The public HTTP listener cannot verify these
 uploads in this mode. Rotate the issuer and both clients before expiry.
+
+## Rotating wake diagnostics
+
+Filter Control logs for `[shepherd-wake]`. Each line contains a fixed reason
+code only. Use a quiet test window across all serving replicas. Concurrent
+callbacks and requests cannot be correlated from these logs.
+
+- `callback_attempt` followed by `callback_accepted` means the remote HTTP
+  endpoint accepted the request. A refusal or network error produces
+  `callback_refused` or `callback_error`. Acceptance alone cannot establish
+  that a chat ran or the delivery transaction committed.
+- `read_request` means an alias read reached the enrolled grant's Events RPC.
+  If absent, check callback handling, tool choice and upstream authentication.
+  Invalid envelopes and requests rejected before RPC routing are invisible.
+  `read_no_session` and `read_named_session` cannot claim the callback.
+  `read_fresh_session` and `read_claimed_session` distinguish initial routing
+  from a session already restricted to a wake. A repeat read of the same
+  alias can succeed. A different alias cannot reuse the claimed session.
+- `read_unavailable` covers pending delivery, expired or mismatched claims
+  and other lookup denials. `read_invalid` indicates invalid arguments.
+  `read_error` records an exception. `read_success` means the event was
+  retrieved. Protocol and RPC routing failures use `route_protocol_error`
+  and `route_error`.
+- Pilot automatic sends with no matching claim can produce
+  `reply_no_session` or `reply_unclaimed_session`. A claimed session emits
+  `reply_claimed_session` followed by `reply_invalid`, `reply_unavailable`,
+  `reply_refused`, `reply_error` or `reply_success`. A successful send
+  confirms a Relay receipt only. An error may follow an accepted write.
+  Reconcile the original message before taking any further action.

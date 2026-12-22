@@ -1,3 +1,4 @@
+import { wakeDiagnostic } from "./wake-diagnostic.js";
 import { wakeTool } from "./shepherd-wake.js";
 import { registerShepherdTools } from "../../shepherd/tools.js";
 import { enqueueHistory, historyProgress } from "../../shepherd/history.js";
@@ -42,6 +43,16 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
   if (message.params !== undefined && params !== message.params) return error(-32602, "Invalid params.", 400);
 
   const method = message.method;
+  const args = record(params.arguments);
+  const access = context.oauth?.access;
+  const pilot = method === "tools/call" && (params.name === "get_event" || params.name === "send_relay_message") &&
+    access && service.shepherds.some(b =>
+    b.wakeSubscriptionIds?.length && b.grantId === access.grantId &&
+    b.userId === access.principal.userId && b.workspaceId === access.principal.workspaceId);
+  const aliasRead = pilot && params.name === "get_event" && typeof args.eventId === "string" && args.eventId.startsWith("evt_w");
+  const autoReply = pilot && params.name === "send_relay_message" && typeof args.automatic_event_id === "string" &&
+    service.shepherds.some(b => b.grantId === access.grantId && b.wakeSubscriptionIds?.length && b.agentName === args.as);
+  if (aliasRead) wakeDiagnostic("read_request");
   const modern = modernProtocol(method, params, headers);
   const ok = (result: Record<string, unknown>) => envelope({ result: modern && method !== "initialize"
     ? { resultType: "complete", ...result, ...(["server/discover", "tools/list"].includes(method) ? { ttlMs: 0, cacheScope: "private" } : {}) }
@@ -52,18 +63,23 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     const headerMethod = headers.get("mcp-method");
     const headerName = headers.get("mcp-name");
     if (headerVersion && typeof bodyVersion === "string" && headerVersion !== bodyVersion) {
+      if (aliasRead || autoReply) wakeDiagnostic("route_protocol_error");
       return error(-32020, "MCP protocol version mismatch.", 400);
     }
     if ((headerMethod && headerMethod !== method)
       || (headerName && typeof params.name === "string" && headerName !== params.name)) {
+      if (aliasRead || autoReply) wakeDiagnostic("route_protocol_error");
       return error(-32020, "MCP method or name mismatch.", 400);
     }
     if (method !== "server/discover" && (bodyVersion ?? headerVersion ?? MODERN_PROTOCOL) !== MODERN_PROTOCOL) {
+      if (aliasRead || autoReply) wakeDiagnostic("route_protocol_error");
       return error(-32022, "Unsupported MCP protocol version.", 400);
     }
   }
   const oauth = context.oauth!;
   const session = chatSessionHash(params, headers);
+  if (!session && aliasRead) wakeDiagnostic("read_no_session");
+  if (!session && autoReply) wakeDiagnostic("reply_no_session");
   const relay = context.workspace.relaycastWorkspaceId;
   const openDefault = () => relayService(context).chatInbox();
   try {
@@ -75,7 +91,8 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           [session,grant])).rows.length > 0);
       if (claimed) {
         if (method === "tools/call" && (params.name === "send_relay_message" || params.name === "get_event")) {
-          return ok(await wakeTool(service,context,session,params.name,record(params.arguments)));
+          if (pilot) wakeDiagnostic(params.name === "get_event" ? "read_claimed_session" : "reply_claimed_session");
+          return ok(await wakeTool(service,context,session,params.name,args,Boolean(pilot)));
         }
         return error(-32003,"This session is restricted to its wake.");
       }
@@ -128,6 +145,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         return error(-32601, "Method not found.");
     }
   } catch (cause) {
+    if (aliasRead || autoReply) wakeDiagnostic("route_error");
     if (cause instanceof ChatEventsError) return envelope({ error: { code: cause.code, message: cause.message, ...(cause.data ? { data: cause.data } : {}) } });
     if (cause instanceof McpOAuthAccessRefused || cause instanceof McpOAuthActorRefused) {
       return method.startsWith("events/") ? envelope({ error: { code: MCP_EVENTS_ERRORS.forbidden, message: cause.message,
@@ -151,13 +169,15 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       (method === "tools/call" || service.shepherds.some(b => b.historySync))
       ? await service.resolveSession(oauth, session, relay) : null;
     const pinned = assigned(service.shepherds, oauth, current);
+    if (aliasRead && current) wakeDiagnostic("read_named_session");
+    if (autoReply && session && !current) wakeDiagnostic("reply_unclaimed_session");
     if (method === "tools/call" && session && !current && service.shepherds.some(b => b.wakeSubscriptionIds)) {
-      const args = record(params.arguments);
       // Only redemption may route an unclaimed session into the wake path.
       // Sends from claimed sessions were handled above. Ordinary sends
       // retain the workspace-specific authorization checks below.
       if (tool === "get_event" && typeof args.eventId === "string" && args.eventId.startsWith("evt_w")) {
-        return ok(await wakeTool(service,context,session,tool,args));
+        if (aliasRead) wakeDiagnostic("read_fresh_session");
+        return ok(await wakeTool(service,context,session,tool,args,Boolean(pilot)));
       }
     }
     const history = pinned && pinned.historySync && oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)

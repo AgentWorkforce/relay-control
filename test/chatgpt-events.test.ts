@@ -2301,6 +2301,66 @@ async function rotatingWakeFixture(t: test.TestContext) {
   return { ...f, consent, deliver, deny, noNewIdentity };
 }
 
+test("rotating shepherd wake diagnostics contain only static outcomes, even for errors and session reuse", async t => {
+  const f = await rotatingWakeFixture(t);
+  const logs: unknown[][] = [];
+  t.mock.method(console, "info", (...values:unknown[]) => logs.push(values));
+  const expect = (...reasons:string[]) => {
+    assert.deepEqual(logs.splice(0), reasons.map(reason => ["[shepherd-wake] " + reason]));
+  };
+  const session = "private-session";
+  const { alias, canonical, reply } = await f.deliver("private prompt");
+  expect("callback_attempt", "callback_accepted");
+  await f.requestRpc("tools/call", {name:"get_event", arguments:{eventId:alias}});
+  expect("read_request", "read_no_session");
+  await f.deny("work", "get_event", {eventId:alias});
+  expect("read_request", "read_named_session");
+  await f.deny(session, "get_event", {eventId:"evt_w-private"});
+  expect("read_request", "read_fresh_session", "read_invalid");
+  await f.deny(session, "send_relay_message", reply);
+  expect("reply_unclaimed_session");
+  await f.database.query("ALTER TABLE shepherd_wake_sessions ADD CONSTRAINT test_private_failure CHECK(false)");
+  await f.deny(session, "get_event", {eventId:alias});
+  expect("read_request", "read_fresh_session", "read_error");
+  await f.database.query("ALTER TABLE shepherd_wake_sessions DROP CONSTRAINT test_private_failure");
+  assert.equal((await f.get(alias, session)).eventId, canonical);
+  expect("read_request", "read_fresh_session", "read_success");
+  const other = await f.deliver("private second prompt");
+  expect("callback_attempt", "callback_accepted");
+  await f.deny(session, "get_event", {eventId:other.alias});
+  expect("read_request", "read_claimed_session", "read_unavailable");
+  await f.deny(session, "send_relay_message", {...reply, owner_approval:{secret:"private"}});
+  expect("reply_claimed_session", "reply_invalid");
+  await f.deny(session, "send_relay_message", {...reply, to:"other-private-recipient"});
+  expect("reply_claimed_session", "reply_refused");
+  f.messaging.fail = true;
+  await f.deny(session, "send_relay_message", reply);
+  expect("reply_claimed_session", "reply_error");
+  f.messaging.fail = false;
+  await f.tool("send_relay_message", {...reply,text:"private response"}, session);
+  expect("reply_claimed_session", "reply_success");
+  await f.deny(session, "send_relay_message", reply);
+  expect("reply_claimed_session", "reply_unavailable");
+  delete f.binding.wakeSubscriptionIds;
+  await f.deny("other", "get_event", {eventId:alias});
+  expect();
+});
+
+test("rotating shepherd wake diagnostics distinguish lost and refused callbacks without logging a response", async t => {
+  const f = await rotatingWakeFixture(t);
+  const logs: unknown[][] = [];
+  t.mock.method(console, "info", (...values:unknown[]) => logs.push(values));
+  f.callback.onSend = async event => { throw new Error("private-error-" + event.eventId); };
+  await f.deliver("private payload");
+  f.callback.onSend = async () => {};
+  f.callback.status = 503;
+  await f.deliver("private second payload");
+  assert.deepEqual(logs, [
+    ["[shepherd-wake] callback_attempt"], ["[shepherd-wake] callback_error"],
+    ["[shepherd-wake] callback_attempt"], ["[shepherd-wake] callback_refused"],
+  ]);
+});
+
 test("rotating shepherd wake claims a single DM for one session without granting an identity", async t => {
   const f = await rotatingWakeFixture(t);
   const { alias, canonical, reply } = await f.deliver("ping");
