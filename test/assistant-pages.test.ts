@@ -7,7 +7,7 @@ import { assistantSetup, deadline, WEBHOOK_ORIGIN } from "./support/assistants.j
 test("the hosted assistant pages are private static shells", { timeout: 60_000 }, async t => {
   const { env } = await assistantSetup(t);
   const nonces = new Set<string>();
-  for (const path of ["/cloud/assistant-apps", "/cloud/assistant-connections", `/cloud/assistant-connect/${randomUUID()}`]) {
+  for (const path of ["/cloud/assistants/apps", "/cloud/assistants", `/cloud/assistants/connect/${randomUUID()}`]) {
     const answer = await fetch(env.origin + path), body = await answer.text();
     assert.equal(answer.status, 200, path);
     const policy = answer.headers.get("content-security-policy")!;
@@ -21,7 +21,7 @@ test("the hosted assistant pages are private static shells", { timeout: 60_000 }
     assert.equal((await fetch(env.origin + path, { method: "POST" })).status, 404);
   }
   assert.equal(nonces.size, 3);
-  assert.equal((await fetch(`${env.origin}/cloud/assistant-connect/not-a-setup`)).status, 404);
+  assert.equal((await fetch(`${env.origin}/cloud/assistants/connect/not-a-setup`)).status, 404);
 });
 
 test("partner activity shows admins exactly what the key can read, and nothing private", { timeout: 60_000 }, async t => {
@@ -88,7 +88,7 @@ test("a customer connects, reviews, keeps private, shares and disconnects in a b
     await shot("1-signed-out");
     // Signing in returns to the same path, and the tab still has the secret.
     await signIn(cookie);
-    await page.goto(`${env.origin}/cloud/assistant-connect/${setup.id}`);
+    await page.goto(`${env.origin}/cloud/assistants/connect/${setup.id}`);
     await page.getByRole("heading", { name: "Let <b>CRM</b> ask your assistant?" }).waitFor();
     assert.equal(await page.locator("#view b").count(), 0, "application names are text, not markup");
     const connect = page.getByRole("button", { name: "Connect", exact: true });
@@ -146,7 +146,7 @@ test("a customer connects, reviews, keeps private, shares and disconnects in a b
     assert.ok(dot.bindingId);
 
     // The partner's own page: create an application, see its secrets once, then its activity.
-    await page.goto(`${env.origin}/cloud/assistant-apps`);
+    await page.goto(`${env.origin}/cloud/assistants/apps`);
     await page.getByLabel("Name customers will see").fill("Second app");
     await page.getByRole("button", { name: "Create" }).click();
     const key = await page.locator(".secret").first().innerText();

@@ -2,12 +2,13 @@ import { randomBytes } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { page } from "../identity/pages.js";
 
-const CONNECT = /^\/cloud\/assistant-connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
-export const CONNECTIONS_PATH = "/cloud/assistant-connections";
-export const APPS_PATH = "/cloud/assistant-apps";
+const CONNECT = /^\/cloud\/assistants\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+/** One prefix for every page, so an edge needs one route to Control. */
+export const CONNECTIONS_PATH = "/cloud/assistants";
+export const APPS_PATH = "/cloud/assistants/apps";
 
 export function isAssistantPage(publicPath: string): boolean {
-  return publicPath === CONNECTIONS_PATH || publicPath === APPS_PATH || publicPath.startsWith("/cloud/assistant-connect/");
+  return publicPath === CONNECTIONS_PATH || publicPath.startsWith(`${CONNECTIONS_PATH}/`);
 }
 
 // Shared by both pages. Everything from the server is set as text, never markup.
@@ -31,7 +32,7 @@ keep();
 // Opening the link again in this tab changes only the fragment, which does not load the page again.
 addEventListener('hashchange',()=>{if(keep())location.reload()});
 const secret=sessionStorage.getItem(key);
-const connections=()=>el('a',{href:'/cloud/assistant-connections'},'See your connections');
+const connections=()=>el('a',{href:'/cloud/assistants'},'See your connections');
 function ended(){sessionStorage.removeItem(key);show(el('h1',{},'This setup link has ended'),el('p',{},'It expired or was already used. Go back to the app you came from and start again.'),connections())}
 function problem(error){
   if(error.status===401)return signInView('Sign in with your own Agent Relay account to connect your assistant.');

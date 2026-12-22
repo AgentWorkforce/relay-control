@@ -174,7 +174,7 @@ export class HostedAssistants {
       VALUES ($1,$2,$3,$4,$5,$6,now()+make_interval(mins => $7)) RETURNING *`,
     [id, app.id, actor.organizationId, actor.userId, hashSecret(secret), input.returnUrl ?? null, CONNECT_MINUTES])).rows[0]!;
     // The secret stays in the fragment, so it reaches no server or access log.
-    return { id, url: `${this.deps.pageOrigin}/cloud/assistant-connect/${id}#${secret}`, expiresAt: row.expires_at.toISOString() };
+    return { id, url: `${this.deps.pageOrigin}/cloud/assistants/connect/${id}#${secret}`, expiresAt: row.expires_at.toISOString() };
   }
 
   async session(app: App, actor: Actor, id: string) {
