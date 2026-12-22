@@ -24,6 +24,7 @@ type Subscription = {
   sender_filter: string | null;
   destination_ciphertext: string;
   last_error: string | null;
+  delivery_revision: string | number;
   last_delivery_at: string | Date | null;
   event_name: string;
   retired: boolean;
@@ -136,6 +137,7 @@ export class ChatEvents {
     // Default enrollment uses the existing owner lock and may call relaygate.
     // Only enroll when the in-transaction resolution actually needs it.
     let defaultInbox: ChatInbox | undefined;
+    let verifiedState: string | undefined;
     for (;;) {
       stage = "identity";
       const result = await this.withGrant(oauth, async (tx, grant, now) => {
@@ -159,8 +161,8 @@ export class ChatEvents {
         stage = "quota";
         // Expired callbacks can re-subscribe. Keep a bounded set of live and
         // superseded callbacks and their history on one grant.
-        await tx.query("DELETE FROM mcp_chat_event_subscriptions WHERE grant_id = $1 AND refresh_before < $2 AND NOT retired",
-          [grant, new Date(now.getTime() - DAY_MS)]);
+        await tx.query("DELETE FROM mcp_chat_event_subscriptions WHERE grant_id = $1 AND refresh_before < $2 AND NOT retired AND id <> $3",
+          [grant, new Date(now.getTime() - DAY_MS), id]);
         if (relayWake && binding) {
           const { count } = (await tx.query<{ count: number }>(`SELECT count(DISTINCT participant_id)::int AS count
             FROM mcp_chat_event_subscriptions WHERE grant_id = $1 AND chat_identity_id IS NOT NULL
@@ -174,11 +176,15 @@ export class ChatEvents {
             AND status <> 'cancelled' AND NOT retired AND id <> $2`, [grant, id])).rows[0]!.count;
           if (count >= MAX_CALLBACKS_PER_GRANT) return { full: true, limit: MAX_CALLBACKS_PER_GRANT } as const;
         }
-        // Hold the grant lock across the bounded challenge. A delivery error
-        // from another process cannot race cache invalidation and reactivation.
-        stage = "callback_verification";
-        if (prior?.last_error || prior?.status === "cancelled") this.verifier.forget(grant, args.url, args.secret);
-        await this.verifier.verify(grant, id, args.url, args.secret);
+        const state = JSON.stringify([prior?.destination_ciphertext ?? null, prior?.status ?? null,
+          prior?.last_error ?? null, String(prior?.delivery_revision ?? 0), prior?.participant_id ?? null,
+          prior?.chat_identity_id ?? null, binding, inbox.id, inbox.name]);
+        if (verifiedState === undefined) return { verify: true, state, invalidate: Boolean(prior?.last_error || prior?.status === "cancelled") } as const;
+        if (verifiedState !== state) {
+          this.verifier.forget(grant, args.url, args.secret);
+          throw new ChatEventsError("Subscription changed during verification. Try again.", MCP_EVENTS_ERRORS.forbidden,
+            { stage: "identity", retryable: true });
+        }
         stage = "create";
         const refreshBefore = new Date(now.getTime() + args.ttlMs);
         const moved = prior && prior.participant_id !== inbox.id;
@@ -203,6 +209,14 @@ export class ChatEvents {
         }
         return { id, refreshBefore: refreshBefore.toISOString(), truncated: false, cursor: null };
       });
+      if (result && "verify" in result) {
+        stage = "callback_verification";
+        if (result.invalidate) this.verifier.forget(oauth.access.grantId, args.url, args.secret);
+        // No SQL transaction or tenant locks are held across callback I/O.
+        await this.verifier.verify(oauth.access.grantId, id, args.url, args.secret);
+        verifiedState = result.state;
+        continue;
+      }
       if (result) return result;
       stage = "inbox";
       defaultInbox = await openDefault();
@@ -259,7 +273,7 @@ export class ChatEvents {
         thisChat: Boolean(identityId && row.chat_identity_id === identityId),
         id: row.id, name: row.event_name, agent: row.agent_name, active: row.status === "active",
         arguments: withoutSelfSenderFilter(row.sender_filter, row.agent_name) ? { from: row.sender_filter } : {},
-        refreshBefore: row.refresh_before, status: row.status, lastError: row.last_error, lastDeliveryAt: row.last_delivery_at,
+        refreshBefore: row.refresh_before, deliveryState: row.status, lastError: row.last_error, lastDeliveryAt: row.last_delivery_at,
       })));
   }
 
