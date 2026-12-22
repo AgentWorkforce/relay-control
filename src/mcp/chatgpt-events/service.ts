@@ -491,6 +491,20 @@ export class ChatEvents {
       })));
   }
 
+  /** Journal observations, never wake authority or proof of completed work. */
+  async wakeProgress(oauth: McpOAuthConnection, inbox: ChatInbox) {
+    return this.withGrant(oauth, async (tx, grant) => (await tx.query<{
+      unread: number; read: number; replyAccepted: number; replyUnknown: number; stalled: number;
+    }>(`SELECT count(*) FILTER (WHERE wake_read_at IS NULL)::int AS unread,
+      count(*) FILTER (WHERE wake_read_at IS NOT NULL)::int AS read,
+      count(*) FILTER (WHERE wake_reply_message_id IS NOT NULL)::int AS "replyAccepted",
+      count(*) FILTER (WHERE wake_reply_reserved_at IS NOT NULL AND wake_reply_message_id IS NULL)::int AS "replyUnknown",
+      count(*) FILTER (WHERE wake_stalled_at IS NOT NULL AND (wake_read_at IS NULL
+        OR (wake_reply_reserved_at IS NOT NULL AND wake_reply_message_id IS NULL)))::int AS stalled
+      FROM mcp_chat_events e WHERE e.grant_id=$1 AND e.participant_id=$2
+        AND wake_started_at IS NOT NULL AND ${READABLE_EVENT_WORKSPACE}`, [grant, inbox.id])).rows[0]!);
+  }
+
   private async selectNewest(tx: SqlExecutor, grant: string, participant: string, now: Date) {
     const rows = (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions
       WHERE grant_id = $1 AND participant_id = $2 AND status IN ('active', 'superseded') AND refresh_before > $3
