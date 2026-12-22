@@ -34,8 +34,8 @@ async function enroll(db:PGliteDatabase,repo="org/repo",repoId="45",sub="sub") {
   assert.deepEqual(await worker.runOnce(now),unavailable);
   await db.query(`INSERT INTO mcp_chat_event_subscriptions (id,grant_id,chat_identity_id,participant_id,agent_name,
       callback_hash,destination_ciphertext,status,created_at,refresh_before,relay_workspace_id)
-    VALUES ($7,$1,$2,$3,$4,$8,'unused','active',$5,$6,'remote-workspace')`,
-  [b.grantId,b.identityId,b.participantId,b.agentName,now,new Date(+now+86400000),sub,"hash-"+repoId]);
+    VALUES ($7,$1,$2,$3,$4,$8,'unused','active',$5,$6,$9)`,
+  [b.grantId,b.identityId,b.participantId,b.agentName,now,new Date(+now+86400000),sub,"hash-"+repoId,remote]);
   return {b,now,worker,unavailable};
 }
 
