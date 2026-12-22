@@ -14,7 +14,7 @@ import { deliverFollowUp, type FollowUpTransport } from "./follow-up.js";
 import { sweepLedger, type FollowUp } from "./ledger.js";
 
 const PERIOD = 10 * 60_000;
-type Health = "ok" | "subscription_unavailable" | "delivery_failed" | "sweep_failed";
+type Health = "ok" | "subscription_unavailable" | "delivery_failed" | "wake_stalled" | "sweep_failed";
 type Result = { health: Health; queued: number };
 
 async function pinnedSubscription(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
@@ -61,7 +61,11 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
       AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries other
         WHERE other.event_id=e.id AND other.status='delivered')
     ORDER BY e.created_at DESC,e.id LIMIT 50`, [b.grantId, b.participantId, b.identityId, now, new Date(+now-SHEPHERD_DELIVERY_ALERT_MS)])).rows;
-  const health = failed.length ? "delivery_failed" : "ok";
+  const stalled = (await tx.query(`SELECT 1 FROM mcp_chat_events e
+    WHERE e.grant_id=$1 AND e.participant_id=$2 AND e.wake_stalled_at IS NOT NULL
+      AND (e.wake_read_at IS NULL OR (e.wake_reply_reserved_at IS NOT NULL AND e.wake_reply_message_id IS NULL))
+      AND ${READABLE_EVENT_WORKSPACE} LIMIT 1`, [b.grantId, b.participantId])).rows.length > 0;
+  const health = failed.length ? "delivery_failed" : stalled ? "wake_stalled" : "ok";
   let queued = 0;
   const wakeId = (key: unknown) => "evt_" + hashSecret(JSON.stringify(["shepherd", b.grantId, b.participantId, b.identityId, b.repoId, key])).slice(0,32);
   async function enqueue(key: unknown, count: number, detail: Record<string, unknown>) {

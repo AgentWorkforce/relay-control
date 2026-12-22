@@ -354,6 +354,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           }
             : { mode: "disabled" } } : {}),
         inboxId: inbox.id, agent: inbox.name, inbox_address: inbox.name, subscriptions, ...replyStatus(reply),
+        wake_progress: await service.wakeProgress(oauth, inbox),
         ...(identity && session ? { listen_key: chatListenKey(service.keyring, session) } : {}),
         next_steps: [
           ...(reply === undefined ? ['Ask the person once: "Should I reply automatically to direct messages from your own verified agents?" Wait for their answer and save it with answer_reply_question using this inboxId before subscribing.'] : []),

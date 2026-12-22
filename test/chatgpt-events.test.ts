@@ -6,6 +6,8 @@ import { createServer } from "node:http";
 import dns from "node:dns/promises";
 import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
+import pg from "pg";
+import { setTimeout as delay } from "node:timers/promises";
 import { MCP_EVENT_REGISTRY } from "@relayfile/mcp-events";
 import { PUBLISHED_CONNECTION, PUBLISHED_WORKSPACE, PUBLISHED_EVENT_FIXTURES, publishedEnvelope } from "./support/published-mcp-events.js";
 import { createApp } from "../src/app.js";
@@ -24,7 +26,8 @@ import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
-import type { SqlExecutor } from "../src/database.js";
+import { PostgresDatabase, type SqlExecutor } from "../src/database.js";
+import { isolatedPostgresPool } from "./support/postgres.js";
 import { migrate } from "../src/migrations.js";
 import { beforeWorkspaceIsolation } from "./support/workspace-isolation.js";
 import { ControlPlaneStore } from "../src/store.js";
@@ -55,8 +58,20 @@ function assertCallbackSignatures(event: Callback, request: CallbackRequest, key
 
 async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch,
   shepherdReadApp?: SelfhostConfig["shepherdReadApp"], providerEventsEnabled = true) {
-  const database = new PGliteDatabase();
-  t.after(() => database.close());
+  const postgresUrl = process.env.TEST_DATABASE_URL;
+  const database = postgresUrl && t.name.startsWith("PostgreSQL wake") ? await (async () => {
+    const admin = new pg.Pool({ connectionString: postgresUrl });
+    const schema = `wake_recovery_${randomUUID().replaceAll("-", "")}`;
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    const store = new PostgresDatabase(await isolatedPostgresPool(postgresUrl, schema, 8));
+    t.after(async () => {
+      await store.close();
+      await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+      await admin.end();
+    });
+    return store;
+  })() : new PGliteDatabase();
+  if (database instanceof PGliteDatabase) t.after(() => database.close());
   await migrate(database);
   const owner = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID(), grantId: randomUUID(), tokenFamilyId: randomUUID() };
   const clientId = "mcpc_" + randomUUID();
@@ -2912,6 +2927,158 @@ async function rotatingWakeFixture(t: test.TestContext) {
   return { ...f, consent, deliver, deny, noNewIdentity };
 }
 
+for (const prefix of ["", "PostgreSQL wake "]) test(prefix + "unread wake recovery preserves the proof and delivered receipt across concurrency and restart",
+  { skip: prefix && !process.env.TEST_DATABASE_URL ? "TEST_DATABASE_URL is not set" : false }, async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, canonical } = await f.deliver("lost accepted wake");
+  const receipt = async () => (await f.database.query(`SELECT d.status,d.attempts,c.expires_at,c.recovery_attempted_at
+    FROM mcp_chat_event_deliveries d JOIN shepherd_wake_claims c USING(event_id,subscription_id) WHERE d.event_id=$1`, [canonical])).rows[0]!;
+  const original = await receipt();
+  const sent = f.callbacks.length;
+  f.advance(5 * 60_000 - 1);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, sent);
+  f.advance(1);
+  const restarted = new ChatEventsWorker(f.worker.options);
+  await Promise.all([f.worker.recoverUnreadWakes(), restarted.recoverUnreadWakes()]);
+  assert.equal(f.callbacks.length, sent + 1);
+  assert.equal(f.callbacks.at(-1)!.eventId, alias);
+  assert.equal(f.callbackRequests.at(-1)!.webhookId, canonical);
+  const recovered = await receipt();
+  assert.equal(recovered.status, "delivered");
+  assert.equal(recovered.attempts, original.attempts);
+  assert.deepEqual(recovered.expires_at, original.expires_at);
+  assert.ok(recovered.recovery_attempted_at);
+  await new ChatEventsWorker(f.worker.options).recoverUnreadWakes();
+  assert.equal(f.callbacks.length, sent + 1);
+  assert.equal((await f.get(alias, "recovered-transport")).data.text, "lost accepted wake");
+  const progress = (await f.tool("relay_events_status", {}, "work")).wake_progress;
+  assert.deepEqual(progress, { unread: 0, read: 1, replyAccepted: 0, replyUnknown: 0, stalled: 0 });
+});
+
+test("PostgreSQL wake recovery rechecks a read committed while its reservation waits", {
+  skip: !process.env.TEST_DATABASE_URL, timeout: 30_000,
+}, async t => {
+  const f = await rotatingWakeFixture(t);
+  const { canonical } = await f.deliver("read wins the row lock");
+  f.advance(5 * 60_000);
+  let release!: () => void;
+  let locked!: () => void;
+  const ready = new Promise<void>(resolve => { locked = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const reading = f.database.transaction(async tx => {
+    await tx.query("UPDATE shepherd_wake_claims SET session_hash='v2:test-read' WHERE event_id=$1", [canonical]);
+    await tx.query("UPDATE mcp_chat_events SET wake_read_at=$2 WHERE id=$1", [canonical, f.clock()]);
+    locked();
+    await gate;
+  });
+  await ready;
+  const count = f.callbacks.length;
+  const recovery = f.worker.recoverUnreadWakes();
+  try {
+    let waiting = false;
+    for (let i = 0; i < 200 && !waiting; i++) {
+      waiting = (await f.database.query(`SELECT 1 FROM pg_stat_activity
+        WHERE wait_event_type='Lock' AND query LIKE 'UPDATE shepherd_wake_claims claim%'`)).rows.length > 0;
+      if (!waiting) await delay(10);
+    }
+    assert.ok(waiting, "recovery is waiting on the uncommitted read receipt");
+  } finally {
+    release();
+    await reading;
+    await recovery;
+  }
+  assert.equal(f.callbacks.length, count);
+  assert.equal((await f.database.query("SELECT recovery_attempted_at FROM shepherd_wake_claims WHERE event_id=$1", [canonical])).rows[0]!.recovery_attempted_at, null);
+});
+
+test("expired lost wakes remain visible after claim cleanup and never gain a fresh proof", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, canonical } = await f.deliver("no wake turn");
+  f.advance(10 * 60_000);
+  const count = f.callbacks.length;
+  await f.worker.recoverUnreadWakes();
+  await f.deny("expired-transport", "get_event", { eventId: alias });
+  assert.equal(f.callbacks.length, count);
+  const stalled = (await f.database.query("SELECT wake_stalled_at FROM mcp_chat_events WHERE id=$1", [canonical])).rows[0]!.wake_stalled_at;
+  assert.ok(stalled);
+  await f.database.query("DELETE FROM shepherd_wake_claims WHERE event_id=$1", [canonical]);
+  f.advance(1);
+  await new ChatEventsWorker(f.worker.options).recoverUnreadWakes();
+  assert.deepEqual((await f.database.query("SELECT wake_stalled_at FROM mcp_chat_events WHERE id=$1", [canonical])).rows[0]!.wake_stalled_at, stalled);
+  assert.deepEqual((await f.tool("relay_events_status", {}, "work")).wake_progress,
+    { unread: 1, read: 0, replyAccepted: 0, replyUnknown: 0, stalled: 1 });
+});
+
+for (const changed of ["read", "revoked", "destination", "workspace", "unenrolled"] as const) {
+  test(`wake recovery stops after ${changed}`, async t => {
+    const f = await rotatingWakeFixture(t);
+    const { alias } = await f.deliver("recheck authority");
+    if (changed === "read") await f.get(alias, "already-read");
+    if (changed === "revoked") await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=$2 WHERE id=$1", [f.binding.grantId, f.clock()]);
+    if (changed === "destination") await f.database.query("UPDATE mcp_chat_event_subscriptions SET destination_ciphertext='changed' WHERE id=$1", [f.subscription.id]);
+    if (changed === "workspace") await f.database.query("UPDATE workspaces SET relaycast_workspace_id='elsewhere' WHERE id=$1", [f.binding.workspaceId]);
+    if (changed === "unenrolled") f.binding.wakeSubscriptionIds = [];
+    f.advance(5 * 60_000);
+    const count = f.callbacks.length;
+    await f.worker.recoverUnreadWakes();
+    assert.equal(f.callbacks.length, count);
+  });
+}
+
+test("wake read and accepted reply have separate durable receipts", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, canonical, reply } = await f.deliver("reply once");
+  reply.automatic_event_id = (await f.get(alias, "receipt-session")).eventId;
+  const sent = await f.tool("send_relay_message", reply, "receipt-session");
+  const row = (await f.database.query("SELECT wake_read_at,wake_reply_reserved_at,wake_reply_message_id FROM mcp_chat_events WHERE id=$1", [canonical])).rows[0]!;
+  assert.ok(row.wake_read_at);
+  assert.ok(row.wake_reply_reserved_at);
+  assert.equal(row.wake_reply_message_id, sent.message_id);
+  await f.deny("receipt-session", "send_relay_message", reply);
+  assert.deepEqual((await f.tool("relay_events_status", {}, "work")).wake_progress,
+    { unread: 0, read: 1, replyAccepted: 1, replyUnknown: 0, stalled: 0 });
+});
+
+test("wake recovery cannot advance past an earlier pending event", async t => {
+  const f = await rotatingWakeFixture(t);
+  const first = await f.deliver("earlier outstanding");
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET status='pending',next_attempt_at=$2 WHERE event_id=$1",
+    [first.canonical, new Date(+f.clock() + 30 * 60_000)]);
+  const second = await f.deliver("later accepted wake lost");
+  const sequence = (await f.database.query("SELECT seq FROM mcp_chat_event_positions WHERE event_id=$1", [first.canonical])).rows[0]!.seq;
+  f.advance(5 * 60_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.at(-1)!.eventId, second.alias);
+  assert.equal(f.callbacks.at(-1)!.cursor, String(BigInt(String(sequence)) - 1n));
+});
+
+for (const failure of ["send outcome", "receipt bookkeeping"] as const) test(`wake recovery preserves uncertain ${failure} without repeating actions`, async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, canonical, reply } = await f.deliver("one action only");
+  reply.automatic_event_id = (await f.get(alias, "uncertain-send")).eventId;
+  if (failure === "send outcome") {
+    f.messaging.onRequest = async path => { if (path.endsWith("/replies")) throw new Error("unknown send outcome"); };
+    await f.deny("uncertain-send", "send_relay_message", reply);
+  } else {
+    await f.database.exec("ALTER TABLE mcp_chat_events ADD CONSTRAINT test_receipt_failure CHECK (wake_reply_message_id IS NULL)");
+    const sent = await f.tool("send_relay_message", reply, "uncertain-send");
+    assert.ok(sent.message_id, "local bookkeeping failure cannot hide a known accepted send");
+  }
+  f.messaging.onRequest = async () => {};
+  await f.deny("uncertain-send", "send_relay_message", reply);
+  f.advance(10 * 60_000);
+  const count = f.callbacks.length;
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, count);
+  const row = (await f.database.query("SELECT wake_read_at,wake_reply_reserved_at,wake_reply_message_id,wake_stalled_at FROM mcp_chat_events WHERE id=$1", [canonical])).rows[0]!;
+  assert.ok(row.wake_read_at && row.wake_reply_reserved_at && row.wake_stalled_at);
+  assert.equal(row.wake_reply_message_id, null);
+  assert.deepEqual((await f.tool("relay_events_status", {}, "work")).wake_progress,
+    { unread: 0, read: 1, replyAccepted: 0, replyUnknown: 1, stalled: 1 });
+  assert.equal((await f.reconciler.runOnce(f.clock()))[0]!.health, "wake_stalled");
+});
+
 test("rotating shepherd wake diagnostics contain only static outcomes, even for errors and session reuse", async t => {
   const f = await rotatingWakeFixture(t);
   const logs: unknown[][] = [];
@@ -4160,6 +4327,10 @@ test("rotating shepherd wake does not revive an old alias if the event is ingest
     await tx.query("CREATE TEMP TABLE wake_replay ON COMMIT DROP AS SELECT * FROM mcp_chat_events WHERE id=$1", [canonical]);
     await tx.query("DELETE FROM mcp_chat_events WHERE id=$1", [canonical]);
     await tx.query("INSERT INTO mcp_chat_events SELECT * FROM wake_replay");
+    // Real re-ingestion starts a new journal position with no observations
+    // from the retained-away event. The payload ID alone cannot revive them.
+    await tx.query(`UPDATE mcp_chat_events SET wake_started_at=NULL,wake_read_at=NULL,
+      wake_reply_reserved_at=NULL,wake_reply_message_id=NULL,wake_stalled_at=NULL WHERE id=$1`, [canonical]);
     await tx.query("INSERT INTO mcp_chat_event_deliveries(event_id,subscription_id,next_attempt_at) VALUES ($1,$2,$3)",
       [canonical, f.subscription.id, f.clock()]);
   });

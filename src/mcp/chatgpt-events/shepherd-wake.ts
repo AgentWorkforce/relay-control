@@ -14,6 +14,7 @@ import type { ChatIdentity } from "./identities.js";
 import { eventAllowed, type ChatEvents, type StoredRelayEvent } from "./service.js";
 
 const lifetime = 10 * 60_000;
+export const WAKE_RECOVERY_AFTER_MS = 5 * 60_000;
 const unavailable = () => ({
   isError: true,
   content: [{ type: "text", text: "Wake unavailable. Do not retry as a manual send." }],
@@ -36,6 +37,25 @@ function audience(b: ShepherdBinding, relay: string, destination: string) {
   );
 }
 
+function wakeCandidates(keyring: EncryptionKeyring, input: string) {
+  return [keyring.active, ...(keyring.previous ? [keyring.previous] : [])].map(({ key }) => {
+    const wakeKey = createHmac("sha256", key).update("mcp-shepherd-wake:v1").digest();
+    const token = "evt_w" + createHmac("sha256", wakeKey).update(input).digest("hex").slice(0, 32);
+    return { token, hash: hashSecret(token) };
+  });
+}
+
+/** Reconstruct only an existing proof; this never issues or renews one. */
+export function existingWakeToken(binding: ShepherdBinding, relay: string, row: {
+  event_id: string; event_seq: string; subscription_id: string; destination_ciphertext: string;
+  audience_hash: string; token_hash: string;
+}, keyring: EncryptionKeyring) {
+  const scope = audience(binding, relay, row.destination_ciphertext);
+  if (scope !== row.audience_hash) return null;
+  return wakeCandidates(keyring, JSON.stringify([row.event_id, row.event_seq, row.subscription_id, scope]))
+    .find(candidate => candidate.hash === row.token_hash)?.token ?? null;
+}
+
 // Created only by the outbound worker. The canonical event and webhook
 // headers never carry this secret. Webhook consumers can deduplicate retries
 // by canonical ID, so preserve the original alias and deadline across lost ACKs.
@@ -51,11 +71,7 @@ export async function issueWake(
   const scope = audience(binding, relay, row.destination_ciphertext);
   // The journal sequence distinguishes a later re-ingest of the same deterministic event ID.
   const input = JSON.stringify([row.event_id, row.event_seq, row.subscription_id, scope]);
-  const candidates = [keyring.active, ...(keyring.previous ? [keyring.previous] : [])].map(({ key }) => {
-    const wakeKey = createHmac("sha256", key).update("mcp-shepherd-wake:v1").digest();
-    const token = "evt_w" + createHmac("sha256", wakeKey).update(input).digest("hex").slice(0, 32);
-    return { token, hash: hashSecret(token) };
-  });
+  const candidates = wakeCandidates(keyring, input);
   const result = await db.query<{ token_hash: string }>(
     `INSERT INTO shepherd_wake_claims
     (token_hash,event_id,subscription_id,attempt,audience_hash,expires_at)
@@ -84,7 +100,9 @@ export async function issueWake(
       row.event_seq,
     ],
   );
-  return candidates.find(({ hash }) => hash === result.rows[0]?.token_hash)?.token ?? null;
+  const token = candidates.find(({ hash }) => hash === result.rows[0]?.token_hash)?.token ?? null;
+  if (token) await db.query(`UPDATE mcp_chat_events SET wake_started_at=coalesce(wake_started_at,$2) WHERE id=$1`, [row.event_id, now]);
+  return token;
 }
 
 type Row = ChatIdentity & {
@@ -191,6 +209,8 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
     ]);
   if (claim)
     await tx.query("UPDATE shepherd_wake_claims SET session_hash=$2 WHERE token_hash=$1", [row.token_hash, pooledSession]);
+  if (claim)
+    await tx.query("UPDATE mcp_chat_events SET wake_read_at=coalesce(wake_read_at,$2) WHERE id=$1", [row.event_id, service.clock()]);
   return { binding, row, event };
 }
 
@@ -281,8 +301,16 @@ export async function wakeTool(
           row.token_hash,
           service.clock(),
         ]);
+        await tx.query("UPDATE mcp_chat_events SET wake_reply_reserved_at=coalesce(wake_reply_reserved_at,$2) WHERE id=$1", [row.event_id, service.clock()]);
       },
     );
+    // Accepted by Relaycast, not proof that the recipient handled it. If this
+    // local receipt cannot commit, retain the reservation as outcome unknown.
+    try {
+      await service.database.query("UPDATE mcp_chat_events SET wake_reply_message_id=$2 WHERE id=$1 AND wake_reply_reserved_at IS NOT NULL", [row.event_id, sent.message_id]);
+    } catch {
+      console.warn("[shepherd-wake] accepted reply receipt not recorded");
+    }
     const receipt = { message_id: sent.message_id, delivery: sent.delivery };
     if (binding.historySync) {
       try {
