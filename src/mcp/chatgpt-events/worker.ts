@@ -7,7 +7,7 @@ import { RelaycastCallError, type RelaycastClient } from "../../messaging/relayc
 import { enrolHostedAtGate, freshAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
 import { deliveryAttemptLimit, isShepherdWake, SHEPHERD_MAX_DELIVERY_ATTEMPTS, deliveryRetryDelay, MAX_EVENT_BODY_BYTES, eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
-import { ChatEvents, providerAllowed, relayEvent, type RelayEvent } from "./service.js";
+import { ChatEvents, providerAllowed, relayEvent, type RelayEvent, type StoredRelayEvent } from "./service.js";
 import { catalogEvent, exceededFieldLimit, matchesEvent, type EventCatalog } from "./event-catalog.js";
 import { jsonbEventFields, truncateEventText } from "./event-text.js";
 import { SLACK_MESSAGE_CREATED_EVENT, storedBySlackChannelName } from "./slack-message.js";
@@ -36,7 +36,7 @@ type Claim = {
   participant_id: string;
   destination_ciphertext: string;
   chat_identity_id: string | null;
-  payload: RelayEvent;
+  payload: StoredRelayEvent;
 };
 
 const AVAILABLE_INBOX = `
@@ -99,13 +99,14 @@ export type ProviderEvent = {
 /**
  * A stored event's data after a repeat, or the same object when nothing changed. A repeat may add fields, or raise an
  * upgradable one from false to true, as a Slack mention does after its plain message. Nothing else changes, and
- * additions that would take the event over the field limits are left out.
+ * additions that would take the event over the field limits are left out, which sets `truncated`.
  */
 function mergeRepeat(stored: Record<string, unknown>, repeat: Record<string, unknown>, upgradable: readonly string[] = []) {
   const raised = Object.fromEntries(upgradable.filter(key => stored[key] === false && repeat[key] === true).map(key => [key, true]));
   const added = Object.fromEntries(Object.entries(repeat).filter(([key]) => !Object.hasOwn(stored, key)));
-  const { agent: _agent, summary: _summary, ...fields } = { ...stored, ...raised, ...added };
-  const changes = Object.keys(added).length && exceededFieldLimit(fields) ? raised : { ...raised, ...added };
+  const { agent: _agent, summary: _summary, truncated: _truncated, ...fields } = { ...stored, ...raised, ...added };
+  const changes = Object.keys(added).length && exceededFieldLimit(fields)
+    ? { ...raised, ...(stored.truncated ? {} : { truncated: true }) } : { ...raised, ...added };
   return Object.keys(changes).length ? { ...stored, ...changes } : stored;
 }
 
@@ -130,27 +131,31 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
     [now, workspaceId, name, grants, event.occurredAt ?? now])).rows;
     let queued = 0;
     // One stored copy per inbox. The grant locks above keep a concurrent repeat out until this one commits.
-    const copies = new Map<string, { data: Record<string, unknown>; stored: boolean }>();
+    const copies = new Map<string, { data: Record<string, unknown>; stored: boolean; connectionId: string | null }>();
     for (const sub of subscriptions) {
       // Before the merge, so an event outside a shepherd's assignment cannot add to one it already has.
       if (!callbackAllowed(shepherds, sub, { name, data })) continue;
       const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, sub.participant_id, name, event.sourceId])).slice(0, 32)}`;
       let copy = copies.get(id);
       if (!copy) {
-        const stored = (await tx.query<{ payload: RelayEvent }>("SELECT payload FROM mcp_chat_events WHERE id = $1", [id])).rows[0]?.payload;
-        copy = { data: stored?.data ?? data, stored: Boolean(stored) };
+        const stored = (await tx.query<{ payload: StoredRelayEvent }>("SELECT payload FROM mcp_chat_events WHERE id = $1", [id])).rows[0]?.payload;
+        // A repeat may supply a previously unresolved account, but cannot rebind an existing fact.
+        if (stored?.providerConnectionId && connectionId && stored.providerConnectionId !== connectionId) continue;
+        copy = { data: stored?.data ?? data, stored: Boolean(stored), connectionId: stored?.providerConnectionId ?? connectionId };
         copies.set(id, copy);
         if (stored) {
           const merged = mergeRepeat(stored.data, data, entry.upgradable);
-          if (merged !== stored.data) {
+          if (merged !== stored.data || (copy.connectionId && !stored.providerConnectionId)) {
             copy.data = merged;
-            await tx.query("UPDATE mcp_chat_events SET payload = $2 WHERE id = $1", [id, { ...stored, data: jsonbEventFields(merged) }]);
+            await tx.query("UPDATE mcp_chat_events SET payload = $2 WHERE id = $1", [id, { ...stored, data: jsonbEventFields(merged),
+              ...(copy.connectionId ? { providerConnectionId: copy.connectionId } : {}) }]);
           }
         }
       }
-      if (!matchesEvent(entry, sub.arguments, { ...copy.data, connectionId })) continue;
+      if (!matchesEvent(entry, sub.arguments, { ...copy.data, connectionId: copy.connectionId })) continue;
       if (!copy.stored) {
-        const payload = relayEvent(id, event.occurredAt ?? now, { ...data, agent: sub.agent_name }, name, event.detail, event.recordRef);
+        const payload: StoredRelayEvent = { ...relayEvent(id, event.occurredAt ?? now, { ...data, agent: sub.agent_name }, name, event.detail, event.recordRef),
+          ...(copy.connectionId ? { providerConnectionId: copy.connectionId } : {}) };
         await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
           VALUES ($1, $2, $3, $4, $5, $6)`, [id, sub.grant_id, sub.participant_id, sub.agent_name, now, payload]);
         copy.stored = true;
@@ -537,7 +542,7 @@ export class ChatEventsWorker {
         }
         const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as { url: string; secret: string };
         const { text: _text, ...data } = row.payload.data;
-        const { detail: _detail, recordRef: _recordRef, ...event } = row.payload;
+        const { detail: _detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
         const body = JSON.stringify({ ...event, data });
         if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BODY_BYTES) {
           status = "failed";

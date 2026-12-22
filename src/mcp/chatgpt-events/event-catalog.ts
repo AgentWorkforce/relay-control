@@ -79,23 +79,47 @@ export function catalogEvent(name: string, catalog: EventCatalog = EVENT_CATALOG
   return catalog.events.find(event => event.name === name);
 }
 
-/** The publisher enforces the same limits. An event over one is refused, never cut: a cut field could change what matches. */
+/**
+ * The publisher enforces the same limits. An event over one is refused, never cut: a cut field could change what matches.
+ * The exception is a long string no filter reads, which `omitLongFields` leaves out.
+ */
 export const EVENT_LIMITS = {
-  fieldKeys: 32, fieldsBytes: 8 * 1024, stringBytes: 1024, listItems: 64, listItemBytes: 256, detailBytes: 64 * 1024,
+  fieldKeys: 32, fieldsBytes: 8 * 1024, stringBytes: 1024, listItems: 128, listItemBytes: 256, detailBytes: 64 * 1024,
 } as const;
 
 const bytes = (value: unknown) => Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value));
+
+const longString = (value: unknown) => typeof value === "string" && bytes(value) > EVENT_LIMITS.stringBytes;
+
+/**
+ * The fields without any over-length string that no filter rule reads, and whether one was left out. Such a field must
+ * not cost subscribers the event, and a cut URL would be a wrong URL. An entry with its own `matches` keeps every field,
+ * because what it reads is unknown.
+ */
+export function omitLongFields({ filters, matches }: Pick<EventCatalogEntry, "filters" | "matches">, fields: Fields): { fields: Fields; truncated: boolean } {
+  const kept = Object.entries(fields).filter(([key, value]) =>
+    matches || !longString(value) || filters.some(rule => rule.fields.includes(key)));
+  return { fields: Object.fromEntries(kept), truncated: kept.length < Object.keys(fields).length };
+}
 
 /** The limit an event's fields exceed, or null. */
 export function exceededFieldLimit(fields: Fields): string | null {
   const values = Object.values(fields);
   const lists = values.filter(value => Array.isArray(value));
   if (values.length > EVENT_LIMITS.fieldKeys) return `fields: ${EVENT_LIMITS.fieldKeys} keys`;
-  if (values.some(value => typeof value === "string" && bytes(value) > EVENT_LIMITS.stringBytes)) return `fields: ${EVENT_LIMITS.stringBytes} bytes per string`;
+  if (values.some(longString)) return `fields: ${EVENT_LIMITS.stringBytes} bytes per string`;
   if (lists.some(list => list.length > EVENT_LIMITS.listItems)) return `fields: ${EVENT_LIMITS.listItems} items per list`;
   if (lists.some(list => list.some(item => bytes(item) > EVENT_LIMITS.listItemBytes))) return `fields: ${EVENT_LIMITS.listItemBytes} bytes per list item`;
   return bytes(fields) > EVENT_LIMITS.fieldsBytes ? `fields: ${EVENT_LIMITS.fieldsBytes} bytes` : null;
 }
+
+/**
+ * The limit the fields exceed whatever the filter rules say, or null. It leaves the length of a string to
+ * `exceededFieldLimit`, and does not count an over-length one in the total: that field is later left out or refused.
+ */
+export const exceededFixedLimit = (fields: Fields): string | null =>
+  exceededFieldLimit(Object.keys(fields).length > EVENT_LIMITS.fieldKeys ? fields
+    : Object.fromEntries(Object.entries(fields).filter(([, value]) => !longString(value))));
 
 /** The limit an event's detail exceeds, or null. */
 export const exceededDetailLimit = (detail: Fields | undefined): string | null =>
