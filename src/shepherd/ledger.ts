@@ -27,7 +27,9 @@ const key = z
   .trim()
   .min(1)
   .max(256)
-  .regex(/^[^\p{Cc}\p{Cf}]+$/u);
+  // JSON Schema patterns cannot carry the JS Unicode flag. Keep this
+  // rule server-side so flagless readers don't reject keys like "repo".
+  .refine(value => /^[^\p{Cc}\p{Cf}]+$/u.test(value), "Invalid ledger key");
 const note = z
   .string()
   .trim()
