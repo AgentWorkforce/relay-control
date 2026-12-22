@@ -448,10 +448,20 @@ closed. To repair a default callback for a shepherd, subscribe with the same
 URL and canonical filters plus its current key. Control verifies the callback
 again and keeps the subscription ID. It does not transfer the old inbox's
 queued events, last delivery timestamp or previous signing key. The new
-inbox's live delivery window starts at repair. Provider unsubscribe checks
-the calling chat even if it omits the key. A genuinely sessionless host
-can still unsubscribe by callback and filters alone. Verify `thisChat`, active state, filters and expiry
-before an operator pins a callback.
+inbox's live delivery window starts at repair. A retained expired or cancelled
+callback can follow the same chat identity after a rename on verified renewal,
+with or without its current key. The same delivery isolation applies.
+
+For a move into a named inbox, a cursor request returns `truncated: true`
+and skips historical replay. This also applies to later cursor requests while
+delivery records for the callback remain in another inbox. The same upstream
+event may have different IDs in each inbox. If historical replay is essential,
+use a fresh callback URL and independently deduplicate its history.
+
+Provider unsubscribe checks the calling chat even if it omits the key.
+A genuinely sessionless host can still unsubscribe by callback and filters
+alone. Verify `thisChat`, active state, filters and expiry before an operator
+pins a callback.
 
 Signed callbacks carry a summary for the chosen agent. Retrieve the record
 with `get_event` using the received event ID. A pinned rotating wake carries

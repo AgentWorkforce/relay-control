@@ -4810,3 +4810,97 @@ for (const name of ["jira.issue", "jira.comment", "notion.page.updated"]) {
     }
   });
 }
+
+test("provider chat routing follows the same renamed identity on expired and cancelled renewals", async t => {
+  const f = await providerFixture(t);
+  const name = "github.pull_request";
+  const args = { repo: "acme/repo" };
+  await f.name("work", "review-old");
+  const sibling = await f.name("sibling", "private-review");
+  const cases = [];
+  for (const inactive of ["expired", "cancelled"]) {
+    for (const keyed of [true, false]) {
+      const path = "retained-" + inactive + "-" + keyed;
+      const { id } = await f.sub(name, args, path, "work");
+      const delivery = {url:"https://connectors.api.openai.com/"+path,secret:WEBHOOK_SECRET};
+      cases.push({inactive, keyed, path, id, delivery, identity:(await f.status(id)).chat_identity_id});
+    }
+  }
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,{sourceId:"old-name"})),[202,{queued:4}]);
+  f.advance();
+  for (const row of cases) {
+    if (row.inactive === "expired") {
+      await f.database.query("UPDATE mcp_chat_event_subscriptions SET refresh_before=$2 WHERE id=$1",[row.id,f.clock()]);
+    } else {
+      await f.rpc("events/unsubscribe",{name,arguments:args,delivery:row.delivery},"work");
+    }
+  }
+  f.advance();
+  const { listen_key: chat } = await f.name("work", "review-new");
+  for (const row of cases) {
+    assert.equal((await f.status(row.id)).agent_name, "review-old");
+    const refused = await f.requestRpc("events/subscribe",{name,delivery:row.delivery,arguments:{...args,chat:sibling.listen_key}});
+    assert.ok(refused.error);
+    const count = f.verification.count;
+    const renewed = await f.sub(name,row.keyed ? {...args,chat} : args,row.path);
+    assert.equal(renewed.id,row.id);
+    assert.equal(f.verification.count,count+1);
+    assert.deepEqual(await f.status(row.id),{id:row.id,agent_name:"review-new",chat_identity_id:row.identity,status:"active"});
+  }
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length,0);
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,{sourceId:"new-name"})),[202,{queued:4}]);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length,4);
+  for (const callback of f.callbacks) assert.ok("agent" in callback.data && callback.data.agent === "review-new");
+});
+
+test("provider chat routing declines ambiguous cursor replay during and after a callback repair", async t => {
+  const f = await shepherdFixture(t);
+  const { listen_key: chat } = await f.tool("relay_events_status", {}, "work");
+  const name = "github.pull_request";
+  const args = { repo:"acme/repo" };
+  const old = await f.sub(name,args,"repair-replay");
+  await f.sub(name,{...args,chat},"named-copy");
+  const event = eventEnvelope(f.owner.workspaceId,{sourceId:"shared",occurredAt:null});
+  assert.deepEqual(await f.post(event),[202,{queued:2}]);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length,2);
+  f.advance();
+  const params = {name,arguments:{...args,chat},cursor:"0",
+    delivery:{url:"https://connectors.api.openai.com/repair-replay",secret:WEBHOOK_SECRET}};
+  const repaired = await f.rpc("events/subscribe",params);
+  assert.equal(repaired.id,old.id);
+  assert.equal(repaired.truncated,true);
+  f.advance();
+  const renewed = await f.rpc("events/subscribe",{...params,arguments:args});
+  assert.equal(renewed.truncated,true);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length,2);
+  const fresh = await f.rpc("events/subscribe",{...params,delivery:{...params.delivery,url:params.delivery.url+"-fresh"}});
+  assert.equal(fresh.truncated,false);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.slice(2).map(c => c.subscriptionHeader),[fresh.id]);
+  assert.deepEqual(await f.post({...event,sourceId:"live"}),[202,{queued:3}]);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length,6);
+});
+
+test("provider chat routing protects an ordinary named callback from siblings even at the same address", async t => {
+  const f = await providerFixture(t);
+  const name = "github.pull_request";
+  const args = {repo:"acme/repo"};
+  await f.name("work","review");
+  await f.name("sibling","private-review");
+  const alias = await f.name("alias","review");
+  const saved = await f.sub(name,args,"ordinary","work");
+  const before = await f.status(saved.id);
+  const count = f.verification.count;
+  const params = {name,arguments:args,delivery:{url:"https://connectors.api.openai.com/ordinary",secret:WEBHOOK_SECRET}};
+  const sibling = await f.requestRpc("events/subscribe",params,"sibling");
+  assert.ok(sibling.error);
+  const sameName = await f.requestRpc("events/subscribe",{...params,arguments:{...args,chat:alias.listen_key}},"alias");
+  assert.ok(sameName.error);
+  assert.equal(f.verification.count,count);
+  assert.deepEqual(await f.status(saved.id),before);
+});

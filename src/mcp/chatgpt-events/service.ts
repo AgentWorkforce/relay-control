@@ -187,8 +187,10 @@ export class ChatEvents {
         const identity = !relayWake && args.chat
           ? await providerChatIdentity(tx, grant, relay, requestIdentity, args.chat, this.keyring)
           : await resolveStickyChatIdentity(tx, grant, relay, prior, requestIdentity, session, args.chat, this.keyring);
+        // moveNamedChat follows active subscriptions only. A retained, inactive
+        // callback can follow a rename on renewal, but never a different identity.
         if (!relayWake && prior?.chat_identity_id && (identity?.id !== prior.chat_identity_id ||
-            identity.participant_id !== prior.participant_id)) {
+            (identity.participant_id !== prior.participant_id && prior.status !== "cancelled" && new Date(prior.refresh_before) > now))) {
           throw new ChatEventsError("Provider callback belongs to another chat.", MCP_EVENTS_ERRORS.forbidden);
         }
         const protectedInbox = this.shepherds.find(b => b.participantId === identity?.participant_id || b.participantId === prior?.participant_id);
@@ -211,7 +213,7 @@ export class ChatEvents {
         const providerMove = !relayWake && prior && prior.participant_id !== inbox.id;
         // A mismatched callback cannot be taken from a sibling. Repairing a
         // grant-default callback for a shepherd needs its explicit primary key.
-        if (providerMove && (args.chat || protectedInbox) &&
+        if (providerMove && !prior.chat_identity_id && (args.chat || protectedInbox) &&
             (!args.chat || !identity || !await this.isDefaultEvent(tx, grant, prior.participant_id))) {
           throw new ChatEventsError("Use the current chat listen key to bind a default provider callback.", MCP_EVENTS_ERRORS.forbidden);
         }
@@ -302,7 +304,16 @@ export class ChatEvents {
           await this.sendIdentityCheck(tx, grant, id, "subscribe", now);
         }
         const active = (await tx.query<{ status: string }>("SELECT status FROM mcp_chat_event_subscriptions WHERE id = $1", [id])).rows[0]?.status === "active";
-        const replay = args.cursor !== null && active ? await this.replay(tx, grant, id, inbox.id, args, now) : { truncated: false, ceiling: null };
+        // Provider IDs are inbox-specific. Replay lacks the upstream source ID
+        // needed to distinguish a second copy, even one ingested after repair.
+        // Keep live delivery, but decline ambiguous history across renewals.
+        const wantsReplay = args.cursor !== null && active;
+        const ambiguous = wantsReplay && !relayWake && binding && (providerMove || (prior && (await tx.query(`SELECT 1
+          FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id = d.event_id
+          WHERE d.subscription_id = $1 AND e.grant_id = $2 AND e.participant_id <> $3 LIMIT 1`,
+        [id, grant, inbox.id])).rows.length > 0));
+        const replay = wantsReplay && !ambiguous ? await this.replay(tx, grant, id, inbox.id, args, now)
+          : { truncated: Boolean(ambiguous), ceiling: null };
         const watermark = await this.watermark(tx, grant, id, inbox.id, args.name);
         const lastDelivery = providerMove ? null : prior?.last_delivery_at;
         return { id, refreshBefore: refreshBefore.toISOString(), truncated: replay.truncated,
