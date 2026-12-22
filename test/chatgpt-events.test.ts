@@ -310,6 +310,15 @@ test("shepherd verifies a stored worker DM, rejects duplicate progress and hides
   await f.tool("send_relay_message",{to:name,text:JSON.stringify(report)},"worker");
   await f.worker.runOnce();
   const eventId=f.callbacks.find(c=>c.path==="/assigned" && !c.data.identityCheck)!.eventId;
+  // A known event id plus the same participant and agent name cannot
+  // authorize importing a worker DM with an unknown or different origin.
+  for (const origin of [null, "another-relay-workspace"]) {
+    await f.database.query("UPDATE mcp_chat_events SET relay_workspace_id=$2 WHERE id=$1",[eventId,origin]);
+    const denied = await f.rpc("tools/call",{name:"shepherd_report",arguments:{eventId}},"lead");
+    assert.equal(denied.structuredContent.error,"unverified_report");
+    assert.equal((await f.tool("shepherd_ledger",{action:"get",taskId:task.id},"lead")).task.revision,task.revision);
+  }
+  await f.database.query("UPDATE mcp_chat_events SET relay_workspace_id='fake-workspace' WHERE id=$1",[eventId]);
   const receipt=await f.tool("shepherd_report",{eventId},"lead");
   assert.equal(receipt.state,"review");
   assert.equal((await f.rpc("tools/call",{name:"shepherd_report",arguments:{eventId}},"lead")).isError,true);
@@ -3943,3 +3952,32 @@ for(const live of [null,"","different-workspace"]) test(`workspace isolation upg
   assert.equal((await f.database.query("SELECT relay_workspace_id FROM grok_bot_routines WHERE grant_id=$1",[f.owner.grantId])).rows[0]!.relay_workspace_id,null);
   await f.worker.deliver();assert.equal(f.callbacks.length,0);
 });
+
+
+
+test("workspace isolation rebound report cannot bypass canonical event read",async t=>{
+ const f=await fixture(t);const name="gpt-repo-peer-audit";
+ await f.name("lead",name);await f.name("worker","peer-audit-worker");
+ const {enrollment}=await f.tool("relay_events_status",{},"lead");
+ f.shepherds.push(...parseShepherds(JSON.stringify([{...enrollment,repo:"example/repo",repoId:"12"}])));
+ await f.subscribe("peer-audit",{},"lead");
+ const owner=(await f.database.query<{agent_remote_id:string}>("SELECT agent_remote_id FROM hosted_relay_participants WHERE agent_name='peer-audit-worker'")).rows[0]!;
+ const {task}=await f.tool("shepherd_ledger",{action:"create",workKey:"peer-audit",title:"Progress",source:"test",doneWhen:"Evidence",nextStep:"Verify",owner:{id:owner.agent_remote_id,name:"peer-audit-worker"}},"lead");
+ const report={taskId:task.id,generation:1,sequence:1,status:"done",note:"report from original Relay realm"};
+ await f.tool("send_relay_message",{to:name,text:JSON.stringify(report)},"worker");await f.worker.runOnce();
+ const eventId=f.callbacks.find(c=>c.path==="/peer-audit" && !c.data.identityCheck)!.eventId;
+ f.messaging.relayWorkspaceId="peer-audit-B";
+ await f.database.query("UPDATE workspaces SET relaycast_workspace_id='peer-audit-B' WHERE id=$1",[f.owner.workspaceId]);
+ await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='peer-audit-B' WHERE workspace_id=$1",[f.owner.workspaceId]);
+ const read=await f.rpc("tools/call",{name:"get_event",arguments:{eventId}},"lead");assert.equal(read.isError,true);
+ const applied=await f.rpc("tools/call",{name:"shepherd_report",arguments:{eventId}},"lead");
+ assert.equal(applied.isError,true,JSON.stringify(applied));
+ assert.equal((await f.tool("shepherd_ledger",{action:"get",taskId:task.id},"lead")).task.revision,task.revision);
+ f.messaging.relayWorkspaceId="fake-workspace";
+ await f.database.query("UPDATE workspaces SET relaycast_workspace_id='fake-workspace' WHERE id=$1",[f.owner.workspaceId]);
+ await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='fake-workspace' WHERE workspace_id=$1",[f.owner.workspaceId]);
+ assert.equal((await f.tool("shepherd_report",{eventId},"lead")).state,"review","original fact reopens only when the connection returns");
+
+});
+
+
