@@ -40,6 +40,13 @@ const BOOTSTRAP_TOKEN = "fake-bootstrap-token-at-least-thirty-two-bytes";
 type Subscription = { id: string; agent_name: string; status: string; chat_identity_id: string | null };
 type Check = { id: string; subscription_id: string; check_trigger: string };
 type Callback = { cursor?: string; signature?: string; subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
+type CallbackRequest = { body: string; timestamp: string };
+
+function assertCallbackSignatures(event: Callback, request: CallbackRequest, keys: readonly Buffer[]) {
+  const expected = keys.map(key => "v1," + createHmac("sha256", key)
+    .update(`${event.eventId}.${request.timestamp}.${request.body}`).digest("base64"));
+  assert.deepEqual(event.signature!.split(" "), expected, "exact current and previous signatures, in order");
+}
 
 async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch,
   shepherdReadApp?: SelfhostConfig["shepherdReadApp"]) {
@@ -97,6 +104,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   };
   const cast = createRelaycastClient({ internalOrigin: "http://fake-relay.test", fetchImpl: relayFetch });
   const callbacks: Callback[] = [];
+  const callbackRequests: CallbackRequest[] = [];
   const callback = { status: 202, onSend: async (_event: Callback) => {} };
   const shepherds: ShepherdBinding[] = [];
   const worker = new ChatEventsWorker({ database, shepherds, historyOrigin: "https://history.example.test", keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
@@ -109,6 +117,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
       .update(`${event.eventId}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
     assert.ok(headers.get("webhook-signature")!.split(" ").includes(`v1,${signature}`));
     callbacks.push(event);
+    callbackRequests.push({ body, timestamp: headers.get("webhook-timestamp")! });
     await callback.onSend(event);
     return new Response(null, { status: callback.status });
   } });
@@ -177,7 +186,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     assert.ok(access);
     return new McpOAuthConnection(access, pair.accessToken, { tenancyMode: "multi", requiredScope: "relay:events", now: () => now });
   };
-  return { config, messaging, anotherConnection, signing, shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base, connection,
+  return { config, messaging, anotherConnection, signing, shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callbackRequests, callback, database, world, store, owner, cast, base, connection,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -1665,7 +1674,7 @@ test("callback rotation dual-signs for 24 hours without extending the grace on r
   assert.equal((await refresh()).id, sub.id);
   await f.dm(DEFAULT_AGENT, "during overlap");
   await f.worker.runOnce();
-  assert.equal(f.callbacks.at(-1)!.signature!.split(" ").length, 2);
+  assertCallbackSignatures(f.callbacks.at(-1)!, f.callbackRequests.at(-1)!, [newKey, WEBHOOK_KEY]);
   f.advance(23 * 60 * 60_000);
   await refresh();
   f.advance(2 * 60 * 60_000);
@@ -1674,6 +1683,67 @@ test("callback rotation dual-signs for 24 hours without extending the grace on r
   assert.equal(f.callbacks.at(-1)!.signature!.split(" ").length, 1);
 });
 
+
+test("a verified renewal repairs a destination encrypted under a removed key", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("removed-encryption-key");
+  const stored = (await f.database.query("SELECT destination_ciphertext FROM mcp_chat_event_subscriptions WHERE id = $1", [sub.id])).rows[0]!;
+  const unreadable = encryptSecret(decryptSecret(stored.destination_ciphertext as string, KEYRING),
+    { id: "removed-key", key: Buffer.alloc(32, 13) });
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET destination_ciphertext = $2 WHERE id = $1", [sub.id, unreadable]);
+  const newKey = Buffer.alloc(32, 14);
+  f.signing.key = newKey;
+  const renewed = await f.rpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/removed-encryption-key", secret: "whsec_" + newKey.toString("base64") } });
+  assert.equal(renewed.id, sub.id);
+  assert.equal(f.verification.count, 2, "the replacement was actually challenged");
+  const destination = JSON.parse(decryptSecret((await f.database.query("SELECT destination_ciphertext FROM mcp_chat_event_subscriptions WHERE id = $1", [sub.id])).rows[0]!.destination_ciphertext as string, KEYRING));
+  assert.equal(destination.previous, undefined, "an unreadable key is not inherited as overlap evidence");
+  await f.dm(DEFAULT_AGENT, "delivery after encryption-key recovery");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.at(-1)?.path, "/removed-encryption-key");
+  assertCallbackSignatures(f.callbacks.at(-1)!, f.callbackRequests.at(-1)!, [newKey]);
+});
+
+test("renewing an equivalent unpadded key preserves the real previous signature and original expiry", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("equivalent-encoding");
+  const newKey = Buffer.alloc(32, 15);
+  const encoded = "whsec_" + newKey.toString("base64");
+  const refresh = (secret: string) => f.rpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/equivalent-encoding", secret } });
+  const destination = async () => JSON.parse(decryptSecret((await f.database.query("SELECT destination_ciphertext FROM mcp_chat_event_subscriptions WHERE id = $1", [sub.id])).rows[0]!.destination_ciphertext as string, KEYRING));
+  f.signing.key = newKey;
+  assert.equal((await refresh(encoded)).id, sub.id);
+  const previous = (await destination()).previous;
+  assert.equal(previous.secret, WEBHOOK_SECRET);
+  f.advance(23 * 60 * 60_000);
+  const unpadded = encoded.replace(/=+$/, "");
+  assert.notEqual(unpadded, encoded);
+  assert.equal((await refresh(unpadded)).id, sub.id);
+  assert.deepEqual((await destination()).previous, previous, "a spelling change neither rotates nor renews the real previous key");
+  await f.dm(DEFAULT_AGENT, "same key spelling during overlap");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 1);
+  assertCallbackSignatures(f.callbacks[0]!, f.callbackRequests[0]!, [newKey, WEBHOOK_KEY]);
+  f.advance(2 * 60 * 60_000);
+  await f.dm(DEFAULT_AGENT, "same key spelling after original overlap");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 2);
+  assertCallbackSignatures(f.callbacks[1]!, f.callbackRequests[1]!, [newKey]);
+});
+
+test("renewal does not swallow a destination error after successful decryption", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("bad-destination-json");
+  const corruptJson = encryptSecret("not-json", KEYRING.active);
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET destination_ciphertext = $2 WHERE id = $1", [sub.id, corruptJson]);
+  f.signing.key = Buffer.alloc(32, 16);
+  const out = await f.requestRpc("events/subscribe", { name: "relay.message", delivery: {
+    url: "https://connectors.api.openai.com/bad-destination-json", secret: "whsec_" + f.signing.key.toString("base64") } }, undefined, true);
+  assert.equal(out.error.code, -32603);
+  assert.equal((await f.database.query("SELECT destination_ciphertext FROM mcp_chat_event_subscriptions WHERE id = $1", [sub.id])).rows[0]!.destination_ciphertext, corruptJson);
+});
 
 test("reconnecting a cancelled callback does not retain its old signing secret", async t => {
   const f = await fixture(t);
