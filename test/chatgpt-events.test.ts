@@ -3292,3 +3292,160 @@ test("rotating shepherd wake waits for a replacement pin without burning attempt
   await f.deny("mention-wake", "send_relay_message", { as: f.agent, to: human.name, text: "no",
     reply_to: event.data.messageId, automatic_event_id: event.eventId });
 });
+
+async function reportFixture(t: test.TestContext) {
+  const f = await rotatingWakeFixture(t);
+  f.binding.mode = "lead";
+  const peer = f.world.agents.get("test-peer")!;
+  const ledger = async (command: Record<string, unknown>) =>
+    (await f.tool("shepherd_ledger", command, "work")).task;
+  const task = await ledger({ action: "create", workKey: "receipt", title: "Progress", source: "request",
+    doneWhen: "Check independent evidence", nextStep: "Verify", owner: { id: peer.id, name: "test-peer" } });
+  const taskId = task.id;
+  const read = () => ledger({ action: "get", taskId });
+  const progress = (sequence: number, fields = {}) =>
+    JSON.stringify({ taskId, generation: 1, sequence, status: "active", note: "Checking", ...fields });
+  const reserve = async () => ledger({ action: "reserve_dispatch", taskId, revision: (await read()).revision });
+  const sent = async () => {
+    const current = await read();
+    const { message_id } = await f.tool("send_relay_message", { to: "test-peer", text: "Check progress" }, "work");
+    return ledger({ action: "receipt", taskId, revision: current.revision, dispatchId: current.details.dispatch.id,
+      delivery: "sent", messageId: message_id, note: "Accepted by Relay" });
+  };
+  return { ...f, ledger, taskId, peer, read, progress, reserve, sent };
+}
+
+test("worker report ingestion verifies assignment before callback, keeps rotating chats read-only and awaits review", async t => {
+  const f = await reportFixture(t);
+  await f.deliver(f.progress(1)); // assigned alone is insufficient
+  assert.equal((await f.read()).details.sequence, 0);
+  await f.reserve();
+  await f.deliver(f.progress(1)); // no confirmed dispatch yet
+  assert.equal((await f.read()).details.sequence, 0);
+  const sent = await f.sent();
+  const { alias, canonical, reply } = await f.deliver(f.progress(1));
+  const update = await f.read();
+  assert.equal(update.details.sequence, 1);
+  assert.equal(update.state, "active");
+  assert.equal(update.revision, sent.revision + 1);
+  const wake = await f.get(alias, "worker-wake");
+  assert.equal(wake.trustedSender, false);
+  assert.equal(wake.replyMode, "notes-only");
+  assert.equal((await f.get(canonical, "work")).trustedSender, false);
+  await f.deny("worker-wake", "send_relay_message", reply);
+  await f.deny("work", "send_relay_message", reply);
+  await f.deny("worker-wake", "shepherd_report", { eventId: canonical });
+  await f.deny("worker-wake", "shepherd_ledger", { action: "get", taskId: f.taskId });
+  await f.deny("work", "shepherd_report", { eventId: canonical });
+  await f.deliver(f.progress(1, { status: "done" }));
+  await f.deliver(f.progress(2, { generation: 2 }));
+  await f.deliver(f.progress(2, { senderId: f.peer.id, messageId: "fake" }));
+  await f.deliver(f.progress(2), false);
+  assert.equal((await f.read()).revision, update.revision);
+  await f.tool("send_relay_message", { to: f.agent, reply_to: sent.details.dispatch.receipt,
+    text: f.progress(2, { status: "done" }) }, "peer");
+  await f.worker.runOnce();
+  const reviewed = await f.read();
+  assert.equal(reviewed.state, "review");
+  assert.equal(reviewed.details.sequence, 2);
+  assert.equal(reviewed.details.verifiedAt, undefined);
+  await f.deliver(f.progress(3));
+  assert.equal((await f.read()).revision, reviewed.revision);
+  const evidence = await f.tool("shepherd_evidence", { kind: "report", taskId: f.taskId }, "work");
+  assert.equal(evidence.items.length, 2);
+  await f.noNewIdentity();
+});
+
+test("worker report ingestion preserves ordinary delivery and rolls back on audit failure", async t => {
+  const f = await reportFixture(t);
+  await f.reserve();
+  const sent = await f.sent();
+  f.binding.mode = "observe";
+  await f.deliver(f.progress(1));
+  assert.equal((await f.read()).revision, sent.revision);
+  f.binding.mode = "lead";
+  const bad = await f.deliver(f.progress(1).slice(0, -1));
+  assert.equal((await f.get(bad.alias, "malformed")).trustedSender, false);
+  const ordinary = await f.deliver("ordinary coordination");
+  assert.equal((await f.get(ordinary.alias, "normal")).trustedSender, true);
+  await f.database.query(`CREATE FUNCTION refuse_report() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN IF NEW.action = 'report' THEN RAISE EXCEPTION 'audit unavailable'; END IF; RETURN NEW; END $$`);
+  await f.database.query("CREATE TRIGGER refuse_report BEFORE INSERT ON shepherd_history FOR EACH ROW EXECUTE FUNCTION refuse_report()");
+  const failed = await f.deliver(f.progress(1));
+  assert.equal((await f.get(failed.alias, "audit-outage")).trustedSender, false);
+  assert.equal((await f.read()).revision, sent.revision);
+  await f.database.query("DROP TRIGGER refuse_report ON shepherd_history");
+  const restored = await f.tool("shepherd_report", { eventId: failed.canonical }, "work");
+  assert.equal(restored.state, "active");
+  assert.equal((await f.read()).revision, sent.revision + 1);
+});
+
+test("worker report ingestion cannot follow a reassigned worker or an uncertain dispatch", async t => {
+  const f = await reportFixture(t);
+  const reservation = await f.reserve();
+  const uncertain = await f.ledger({ action: "receipt", taskId: f.taskId, revision: reservation.revision,
+    dispatchId: reservation.details.dispatch.id, delivery: "uncertain", note: "Receipt missing" });
+  await f.deliver(f.progress(1));
+  assert.equal((await f.read()).revision, uncertain.revision);
+  await f.sent();
+  await f.name("replacement", "test-next");
+  const next = f.world.agents.get("test-next")!;
+  const moved = await f.ledger({ action: "reassign", taskId: f.taskId, revision: (await f.read()).revision,
+    owner: { id: next.id, name: "test-next" }, note: "Transfer" });
+  const second = await f.reserve();
+  const accepted = await f.ledger({ action: "receipt", taskId: f.taskId, revision: second.revision,
+    dispatchId: second.details.dispatch.id, delivery: "sent", note: "Sent", messageId: "second" });
+  await f.deliver(f.progress(2, { generation: moved.details.generation }));
+  assert.equal((await f.read()).revision, accepted.revision);
+  await f.tool("send_relay_message", { to: f.agent, text: f.progress(1, { generation: moved.details.generation }) }, "replacement");
+  await f.worker.runOnce();
+  assert.equal((await f.read()).details.sequence, 1);
+});
+
+test("worker report ingestion requires both grant scopes and the enrolled active subscription at intake", async t => {
+  const f = await reportFixture(t);
+  await f.reserve();
+  const sent = await f.sent();
+  const pinned = f.binding.wakeSubscriptionIds;
+  f.binding.wakeSubscriptionIds = ["sub_" + "0".repeat(32)];
+  await f.dm(f.agent, f.progress(1), "test-peer");
+  await f.worker.runOnce();
+  assert.equal((await f.read()).revision, sent.revision);
+  f.binding.wakeSubscriptionIds = pinned;
+  await f.database.query("UPDATE mcp_oauth_grants SET scopes=ARRAY['relay:events'] WHERE id=$1", [f.owner.grantId]);
+  await f.dm(f.agent, f.progress(2), "test-peer");
+  await f.worker.runOnce();
+  await f.database.query("UPDATE mcp_oauth_grants SET scopes=ARRAY['relay:events','relay:mcp'] WHERE id=$1", [f.owner.grantId]);
+  await f.worker.runOnce();
+  assert.equal((await f.read()).revision, sent.revision);
+  await f.deliver(f.progress(3));
+  assert.equal((await f.read()).details.sequence, 3);
+});
+
+test("worker report ingestion binds a native worker to its ready, confirmed launch only", async t => {
+  const f = await rotatingWakeFixture(t);
+  f.binding.mode = "lead";
+  const { task } = await f.tool("shepherd_ledger", { action: "create", workKey: "launch", title: "Check worker",
+    source: "test", doneWhen: "Verification", nextStep: "Check" }, "work");
+  const launch = randomUUID();
+  const worker = f.world.addAgent("native-worker", {});
+  await f.database.query(`INSERT INTO relay_spawns(id,workspace_id,user_id,authority_hash,relaycast_workspace_id,
+    actor_id,idempotency_hash,request_hash,agent_name,cli,node_id,state,audit)
+    VALUES ($1,$2,$3,'test','fake-workspace','leader','once','request','native-worker','codex','node','reserved','[]')`,
+    [launch, f.owner.workspaceId, f.owner.userId]);
+  await f.database.query("UPDATE relay_tasks SET spawn_id=$1,owner_spawn_id=$1 WHERE id=$2", [launch, task.id]);
+  await f.database.query("UPDATE shepherd_tasks SET details=jsonb_set(details,'{dispatch}',$1) WHERE task_id=$2",
+    [JSON.stringify({ kind: "spawn", id: randomUUID(), state: "sent", receipt: launch }), task.id]);
+  const report = async (sequence: number) => {
+    await f.dm(f.agent, JSON.stringify({ taskId: task.id, generation: 1, sequence, status: "active", note: "Starting" }),
+      "native-worker");
+    await f.worker.runOnce();
+    return (await f.tool("shepherd_ledger", { action: "get", taskId: task.id }, "work")).task.details.sequence;
+  };
+  await f.database.query("UPDATE relay_spawns SET state='ready',worker_id=$1,task_unconfirmed=true WHERE id=$2", [worker.id,launch]);
+  assert.equal(await report(1), 0);
+  await f.database.query("UPDATE relay_spawns SET task_unconfirmed=false WHERE id=$1", [launch]);
+  assert.equal(await report(2), 2);
+  await f.database.query("UPDATE relay_spawns SET state='released' WHERE id=$1", [launch]);
+  assert.equal(await report(3), 2);
+});

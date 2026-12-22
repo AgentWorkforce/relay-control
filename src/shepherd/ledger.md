@@ -61,8 +61,22 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   ```
 
   Use increasing sequence numbers and status active, blocked, done or
-  failed. Apply via `shepherd_report` with the original event ID. The
-  verified sender and message IDs come from Relay. Done moves into review.
+  failed. Relay supplies the sender and message IDs. Leave those fields
+  out of the JSON. Done moves into review and never closes work.
+
+  In lead mode with an explicitly pinned rotating wake subscription, Control
+  processes a fresh report during DM intake. Both Relay scopes must be live.
+  A manual assignment requires a sent receipt and a verified workspace
+  member or agent. Threaded reports must reply to that dispatch. A launched
+  worker must own the same confirmed, ready spawn. Uncertain sends, holds,
+  pending owner decisions and tasks already in review require an interactive
+  check. Report messages do not authorize automatic replies.
+
+  Check `shepherd_evidence` for the recorded report before taking action.
+  An early, rejected or unprocessed message remains in the inbox. The pinned
+  interactive chat can review it and invoke `shepherd_report` with the
+  original canonical event ID. Duplicate receipts and stale assignments
+  are refused. A rotating session cannot operate the ledger.
 - `reassign` takes a verified `owner` and `note`. It increments generation.
   `close` takes `outcome` (done, failed or dropped) and `note`. For done,
   independently verify the definition of done and record `evidence` as a

@@ -617,23 +617,24 @@ async function reserve(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date, kind:
   r.details.dispatch = { kind, id: randomUUID(), state: "sending", startedAt: now.toISOString() };
   r.state = "waiting";
 }
-const report = z
+export const workerProgress = z
   .object({
     taskId: uuid,
-    senderId: key,
-    messageId: key,
     generation: z.number().int().positive(),
     sequence: z.number().int().positive(),
     status: z.enum(["active", "blocked", "done", "failed"]),
     note,
   })
   .strict();
+const report = workerProgress.extend({ senderId: key, messageId: key });
 /** Private ingestion only. The router supplies the original message and
  * immutable sender IDs from a verified event, never from report text. */
-export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: unknown, now: Date) {
+export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: unknown, now: Date,
+  authorize?: (assignment: Readonly<Row>) => Promise<boolean>) {
   const input = report.parse(raw);
   await lock(tx, s);
   const r = await load(tx, s, input.taskId, true);
+  if (authorize && !await authorize(r)) throw new RelayTaskError(403, "unverified_report");
   const d = r.details;
   if (
     closed(r) ||
