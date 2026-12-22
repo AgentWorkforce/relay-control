@@ -81,7 +81,7 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
   },async input=>result(()=>bound((tx,b,now)=>runMemory(tx,b,input,now))));
   server.registerTool("shepherd_ledger",{
     description:"Manage durable repo tasks. List or get before editing. Create with stable workKey, source, title, doneWhen and nextStep. Use revision for changes. For watched pulls submit check.review with the current GitHub PR head and state, even after merge. For branch refresh include head and staleBranch. Check independently before close. Never retry uncertain dispatch.",
-    inputSchema:ledgerInput.shape,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},
+    inputSchema:ledgerInput.shape,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:true},
   },async input=>result(async()=>{
     if (input.owner) {
       const allowed = await bound(async()=>({ok:true}));
