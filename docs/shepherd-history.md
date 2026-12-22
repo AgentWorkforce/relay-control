@@ -17,8 +17,9 @@ this feature. The task ledger and memory remain authoritative.
    and session ownership. Verify the configured HTTPS History host and audience
    exactly match Control. Do not enable this for a hosted or foreign origin.
 3. Apply additive migration 0158 with Control's normal release and check that
-   Events and its pump are active. Require the existing Control introspection
-   service credential on the internal trusted path. Never provision a Desktop
+   Events and its pump are active. Keep general introspection configured
+   on Control. The History endpoint rejects that credential. Each service
+   must use its dedicated secret as described below. Never provision a Desktop
    credential or a general History bearer for this flow.
 4. Add historySync to only the independently verified Control binding in
    SELFHOST_REPO_SHEPHERDS. Omit the field to keep capture off. The value
