@@ -430,6 +430,8 @@ export class ChatEventsWorker {
       let status = row.attempts < MAX_DELIVERY_ATTEMPTS ? "pending" : "failed";
       const now = this.now();
       let gone = false;
+      let attempted = false;
+      let lastError: string | null = null;
       try {
         // Release can retire a claimed callback before any network write.
         const current = await database.query(`SELECT 1 FROM mcp_chat_event_deliveries d
@@ -445,12 +447,16 @@ export class ChatEventsWorker {
         const body = JSON.stringify({ ...event, data });
         if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BODY_BYTES) {
           status = "failed";
+          attempted = true;
+          lastError = "event_body_too_large";
           return;
         }
+        attempted = true;
         const response = await postCallback(destination.url,
           { ...destinationHeaders(destination, row.event_id, now, body),
             "X-MCP-Subscription-Id": row.subscription_id },
           body, this.requestSignal(), false, this.options.fetchImpl);
+        lastError = response.ok ? null : `http_${response.status}`;
         if (response.ok) status = "delivered";
         else if (row.payload.name === RELAY_CHANNEL_MESSAGE_EVENT) {
           // A refused channel post must never disable this chat's DMs.
@@ -460,6 +466,9 @@ export class ChatEventsWorker {
           gone = response.status === 410;
         }
         await response.body?.cancel();
+      } catch (error) {
+        lastError = "connection_refused";
+        throw error;
       } finally {
         await database.transaction(async tx => {
           await tx.query("SELECT id FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
@@ -468,6 +477,13 @@ export class ChatEventsWorker {
           const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
             WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
           [row.event_id, row.subscription_id, row.attempts, status, new Date(completedAt.getTime() + deliveryRetryDelay(row.attempts))]);
+          if (attempted && updated.rows.length) await tx.query(`UPDATE mcp_chat_event_subscriptions
+            SET last_error = CASE WHEN status = 'cancelled' THEN last_error ELSE $6 END, last_delivery_at = CASE WHEN $7 THEN $8 ELSE last_delivery_at END
+            WHERE id = $1 AND grant_id = $2 AND participant_id = $3
+              AND chat_identity_id IS NOT DISTINCT FROM $4::uuid AND destination_ciphertext = $5
+              AND (status <> 'cancelled' OR last_error = 'http_410')`,
+          [row.subscription_id, row.grant_id, row.participant_id, row.chat_identity_id, row.destination_ciphertext,
+            lastError, status === "delivered", completedAt]);
           if (status === "pending" && updated.rows.length) {
             await this.events.retryReplaced(tx, row.grant_id, row.subscription_id, row.participant_id, this.now());
           }

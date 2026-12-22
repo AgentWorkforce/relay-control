@@ -116,6 +116,12 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         : error(-32003, cause.message, 403);
     }
     const stage = method === "events/subscribe" ? subscribeStageOf(cause) : undefined;
+    const knownMethods = ["initialize", "server/discover", "ping", "events/list", "events/subscribe", "events/unsubscribe", "tools/list", "tools/call"];
+    // Error names/messages and request parameters can contain credentials.
+    console.error("[chatgpt-events] RPC failed", {
+      method: knownMethods.includes(method) ? method : "unknown", stage: stage ?? "request",
+      errorClass: cause instanceof TypeError ? "TypeError" : cause instanceof Error ? "Error" : "unknown",
+    });
     return envelope({ error: { code: -32603, message: "Internal error", ...(stage ? { data: { stage, retryable: true } } : {}) } }, 500);
   }
 

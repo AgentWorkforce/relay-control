@@ -23,6 +23,8 @@ type Subscription = {
   agent_name: string;
   sender_filter: string | null;
   destination_ciphertext: string;
+  last_error: string | null;
+  last_delivery_at: string | Date | null;
   event_name: string;
   retired: boolean;
   status: "active" | "superseded" | "cancelled";
@@ -127,8 +129,6 @@ export class ChatEvents {
       throw new ChatEventsError("No event by that name. events/list returns the events this server offers.", MCP_EVENTS_ERRORS.notFound, { kind: "event", name: args.name });
     }
     const { id, callbackHash } = subscriptionKey(oauth.access.grantId, args);
-    stage = "callback_verification";
-    await this.verifier.verify(oauth.access.grantId, id, args.url, args.secret);
     const relayWake = args.name === RELAY_MESSAGE_EVENT;
     // The callback identifies a ChatGPT automation across refreshes, even
     // when the host drops its chat key or repeats a previously ignored filter.
@@ -143,14 +143,14 @@ export class ChatEvents {
         if (prior?.retired) throw new ChatEventsError(RELEASED_CALLBACK, MCP_EVENTS_ERRORS.forbidden);
         const requestIdentity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
         const identity = await resolveStickyChatIdentity(tx, grant, relay, prior, requestIdentity, session, args.chat, this.keyring);
-        if (identity && !await chatIdentityStillBound(tx, grant, identity)) throw new Error("Chat identity changed.");
+        if (identity && !await chatIdentityStillBound(tx, grant, identity)) throw new ChatEventsError("Chat identity changed.", MCP_EVENTS_ERRORS.forbidden, { retryable: true });
         const inbox = identity ? { id: identity.participant_id, name: identity.agent_name } : defaultInbox;
         if (!inbox) return null;
         if (!identity) {
           const current = await tx.query(`SELECT 1 FROM hosted_relay_participants p JOIN mcp_oauth_grants g
             ON g.agent_remote_id = p.agent_remote_id AND g.workspace_id = p.workspace_id AND g.user_id = p.user_id
             WHERE g.id = $1 AND p.id = $2 AND p.relaycast_workspace_id = $3 AND p.chat_grant_id IS NULL`, [grant, inbox.id, relay]);
-          if (!current.rows.length) throw new Error("Connection inbox changed.");
+          if (!current.rows.length) throw new ChatEventsError("Connection inbox changed.", MCP_EVENTS_ERRORS.forbidden, { retryable: true });
         }
         const legacy = prior && !prior.chat_identity_id && !requestIdentity && identity
           && prior.agent_name === inbox.name && (!args.chat || !secureEqual(args.chat, chatListenKey(this.keyring, identity.session_hash)));
@@ -173,6 +173,11 @@ export class ChatEvents {
             AND status <> 'cancelled' AND NOT retired AND id <> $2`, [grant, id])).rows[0]!.count;
           if (count >= MAX_CALLBACKS_PER_GRANT) return { full: true, limit: MAX_CALLBACKS_PER_GRANT } as const;
         }
+        // Hold the grant lock across the bounded challenge. A delivery error
+        // from another process cannot race cache invalidation and reactivation.
+        stage = "callback_verification";
+        if (prior?.last_error || prior?.status === "cancelled") this.verifier.forget(grant, args.url, args.secret);
+        await this.verifier.verify(grant, id, args.url, args.secret);
         stage = "create";
         const refreshBefore = new Date(now.getTime() + args.ttlMs);
         const moved = prior && prior.participant_id !== inbox.id;
@@ -184,7 +189,7 @@ export class ChatEvents {
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10, $11, $12)
           ON CONFLICT (id) DO UPDATE SET chat_identity_id = EXCLUDED.chat_identity_id, participant_id = EXCLUDED.participant_id,
             agent_name = EXCLUDED.agent_name, destination_ciphertext = EXCLUDED.destination_ciphertext, sender_filter = EXCLUDED.sender_filter,
-            status = 'active', created_at = EXCLUDED.created_at, refresh_before = EXCLUDED.refresh_before, arguments = EXCLUDED.arguments`,
+            status = 'active', last_error = NULL, created_at = EXCLUDED.created_at, refresh_before = EXCLUDED.refresh_before, arguments = EXCLUDED.arguments`,
           [id, grant, binding, inbox.id, inbox.name, callbackHash,
             encryptSecret(JSON.stringify(rotateDestination(args.url, args.secret,
               prior && prior.status !== "cancelled"
@@ -208,8 +213,8 @@ export class ChatEvents {
     const args = parseSubscription(params, false);
     const { id } = subscriptionKey(oauth.access.grantId, args);
     await this.withGrant(oauth, async (tx, grant, now) => {
-      const old = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled'
-        WHERE grant_id = $1 AND id = $2 AND status <> 'cancelled' RETURNING *`, [grant, id])).rows[0];
+      const old = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled', last_error = NULL
+        WHERE grant_id = $1 AND id = $2 AND (status <> 'cancelled' OR last_error IS NOT NULL) RETURNING *`, [grant, id])).rows[0];
       if (old) await this.restorePrevious(tx, old, now);
     });
     return {};
@@ -219,7 +224,7 @@ export class ChatEvents {
   // and chat binding that was sent, even if get_event rebound it in flight.
   async stopCallback(tx: SqlExecutor, snapshot: { subscription_id: string; grant_id: string; participant_id: string;
     chat_identity_id: string | null; destination_ciphertext: string }, now: Date) {
-    const stopped = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled'
+    const stopped = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled', last_error = 'http_410'
       WHERE id = $1 AND grant_id = $2 AND participant_id = $3
         AND chat_identity_id IS NOT DISTINCT FROM $4::uuid AND destination_ciphertext = $5 AND status = 'active'
       RETURNING *`, [snapshot.subscription_id, snapshot.grant_id, snapshot.participant_id,
@@ -248,12 +253,12 @@ export class ChatEvents {
 
   async subscriptions(oauth: McpOAuthConnection, inbox: ChatInbox, identityId?: string) {
     return this.withGrant(oauth, async (tx, grant, now) => (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions
-      WHERE grant_id = $1 AND participant_id = $2 AND status <> 'cancelled' AND refresh_before > $3 ORDER BY created_at DESC, id DESC`,
+      WHERE grant_id = $1 AND participant_id = $2 AND (status <> 'cancelled' OR last_error IS NOT NULL) AND refresh_before > $3 ORDER BY created_at DESC, id DESC`,
       [grant, inbox.id, now])).rows.map(row => ({
         thisChat: Boolean(identityId && row.chat_identity_id === identityId),
         id: row.id, name: row.event_name, agent: row.agent_name, active: row.status === "active",
         arguments: withoutSelfSenderFilter(row.sender_filter, row.agent_name) ? { from: row.sender_filter } : {},
-        refreshBefore: row.refresh_before,
+        refreshBefore: row.refresh_before, status: row.status, lastError: row.last_error, lastDeliveryAt: row.last_delivery_at,
       })));
   }
 

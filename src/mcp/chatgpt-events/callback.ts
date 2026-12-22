@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { request } from "node:https";
-import { assertPublicCallbackUrl, validatingCallbackLookup } from "./callback-policy.js";
+import { assertPublicCallbackUrl, chatGptCallbackHost, validatingCallbackLookup } from "./callback-policy.js";
 import { hashSecret, secureEqual } from "../../crypto.js";
 import { ChatEventsError, eventHeaders } from "./protocol.js";
 
@@ -44,19 +44,30 @@ const CALLBACK_FAILURES: Record<string, { message: string; retryable: boolean }>
   tls_error: { message: "The callback's TLS connection failed during verification, so no subscription was created.", retryable: false },
   connection_refused: { message: "The callback URL could not be reached, so no subscription was created.", retryable: false },
 };
+export const CHATGPT_CALLBACK_REFUSED = "ChatGPT did not verify this conversation's callback. This usually means the conversation cannot receive pushed events: "
+  + "ChatGPT delivers MCP Events only to Work chats (on web, or with Cloud selected on desktop) and to dots. Do not retry the subscription from this chat. "
+  + "Read this inbox on request with get_recent_events, or set up live messages in a Work chat or dot.";
+
 export class CallbackError extends ChatEventsError {
+  readonly conversationRefused: boolean;
   constructor(readonly reason: string, status?: number, dns = false) {
     const failure = dns ? { message: "The callback URL's host could not be resolved, so no subscription was created. Retry later.", retryable: true }
       : status === 408 || status === 429 ? { message: "The callback asked to try the verification request again later (HTTP 408 or 429), so no subscription was created. Retry later.", retryable: true }
       : status !== undefined && status >= 300 && status < 400 ? { message: "The callback redirected the verification request (HTTP 3xx) instead of answering it, so no subscription was created.", retryable: false }
       : CALLBACK_FAILURES[reason] ?? { message: "The callback could not be verified, so no subscription was created.", retryable: false };
     super(failure.message, -32015, { reason, retryable: failure.retryable, stage: "callback_verification" });
+    this.conversationRefused = !failure.retryable && !(status !== undefined && status >= 300 && status < 400)
+      && (reason === "challenge_failed" || reason === "http_4xx");
   }
 }
 
 export class CallbackVerifier {
   private readonly verified = new Map<string, number>();
   constructor(private readonly transport?: typeof fetch) {}
+
+  forget(grant: string, url: string, secret: string) {
+    this.verified.delete(hashSecret(JSON.stringify([grant, url, secret])));
+  }
 
   async verify(grant: string, id: string, url: string, secret: string) {
     const key = hashSecret(JSON.stringify([grant, url, secret]));
@@ -79,7 +90,13 @@ export class CallbackVerifier {
       if (error && typeof error === "object" && "code" in error && error.code === "EPRIVATEADDRESS") {
         throw new ChatEventsError("delivery.url must resolve to a public HTTPS address.", -32602, { stage: "delivery", retryable: false });
       }
-      if (error instanceof CallbackError) throw error;
+      if (error instanceof CallbackError) {
+        if (error.conversationRefused && chatGptCallbackHost(new URL(url).hostname)) {
+          throw new ChatEventsError(`${error.message} ${CHATGPT_CALLBACK_REFUSED}`, error.code,
+            { ...error.data, retryable: false, fallback: "get_recent_events" });
+        }
+        throw error;
+      }
       const code = (error as NodeJS.ErrnoException)?.code ?? "";
       const dns = code === "ENOTFOUND" || code === "ENODATA" || code === "EAI_AGAIN";
       const tls = /TLS|CERT|SSL/.test(code);

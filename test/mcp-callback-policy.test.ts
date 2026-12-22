@@ -59,8 +59,9 @@ test("verification refusals use Cloud retryability categories without leaking tr
   for (const [status, reason, retryable] of [[408, "http_4xx", true], [429, "http_4xx", true], [403, "http_4xx", false], [503, "http_5xx", true], [302, "challenge_failed", false]] as const) {
     const verifier = new CallbackVerifier(async () => new Response(null, { status }));
     await assert.rejects(verifier.verify("grant", "sub", "https://openai.com/hook", secret), error => {
-      assert.ok(error instanceof CallbackError);
-      assert.deepEqual(error.data, { reason, retryable, stage: "callback_verification" });
+      assert.ok(error instanceof ChatEventsError);
+      assert.deepEqual(error.data, { reason, retryable, stage: "callback_verification",
+        ...(!retryable && status !== 302 ? { fallback: "get_recent_events" } : {}) });
       return true;
     });
   }
