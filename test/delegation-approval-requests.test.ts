@@ -8,6 +8,8 @@ import { request } from "./support/harness.js";
 import { setDelegationLogSinkForTesting } from "../src/delegation/observe.js";
 import { APPROVAL_REQUEST_NOT_FOUND } from "../src/mcp/relay-participants.js";
 import type { SqlExecutor } from "../src/database.js";
+import { encryptSecret } from "../src/crypto.js";
+import { githubPull, HEAD } from "./support/github-pull.js";
 
 // One-tap Tier O approval requests (Cloud's twin, cloud#6704): a delegate asks
 // its own owner; only the owner's decision in a human session mints.
@@ -26,9 +28,10 @@ const MERGE = { class: "merge", target: "acme/web#7", conditions: [{ type: "ci_g
 const PLAIN_MERGE = { class: "merge", target: "acme/web#7" };
 
 // approvalsPage enables owner approval requests and inbox questions on this install.
-async function setup(t: TestContext, approvalsPage = true) {
+async function setup(t: TestContext, approvalsPage = true, githubFetch?: typeof fetch) {
   const clock: { offsetMs: number; fixedMs?: number } = { offsetMs: 0 };
-  const env = await copilotDesktopSetup(t, { now: () => new Date((clock.fixedMs ?? Date.now()) + clock.offsetMs) }, undefined,
+  const env = await copilotDesktopSetup(t, { now: () => new Date((clock.fixedMs ?? Date.now()) + clock.offsetMs),
+    ...(githubFetch ? { delegationGithubFetch: githubFetch, withAdmin: true } : {}) }, undefined,
     { approvalsPageEnabled: approvalsPage });
   const desktop = await env.desktopSignIn({ hostName: "owner-box" });
   const base = `/api/v1/workspaces/${env.workspaceId}`;
@@ -328,6 +331,69 @@ test("a joined hosted requester redeems through MCP with exact identity and envi
   assert.equal(answers.filter(answer => answer.ok === true).length, 1, JSON.stringify(answers));
   assert.deepEqual(answers.filter(answer => answer.ok !== true).map(answer => answer.reason),
     ["consumed", "consumed", "consumed"]);
+});
+
+// The 2026-12-21 incident: every merge approval with PR conditions answered condition_unavailable.
+test("an approved merge with every PR condition redeems once GitHub reports them true, and says why when it cannot", async (t) => {
+  const github = githubPull();
+  const f = await setup(t, true, github.fetchImpl);
+  structured(await f.call("join_relay", { name: "merge-requester" }));
+  const agent = f.env.world.agents.get("merge-requester")!;
+  const conditions = [{ type: "head_sha", sha: HEAD }, { type: "ci_green" }, { type: "reviews_approved", min: 1 }, { type: "mergeable" }];
+  const approve = async () => {
+    const asked = await f.ask({ actions: [{ ...PLAIN_MERGE, conditions }], environment: "staging" });
+    const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+    assert.equal(decided.status, 200, decided.raw);
+    const viaMcp = async () => structured(await f.call("redeem_owner_approval", { request_id: asked.request_id,
+      action: PLAIN_MERGE, target_environment: "staging" }));
+    return { viaMcp, approvalId: decided.body.approval_id as string };
+  };
+  const refused = (reason: string, extra: object = {}) => ({ ok: false, reason, environment: "staging", ...extra });
+  const redeemed = { ok: true, consumed: true, environment: "staging", checked: { head_sha: HEAD } };
+
+  const first = await approve();
+  // A private repository this workspace has no connection for, then an outage: neither consumes the approval.
+  github.state.privateToken = "gho_workspace";
+  assert.deepEqual(await first.viaMcp(), refused("github_no_access"));
+  github.state.status = 503;
+  assert.deepEqual(await first.viaMcp(), refused("github_unavailable"));
+  github.state.status = 200;
+  // The workspace's own GitHub connection reads it.
+  await f.env.database.query(
+    `INSERT INTO integration_connections (id, workspace_id, provider, auth_mode, status, credentials_ciphertext, token_type, metadata)
+     VALUES (gen_random_uuid(), $1, 'github', 'oauth2', 'ready', $2, 'bearer', '{}')`,
+    [f.env.workspaceId, encryptSecret(JSON.stringify({ accessToken: "gho_workspace" }), { id: "test-key", key: Buffer.alloc(32, 7) })]);
+  github.state.runs[0]!.conclusion = "failure";
+  assert.deepEqual(await first.viaMcp(), refused("condition_unmet", { unmet: [{ type: "ci_green" }] }));
+  github.state.runs[0]!.conclusion = "success";
+  assert.deepEqual(await first.viaMcp(), redeemed);
+  assert.equal((await first.viaMcp()).reason, "consumed");
+  const audit = (await f.env.database.query<{ data: Record<string, any> }>(
+    "SELECT data FROM delegation_audit_events WHERE event = 'approval.redeemed' AND approval_id = $1", [first.approvalId])).rows;
+  assert.deepEqual(audit.map(row => row.data.checked), [{ head_sha: HEAD }]);
+
+  // The Desktop route is wired to the same reader.
+  const second = await approve();
+  const viaDesktop = await request(f.env.origin, `${f.base}/messaging/delegation/redeem`, { method: "POST",
+    token: f.desktop.accessToken, body: { recipient_agent_id: agent.id, recipient_token: agent.token,
+      approval_id: second.approvalId, action: PLAIN_MERGE, target_environment: "staging" } });
+  assert.deepEqual(viaDesktop.body, redeemed);
+});
+
+test("an approval that expires while GitHub is read is not redeemed", async (t) => {
+  const github = githubPull();
+  const f = await setup(t, true, github.fetchImpl);
+  structured(await f.call("join_relay", { name: "expires-midway" }));
+  const asked = await f.ask({ actions: [MERGE] });
+  const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(decided.status, 200, decided.raw);
+  github.state.answers.set(`/commits/${HEAD}/check-runs`, () => {
+    f.clock.offsetMs = 48 * 60 * 60_000;
+    return { check_runs: github.state.runs };
+  });
+  assert.equal(structured(await f.call("redeem_owner_approval", { request_id: asked.request_id, action: PLAIN_MERGE })).reason, "expired");
+  assert.equal((await f.env.database.query("SELECT 1 FROM delegation_action_consumptions WHERE approval_id = $1",
+    [decided.body.approval_id])).rows.length, 0);
 });
 
 test("requester self-redemption of a branch-push approval fails closed without GitHub", async (t) => {

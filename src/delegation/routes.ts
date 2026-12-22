@@ -159,6 +159,8 @@ export type DelegationRoutesInput = {
   workflowOidc: WorkflowOidcVerifier;
   /** GitHub's REST API (gate repository resolution at registration). */
   githubFetch?: typeof fetch;
+  /** PR conditions at redeem; absent, they answer condition_unavailable. */
+  github?: DelegationDeps["github"];
   /** The workspace's GitHub connection token for this person, or null when it has none. */
   githubToken?: (workspaceId: string, userId: string | null) => Promise<string | null>;
   /* null: the workspace has no GitHub connection (the public API may be asked); throws GithubUnavailable on an outage. */
@@ -528,7 +530,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
   const now = input.now ?? (() => new Date());
   const deps: DelegationDeps = {
     database: input.database, relaycast: input.relaycast, signer: input.signer, gateOnly: input.gateOnly, now,
-    quoteKey: input.quoteKey,
+    quoteKey: input.quoteKey, ...(input.github ? { github: input.github } : {}),
   };
 
   /**

@@ -227,6 +227,8 @@ export function createMcpHandler(input: {
   providerProbes?: ProviderProbes;
   /** SELFHOST_FEATURES launch: register the agent launch tools. */
   launch?: boolean;
+  /** PR conditions of redeem_owner_approval; absent, they answer condition_unavailable. */
+  delegationGithub?: DelegationDeps["github"];
   /** Relay Tasks PR/CI state reads; only used with launch. */
   taskGithub?: McpContext["taskGithub"];
   sessionShares?: SessionShareService;
@@ -255,6 +257,7 @@ export function createMcpHandler(input: {
   const delegationDeps: DelegationDeps = {
     database: store.database, relaycast, signer: config.delegationSigning ? new DelegationSigner(config.delegationSigning) : null,
     gateOnly: Boolean(config.relaygatePublicUrl), quoteKey: delegationQuoteSecret(config), now: input.now ?? (() => new Date()),
+    ...(input.delegationGithub ? { github: input.delegationGithub } : {}),
   };
   function reportUnexpected(error: unknown, request: IncomingMessage, response: ServerResponse, path: string): void {
     let errorPath = path;

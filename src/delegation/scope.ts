@@ -83,6 +83,8 @@ export const REASON_CODES = [
   "not_enabled", "not_delegate", "no_approval", "out_of_scope", "wrong_environment", "expired", "revoked",
   "recipient_policy", "tier_o_required", "consumed", "not_pending", "unavailable",
   "condition_unmet", "condition_unavailable", "predates_grant",
+  // A PR condition GitHub would not show this workspace (final), or could not answer now (retry).
+  "github_no_access", "github_unavailable",
   // Release-gate redeem (§11a.3).
   "gate_unknown", "oidc_invalid", "gate_mismatch", "target_prefix", "sha_mismatch", "repository_mismatch", "gate_owner_unqualified",
   // Granted approvers (cloud#6709, #owner-decisions 251907114153873408).
