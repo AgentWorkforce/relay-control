@@ -1,8 +1,8 @@
 import type { ShepherdBinding } from "../../shepherd/bindings.js";
 import { z } from "zod";
 import type { Database } from "../../database.js";
-import { catalogEvent, EVENT_CATALOG, exceededDetailLimit, exceededFieldLimit, type EventCatalog } from "./event-catalog.js";
-import { truncateEventText } from "./event-text.js";
+import { catalogEvent, EVENT_CATALOG, exceededDetailLimit, exceededFieldLimit, exceededFixedLimit, omitLongFields, type EventCatalog } from "./event-catalog.js";
+import { jsonbText, truncateEventText } from "./event-text.js";
 import { GITHUB_PULL_REQUEST_EVENT, githubPullRequestEventFrom } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, slackMessageCreatedEventFrom } from "./slack-message.js";
 import { ingestProviderEvent, type ProviderEvent } from "./worker.js";
@@ -43,10 +43,12 @@ const eventEnvelope = z.object({
   /** Names this server's connection. The envelope's own connectionId is informational. */
   providerAccountId: z.string().min(1).max(256).optional(),
   occurredAt: z.iso.datetime({ offset: true }).nullable(),
-  // Sent in every wake. `agent` and `summary` are added to the same object, and `text` is never sent.
-  fields: z.record(z.string().regex(/^(?!(?:agent|summary|text)$)[A-Za-z][A-Za-z0-9_]{0,63}$/),
+  // Sent in every wake. `agent`, `summary` and `truncated` are added to the same object, and `text` is never sent.
+  fields: z.record(z.string().regex(/^(?!(?:agent|summary|text|truncated)$)[A-Za-z][A-Za-z0-9_]{0,63}$/),
     z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(z.string())])),
   summary: z.string().min(1),
+  /** The publisher left out or cut something in `fields` or `summary`. `detail` carries its own marker. */
+  truncated: z.boolean().optional(),
   detail: z.record(z.string(), z.unknown()).optional(),
   recordRef: z.object({
     id: z.string().max(512).optional(), url: z.string().max(4_096).optional(), path: z.string().max(4_096).optional(),
@@ -98,8 +100,9 @@ export async function acceptProviderEnvelope(database: Database, raw: string, no
   const parsed = eventEnvelope.safeParse(body);
   if (!parsed.success) return invalid;
   const input = parsed.data;
-  const limit = exceededFieldLimit(input.fields) ?? exceededDetailLimit(input.detail);
-  if (limit) return { status: 413, body: { error: "event_too_large", limit } };
+  // Permanent whatever the event is, so an unknown event that can never fit is not retried.
+  const fixed = exceededFixedLimit(input.fields) ?? exceededDetailLimit(input.detail);
+  if (fixed) return { status: 413, body: { error: "event_too_large", limit: fixed } };
   const versions = { name: input.name, publisher: input.catalogVersion, receiver: catalog.version };
   const known = catalogEvent(input.name, catalog);
   if (!known) {
@@ -108,13 +111,20 @@ export async function acceptProviderEnvelope(database: Database, raw: string, no
     return { status: 409, body: { error: "unknown_event" } };
   }
   if (known.providerId !== input.provider) return invalid;
+  // After the lookup, because which long strings are left out and which are refused depends on the event's filter rules.
+  const { fields, truncated } = omitLongFields(known, input.fields);
+  const limit = exceededFieldLimit(fields);
+  if (limit) return { status: 413, body: { error: "event_too_large", limit } };
   if (input.catalogVersion !== catalog.version && input.catalogVersion !== reportedVersion) {
     reportedVersion = input.catalogVersion;
     console.warn("[chatgpt-events] publisher uses another event catalogue", versions);
   }
+  const summary = truncateEventText(input.summary, 200, "…");
+  // One rule for the reader: the marker is there whenever the event says less than the provider did, whoever shortened it.
+  const shortened = truncated || input.truncated || summary !== jsonbText(input.summary);
   return queue(input.workspaceId, {
     name: input.name, sourceId: input.sourceId, occurredAt: input.occurredAt === null ? null : new Date(input.occurredAt),
-    data: { ...input.fields, summary: truncateEventText(input.summary, 200, "…") },
+    data: { ...fields, summary, ...(shortened ? { truncated: true } : {}) },
     detail: input.detail, recordRef: input.recordRef, providerAccountId: input.providerAccountId,
   });
 }

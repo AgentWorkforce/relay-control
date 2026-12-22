@@ -435,10 +435,19 @@ AgentWorkforce/relay-control#581.
 - `fields` is what filters read, and is sent in the wake. `detail` and
   `recordRef` are returned only by `get_event`.
 - `fields` holds at most 32 keys and 8 KiB. Each value is a string of up to
-  1,024 bytes, a number, a boolean, `null`, or a list of up to 64 strings of
-  256 bytes each. `agent`, `summary` and `text` are reserved. `detail` holds
+  1,024 bytes, a number, a boolean, `null`, or a list of up to 128 strings of
+  256 bytes each. `agent`, `summary`, `text` and `truncated` are reserved. `detail` holds
   at most 64 KiB. An event over a limit gets `413 event_too_large` naming the
   limit, and is never cut.
+- One exception: a string over 1,024 bytes in a field that no filter reads,
+  such as a long `url`, is left out. Put the full value in `detail` or
+  `recordRef` (whose `url` holds up to 4,096 characters), because Control does
+  not keep it otherwise.
+- `truncated: true` (optional, beside `fields`) says the publisher left out or
+  cut something in `fields` or `summary`. The chat gets `data.truncated: true`
+  when the publisher sends it, or when Control leaves a field out or cuts the
+  summary to 200 characters, and no such key otherwise. It does not count towards the limits. A `truncated` inside
+  `detail` is separate and is about `detail` only.
 - `occurredAt` may be `null` when the provider gives no time.
 - `catalogVersion` is logged when it differs from Control's. It is never a
   reason to refuse an event. A retry may carry a newer version.

@@ -18,6 +18,7 @@ import {
   type WebSessionApprovalResult,
 } from "./auth/web-session-approval.js";
 import { closeOpenTeamAssignmentInTx } from "./teams/store.js";
+import { removeFromOrganizationDirectoriesInTx } from "./group-directory/store.js";
 import { lockRelaycastWorkspace } from "./relaycast-workspace-lock.js";
 import { insertWorkspace } from "./workspace-create.js";
 import { retireWorkspaceIdentitiesInTx } from "./replicas/service.js";
@@ -970,6 +971,12 @@ export class ControlPlaneStore {
       }
       if (input.role !== "owner" && input.role !== "admin") await retireCapyBindingsInTx(tx,{organizationId:input.organizationId,userId:user.id},"capy_member_demoted");
       const was = existing.rows[0];
+      if (was && (input.role === "guest" || was.role === "guest")) {
+        // Guests are never directory members. Becoming one leaves every group of
+        // every workspace (explicitly, not only through the row replaced below),
+        // and a guest made a member again starts with none: they are re-added.
+        await removeFromOrganizationDirectoriesInTx(tx, { organizationId: input.organizationId, userId: user.id });
+      }
       if (input.role === "guest" && was) {
         // Making someone a guest is a removal that keeps the person on the list:
         // deleting the row ends everything that cascades from membership (their
