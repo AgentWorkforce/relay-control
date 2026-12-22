@@ -281,7 +281,7 @@ export function createMcpHandler(input: {
   const oauthSessions = mcpOAuthActive(config) ? input.oauthSessions : undefined;
   const oauthProtocol = oauthSessions?.options.protocol;
   const chatEvents = oauthProtocol?.mcpOAuthResourceAvailable(CHATGPT_EVENTS_PATH)
-    ? new ChatEvents(store.database, config.encryptionKeyring, input.now, Boolean(config.mcpOAuth?.providerEventsToken), input.fetchImpl) : null;
+    ? new ChatEvents(store.database, config.encryptionKeyring, input.now, Boolean(config.mcpOAuth?.providerEventsToken), input.fetchImpl, config.mcpOAuth?.shepherds) : null;
   const matches = (path: string) => path === MCP_FACADE.path
     || Boolean(oauthSessions && (path === "/mcp" || path === "/cloud/mcp"))
     || Boolean(chatEvents && (path === CHATGPT_EVENTS_PATH || path === "/cloud" + CHATGPT_EVENTS_PATH));

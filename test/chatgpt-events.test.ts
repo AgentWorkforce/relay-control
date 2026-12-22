@@ -1,3 +1,4 @@
+import { parseShepherds, type ShepherdBinding } from "../src/shepherd/bindings.js";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
@@ -94,6 +95,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     await callback.onSend(event);
     return new Response(null, { status: 202 });
   } });
+  const shepherds:ShepherdBinding[] = [];
   const config: SelfhostConfig = {
     databaseUrl: "unused", publicBaseUrl: ORIGIN, dashboardUrl: ORIGIN,
     relaycastUrl: "http://fake-relay.test", relaycastPublicUrl: "https://cast.example.test",
@@ -101,7 +103,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     sessionReadApi: { url: "http://unused-history.test", publicUrl: "https://history.example.test", secret: "session-read-secret-".repeat(2) },
     internalServiceToken: null, bootstrapToken: BOOTSTRAP_TOKEN, encryptionKeyring: KEYRING,
     oauthRedirectUrl: ORIGIN + "/unused", host: "127.0.0.1", port: 3000,
-    mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: PROVIDER_TOKEN, oidc: null },
+    mcpOAuth: { shepherds, enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: PROVIDER_TOKEN, oidc: null },
   };
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
   const server = createServer(createApp({ config, store, messagingFetch: relayFetch, now: () => now }));
@@ -144,7 +146,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
-  return { verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
+  return { shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -802,4 +804,38 @@ test("a signed challenge must succeed before subscription and only verified call
   assert.equal(f.verification.count, 2);
   await f.subscribe("different");
   assert.equal(f.verification.count, 3);
+});
+
+test("shepherd access requires an operator-pinned chat even when two chats have the same grant and Relay name",async t=>{
+  const f = await fixture(t);
+  await f.name("control");
+  const {rows:[pin]} = await f.database.query<{identityId:string;participantId:string;agentId:string}>(`SELECT i.id AS "identityId",
+    i.participant_id AS "participantId",p.agent_remote_id AS "agentId" FROM mcp_chat_identities i
+    JOIN hosted_relay_participants p ON p.id=i.participant_id WHERE i.grant_id=$1`,[f.owner.grantId]);
+  await f.name("other");
+  const row={...pin,grantId:f.owner.grantId,userId:f.owner.userId,workspaceId:f.owner.workspaceId,
+    agentName:NAMED,repo:"AgentWorkforce/relay-control",repoId:"1450141592"};
+  assert.throws(()=>parseShepherds(JSON.stringify([row,row])));
+  f.shepherds.push(...parseShepherds(JSON.stringify([row])));
+  const status=await f.tool("shepherd_status",{},"control");
+  assert.equal(status.repo,row.repo);
+  assert.equal(status.mode,"observe");
+  const input={action:"create",workKey:"test-1",source:"test",title:"Verify persistence",doneWhen:"Read by id",nextStep:"Get"};
+  const created=await f.tool("shepherd_ledger",input,"control");
+  assert.equal(created.created,true);
+  assert.equal((await f.tool("shepherd_ledger",input,"control")).created,false);
+  assert.equal((await f.tool("shepherd_ledger",{action:"get",taskId:created.task.id},"control")).task.id,created.task.id);
+  const saved=await f.tool("shepherd_memory",{action:"remember",key:"run",summary:"Check test run",category:"fact",sourceRef:"test"},"control");
+  assert.equal(saved.remembered.key,"run");
+  for(const [name,args,session] of [
+    ["shepherd_memory",{action:"brief"},"other"],["get_recent_events",{},"other"],
+    ["shepherd_ledger",{action:"list"},"other"],["send_relay_message",{as:NAMED},"third"],
+    ["use_relay_identity",{name:NAMED},"third"],["release_relay_identity",{name:NAMED},"control"],
+  ] as const) {
+    const out=await f.requestRpc("tools/call",{name,arguments:args},session);
+    assert.equal(out.error.code,-32003);
+  }
+  assert.equal((await f.rpc("tools/call",{name:"shepherd_status",arguments:{}},"third")).isError,true);
+  f.shepherds[0]!.agentId="replaced";
+  assert.equal((await f.requestRpc("tools/call",{name:"shepherd_status",arguments:{}},"control")).error.code,-32003);
 });

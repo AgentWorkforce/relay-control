@@ -1,0 +1,45 @@
+import { z } from "zod";
+import type { ChatIdentity } from "../mcp/chatgpt-events/identities.js";
+import type { McpOAuthConnection } from "../mcp/oauth/admission.js";
+
+const id = z.string().uuid();
+const label = z.string().trim().min(1).max(128);
+const binding = z.strictObject({
+  workspaceId: id, userId: id, grantId: id, participantId: id, identityId: id,
+  // Pinned by the operator after verifying an automation probe in the intended thread.
+  automationIdentityIds: z.array(id).max(8).default([]),
+  agentName: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
+  agentId: label, repoId: z.string().regex(/^[1-9]\d{0,19}$/),
+  repo: z.string().regex(/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/).max(160),
+  slackChannelIds: z.array(z.string().regex(/^C[A-Z0-9]{8,}$/)).max(50).default([]),
+  mode: z.enum(["observe","lead"]).default("observe"),
+  targets: z.array(z.strictObject({ node: label, harness: label,
+    cwd: z.string().startsWith("/").max(512).refine(p => !p.split("/").includes("..")) })).max(16).default([]),
+});
+export type ShepherdBinding = z.infer<typeof binding>;
+
+export function parseShepherds(raw?: string): ShepherdBinding[] {
+  if (!raw) return [];
+  try {
+    const rows = z.array(binding).max(100).parse(JSON.parse(raw));
+    const used = new Set<string>();
+    for (const row of rows) {
+      if (row.mode === "observe" && row.targets.length) throw Error();
+      for (const key of [row.identityId,...row.automationIdentityIds,row.participantId,
+        row.workspaceId+":name:"+row.agentName.toLowerCase(), row.workspaceId+":agent:"+row.agentId,
+        row.workspaceId+":repo:"+row.repoId,row.workspaceId+":slug:"+row.repo.toLowerCase()]) {
+        if (used.has(key)) throw Error();
+        used.add(key);
+      }
+    }
+    return rows;
+  } catch { throw new Error("Invalid or overlapping SELFHOST_REPO_SHEPHERDS configuration"); }
+}
+
+export function assigned(rows: readonly ShepherdBinding[], oauth: McpOAuthConnection, i: ChatIdentity | null) {
+  const { grantId, principal } = oauth.access;
+  return i && rows.find(b => b.workspaceId === principal.workspaceId && b.userId === principal.userId &&
+    b.grantId === grantId && b.participantId === i.participant_id &&
+    b.agentId === i.agent_remote_id && b.agentName === i.agent_name &&
+    (b.identityId === i.id || b.automationIdentityIds.includes(i.id)));
+}
