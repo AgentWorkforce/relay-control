@@ -164,6 +164,54 @@ test("docs-only classification of a main push compares with the newest successfu
   assert.equal(run({ EVENT: "push" }), "docs_only=false");
 });
 
+test("a stale main run re-runs the main tip's run when it superseded it", (t) => {
+  const job = workflow.jobs["requeue-tip"];
+  assert.equal(job.if, "github.event_name == 'push' && github.ref == 'refs/heads/main'");
+  assert.deepEqual(job.permissions, { contents: "read", actions: "write" });
+  assert.ok(!workflow.jobs.verify.needs.includes("requeue-tip"));
+  const root = mkdtempSync(join(tmpdir(), "ci-requeue-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sha = "a".repeat(40);
+  const tip = "b".repeat(40);
+  // gh stub: answers from files and logs every call; sleep is a no-op.
+  writeFileSync(join(root, "gh"), `#!/bin/sh
+echo "$*" >> "${root}/calls"
+case "$*" in
+  "api repos/o/r/commits/main "*) cat "${root}/tip" ;;
+  "api repos/o/r/compare/"*) cat "${root}/relation" ;;
+  "api repos/o/r/actions/workflows/ci.yml/runs?"*)
+    n=$(grep -c workflows "${root}/calls"); line=$(sed -n "\${n}p" "${root}/runs"); [ -n "$line" ] || line=$(tail -n 1 "${root}/runs"); echo "$line" ;;
+  "run rerun "*) ;;
+  *) echo "unexpected gh $*" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(join(root, "sleep"), "#!/bin/sh\n", { mode: 0o755 });
+  function run(head: string, relation: string, runs: string[]) {
+    writeFileSync(join(root, "calls"), "");
+    writeFileSync(join(root, "tip"), head + "\n");
+    writeFileSync(join(root, "relation"), relation + "\n");
+    writeFileSync(join(root, "runs"), runs.join("\n") + "\n");
+    const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", job.steps[0].run], {
+      encoding: "utf8", env: { ...process.env, PATH: root + ":" + process.env.PATH, REPOSITORY: "o/r", SHA: sha },
+    });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    return readFileSync(join(root, "calls"), "utf8").split("\n").filter(Boolean);
+  }
+  const reruns = (calls: string[]) => calls.filter((call) => call.startsWith("run rerun"));
+  assert.deepEqual(run(sha, "identical", []).length, 1);
+  assert.deepEqual(reruns(run(tip, "diverged", ["9 completed cancelled"])), []);
+  assert.deepEqual(reruns(run(tip, "behind", ["9 completed cancelled"])), []);
+  assert.deepEqual(reruns(run(tip, "ahead", ["  "])), []);
+  assert.deepEqual(reruns(run(tip, "ahead", ["9 completed success"])), []);
+  assert.deepEqual(reruns(run(tip, "ahead", ["9 completed failure"])), []);
+  assert.deepEqual(reruns(run(tip, "ahead", ["9 completed cancelled"])), ["run rerun 9 --repo o/r"]);
+  assert.deepEqual(reruns(run(tip, "ahead", ["9 in_progress ", "9 in_progress ", "9 completed cancelled"])),
+    ["run rerun 9 --repo o/r"]);
+  assert.deepEqual(reruns(run(tip, "ahead", ["9 in_progress "])), []);
+  const query = run(tip, "ahead", ["9 completed success"]).find((call) => call.includes("workflows"))!;
+  assert.match(query, new RegExp("branch=main&event=push&head_sha=" + tip + "&per_page=1"));
+});
+
 test("parallel Node shards cover the full npm test command exactly once", () => {
   const job = workflow.jobs.tests;
   const shards: string[] = job.strategy.matrix.shard;

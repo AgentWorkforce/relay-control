@@ -72,6 +72,49 @@ jobs:
           echo "Docs-only: skipping the Node shards and PostgreSQL jobs."
           echo "docs_only=true" >> "$GITHUB_OUTPUT"
 
+  # The shared main group orders runs by when they join it, not by push order. A run for
+  # an older commit that joins late (a delayed push event, or a re-run of an old main
+  # run) cancels the tip's run, and nothing would test the tip until the next push.
+  # This job notices that and re-runs the tip's cancelled run, which in turn supersedes
+  # this stale one. It only ever re-runs the current main tip, so it cannot loop.
+  requeue-tip:
+    name: Re-run main tip CI if this run superseded it
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Re-run the tip's run if it was cancelled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          tip=$(gh api "repos/$REPOSITORY/commits/main" --jq .sha)
+          if [ "$tip" = "$SHA" ]; then echo "This run is for the main tip."; exit 0; fi
+          relation=$(gh api "repos/$REPOSITORY/compare/$SHA...$tip" --jq .status)
+          if [ "$relation" != ahead ]; then echo "main tip $tip is $relation of $SHA; nothing to do."; exit 0; fi
+          for attempt in $(seq 1 20); do
+            run=$(gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$tip&per_page=1" \
+              --jq '.workflow_runs[0] // {} | "\(.id // "") \(.status // "") \(.conclusion // "")"')
+            read -r id status conclusion <<< "$run"
+            if [ -z "$id" ]; then echo "No CI run for $tip yet; when it starts it supersedes this one."; exit 0; fi
+            if [ "$status" = completed ]; then
+              if [ "$conclusion" = cancelled ]; then
+                echo "CI run $id for main tip $tip was cancelled; re-running it."
+                gh run rerun "$id" --repo "$REPOSITORY"
+              else
+                echo "CI run $id for main tip $tip concluded $conclusion."
+              fi
+              exit 0
+            fi
+            # A queued or running tip run is mid-cancellation (by this run) or about to cancel this run.
+            sleep 15
+          done
+          echo "::warning::CI run $id for main tip $tip did not finish; re-run it if it ends cancelled."
+
   owner-inbox-parity:
     if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
     uses: ./.github/workflows/owner-inbox-parity.yml
