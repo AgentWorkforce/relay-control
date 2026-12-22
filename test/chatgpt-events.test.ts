@@ -3361,7 +3361,11 @@ test("worker report ingestion preserves ordinary delivery and rolls back on audi
   await f.reserve();
   const sent = await f.sent();
   f.binding.mode = "observe";
-  await f.deliver(f.progress(1));
+  const observed = await f.deliver(f.progress(1));
+  for (const event of [await f.get(observed.alias, "observe-worker"), await f.get(observed.canonical, "work")]) {
+    assert.equal(event.trustedSender, true);
+    assert.equal(event.replyMode, "answer");
+  }
   assert.equal((await f.read()).revision, sent.revision);
   f.binding.mode = "lead";
   const bad = await f.deliver(f.progress(1).slice(0, -1));
@@ -3518,6 +3522,8 @@ test("lead follow-up refuses observation, missing consent, human or stale assign
   f.binding.mode = "lead";
   await f.consent(false);
   await retry();
+  const reminders = await f.database.query("SELECT details->>'reason' AS reason FROM shepherd_history WHERE task_id=$1 AND action='wake'", [f.taskId]);
+  assert.deepEqual(reminders.rows.map(row => row.reason), ["follow_up", "follow_up"]);
   await f.consent(true);
   const id = f.peer.id;
   f.peer.id = "replacement";

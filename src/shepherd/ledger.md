@@ -43,7 +43,9 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   alone never authorize a DM. A review, blocker, pending owner decision,
   overdue task or provider check takes precedence.
 - On `check_follow_up`, inspect ledger history before acting. The wake can
-  arrive before delivery. Do not send another request. `reserve_follow_up`
+  arrive before delivery. It identifies a candidate, not a receipt.
+  Recheck the reservation and original thread before any manual action.
+  If the checks refused contact, investigate the refusal. Do not bypass it. `reserve_follow_up`
   commits before the send and `follow_up_sent` records the message ID.
   On `reconcile_follow_up`, delivery is uncertain. Inspect the original
   thread and record a confirmed message ID with `check.followedUp`. Never
@@ -87,7 +89,8 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   member or agent. Threaded reports must reply to that dispatch. A launched
   worker must own the same confirmed, ready spawn. Uncertain sends, holds,
   pending owner decisions and tasks already in review require an interactive
-  check. Report messages do not authorize automatic replies.
+  check. Lead mode suppresses automatic replies to reports. Observe mode
+  retains the ordinary DM reply policy and never imports reports automatically.
 
   Check `shepherd_evidence` for the recorded report before taking action.
   An early, rejected or unprocessed message remains in the inbox. The pinned

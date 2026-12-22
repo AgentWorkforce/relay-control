@@ -1,3 +1,4 @@
+import { replyPreference } from "../mcp/chatgpt-events/replies.js";
 import type { ShepherdGithub } from "./read-app.js";
 import { checkpoint, saveBatch, type WatchBatch } from "./watch-state.js";
 import { scanGithub, type WatchScan } from "./watch.js";
@@ -57,7 +58,9 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
         WHERE other.event_id=e.id AND other.status='delivered')
     ORDER BY e.created_at DESC,e.id LIMIT 50`, [b.grantId, b.participantId, b.identityId, now, new Date(+now-SHEPHERD_DELIVERY_ALERT_MS)])).rows;
   const health = failed.length ? "delivery_failed" : "ok";
-  const sweep = await sweepLedger(tx, b, now, targets);
+  const canContact = targets && b.mode === "lead" && b.wakeSubscriptionIds?.includes(subscriptionId)
+    && await replyPreference(tx, b.grantId, b.participantId) === "workspace";
+  const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined);
   let queued = 0;
   const wakeId = (key: unknown) => "evt_" + hashSecret(JSON.stringify(["shepherd", b.grantId, b.participantId, b.identityId, b.repoId, key])).slice(0,32);
   async function enqueue(key: unknown, count: number, detail: Record<string, unknown>) {
