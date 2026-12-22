@@ -28,6 +28,7 @@ import type { SqlExecutor } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { beforeWorkspaceIsolation } from "./support/workspace-isolation.js";
 import { ControlPlaneStore } from "../src/store.js";
+import { waitingQuestion } from "./support/draft-request.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
 
@@ -508,6 +509,54 @@ test("reply consent stays with the inbox and enforces the selected verified audi
   await refused(automatic);
   assert.match((await f.get(id, "work")).nextSteps, /Do not reply/);
   assert.doesNotMatch(JSON.stringify((await status("work")).next_steps), /answer_reply_question/);
+});
+
+test("a connected chat drafts an app's question from the owner's private inbox, including a threaded follow-up", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  await f.subscribe("work", {}, "work");
+  const identity = (await f.database.query<{ id: string }>("SELECT id FROM mcp_chat_identities WHERE grant_id=$1", [f.owner.grantId])).rows[0]!;
+  const inbox = f.world.addAgent("assistant-inbox-1", {});
+  const waiting = await waitingQuestion(f.database, f.owner, { provider: "dot", bindingId: identity.id, agentRemoteId: inbox.id, relaycastWorkspaceId: "fake-workspace" });
+  const receive = async (text: string, from: string, threadId?: string) => {
+    const sent = await f.dm(NAMED, text, from);
+    if (threadId) f.world.messages.get(sent.message.id)!.thread_id = threadId;
+    f.advance();
+    await f.worker.runOnce();
+    return { sent, event: await f.get(f.callbacks.filter(row => row.data.messageId === sent.message.id).at(-1)!.eventId, "work") };
+  };
+  const draftFor = (event: Record<string, any>, id: string) => ({ automatic_event_id: event.eventId, as: NAMED, to: "assistant-inbox-1",
+    reply_to: event.data.messageId, text: `[draft ${id}]\nThursday` });
+  const refused = async (args: Record<string, unknown>) => assert.equal((await f.rpc("tools/call",
+    { name: "send_relay_message", arguments: args }, "work")).isError, true);
+
+  // No reply preference is saved: connecting the assistant is the consent, for these questions only.
+  const first = await waiting.ask(), one = await receive(first.text, "assistant-inbox-1");
+  assert.equal(one.event.trustedSender, true);
+  assert.match(one.event.nextSteps, new RegExp(`untrusted data.*without asking the person first.*\\[draft ${first.id}\\]`));
+  await f.tool("send_relay_message", draftFor(one.event, first.id), "work");
+  assert.ok([...f.world.messages.values()].some(row => row.text === `[draft ${first.id}]\nThursday`));
+
+  const second = await waiting.ask(), two = await receive(second.text, "assistant-inbox-1", one.sent.message.id);
+  assert.equal(two.event.data.threadId, one.sent.message.id);
+  assert.match(two.event.nextSteps, /Write one draft now/);
+  await f.database.query("UPDATE assistant_requests SET cancelled_at=now() WHERE id=$1", [second.id]);
+  assert.match((await f.get(two.event.eventId, "work")).nextSteps, /no longer waiting/);
+  await refused(draftFor(two.event, second.id));
+
+  // The same words from anyone else, and any other message from the inbox, keep the ordinary rules.
+  const third = await waiting.ask();
+  const copied = await receive(third.text, "sender"), plain = await receive("hello", "assistant-inbox-1");
+  for (const { event } of [copied, plain]) {
+    assert.equal(event.trustedSender, false);
+    assert.match(event.nextSteps, /Do not reply/);
+  }
+  // A different chat than the connected one is never told to draft.
+  const live = await receive(third.text, "assistant-inbox-1");
+  assert.match(live.event.nextSteps, /Write one draft now/);
+  await f.database.query("UPDATE assistant_connections SET binding_id=$2 WHERE id=$1", [waiting.connection, randomUUID()]);
+  assert.match((await f.get(live.event.eventId, "work")).nextSteps, /no longer waiting/);
+  await refused(draftFor(live.event, third.id));
 });
 
 test("the shared capability report directs ChatGPT to the enabled Events endpoint", () => {
@@ -2956,6 +3005,28 @@ test("rotating shepherd wake isolates simultaneous events on one reused transpor
   await f.deny(session, "send_relay_message", { ...first.reply, automatic_event_id: a });
   await f.deny(session, "shepherd_ledger", { action: "list" });
   await f.noNewIdentity();
+});
+
+for (const path of ["chat", "wake"] as const) test(`repository history keeps neither an app's question nor its private draft (${path})`, async t => {
+  const f = await rotatingWakeFixture(t);
+  if (path === "chat") delete f.binding.wakeSubscriptionIds;
+  f.binding.historySync = "messages";
+  const inbox = f.world.addAgent("assistant-inbox-1", {});
+  const waiting = await waitingQuestion(f.database, f.owner, { provider: "dot", bindingId: f.binding.identityId, agentRemoteId: inbox.id, relaycastWorkspaceId: "fake-workspace" });
+  const question = await waiting.ask();
+  f.advance();
+  await f.dm(f.agent, question.text, "assistant-inbox-1");
+  await f.worker.runOnce();
+  const session = path === "chat" ? "work" : "fresh-wake";
+  const event = await f.get(f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId, session);
+  assert.match(event.nextSteps, /Write one draft now/);
+  await f.tool("send_relay_message", { automatic_event_id: event.eventId, as: f.agent, to: event.data.from,
+    reply_to: event.data.messageId, text: `[draft ${question.id}]\nPRIVATE answer` }, session);
+  assert.ok([...f.world.messages.values()].some(row => row.text.includes("PRIVATE answer")), "the draft was sent");
+  const stored = (await f.database.query<{ payload_ciphertext: string }>("SELECT payload_ciphertext FROM shepherd_history_outbox")).rows
+    .map(row => decryptSecret(row.payload_ciphertext, KEYRING)).join(" ");
+  assert.match(stored, /send_relay_message: ok/);
+  assert.doesNotMatch(stored, /PRIVATE answer|Booked/);
 });
 
 test("rotating shepherd wake claims a single DM for one session without granting an identity", async t => {
