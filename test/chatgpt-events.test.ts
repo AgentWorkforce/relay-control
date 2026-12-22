@@ -2999,6 +2999,10 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
         acceptedRevisionIds:[batch.records[0].revision_id],unsupportedRevisionIds:[],acceptanceLevel:"durable"},
         {headers:{"x-relay-admission":JSON.stringify({version:1,state:"admitted"})}});
     }
+    f.config.shepherdHistoryRequiresMTLS = true;
+    assert.equal((await check(token,"gate")).error,"unauthorized");
+    assert.equal((await check(token)).error,"unauthorized");
+    f.config.shepherdHistoryRequiresMTLS = false;
     assert.equal((await check(token,"gate",aud,HISTORY_CHECK,secrets.ingest)).error,"forbidden");
     assert.equal((await check(token,"gate",aud,HISTORY_CHECK,f.config.introspectSecret!)).error,"unauthorized");
     const wrong=await check(token,"gate","https://wrong.example");

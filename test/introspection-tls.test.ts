@@ -191,3 +191,50 @@ test("TLS drain preserves an admitted one-time redemption past the incomplete-re
   assert.equal(body, '{"active":true}');
   assert.equal(listener.listening, false);
 });
+
+test("mutual TLS requires a trusted named client and binds the verified caller to its request", async t => {
+  const { introspectionPeer } = await import("../src/auth/introspection-peer.js");
+  const { writeFileSync } = await import("node:fs");
+  const server = fixture(t);
+  const dir = mkdtempSync(join(tmpdir(), "control-peer-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const run = (...args: string[]) => execFileSync("openssl", args, { cwd: dir, stdio: "ignore" });
+  const newKey = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"];
+  run("req", "-x509", ...newKey, "-days", "1", "-subj", "/CN=client-issuer",
+    "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.crt");
+  writeFileSync(join(dir, "usage"), "basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n");
+  function client(name: string) {
+    run("req", "-new", ...newKey, "-subj", "/CN=" + name, "-keyout", "key", "-out", "csr");
+    run("x509", "-req", "-in", "csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+      "-extfile", "usage", "-days", "1", "-out", "client");
+    return { cert: readFileSync(join(dir, "client")), key: readFileSync(join(dir, "key")) };
+  }
+  const env = { ...server, RELAYCONTROL_INTROSPECTION_CLIENT_CA_FILE: join(dir, "ca.crt") };
+  assert.throws(() => createIntrospectionTlsServer(() => {}, { ...env, RELAYCONTROL_INTROSPECTION_CLIENT_CA_FILE: "" }));
+  const seen: unknown[] = [];
+  const listener = createIntrospectionTlsServer((req, res) => {
+    seen.push(introspectionPeer(req));
+    res.end();
+  }, env)!;
+  listener.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  t.after(() => listener.drain());
+  const address = listener.address();
+  assert.ok(address && typeof address !== "string");
+  const send = (pair?: ReturnType<typeof client>) => new Promise<number | undefined>((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port: address.port, servername: "localhost", agent: false,
+      ca: readFileSync(server.RELAYCONTROL_INTROSPECTION_TLS_CERT_FILE), ...pair, method: "POST",
+      path: "/internal/v1/auth/introspect", headers: { "x-forwarded-client-cert": "CN=relaygate" } },
+    res => { res.resume(); resolve(res.statusCode); });
+    req.once("error", reject);
+    req.end();
+  });
+  await assert.rejects(send());
+  const rogue = fixture(t);
+  await assert.rejects(send({ cert: readFileSync(rogue.RELAYCONTROL_INTROSPECTION_TLS_CERT_FILE),
+    key: readFileSync(rogue.RELAYCONTROL_INTROSPECTION_TLS_KEY_FILE) }));
+  assert.equal(await send(client("other")), 403);
+  assert.equal(await send(client("ingest-edge")), 200);
+  assert.equal(await send(client("relaygate")), 200);
+  assert.deepEqual(seen, ["ingest", "gate"]);
+});
