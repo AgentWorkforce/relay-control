@@ -2925,6 +2925,9 @@ test("rotating shepherd wake permits the exact primary without fencing it or fal
   assert.equal((await f.get(alias, "work")).eventId, event.eventId);
   const journal = await f.get(canonical, "work");
   assert.equal(journal.eventId, canonical);
+  assert.equal(event.replyMode, "answer");
+  assert.equal(journal.trustedSender, true);
+  assert.equal(journal.replyMode, "never");
   assert.match(journal.nextSteps, /Journal entry only/);
   assert.equal(journal.wakeReply, undefined);
   assert.equal((await f.database.query("SELECT 1 FROM shepherd_wake_sessions")).rows.length, 0);
@@ -4599,10 +4602,12 @@ test("worker report ingestion preserves ordinary delivery and rolls back on audi
   const sent = await f.sent();
   f.binding.mode = "observe";
   const observed = await f.deliver(f.progress(1));
-  for (const event of [await f.get(observed.alias, "observe-worker"), await f.get(observed.canonical, "work")]) {
-    assert.equal(event.trustedSender, true);
-    assert.equal(event.replyMode, "answer");
-  }
+  const wake = await f.get(observed.alias, "observe-worker");
+  const journal = await f.get(observed.canonical, "work");
+  assert.equal(wake.trustedSender, true);
+  assert.equal(wake.replyMode, "answer");
+  assert.equal(journal.trustedSender, true);
+  assert.equal(journal.replyMode, "never");
   assert.equal((await f.read()).revision, sent.revision);
   f.binding.mode = "lead";
   const bad = await f.deliver(f.progress(1).slice(0, -1));

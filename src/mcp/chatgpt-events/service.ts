@@ -730,8 +730,8 @@ export class ChatEvents {
             userId: oauth.access.principal.userId, workspaceId: oauth.access.principal.workspaceId, relaycastWorkspaceId: relay,
           }, event.payload.data, oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE), protectedInbox?.mode === "lead" ||
               !!protectedInbox?.workerPilot?.workers.some(w=>w.id===event.payload.data.senderAgentId));
-          if (protectedInbox?.wakeSubscriptionIds?.length && steps.trustedSender) {
-            return { ...event.payload, ...steps,
+          if (protectedInbox?.wakeSubscriptionIds?.length && steps.replyMode === "answer") {
+            return { ...event.payload, ...steps, replyMode: "never" as const,
               nextSteps: "Journal entry only. Do not send a reply from this entry. Automatic replies require the original wake callback." };
           }
           return { ...event.payload, ...steps };
