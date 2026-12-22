@@ -2959,6 +2959,31 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       return;
     }
 
+    // Browser sign-out: ends only the session the /cloud cookie carries (its
+    // access and refresh token), clears the cookie and answers 204. Other
+    // browsers, the CLI and Desktop stay signed in. Idempotent: no cookie, or
+    // a dead one, still answers 204 and clears it.
+    if (method === "POST" && publicPath === "/cloud/api/auth/logout") {
+      if (bearer(request)) {
+        throw new HttpError(401, "unauthorized", "This route takes the browser session cookie, not a bearer token");
+      }
+      if (!cookieRequestAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      const token = controlSessionToken(request.headers.cookie);
+      if (token && await store.revokeBrowserSession(token)) {
+        // Best effort and bounded, as for POST /api/v1/auth/token/revoke.
+        const signal = AbortSignal.timeout(messagingDeps.signOutRevokeTimeoutMs ?? SIGN_OUT_REVOKE_TIMEOUT_MS);
+        await sweepDeviceRevocations(messagingDeps, undefined, { signal }).catch(() => undefined);
+      }
+      response.writeHead(204, {
+        "set-cookie": clearCookie(SESSION_COOKIE, "/cloud"),
+        "cache-control": "no-store",
+      });
+      response.end();
+      return;
+    }
+
     // Desktop: the workspaces its sign-in may switch to, and a new session
     // bound to one of them (scope desktop:workspaces, bearer).
     if (path === "/api/v1/auth/desktop/workspaces" && (method === "GET" || method === "POST")) {

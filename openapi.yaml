@@ -1545,6 +1545,38 @@ paths:
           description: Not a workspace the person belongs to
         "429":
           description: Rate limited
+  /cloud/api/auth/logout:
+    post:
+      security:
+        - cookieAuth: []
+        - {}
+      operationId: signOutBrowser
+      description: >-
+        Signs this browser out. Requires a same-origin request with
+        Content-Type application/json (the body is ignored). Revokes the
+        session the /cloud cookie carries (its access and refresh token,
+        revoked_reason signed_out, audited as session.signed_out) and clears
+        the cookie. The person's other browsers, CLI, Desktop and MCP sessions
+        are untouched. Idempotent: no cookie, or one already signed out, also
+        answers 204 with the cleared cookie.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "204":
+          description: >-
+            Signed out. Set-Cookie clears agent_relay_session on Path=/cloud
+            (Max-Age=0; Secure; HttpOnly; SameSite=Lax); Cache-Control no-store.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+        "401":
+          description: A bearer token was sent; this route takes only the browser cookie
+        "403":
+          description: csrf_rejected (cross-origin, no same-origin proof, or not application/json)
   /api/v1/auth/device/start:
     post:
       security: []

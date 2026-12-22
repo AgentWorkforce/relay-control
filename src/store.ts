@@ -2705,6 +2705,47 @@ export class ControlPlaneStore {
   }
 
   /**
+   * POST /cloud/api/auth/logout: ends the one browser session whose access
+   * token the cookie carries. The row holds both the access and the refresh
+   * hash, so both die together; the person's other sessions (other browsers,
+   * CLI, Desktop, MCP grants) are untouched. Returns null when the token
+   * names no live session (already signed out, unknown or forged).
+   */
+  async revokeBrowserSession(accessToken: string): Promise<{
+    sessionId: string;
+    userId: string;
+    organizationId: string;
+    workspaceId: string;
+  } | null> {
+    const hash = hashSecret(accessToken);
+    return this.database.transaction(async (tx) => {
+      const result = await tx.query<{ id: string; user_id: string; organization_id: string; workspace_id: string }>(
+        `UPDATE token_sessions
+            SET revoked_at = now(), revoked_reason = 'signed_out', updated_at = now()
+          WHERE access_token_hash = $1 AND revoked_at IS NULL
+          RETURNING id, user_id, organization_id, workspace_id`,
+        [hash],
+      );
+      const row = result.rows[0];
+      if (!row) return null;
+      await revokeSessionDeviceCredentials(tx, [row.id]);
+      await recordAudit(tx, {
+        organizationId: row.organization_id,
+        workspaceId: row.workspace_id,
+        actor: { kind: "user", userId: row.user_id },
+        action: "session.signed_out",
+        target: `session=${row.id}`,
+      });
+      return {
+        sessionId: row.id,
+        userId: row.user_id,
+        organizationId: row.organization_id,
+        workspaceId: row.workspace_id,
+      };
+    });
+  }
+
+  /**
    * Revokes every live session of a person (browser, CLI and Desktop token
    * sessions, and MCP OAuth grants) and deletes the Desktop relay identity
    * tokens they synced, e.g. after a password reset. Workspace API keys

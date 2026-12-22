@@ -1946,6 +1946,7 @@ capability scope:
 |---|---|---|
 | `GET /cloud/api/auth/session` | `account` | The person, the current organization and workspace, and every organization and workspace they belong to |
 | `POST /cloud/api/auth/workspace` `{workspaceId}` | `account`, same-origin cookie | Replaces the session with one bound to that workspace (a new cookie), revokes the old access and refresh tokens, remembers the choice |
+| `POST /cloud/api/auth/logout` | same-origin cookie, or nothing | Signs this browser out; see [Browser sign-out](#browser-sign-out) |
 | `GET /api/v1/auth/desktop/workspaces` | `desktop:workspaces` (bearer) | The person's workspaces across organizations |
 | `POST /api/v1/auth/desktop/workspaces` `{workspaceId}` | `desktop:workspaces` (bearer) | A new Desktop access/refresh pair bound to that workspace, in the same token family |
 | `/api/v1/cli/login` picker | `account` | Lists every member workspace; a session without `account` stays bound to its own workspace |
@@ -1953,6 +1954,39 @@ capability scope:
 
 Membership is checked live on every request and mint, so removing a person
 from an organization takes effect on their next request.
+
+### Browser sign-out
+
+`POST /cloud/api/auth/logout` signs the browser out. Send it from the
+dashboard page with `Content-Type: application/json` (the body, if any, is
+ignored) and the browser's own `Origin`, exactly like
+`POST /cloud/api/auth/workspace`:
+
+- A cross-origin request, a request with neither a configured `Origin` nor
+  `Sec-Fetch-Site: same-origin`, or one without the JSON content type gets
+  `403 csrf_rejected` and changes nothing. A bearer token gets `401`: this
+  route never signs out the CLI or Desktop (they use
+  `POST /api/v1/auth/token/revoke`).
+- The session the `/cloud` cookie carries is revoked
+  (`revoked_reason = signed_out`). Its row holds the access and the refresh
+  token, so both stop working at once and a copied cookie is dead when
+  replayed. Messaging credentials bound to that session are ended as for
+  `/api/v1/auth/token/revoke`. The person's other sessions, other browsers,
+  the CLI, Desktop (including a Desktop sign-in this browser started) and MCP
+  grants are untouched.
+- The answer is `204` with `Cache-Control: no-store` and
+  `Set-Cookie: agent_relay_session=; Path=/cloud; Max-Age=0; Secure; HttpOnly; SameSite=Lax`.
+  Cloud's own `agent_relay_session` cookie on `Path=/` is not touched.
+- It is idempotent: no cookie, an unknown cookie or one already signed out
+  also gets `204` and the cleared cookie.
+- A revocation writes one `session.signed_out` audit row (actor the person,
+  target `session=<id>`) in the session's organization and workspace.
+- Because the revocation is not a workspace switch, it also fences the Cloud
+  session bridge: a Cloud sign-in older than the sign-out cannot bridge again.
+
+There is no server-rendered `GET /logout` page. Control's own pages are the
+sign-in forms, which have no signed-in state to leave; the dashboard calls the
+route and then shows `/login`.
 
 ### Person messaging credential
 
