@@ -204,6 +204,18 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   assert.equal(active.body.relaycast_agent, "verified-agent");
   assert.equal(active.body.owner_id, owner);
   assert.deepEqual(active.body.scopes, live);
+
+  // A live spawn and a valid supervisor do not confer membership on the owner.
+  const pendingGrant = await issue();
+  assert(pendingGrant);
+  await db.query("UPDATE organization_memberships SET role = 'guest' WHERE organization_id = $1 AND user_id = $2", [organization, owner]);
+  assert.equal((await introspect()).body.active, false);
+  assert.equal((await exchange(changed({ assertion: pendingGrant }))).body.error, "invalid_grant");
+  assert.equal(await store.admitReadySpawn(admit), null);
+  assert.equal(await issue(), null);
+  await db.query("UPDATE organization_memberships SET role = 'owner' WHERE organization_id = $1 AND user_id = $2", [organization, owner]);
+
+
   live = ["relay:agent:read"];
   assert.deepEqual((await introspect()).body.scopes, live);
   const accessRows = await db.query<{ jti: string; expires_at: Date }>("SELECT jti, expires_at FROM relay_workload_access");

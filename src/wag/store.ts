@@ -7,7 +7,7 @@ const ACTIVE_WORKLOAD = `
   JOIN relay_spawns s ON s.id = a.spawn_id AND s.worker_id = a.worker_id AND s.state = 'ready'
     AND s.workspace_id = a.workspace_id AND s.user_id = a.owner_id
   JOIN workspaces w ON w.id = s.workspace_id AND w.relaycast_workspace_id = s.relaycast_workspace_id
-  JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = s.user_id
+  JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = s.user_id AND m.role <> 'guest'
   WHERE a.issuer = $1 AND a.subject::text = $2 AND a.revoked_at IS NULL
 `;
 
@@ -50,7 +50,7 @@ export class PostgresWagStore implements WagStore {
         SELECT s.worker_id, s.user_id
           FROM relay_spawns s
           JOIN workspaces w ON w.id = s.workspace_id AND w.relaycast_workspace_id = s.relaycast_workspace_id
-          JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = s.user_id
+          JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = s.user_id AND m.role <> 'guest'
          WHERE s.id = $1 AND s.workspace_id = $2 AND s.node_id = $3 AND s.state = 'ready'
            AND s.worker_id IS NOT NULL
          FOR UPDATE OF s
