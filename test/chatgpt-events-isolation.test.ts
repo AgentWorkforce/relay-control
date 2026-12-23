@@ -1037,6 +1037,10 @@ test("fenced lead enforces mixed-case UUID pins for generic sends and memory mut
   await deny(remember);
   assert.deepEqual((await memory({action:"recall"})).memories,[]);
   await installTestWriter(f.database,b);
+  await f.database.query("UPDATE shepherd_dispatch.lanes SET agent_id=$1",["another-agent"]);
+  await deny(remember);
+  assert.deepEqual((await memory({action:"recall"})).memories,[]);
+  await f.database.query("UPDATE shepherd_dispatch.lanes SET agent_id=$1",[b.agentId]);
   const {revision} = (await memory(remember)).remembered;
   const forget = {action:"forget",key:remember.key,revision};
   b.writerEpoch = "2";
@@ -1243,6 +1247,10 @@ test("fenced lead refuses stale ledger edits and client-sent dispatch even with 
   await f.deny("work","shepherd_ledger",input);
   assert.equal((await f.database.query("SELECT * FROM shepherd_tasks")).rows.length,1);
   await installTestWriter(f.database,f.binding);
+  await f.database.query("UPDATE shepherd_dispatch.lanes SET user_id=$1",[randomUUID()]);
+  await f.deny("work","shepherd_ledger",input);
+  assert.equal((await f.database.query("SELECT * FROM shepherd_tasks")).rows.length,1);
+  await f.database.query("UPDATE shepherd_dispatch.lanes SET user_id=$1",[f.binding.userId]);
   const created = await f.ledger(input);
   assert.equal(created.owner_agent_id,f.peer.id);
   await f.deny("work","shepherd_ledger",{action:"reserve_dispatch",taskId:created.id,revision:created.revision});

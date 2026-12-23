@@ -36,6 +36,9 @@ function pin(b: LedgerScope) {
 function params(w: { binding: LedgerScope; epoch: string }) {
   return [...lane(w.binding), z.string().regex(/^[1-9][0-9]{0,18}$/).parse(w.epoch), pin(w.binding)];
 }
+function runtimeParams(w: { binding: LedgerScope; epoch: string }) {
+  return [...params(w), uuid.parse(w.binding.userId), w.binding.agentId];
+}
 function intent(e: Effect) {
   const { id, taskId, generation, kind, target, payloadHash } = effect.parse(e);
   return [id, taskId, generation, kind, hashSecret(JSON.stringify(["effect-v1", target, payloadHash]))];
@@ -61,9 +64,9 @@ function requireTrue(rows: { allowed: unknown }[], reason: string) {
 // task must pass its own unresolved-effect check under the same writer lock.
 export async function dispatchWriterActive(tx: Transaction, b: LedgerScope, taskId?: string) {
   if (b.writerEpoch === undefined) throw Error("writer_fenced");
-  const scope = params({binding: b, epoch: b.writerEpoch});
+  const scope = runtimeParams({binding: b, epoch: b.writerEpoch});
   const {rows} = await tx.query<{ allowed: unknown }>(
-    `SELECT shepherd_dispatch.check_writer($1::uuid,$2::text,$3::bigint,$4::text,$5::uuid) AS allowed`,
+    `SELECT shepherd_dispatch.check_writer($1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::uuid) AS allowed`,
     [...scope, taskId === undefined ? null : uuid.parse(taskId)]);
   // Only an explicit denial permits the read-only recovery path. A malformed
   // response, missing function or missing grant must abort the transaction.
@@ -117,7 +120,7 @@ function reminderParams(writer: Writer, e: Effect) {
   if (writer.binding.writerEpoch !== writer.epoch) throw Error("effect_denied");
   const [id, task, generation, kind, digest] = intent(e);
   if (kind !== "follow_up") throw Error("effect_denied");
-  return [...params(writer), task, id, generation, digest];
+  return [...runtimeParams(writer), task, id, generation, digest];
 }
 
 // The function locks the active writer, rejects pending operations on this
@@ -125,7 +128,7 @@ function reminderParams(writer: Writer, e: Effect) {
 export async function admitFollowUp(tx: Transaction, writer: Writer, e: Effect) {
   const {rows} = await tx.query<{ allowed: unknown }>(
     `SELECT shepherd_dispatch.reserve_reminder(
-      $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::uuid,$7::integer,$8::text) AS allowed`,
+      $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::uuid,$8::uuid,$9::integer,$10::text) AS allowed`,
     reminderParams(writer,e));
   requireTrue(rows, "effect_denied");
 }
@@ -136,7 +139,7 @@ export async function recordVerifiedFollowUp(tx: Transaction, writer: Writer, e:
   const receipt = "relay-reply:" + z.string().regex(/^[1-9][0-9]{0,19}$/).parse(messageId);
   const {rows} = await tx.query<{ allowed: unknown }>(
     `SELECT shepherd_dispatch.record_verified(
-      $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::uuid,$7::integer,$8::text,$9::text) AS allowed`,
+      $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::uuid,$8::uuid,$9::integer,$10::text,$11::text) AS allowed`,
     [...reminderParams(writer,e), receipt]);
   requireTrue(rows, "effect_fenced");
 }

@@ -67,7 +67,7 @@ requires exactly one row containing boolean true. Refusal, malformed
 responses, missing functions and permission errors abort the operation.
 There is no direct-table fallback.
 
-| Function in `shepherd_dispatch` | Arguments after workspace UUID, repo text, epoch bigint and writer hash text |
+| Function in `shepherd_dispatch` | Arguments after workspace UUID, repo text, epoch bigint, writer hash text, user UUID and agent ID text |
 | --- | --- |
 | `check_writer` | Task UUID, null for lane checks before creation, memory changes, watch batches and sweeps |
 | `reserve_reminder` | Task UUID, effect UUID, generation integer and intent hash text |
@@ -87,7 +87,11 @@ members except the operator. Review inherited PUBLIC privileges and default
 ACLs first. The script rejects unexpected grants on the new objects. It
 grants the function owner schema usage, read access to the lane list and
 specific column privileges only. Schema creation rights for the function
-owner are revoked in the same statement. Keep the runtime out of both
+owner are revoked in the same statement. Every call locks the matching
+workspace, repository, user and agent enrollment until commit, including
+checks with no task ID. The function owner has column-level UPDATE only
+on a constant lock guard in the lane table so PostgreSQL allows FOR SHARE.
+It cannot edit the enrollment. Keep the runtime out of both
 owner roles and keep both fence tables in `OWNER_ONLY_TABLES`.
 
 In a separately authorized psql session, substitute the reviewed function

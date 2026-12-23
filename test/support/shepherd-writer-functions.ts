@@ -7,7 +7,7 @@ import { installWriter } from "../../src/shepherd/effect-fence.js";
 export const installer = readFileSync(new URL("../../scripts/install-shepherd-dispatch.sql",import.meta.url),"utf8");
 
 export async function allowLane(tx: SqlExecutor, b: ShepherdBinding) {
-  await tx.query("INSERT INTO shepherd_dispatch.lanes VALUES ($1,$2,$3,$4)",
+  await tx.query("INSERT INTO shepherd_dispatch.lanes(workspace_id,repo_id,user_id,agent_id) VALUES ($1,$2,$3,$4)",
     [b.workspaceId,b.repoId,b.userId,b.agentId]);
 }
 

@@ -30,16 +30,22 @@ BEGIN
     repo_id text NOT NULL CHECK (repo_id ~ '^[1-9][0-9]{0,19}$'),
     user_id uuid NOT NULL,
     agent_id text NOT NULL CHECK (length(agent_id)>0),
+    -- PostgreSQL requires UPDATE on one column for SELECT FOR SHARE.
+    -- Never grant the function owner UPDATE on the enrollment fields.
+    lock_guard boolean NOT NULL DEFAULT true CHECK (lock_guard),
     PRIMARY KEY (workspace_id,repo_id)
   );
   REVOKE ALL ON shepherd_dispatch.lanes FROM PUBLIC;
 
-  CREATE FUNCTION shepherd_dispatch.check_writer(w uuid,r text,e bigint,h text,t uuid)
+  CREATE FUNCTION shepherd_dispatch.check_writer(w uuid,r text,e bigint,h text,u uuid,a_id text,t uuid)
   RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $fn$
   BEGIN
+    -- Serialize enrollment changes even for writes without a task ID.
+    PERFORM 1 FROM shepherd_dispatch.lanes
+      WHERE workspace_id=w AND repo_id=r AND user_id=u AND agent_id=a_id FOR SHARE;
+    IF NOT FOUND THEN RETURN false; END IF;
     UPDATE public.shepherd_writers SET updated_at=clock_timestamp()
-      WHERE workspace_id=w AND repo_id=r AND epoch=e AND writer_hash=h AND NOT frozen
-        AND EXISTS(SELECT FROM shepherd_dispatch.lanes WHERE workspace_id=w AND repo_id=r);
+      WHERE workspace_id=w AND repo_id=r AND epoch=e AND writer_hash=h AND NOT frozen;
     IF NOT FOUND THEN RETURN false; END IF;
     RETURN t IS NULL OR (
       EXISTS(SELECT FROM public.relay_tasks a JOIN public.shepherd_tasks s ON s.task_id=a.id
@@ -50,10 +56,10 @@ BEGIN
         WHERE workspace_id=w AND repo_id=r AND task_id=t AND state IN ('reserved','sending')));
   END $fn$;
 
-  CREATE FUNCTION shepherd_dispatch.reserve_reminder(w uuid,r text,e bigint,h text,t uuid,k uuid,g integer,i text)
+  CREATE FUNCTION shepherd_dispatch.reserve_reminder(w uuid,r text,e bigint,h text,u uuid,a_id text,t uuid,k uuid,g integer,i text)
   RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $fn$
   BEGIN
-    IF t IS NULL OR NOT shepherd_dispatch.check_writer(w,r,e,h,t) THEN RETURN false; END IF;
+    IF t IS NULL OR NOT shepherd_dispatch.check_writer(w,r,e,h,u,a_id,t) THEN RETURN false; END IF;
     -- Called after saving the pending task under lock in this transaction.
     IF NOT EXISTS (SELECT FROM public.shepherd_tasks s WHERE s.task_id=t AND s.repo_id=r
       AND s.details->>'pendingFollowUp'=k::text AND s.details->'generation'=to_jsonb(g))
@@ -63,13 +69,16 @@ BEGIN
     RETURN FOUND;
   END $fn$;
 
-  CREATE FUNCTION shepherd_dispatch.record_verified(w uuid,r text,e bigint,h text,t uuid,k uuid,g integer,i text,v text)
+  CREATE FUNCTION shepherd_dispatch.record_verified(w uuid,r text,e bigint,h text,u uuid,a_id text,t uuid,k uuid,g integer,i text,v text)
   RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $fn$
   BEGIN
     -- Freeze allows settlement only. Relay verification belongs to Control.
+    -- Serialize enrollment changes even for writes without a task ID.
+    PERFORM 1 FROM shepherd_dispatch.lanes
+      WHERE workspace_id=w AND repo_id=r AND user_id=u AND agent_id=a_id FOR SHARE;
+    IF NOT FOUND THEN RETURN false; END IF;
     UPDATE public.shepherd_writers SET updated_at=clock_timestamp()
-      WHERE workspace_id=w AND repo_id=r AND epoch=e AND writer_hash=h
-        AND EXISTS(SELECT FROM shepherd_dispatch.lanes WHERE workspace_id=w AND repo_id=r);
+      WHERE workspace_id=w AND repo_id=r AND epoch=e AND writer_hash=h;
     IF NOT FOUND OR v IS NULL OR v !~ '^relay-reply:[1-9][0-9]{0,19}$' THEN RETURN false; END IF;
     IF NOT EXISTS (
       SELECT FROM public.relay_tasks a JOIN public.shepherd_tasks s ON s.task_id=a.id
@@ -90,7 +99,7 @@ BEGIN
 
   EXECUTE format('GRANT USAGE ON SCHEMA public TO %I',definer_name);
   EXECUTE format('GRANT USAGE,CREATE ON SCHEMA shepherd_dispatch TO %I',definer_name);
-  EXECUTE format('GRANT SELECT ON shepherd_dispatch.lanes TO %I',definer_name);
+  EXECUTE format('GRANT SELECT, UPDATE(lock_guard) ON shepherd_dispatch.lanes TO %I',definer_name);
   EXECUTE format('GRANT SELECT(id,workspace_id,created_by_user_id,orchestrator_agent_id)
     ON public.relay_tasks TO %I',definer_name);
   EXECUTE format('GRANT SELECT(task_id,repo_id,details) ON public.shepherd_tasks TO %I',definer_name);
@@ -101,10 +110,10 @@ BEGIN
   EXECUTE format('GRANT SELECT(workspace_id,repo_id,epoch,task_id,effect_id,generation,kind,intent_hash,state),
     INSERT(workspace_id,repo_id,epoch,task_id,effect_id,generation,kind,intent_hash,state),
     UPDATE(state,evidence_id,updated_at) ON public.shepherd_effects TO %I',definer_name);
-  EXECUTE format('ALTER FUNCTION shepherd_dispatch.check_writer(uuid,text,bigint,text,uuid) OWNER TO %I',definer_name);
-  EXECUTE format('ALTER FUNCTION shepherd_dispatch.reserve_reminder(uuid,text,bigint,text,uuid,uuid,integer,text)
+  EXECUTE format('ALTER FUNCTION shepherd_dispatch.check_writer(uuid,text,bigint,text,uuid,text,uuid) OWNER TO %I',definer_name);
+  EXECUTE format('ALTER FUNCTION shepherd_dispatch.reserve_reminder(uuid,text,bigint,text,uuid,text,uuid,uuid,integer,text)
     OWNER TO %I',definer_name);
-  EXECUTE format('ALTER FUNCTION shepherd_dispatch.record_verified(uuid,text,bigint,text,uuid,uuid,integer,text,text)
+  EXECUTE format('ALTER FUNCTION shepherd_dispatch.record_verified(uuid,text,bigint,text,uuid,text,uuid,uuid,integer,text,text)
     OWNER TO %I',definer_name);
   EXECUTE format('REVOKE CREATE ON SCHEMA shepherd_dispatch FROM %I',definer_name);
 
