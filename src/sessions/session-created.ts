@@ -141,6 +141,13 @@ async function claim(db: Database, event: SessionCreatedEvent, digest: string, k
     const existing = await priorAnswer(tx, event, digest);
     if (existing) return answerFor(existing);
     const intent = await lockIntent(tx, key);
+    // A concurrent delivery of this same event committed after the look above (READ COMMITTED
+    // reads it here): answer as a redelivery, never as another event claiming the key.
+    if (intent?.eventId === event.event_id) {
+      return answerFor(intent.eventDigest === digest
+        ? { kind: "duplicate", state: intent.state, decision: intent.decision }
+        : { kind: "mismatch" });
+    }
     if (intent?.eventId) {
       await tx.query(
         `INSERT INTO session_audience_refusals (event_id, event_digest, org_id, workspace_id, canonical_session_id, reason)
