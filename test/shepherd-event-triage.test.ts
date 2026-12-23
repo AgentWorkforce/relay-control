@@ -240,3 +240,37 @@ test("Control review branches retain the exact observer, repository and staging 
     {...b,mode:"lead" as const}, {...b,workflow:undefined}, {...b,wakeSubscriptionIds:[]}])
     assert.equal(triageEnabled(denied),false);
 });
+test("only the App primary may finish a secondary's triaged DM, once",async t=>{
+  const f=await pilot(t,true);
+  Object.assign(f.b,f.config("on"));
+  const pin=f.b.wakeOnlyIdentityId=randomUUID();
+  await f.database.query(`INSERT INTO mcp_chat_identities (id,grant_id,session_hash,participant_id,created_at,last_seen_at)
+    SELECT $1,grant_id,$2,participant_id,now(),now() FROM mcp_chat_identities WHERE id=$3`,
+    [pin,chatSessionHash({_meta:{"openai/session":"secondary"}},new Headers()),f.b.identityId]);
+  const {alias,reply}=await f.deliver("follow up on the review");
+  const {eventId}=await f.get(alias,"secondary");
+  reply.automatic_event_id=eventId;
+  const deny=()=>f.deny("work","send_relay_message",reply);
+  await deny();
+  await f.triage("secondary",eventId);
+  await f.deny("work","get_event",{eventId:alias});
+  await f.deny("work",TRIAGE_TOOL,{eventId});
+  await f.deny("peer","send_relay_message",reply);
+  await f.deny("work","send_relay_message",{...reply,reply_to:"12345"});
+  await f.consent(false);
+  await deny();
+  await f.consent(true);
+  f.b.wakeOnlyIdentityId=randomUUID();
+  await deny();
+  f.b.wakeOnlyIdentityId=pin;
+  await f.tool("send_relay_message",reply,"work");
+  await deny();
+  await f.deny("secondary","send_relay_message",reply);
+
+  const late=await f.deliver("another distinct follow-up");
+  const lateEvent=await f.get(late.alias,"secondary");
+  await f.triage("secondary",lateEvent.eventId);
+  f.advance(10 * 60_000);
+  await f.deny("work","send_relay_message",{...late.reply,automatic_event_id:lateEvent.eventId});
+  await f.deny("secondary","send_relay_message",{...late.reply,automatic_event_id:lateEvent.eventId});
+});
