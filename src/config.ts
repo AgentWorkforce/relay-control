@@ -255,6 +255,13 @@ export type SelfhostConfig = {
    */
   enrollmentSelfRenewal?: boolean;
   /**
+   * SELFHOST_MESSAGING_POLICY_SYNC (docs/messaging-scope.md, "Sync to the
+   * engine"): push each workspace's messaging policy to the Relaycast engine.
+   * Default false: nothing is pushed. `true` needs RELAYCAST_INTERNAL_SECRET.
+   * Absent means false.
+   */
+  messagingPolicySync?: boolean;
+  /**
    * SELFHOST_IMAGE_VERSION: the image tag, set by the image (Dockerfile).
    * Null when run from source. Shown by GET /cloud/api/health and telemetry.
    */
@@ -695,6 +702,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     relayNodeSelfMint: loadRelayNodeSelfMint(env),
     spawnMemoryPolicy: loadSpawnMemoryPolicy(env),
     enrollmentSelfRenewal: loadEnrollmentSelfRenewal(env),
+    messagingPolicySync: loadMessagingPolicySync(env),
     imageVersion: env.SELFHOST_IMAGE_VERSION?.trim() || null,
     port: boundedPort(env.PORT),
     host: env.HOST?.trim() || "0.0.0.0",
@@ -1624,6 +1632,21 @@ export function loadEnrollmentSelfRenewal(env: Env = process.env): boolean {
   if (!value || value === "true" || value === "1" || value === "on") return true;
   if (value === "false" || value === "0" || value === "off") return false;
   throw new Error("SELFHOST_ENROLLMENT_SELF_RENEWAL must be true or false");
+}
+
+/**
+ * SELFHOST_MESSAGING_POLICY_SYNC: unset, blank or `false`: false (nothing is
+ * pushed); `true`: the sync worker runs, and RELAYCAST_INTERNAL_SECRET must be
+ * set. Anything else refuses startup.
+ */
+export function loadMessagingPolicySync(env: Env = process.env): boolean {
+  const value = env.SELFHOST_MESSAGING_POLICY_SYNC?.trim();
+  if (!value || value === "false") return false;
+  if (value !== "true") throw new Error("SELFHOST_MESSAGING_POLICY_SYNC must be true or false");
+  if (!readSecret(env, "RELAYCAST_INTERNAL_SECRET")) {
+    throw new Error("SELFHOST_MESSAGING_POLICY_SYNC=true needs RELAYCAST_INTERNAL_SECRET");
+  }
+  return true;
 }
 
 export function loadEventsShimRelayOrigins(env: Env = process.env): string[] | null {

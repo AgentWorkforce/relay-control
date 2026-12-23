@@ -235,10 +235,14 @@ test("messaging-policy: any member reads, owner/admin set defaultScope, only the
   assert.deepEqual([initial.mode, initial.defaultScope], ["off", "everyone"]);
   assert.ok(initial.generation > 0);
 
-  for (const token of [env.tokens.member, env.tokens.admin, env.tokens.owner, env.tokens.operator]) {
+  assert.equal(initial.sync, undefined, "members never see the sync state");
+  for (const token of [env.tokens.admin, env.tokens.owner, env.tokens.operator]) {
     const read = await env.call(token, "GET", policy);
     assert.equal(read.status, 200, read.raw);
-    assert.deepEqual(read.body, initial);
+    // Owners, admins and the operator also see the engine sync state (off here).
+    const { sync, ...rest } = read.body;
+    assert.deepEqual(rest, initial);
+    assert.equal(sync.enabled, false);
   }
   const guest = await env.call(env.tokens.guest, "GET", policy);
   assert.deepEqual([guest.status, guest.body.error], [403, "guest_forbidden"]);

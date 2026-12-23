@@ -368,3 +368,15 @@ function, and five trigger functions with their AFTER triggers on
 (`relaycast_workspace_id`). The migration is expand
 only. The disposable PostgreSQL 15 candidate preserves all 3,966 prior catalogue
 entries and 159 migration hashes.
+
+0166 adds the messaging policy sync bookkeeping (docs/messaging-scope.md, "Sync
+to the engine"): 53 catalogue objects. They are the
+`workspace_messaging_policy_sync` table (21 columns; 9 constraints: primary key,
+workspace foreign key and seven checks) and the `messaging_policy_retirements`
+table (10 columns; 5 constraints: primary key and four checks), with their
+primary key indexes. They also include two trigger functions with their AFTER
+triggers, `messaging_policy_sync_deleted` on
+`workspace_messaging_policy_sync` and `messaging_policy_sync_rebound` on
+`workspaces` (`relaycast_workspace_id`). No index is built on an existing
+table. The migration is expand only. The disposable PostgreSQL 15 candidate
+preserves all 4,019 prior catalogue entries and 160 migration hashes.

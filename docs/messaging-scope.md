@@ -4,9 +4,10 @@ Each person can narrow who may message their agents, a workspace owner or admin 
 narrows everyone, and an owner or admin can let a guest message one person's agents. Control stores these settings
 and builds the policy snapshot the Relaycast engine will enforce.
 
-**Nothing enforces this yet.** Control does not push the snapshot, and the engine does not check it. Every workspace
-behaves exactly as before, whatever is set here. The rollout mode below exists so that enforcement can be turned on
-per workspace later.
+**Off by default.** Control pushes the snapshot to the engine only with `SELFHOST_MESSAGING_POLICY_SYNC=true` (see
+[Sync to the engine](#sync-to-the-engine)), and the engine checks it only in a workspace whose rollout mode is `audit`
+or `enforce`. Every mode is `off` until the installation operator changes it, so a workspace behaves exactly as before
+whatever its people set here.
 
 ## Rules
 
@@ -149,6 +150,7 @@ none.
 | `messaging_policy.default_scope.set` | owner/admin or bootstrap | `<workspaceId> defaultScope=<new> was=<old>` |
 | `messaging_policy.mode.set` | bootstrap | `<workspaceId> mode=<new> was=<old>` |
 | `messaging_guest_grant.add`, `messaging_guest_grant.revoke` | owner/admin | `guest=<guestId> person=<personId>` |
+| `messaging_policy.sync.adopt` | bootstrap | `<workspaceId>` (`POST /messaging-policy/sync/adopt`, "Sync to the engine") |
 
 A `PATCH` that changes both fields writes both rows.
 
@@ -191,6 +193,8 @@ creates the row with mode `off` and default `everyone`.
   deadlocks with a membership change; `test/messaging-scope-postgres.test.ts` proves this on PostgreSQL.
 - Binding the workspace's Relaycast id, from null to an id on first provisioning, or changing it, bumps that
   workspace too, since the snapshot carries `relaycastWorkspaceId`.
+- The sync worker bumps a workspace by one when the attested agent owners (below) differ from those the engine last
+  acknowledged at the current generation, and moves it past the engine's generation after a `409 stale_generation`.
 
 ## Snapshot
 
@@ -215,10 +219,236 @@ repeatable-read transaction and answers null for an unknown workspace. Its shape
 - `guestGrants`: live grants only, sorted by guest then person.
 - `relaycastWorkspaceId`: the workspace's Relaycast id, or null when it is not bound yet.
 
-The snapshot names people, not agents. The agent-to-person mapping is not part of it. In a follow-up it will come from
-a hardened `src/mcp/relay-agent-owners.ts`, so that the engine can tell whose agent a sender and a recipient are.
+The snapshot names people, not agents. The sync worker adds the agent owners when it pushes (below).
+
+## Sync to the engine
+
+`src/messaging/messaging-policy-sync.ts` pushes each workspace's policy to the Relaycast engine with
+`PUT /internal/workspaces/{relaycastWorkspaceId}/messaging-policy` and the `RELAYCAST_INTERNAL_SECRET` bearer
+(relaycast `docs/messaging-policy.md`, "Control contract"). The body is the snapshot without `workspaceId`, plus
+`agents: [{ agentId, personId }]`. It carries `relaycastWorkspaceId`, which the engine checks against the path and
+refuses with `400 workspace_mismatch` when they differ.
+
+- **Flag.** `SELFHOST_MESSAGING_POLICY_SYNC=true` turns it on. It is off by default, and then nothing is pushed, no
+  worker runs and no bookkeeping row is written. `true` without `RELAYCAST_INTERNAL_SECRET`, or any value other than
+  `true` or `false`, refuses startup.
+- **The push target is verified.** The internal secret reaches every workspace on the engine, and an organization
+  admin chooses a workspace's Relaycast id. So before the first push to a (workspace, Relaycast id) pair, the worker
+  checks the workspace's own stored Relaycast key with two calls. It pushes only if both pass, and then records the
+  pair (`verified_relaycast_workspace_id`):
+  - `GET /v1/workspace` must name that same id, and must not describe an observer token. Relaycast lets an
+    observer token read this route and marks its answer with `observer_token_id`;
+  - `GET /v1/observer-tokens/{unknown id}`, which only a full workspace key passes, must answer
+    `404 observer_token_not_found`. It reads nothing.
+
+  A key of another workspace fails with `key_mismatch`. A key the engine refuses fails with `key_rejected`, and an
+  observer token with `key_rejected:observer_token` or `key_rejected:not_workspace_key`. Nothing is sent to that id.
+- **One Control workspace per Relaycast workspace.** While more than one Control workspace is bound to the same
+  Relaycast id (the store allows it when they share the key), none of them is synced. Each fails with
+  `shared_binding`, the sync block shows `sharedBinding: true`, and nothing is pushed. Otherwise they would overwrite
+  each other's policy on every pass. While the binding is shared, the engine keeps the last snapshot pushed there,
+  frozen. Settings changes do not reach it, narrowings included, until only one workspace is left on that id. Then
+  syncing resumes.
+- **Cadence.** Every 10 seconds, and right after each settings write (a person's scope, the default scope or mode, a
+  guest grant), the worker looks at every workspace with a Relaycast binding that is not backing off and not held by
+  another replica. That look only reads. It takes the workspace's lease and pushes only when something is needed:
+  - the generation is past the acknowledged one;
+  - the attested agent owners changed;
+  - the engine lost or changed what it was told (see the reconcile below).
+
+  A team, membership or role change bumps the generation through the triggers, so it goes out on the next pass. A
+  route only enqueues the workspace and never waits for the push. At most two workspaces are worked on at once.
+  Every engine call has a 10-second timeout and never follows a redirect. Every read and bookkeeping write has a
+  5-second statement and lock timeout.
+- **Agent owners: a cheap change marker.** The agent-owner query reads seven tables. For a workspace that is
+  otherwise current, each replica rebuilds it at most once a minute (`MESSAGING_POLICY_OWNERS_RECHECK_MS`). It
+  compares the result's digest with the one acknowledged, and pushes only if they differ. So a new attested agent
+  reaches the engine within about a minute. A settings change is pushed at once, and its push rebuilds the owners.
+- **Reconcile.** Every 5 minutes (`MESSAGING_POLICY_RECONCILE_MS`) per acknowledged workspace, each replica reads
+  back the engine's `GET .../messaging-policy`. A difference is logged as `messaging_policy.sync.drift`:
+  - **Below the acknowledged generation** (an engine reset or restore). The worker pushes again on its own.
+  - **Above it, or the same generation with another mode.** Someone else wrote that policy. The worker does not
+    overwrite it. It fails with `foreign_policy` and reads the engine back on every later attempt. When the engine
+    is back in step, the error clears. Otherwise the operator decides with `.../sync/adopt` (below).
+- **Mode off stays off.** A workspace whose mode is `off` and that this Control never pushed to its current Relaycast
+  workspace is not pushed. The engine already treats a workspace without a policy as `off`. Once per binding, the
+  worker reads the engine's policy there. If the engine holds a policy that is not `off`, this Control did not write
+  it, so the worker logs `messaging_policy.sync.engine_not_off` and fails with `foreign_policy` without pushing.
+  After the operator adopts, the next push turns it `off` past the engine's generation. Once a workspace has been
+  pushed, every later change is pushed too, `off` included, so that turning it back to `off` reaches the engine.
+- **Rebind and delete.** When the last acknowledged push of a workspace was not `off`, two changes leave the former
+  engine workspace a retirement (`messaging_policy_retirements`, written by migration 0166's triggers):
+  - binding the workspace to another Relaycast id;
+  - deleting the workspace.
+
+  The worker pushes `{ mode: "off" }`, with no people, to that engine workspace at the acknowledged generation plus
+  one. Then it forgets the retirement (`messaging_policy.sync.retired`). The change itself never waits on the engine:
+  the route only asks the worker to push the retirement soon. A `409` means someone pushed there since, and a `404`
+  means the engine workspace is gone. A Control workspace bound to that Relaycast id again owns whatever policy it
+  holds now, so the retirement is not pushed. In all three cases the retirement is dropped
+  (`messaging_policy.sync.retirement_dropped`, `cause` `newer_generation`, `not_found` or `bound`).
+  Other failures back off as below, and a retirement is given up after 50 attempts
+  (`messaging_policy.sync.retirement_given_up`). A rebound workspace starts again from "never pushed" on its new
+  Relaycast id, and is verified there first.
+- **Engine caps.** Before every PUT, the body is checked against the engine's caps. They are relaycast#787's
+  `MESSAGING_POLICY_LIMITS` (`@relaycast/engine/gateway`, as of e2d1abec), copied here as `ENGINE_POLICY_LIMITS`
+  because Control does not depend on the engine package:
+  - 10,000 people;
+  - 50 `allow` per person and 25,000 in all;
+  - 100 `teams` per person and 25,000 in all;
+  - 10,000 guest grants;
+  - 50,000 agents;
+  - every id, `relaycastWorkspaceId` included, 1 to 64 printable ASCII characters from `!` to `~`, without `"`
+    or `\`;
+  - a generation from 1 to 2^53 - 1;
+  - the actors gateway's 16 MiB body.
+
+  A snapshot over any count, size or range is not sent. The attempt fails with `over_limit:<what>` (`people`,
+  `allow`, `allow_total`, `teams`, `teams_total`, `guest_grants`, `agents`, `generation`,
+  `relaycast_workspace_id`, `id`, `body_bytes`) and waits the longest backoff. Nothing is ever truncated.
+
+  Ids that break the id rule are handled by what they name:
+  - **An agent id.** The agent is left unowned and the push goes on. It is counted in
+    `messaging_policy.sync.pushed` as `invalid_agent_ids`.
+  - **A person, team, allow or guest id.** These are Control's own uuids, so this cannot happen with valid data.
+    If one ever did, the push fails with `over_limit:id`. It does not skip the person. A skipped person's agents
+    would become unowned, and an unowned recipient is open to anyone. The engine keeps its last policy instead.
+- **Whose policy the engine holds.** The engine accepts any higher generation, so a `409` alone cannot reveal another
+  writer: a PUT above a foreign policy would overwrite it silently. The worker therefore tracks what it may have
+  stored there itself:
+  - **Before each PUT**, it writes the generation it is about to send (`sent_generation`, and the Relaycast id in
+    `sent_relaycast_workspace_id`) under its lease. If the lease is gone it sends nothing.
+  - **"Ours"** is the highest of what the engine acknowledged and what was sent there.
+  - **Right before each PUT**, the worker reads the engine's `GET .../messaging-policy`. It does this on every PUT,
+    with no caching window, so another writer's policy is never missed between reads. A generation above "ours" was
+    written by someone else: a policy on a Relaycast id never pushed from here, a write after this Control's last
+    push, or a restore of Control's database. The worker does not push. It logs `messaging_policy.sync.foreign`,
+    fails with `foreign_policy` and waits the longest backoff.
+
+  The operator decides: if the policy may be replaced, `POST /api/v1/workspaces/{id}/messaging-policy/sync/adopt`
+  with the bootstrap bearer (audited as `messaging_policy.sync.adopt`) lets the next push move past it, once.
+- **Answers.** `200` (applied, or `replayed: true` for an identical replay) records the acknowledged generation, mode
+  and agent-owner digest. It is recorded only while the workspace is still bound to that Relaycast id. If it was
+  rebound or deleted during the PUT, nothing is acknowledged. Instead, that engine workspace gets a retirement one
+  above the generation just pushed (`messaging_policy.sync.rebound_during_push`). `acked_generation` only ever grows.
+  On `409 stale_generation` the engine did not take the push, so the record of what was sent is put back. Then it
+  depends on what the engine holds:
+  - **At or below "ours".** This is this Control's own earlier push, for example one whose acknowledgement was lost,
+    held at the same generation with another body. The worker moves the workspace's generation past it and pushes
+    once more. A second `409` fails with `stale_generation` and waits for the backoff.
+  - **Above "ours".** Someone wrote between the read and the PUT: `foreign_policy`, as above.
+
+  Any other failure backs off: 10 seconds, doubling per consecutive failure up to 5 minutes.
+- **Older engines.** An engine older than relaycast#787 answers `404` on the route. So does a workspace whose stored
+  Relaycast id is not on the engine. A failure that needs an upgrade or an operator waits the full 5 minutes at once:
+  `engine_not_found`, `foreign_policy`, `key_mismatch`, `key_rejected`, `shared_binding` and `over_limit`. Each failure is logged once
+  per workspace (`messaging_policy.sync.failed`) until a push succeeds (`messaging_policy.sync.recovered`). A kick does
+  not bypass the backoff.
+- **Replicas.** A replica holds a workspace's bookkeeping row (`lease_id`, `lease_until`, at most 60 seconds) while it
+  pushes, so two Control replicas never push the same workspace at once. Every write the holder makes is guarded by
+  its `lease_id`, so a replica whose lease ran out and was taken over cannot overwrite the new holder's row. The
+  backoff is stored on the row, so every replica respects it. On shutdown the worker stops, waits up to 2 seconds for
+  running work, and then releases any lease it still holds, so another replica takes over at once.
+
+### Who owns an agent
+
+The engine must never trust what an agent says about itself, so `agents` lists only agents whose owner Control
+itself attests. Every source is a row Control wrote after it did one of three things for that person: registered the
+agent, launched it, or had Relaycast confirm that the person's own signed-in device holds the agent's token. The
+sources (`attestedAgentOwners`) are each read for the workspace and its current Relaycast workspace:
+
+| Source | Table | Why it is Control's own fact |
+|---|---|---|
+| The person's human agent | `person_identities` | Control registered it for the person and holds its token |
+| Hosted participants of a person | `hosted_relay_participants` with `user_id` | Control registered or recovered the agent for that person and holds its token: hosted MCP sessions, connector chats (ChatGPT, Grok, Muse, Cursor cloud runs), Amp and Replicas bindings. On gate-only installs the stored id stays the upstream Relaycast id |
+| Desktop identities | `desktop_relay_identities` | The person's signed-in Desktop presented the token, and Relaycast confirmed it controls exactly that agent id. A spawned chat also had to match the person's node claim and launch receipt. Not on gate-only installs (below) |
+| Launches | `relay_spawns` in state `ready` | Control launched the agent for the person, and Relaycast attributed the invocation to the person's actor and node |
+| Capy and Factory bindings | `capy_bindings`, `factory_bindings` in state `bound` | Control registered the agent for the person |
+| Assistant inbox | `assistant_inboxes` | Control registered the person's assistant-application inbox agent |
+
+`factory_bindings` has no Relaycast workspace column, so its rows are read for the workspace only. After a rebind,
+a bound Factory row may still name an agent on the former Relaycast workspace. Relaycast agent ids are snowflakes,
+unique across workspaces, so that id names no agent on the new one and listing it has no effect.
+
+Left out, so the agent stays unowned:
+
+- anything an agent writes itself: its metadata (`owner_hash`, `owner_user_id`, `chat_grant_id`, relaygate's
+  `metadata.relaygate.agent_id`), its name or address, and its card. `src/mcp/relay-agent-owners.ts` stays display only
+  and is not used. On gate-only installs it falls back to the relaygate id an agent card carries;
+- events-inbox senders (`events_shim_agent_links`). They relay untrusted webhook content, so they must not carry
+  the standing of the person who linked the inbox;
+- workspace agent identities (`hosted_relay_participants` with `agent_identity_id`) and Relaychief agents. They belong
+  to the workspace, not to a person;
+- Desktop identities on gate-only installs (`SELFHOST_RELAYGATE_PUBLIC_URL` set). The stored id is relaygate's agent
+  id. Only the agent's card, which the agent can write, links it to the upstream Relaycast agent the engine sees;
+- launches that are not `ready`, and bindings that are not `bound`;
+- rows of another Control workspace or another Relaycast workspace, and owners who are no longer members of the
+  organization. The engine refuses an owner who is not in `people`;
+- an agent id that two sources give to different people: it is ambiguous. The count is logged and shown as
+  `ambiguousAgents`;
+- an agent id the engine's id rule refuses.
+
+The engine treats an unowned agent by its documented rules. As a recipient it is always allowed, because it has
+nobody to protect. As a sender it counts as a non-member with no teams, so only an `everyone` recipient admits it.
+
+### Operator view
+
+`GET /messaging-policy` (and the `PATCH` answer) carries `sync` for the bootstrap bearer and the workspace's owners and
+admins, never for members:
+
+```json
+{ "sync": { "enabled": true, "relaycastWorkspaceId": "rw_…", "verifiedRelaycastWorkspaceId": "rw_…",
+  "ackedGeneration": 12, "ackedMode": "audit", "lastPushAt": "…", "lastAttemptAt": "…", "lastError": null,
+  "failures": 0, "nextAttemptAt": null, "ownedAgents": 7, "ambiguousAgents": 0, "adoptPending": false,
+  "sharedBinding": false } }
+```
+
+`lastError` is a code, optionally followed by `:` and the engine's error code or the cap that was broken. The codes
+are `engine_not_found`, `unauthorized`, `rejected`, `unavailable`, `timeout`, `unreachable`, `stale_generation`,
+`foreign_policy`, `key_mismatch`, `key_rejected`, `shared_binding`, `over_limit` and `snapshot_failed`. `ownedAgents` and
+`ambiguousAgents` describe the last push. Each push also logs them, with the count of refused ids, in
+`messaging_policy.sync.pushed`.
+
+### Rollout
+
+> **Unowned recipients are open to anyone.** An agent Control cannot attest is unowned. The engine always admits it
+> as a recipient, whatever its sender's scope. Agents of gate-only Desktop installs are all unowned (above), and so
+> is any agent whose only owner link is its own metadata or card. Before `enforce`, check `ownedAgents` against the
+> agents you expect people to own, and the engine's `messaging_policy.unowned_recipient` lines for the rest.
+>
+> **Events-inbox senders are unowned too.** They relay webhook content, so they never carry their creator's
+> standing. As senders they count as non-members: under `enforce`, a person whose scope is `teams` or `only` hears
+> from them only through the engine's reply exception.
+
+1. Upgrade the engine to a version with relaycast#787, then set `SELFHOST_MESSAGING_POLICY_SYNC=true`. Each bound
+   workspace is verified and its engine policy read once. Nothing is pushed while every mode is `off`, unless the
+   engine already held a policy there that is not `off`.
+2. Set one workspace to `audit` with the bootstrap bearer (`PATCH /messaging-policy {"mode":"audit"}`). Check `sync`
+   until `ackedGeneration` equals `generation` and `lastError` is null. A `foreign_policy` error means the engine
+   already held a policy this Control did not write. Adopt it only if nothing else writes that Relaycast workspace.
+3. Watch the engine's `messaging_policy.would_deny` log lines (and `messaging_policy.unowned_recipient`) for that
+   workspace. Each names the rule (`reason`) and the path (`surface`), never message content. A deny you did not
+   expect means a setting to change or an agent that should be attested and is not.
+4. When the audit log shows only intended denials, set `enforce`. Setting `off` again turns enforcement off within
+   one push and the engine's 5-second cache.
 
 ## Storage
+
+Migration 0166 is expand only. It holds no token or message content, and no existing row changes. It adds:
+
+- `workspace_messaging_policy_sync`: one row per workspace the sync worker picked up. It holds:
+  - the Relaycast workspace, generation, mode and agent-owner digest last acknowledged, and when;
+  - the generation last sent and the Relaycast workspace it went to, written before each PUT;
+  - the Relaycast workspace the stored key was verified for, and the one whose engine policy was checked while off;
+  - the operator's one-time adopt flag and the last push's owned and ambiguous agent counts;
+  - the last attempt, the last error code, consecutive failures and the backoff;
+  - the replica lease (`lease_id`, `lease_until`).
+- `messaging_policy_retirements`: engine workspaces to be told `off` after a rebind or a deletion. Its rows are
+  written by two triggers: `AFTER UPDATE OF relaycast_workspace_id ON workspaces`, and `AFTER DELETE ON
+  workspace_messaging_policy_sync` (which a workspace deletion cascades to).
+- no index on an existing table. The migration runner applies every migration in one transaction, so it cannot
+  build an index `CONCURRENTLY`. The agent-owner query is already served by each source's workspace-leading index
+  (`relay_spawns_workspace` on `relay_spawns (workspace_id, created_at)`).
 
 Migration 0165 adds three tables, the bump function and the triggers above. It is expand only, and no existing row changes:
 

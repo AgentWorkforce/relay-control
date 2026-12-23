@@ -129,6 +129,7 @@ import {
   messagingPolicy, MessagingScopeError, messagingWorkspace, parseMessagingScopeInput, personMessagingScope, revokeMessagingGuest,
   setPersonMessagingScope, updateMessagingPolicy, type MessagingDefaultScope, type MessagingMode, type MessagingScope,
 } from "./messaging/messaging-scope.js";
+import { adoptEngineMessagingPolicy, messagingPolicySyncStatus, type MessagingPolicySync } from "./messaging/messaging-policy-sync.js";
 import {
   grantJson,
   parseMintRequest,
@@ -555,6 +556,11 @@ export function createApp(input: {
   taskGithubFetch?: typeof fetch;
   /** RELAYCAST_INTERNAL_SECRET: lets webhook inboxes issue temporary Agent Relay workspaces. */
   relaycastInternalSecret?: string | null;
+  /**
+   * The messaging policy sync worker (SELFHOST_MESSAGING_POLICY_SYNC; docs/messaging-scope.md).
+   * Settings writes kick it; it never runs on the request path. Null or absent: sync is off.
+   */
+  messagingPolicySync?: Pick<MessagingPolicySync, "kick" | "retireSoon"> | null;
   /** Factory sessions (dormant unless SELFHOST_FACTORY_ENABLED). The server passes its module so it can run the worker. */
   factory?: FactoryModule;
   /** Internal dormant Capy send resolver; server wiring requires a complete runtime. */
@@ -1018,6 +1024,8 @@ export function createApp(input: {
     } : null,
   });
   // Personal assistant partner API (docs/assistant-partner-api.md): off unless the assistants feature is selected.
+  // Kicked after each messaging settings write (docs/messaging-scope.md, "Sync to the engine").
+  const messagingPolicySync = input.messagingPolicySync ?? null;
   const assistants = features.assistants ? createAssistantRoutes({ browserOrigins, database: store.database, email: input.assistantEmail === true,
     hosted: createHostedAssistants(store, config, { relaycast: input.messagingFetch }) }) : null;
   const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx), store.tenancy);
@@ -3981,6 +3989,11 @@ finally {button.disabled=false}
         throw error;
       });
       if (!updated) throw new HttpError(404, "workspace_not_found", "Workspace not found");
+      // A rebind leaves the former Relaycast workspace a retirement (migration 0166's trigger): push it now.
+      if (body.relaycastWorkspaceId !== undefined) {
+        messagingPolicySync?.retireSoon();
+        messagingPolicySync?.kick(workspaceId);
+      }
       json(response, 200, updated);
       return;
     }
@@ -4014,6 +4027,8 @@ finally {button.disabled=false}
       if (outcome === "in_use") {
         throw new HttpError(409, "workspace_in_use", "Disconnect workspace integrations and finish their cleanup first");
       }
+      // The engine workspace it pushed is told off (best effort; the deletion never waits on it).
+      messagingPolicySync?.retireSoon();
       response.writeHead(204);
       response.end();
       return;
@@ -4276,6 +4291,7 @@ finally {button.disabled=false}
         const stored = await setPersonMessagingScope(store.database, {
           workspaceId: workspace.id, organizationId: workspace.organizationId, userId: principal.userId, ...input,
         });
+        if (stored.changed) messagingPolicySync?.kick(workspace.id);
         json(response, 200, await answer(stored), true);
       } catch (error) {
         if (error instanceof MessagingScopeError) throw new HttpError(error.status, error.code, error.message);
@@ -4290,8 +4306,13 @@ finally {button.disabled=false}
     if (messagingPolicyRoute && (method === "GET" || method === "PATCH")) {
       const access = await workspaceOrOperatorAccess(request, messagingPolicyRoute[0]!);
       const { workspace } = access;
+      // The sync state is the operator's and the workspace owners' and admins' only.
+      const seesSync = access.kind === "operator" || access.workspace.role === "owner" || access.workspace.role === "admin";
+      const withSync = async (policy: Awaited<ReturnType<typeof messagingPolicy>>) => seesSync
+        ? { ...policy, sync: await messagingPolicySyncStatus(store.database, workspace.id, messagingPolicySync !== null) }
+        : policy;
       if (method === "GET") {
-        json(response, 200, await messagingPolicy(store.database, workspace.id), true);
+        json(response, 200, await withSync(await messagingPolicy(store.database, workspace.id)), true);
         return;
       }
       if (!bearer(request) && !cookieRequestAllowed(request, browserOrigins)) {
@@ -4317,13 +4338,32 @@ finally {button.disabled=false}
       if (body.defaultScope !== undefined && !MESSAGING_DEFAULT_SCOPES.includes(body.defaultScope as MessagingDefaultScope)) {
         throw new HttpError(400, "invalid_request", "defaultScope must be everyone or teams");
       }
-      json(response, 200, await updateMessagingPolicy(store.database, {
+      const updated = await updateMessagingPolicy(store.database, {
         workspaceId: workspace.id,
         organizationId: workspace.organizationId,
         actor: access.kind === "user" ? { kind: "user", userId: access.principal.userId } : { kind: "bootstrap" },
         ...(body.mode === undefined ? {} : { mode: body.mode as MessagingMode }),
         ...(body.defaultScope === undefined ? {} : { defaultScope: body.defaultScope as MessagingDefaultScope }),
-      }), true);
+      });
+      messagingPolicySync?.kick(workspace.id);
+      json(response, 200, await withSync(updated), true);
+      return;
+    }
+
+    // The operator lets the next push move past a policy the engine holds that
+    // this Control did not write (sync lastError foreign_policy).
+    const messagingPolicyAdopt = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/messaging-policy\/sync\/adopt$/);
+    if (messagingPolicyAdopt && method === "POST") {
+      const access = await workspaceOrOperatorAccess(request, messagingPolicyAdopt[0]!);
+      if (access.kind !== "operator") {
+        throw new HttpError(403, "operator_only", "Only the installation operator can adopt the engine's messaging policy");
+      }
+      await adoptEngineMessagingPolicy(store.database, { workspaceId: access.workspace.id, organizationId: access.workspace.organizationId });
+      messagingPolicySync?.kick(access.workspace.id);
+      json(response, 200, {
+        ...await messagingPolicy(store.database, access.workspace.id),
+        sync: await messagingPolicySyncStatus(store.database, access.workspace.id, messagingPolicySync !== null),
+      }, true);
       return;
     }
 
@@ -4356,9 +4396,13 @@ finally {button.disabled=false}
       };
       try {
         if (method === "PUT") {
-          json(response, 200, await grantMessagingGuest(store.database, grantInput), true);
+          const granted = await grantMessagingGuest(store.database, grantInput);
+          if (granted.created) messagingPolicySync?.kick(workspace.id);
+          json(response, 200, granted, true);
         } else {
-          json(response, 200, { revoked: await revokeMessagingGuest(store.database, grantInput) }, true);
+          const revoked = await revokeMessagingGuest(store.database, grantInput);
+          if (revoked) messagingPolicySync?.kick(workspace.id);
+          json(response, 200, { revoked }, true);
         }
       } catch (error) {
         if (error instanceof MessagingScopeError) throw new HttpError(error.status, error.code, error.message);
