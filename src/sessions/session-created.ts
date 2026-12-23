@@ -18,6 +18,19 @@ const UUID = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 const OPAQUE = z.string().min(1).max(256).regex(/^[^\u0000-\u001f\u007f]+$/u);
 const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
 
+/**
+ * A real UTC instant: Date.parse rolls impossible dates over (2026-02-30 becomes March 2), while
+ * PostgreSQL rejects them. Unchecked, such an event would fail in the database with a 503 the
+ * pipeline retries forever, instead of the 422 that ends it. A leap second (:60) is refused too.
+ */
+function isCalendarInstant(value: string): boolean {
+  const parts = value.slice(0, 19).split(/[-T:]/).map(Number);
+  if (parts.length !== 6) return false;
+  const [year, month, day, hour, minute, second] = parts as [number, number, number, number, number, number];
+  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return false;
+  return day <= new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
 const EventSchema = z
   .strictObject({
     type: z.literal("session.created.v1"),
@@ -30,7 +43,7 @@ const EventSchema = z
     creator_user_id: UUID.nullable(),
     attribution: z.enum(["verified", "unknown"]),
     source: z.enum(["live", "replay", "reconstruction", "legacy_replay", "unknown"]),
-    accepted_at: z.string().regex(RFC3339_UTC).refine((value) => !Number.isNaN(Date.parse(value))),
+    accepted_at: z.string().regex(RFC3339_UTC).refine((value) => isCalendarInstant(value) && !Number.isNaN(Date.parse(value))),
   })
   .refine((event) => event.attribution !== "verified" || event.creator_user_id !== null, "verified needs a creator");
 
