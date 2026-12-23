@@ -295,6 +295,15 @@ reads only where the installation grants them. With Actions disabled,
 disabled, `deployments` and `deployment_statuses` return
 `github_deployments_unavailable`.
 
+To compare a failed workflow with a rerun, call `shepherd_github` with
+`{"action":"jobs","number":123,"attempt":1}`, then repeat with the same
+workflow run ID and `"attempt":2`. Keep the attempt fixed while paging
+through each result. Only `jobs` accepts `attempt`, a positive safe integer.
+Omit it for the latest jobs. A requested attempt returns `github_unavailable`
+if any job lacks a matching run ID or attempt. There is no fallback to
+a different attempt. The log link points to the requested attempt and
+still requires GitHub access.
+
 Each token requests one numeric repository ID and the selected read
 permissions. The server checks the returned permissions, independently
 lists accessible repositories, and rejects unexpected access. It attempts

@@ -33,6 +33,9 @@ test("route validation happens before credential access", async () => {
     { action: "repo", repo: "other/repo" }, { action: "branch", branch: "../other" },
     { action: "branch", branch: "x?token=1" }, { action: "pull", number: 0 },
     { action: "thread", cursor: "abc" }, { action: "pull", number: 1, cursor: "abc" },
+    { action: "run", number: 3, attempt: 1 }, { action: "runs", attempt: 1 },
+    { action: "jobs", attempt: 1 }, { action: "pull", number: 3, attempt: 1 },
+    ...[0, -1, 1.5, "1", null, Number.MAX_SAFE_INTEGER + 1].map(attempt => ({ action: "jobs", number: 3, attempt })),
     { action: "checks", sha: "main" }, { action: "jobs" }, { action: "repo", url: base },
   ]) assert.deepEqual(await f.run(input), { error: "invalid_github_request" });
   assert.deepEqual(f.lookups, []);
@@ -89,6 +92,43 @@ test("workflow and deployment evidence includes pagination and canonical log lin
     assert.equal(result.nextPage, 2);
     if (data === "jobs") assert.equal(result.logs, "https://github.com/sample/repo/actions/runs/3");
   }
+});
+
+test("attempt jobs use the pinned Actions reader and project only the selected rerun", async () => {
+  for (const [attempt, conclusion] of [[1, "failure"], [2, "success"]] as const) {
+    const job = { id: 40 + attempt, run_id: 3, run_attempt: attempt, conclusion };
+    const f = fixture([repo, { jobs: [{ ...job, logs_url: token, steps: [{ name: token }] }] }]);
+    const scoped = f.context.taskGithub!;
+    f.context.shepherdGithub = () => ({ ...scoped, allowed: true, optionalReads: ["actions"] });
+    f.context.taskGithub = { ...scoped, token: async () => assert.fail("unexpected fallback") };
+    const result = await f.run({ action: "jobs", number: 3, attempt, page: 2 });
+    assert.deepEqual(f.lookups, ["current"]);
+    assert.deepEqual(f.calls.map(c => c.url), [base, base + "/actions/runs/3/attempts/" + attempt + "/jobs?per_page=20&page=2"]);
+    assert.equal(result.logs, "https://github.com/sample/repo/actions/runs/3/attempts/" + attempt);
+    assert.deepEqual(result.evidence, [{ ...job, steps: [{ name: "[credential]" }] }]);
+    assert.equal(result.nextPage, null);
+  }
+});
+
+test("attempt jobs reject mixed or unbound evidence without falling back to the latest run", async () => {
+  const valid = { run_id: 3, run_attempt: 1 };
+  for (const other of [{ ...valid, run_id: 4 }, { ...valid, run_attempt: 2 }, { run_id: 3 },
+    { run_attempt: 1 }, { ...valid, run_attempt: "1" }, null]) {
+    const f = fixture([repo, { jobs: [valid, other] }]);
+    assert.deepEqual(await f.run({ action: "jobs", number: 3, attempt: 1 }), { error: "github_unavailable" });
+    assert.equal(f.calls.length, 2);
+  }
+});
+
+test("attempt jobs honor the repository and Actions gates before token access", async () => {
+  const f = fixture([]);
+  for (const allowed of [false, true]) {
+    f.context.shepherdGithub = () => ({ ...f.context.taskGithub!, allowed, optionalReads: [] });
+    assert.deepEqual(await f.run({ action: "jobs", number: 3, attempt: 1 }),
+      { error: allowed ? "github_actions_unavailable" : "shepherd_repo_denied" });
+  }
+  assert.deepEqual(f.lookups, []);
+  assert.deepEqual(f.calls, []);
 });
 
 test("thread evidence pins GraphQL node, pull, head and opaque cursor", async () => {
