@@ -248,7 +248,7 @@ const offsetPage = (rows: unknown[], offset: number) => ({
 
 // All mutations lock in this order, including claim acquisition and parent changes.
 // Callers must let failures propagate out of the transaction.
-async function lock(tx: SqlExecutor, s: LedgerScope) {
+export async function lockLedger(tx: SqlExecutor, s: LedgerScope) {
   await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["relay-task-tree:" + s.workspaceId]);
 }
 async function load(tx: SqlExecutor, s: LedgerScope, id: string, write = false): Promise<Row> {
@@ -438,7 +438,7 @@ export async function invalidateWatchedHeads(
     }
   }
   if (!refs.size) return;
-  await lock(tx, s);
+  await lockLedger(tx, s);
   // A manual update can land while the multi-page read is in flight.
   // Reconsider it on the next verified read, even if the fingerprint repeats.
   const rows = (await tx.query<Row>(select + `
@@ -694,7 +694,7 @@ export async function runLedger(
     );
     return offsetPage(result.rows, offset);
   }
-  await lock(tx, s);
+  await lockLedger(tx, s);
   if (input.action === "create") return createTask(tx, s, input, now);
   const r = await load(tx, s, input.taskId, true);
   if (r.revision !== input.revision) fail("revision_conflict");
@@ -965,7 +965,7 @@ const report = workerProgress.extend({ senderId: key, messageId: key });
 export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: unknown, now: Date,
   authorize?: (assignment: Readonly<Row>) => Promise<boolean>) {
   const input = report.parse(raw);
-  await lock(tx, s);
+  await lockLedger(tx, s);
   const r = await load(tx, s, input.taskId, true);
   if (r.details.ownerRequestId || (await ownerEvidence(tx, s, [r], now))(r).pending) fail("owner_request_pending");
   if (r.details.pilotStamp) {
@@ -1094,7 +1094,7 @@ function candidate(r: Row, now: Date): FollowUp | undefined {
 // Commit this reservation BEFORE the network write. A crash at any later
 // point leaves a visible reconciliation item, never a retryable send.
 export async function reserveFollowUp(tx: SqlExecutor, s: LedgerScope, item: FollowUp, now: Date) {
-  await lock(tx, s);
+  await lockLedger(tx, s);
   const r = await load(tx, s, item.taskId, true);
   if (r.details.pilotStamp) await requirePilotTask(tx,s,r,now);
   else if (s.workerPilot) return;
@@ -1115,7 +1115,7 @@ export async function reserveFollowUp(tx: SqlExecutor, s: LedgerScope, item: Fol
 
 export async function completeFollowUp(tx: SqlExecutor, s: LedgerScope, taskId: string,
   attempt: {id: string; generation: number}, receipt: string, now: Date) {
-  await lock(tx, s);
+  await lockLedger(tx, s);
   const r = await load(tx, s, taskId, true);
   // Never overwrite a concurrent report, change of assignment or manual receipt.
   if (r.details.pendingFollowUp === attempt.id && !closed(r)) {
@@ -1137,7 +1137,7 @@ export async function sweepLedger(
   now: Date,
   followUps?: FollowUp[],
 ): Promise<{ items: Reminder[]; more: boolean }> {
-  await lock(tx, s);
+  await lockLedger(tx, s);
   const broken = `(t.status='done' OR s.next_wake_at IS NULL OR EXISTS (
     SELECT 1 FROM jsonb_array_elements_text(s.details->'resources') u WHERE NOT EXISTS(
       SELECT 1 FROM shepherd_claims c WHERE c.task_id=t.id AND c.resource=u AND c.repo_id=s.repo_id AND c.workspace_id=t.workspace_id))
@@ -1179,7 +1179,7 @@ export async function prepareLaunch(
   input: { action: Operation; taskId: string; revision: number },
   now: Date,
 ) {
-  await lock(tx, s);
+  await lockLedger(tx, s);
   const r = await load(tx, s, input.taskId, true);
   if (r.revision !== input.revision) fail("revision_conflict");
   if (r.details.pilotStamp || s.workerPilot) pilotDenied();
@@ -1215,7 +1215,7 @@ export async function settleLaunch(
   action: Operation,
   now: Date,
 ) {
-  await lock(tx, s);
+  await lockLedger(tx, s);
   const r = await load(tx, s, id, true);
   const d = r.details.dispatch;
   if (!d || d.id !== dispatchId) throw new RelayTaskError(409, "dispatch_changed");

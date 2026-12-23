@@ -231,7 +231,7 @@ const shepherdReconciler = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnab
           actor:{kind:"service",subject:"relay-task-pr-state"}})).accessToken;
       } catch { return null; }
     },
-  }, chatEventsWorker?.options) : null;
+  }, chatEventsWorker?.options, config.mcpOAuth.stagingCiIntake) : null;
 // Factory sessions: routes 404 and the worker stays off unless SELFHOST_FACTORY_ENABLED.
 const factory = createFactoryModule({
   config,

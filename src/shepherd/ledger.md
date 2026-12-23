@@ -230,3 +230,11 @@ its batch in one transaction. Up to 50 actionable items are emitted per
 batch. Subsequent polls pick up backlog. An unacknowledged checkpoint is
 eligible again after one hour. A wake is an instruction to investigate
 the current state, never a permission to send or start another assignment.
+
+### Staging CI intake
+
+Set SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE to the single approved workspace UUID only on staging. Unset by default. Requires the exact observed Control or Relay App binding, an active pinned subscription and no worker pilot. The first complete watch rotation establishes a baseline. Subsequent verified CI regressions and newly observed failures on open PRs or unlanded review branches become unassigned investigation tasks. Check names, branch text and event instructions are excluded. A callback gains no additional authority.
+
+The observation keeps a pending marker through repeated failures for the same head. A separate transaction handles at most eight current observations per sweep. A newer result supersedes pending work. Under the ledger lock, a live PR or branch claim or an open CI investigation on the same ref suppresses a duplicate, even across pushes or prior owners. The source identifies the first failing head. Recheck the head, chronology and run before acting. Never infer completion from a passing scan. Existing tasks remain subject to normal review and reminders.
+
+For rollback unset the workspace setting. Inventory existing ci-failure keys and reconcile them with the incumbent. Explicitly hold or disposition each unresolved item through the normal ledger process. Disabling creation alone does not stop existing reminders. A rollback to an older observer can discard unprocessed markers. Save the pending inventory first.
