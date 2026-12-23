@@ -104,6 +104,8 @@ class ReviewTest(unittest.TestCase):
             self.assertRegex(args[-1], "^control-review-[0-9a-f]{32}$")
 
     def test_evidence_never_overwrites_or_accepts_a_failed_lane(self):
+        (self.repo / "scripts").mkdir()
+        (self.repo / "scripts/review-checks.sh").write_text("exit 1")
         evidence = self.folder / "result"
         argv = ["review", "--cloud", str(self.repo), "--control-image", IMAGE, "--cloud-image", IMAGE,
                 "--head", self.head, "--base", self.head, "--evidence", str(evidence)]
@@ -112,6 +114,8 @@ class ReviewTest(unittest.TestCase):
             self.assertEqual(review.main(), 1)
             result = json.loads(evidence.read_bytes())
             self.assertEqual(result["result"], "failed")
+            self.assertEqual(result["error"], "empty_review")
+            self.assertEqual(set(result["checks"].values()), {"not_run"})
             with self.assertRaises(FileExistsError):
                 review.main()
 
