@@ -443,7 +443,7 @@ test("provisionBeforeCommit aborts only on uncertain", async () => {
 
 type Recorded = { method: string; url: string; headers: IncomingMessage["headers"]; body: string };
 
-async function fakeS3(t: TestContext, respond: (req: Recorded) => { status: number; body?: string }) {
+async function fakeS3(t: TestContext, respond: (req: Recorded) => { status: number; body?: string | Buffer }) {
   const requests: Recorded[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
@@ -574,6 +574,131 @@ test("listing: empty only for a complete result for exactly the prefix with IsTr
     ["two roots", `${emptyListing(prefix)}${emptyListing(prefix).replace(/^<\?xml[^>]*>/, "")}`],
   ];
   for (const [name, body] of malformed) assert.throws(() => listingHasHistory(body, prefix), FenceAuthorityStoreError, name);
+});
+
+test("listing: strict XML 1.0 declaration grammar; valid declarations are accepted", () => {
+  const prefix = `${KEY_ROOT}/${ORG}/`;
+  const body = (declaration: string) => `${declaration}${emptyListing(prefix).replace(/^<\?xml[^>]*\?>/, "")}`;
+  const valid = [
+    "",
+    '<?xml version="1.0"?>',
+    "<?xml version='1.0'?>",
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<?xml version="1.0" encoding="utf-8"?>',
+    "<?xml version = '1.0' encoding = 'UTF-8' standalone = 'yes' ?>",
+    '<?xml version="1.0" standalone="no"?>',
+    '<?xml\tversion="1.0"\r\nencoding="UTF-8"\n?>',
+  ];
+  for (const declaration of valid) assert.equal(listingHasHistory(body(declaration), prefix), false, JSON.stringify(declaration));
+  const malformed = [
+    '<?xml?>',
+    '<?xml ?>',
+    '<?xml version="1.1"?>',
+    '<?xml version="2.0"?>',
+    '<?xml version="1.0?>',
+    "<?xml version=\"1.0'?>",
+    '<?xml version=1.0?>',
+    '<?xml encoding="UTF-8"?>',
+    '<?xml encoding="UTF-8" version="1.0"?>',
+    '<?xml version="1.0" standalone="yes" encoding="UTF-8"?>',
+    '<?xml version="1.0" encoding="ISO-8859-1"?>',
+    '<?xml version="1.0" encoding="UTF-16"?>',
+    '<?xml version="1.0" encoding=""?>',
+    '<?xml version="1.0" standalone="maybe"?>',
+    '<?xml version="1.0" foo="bar"?>',
+    '<?xml version="1.0" version="1.0"?>',
+    '<?xml version="1.0"encoding="UTF-8"?>',
+    '<?XML version="1.0"?>',
+    '<?xml version="1.0" ?',
+    '<?xml version="1.0">',
+    ' <?xml version="1.0"?>',
+    '\uFEFF<?xml version="1.0"?>',
+    '<?xml\u00A0version="1.0"?>',
+    '<?xml version="1.0"\u2028?>',
+    '<?xml-stylesheet href="x"?>',
+    '<?xml version="1.0"?><?xml version="1.0"?>',
+  ];
+  for (const declaration of malformed) {
+    assert.throws(() => listingHasHistory(body(declaration), prefix), FenceAuthorityStoreError, JSON.stringify(declaration));
+  }
+});
+
+test("listing: every character, raw or by numeric reference, must be an XML 1.0 Char", () => {
+  const prefix = `${KEY_ROOT}/${ORG}/`;
+  const withName = (name: string) => emptyListing(prefix).replace(`<Name>${BUCKET}</Name>`, `<Name>${name}</Name>`);
+  const valid = ["a\tb", "a\nb", "a\rb", "\u0020", "\uD7FF", "\uE000", "\uFFFD", "\u{10000}", "\u{10FFFF}", "é",
+    "&#9;", "&#xA;", "&#13;", "&#x20;", "&#xD7FF;", "&#xE000;", "&#xFFFD;", "&#x10000;", "&#x10FFFF;", "&#65;", "&#x41;", "&amp;&lt;&gt;&quot;&apos;", "a]]b", "a]>b"];
+  for (const name of valid) assert.equal(listingHasHistory(withName(name), prefix), false, JSON.stringify(name));
+  assert.equal(listingHasHistory(emptyListing(prefix).replace("<ListVersionsResult ", '<ListVersionsResult xmlns="a]]>b&#x9;" ').replace(/ xmlns="http[^"]*"/, ""), prefix), false,
+    "]]> is legal in an attribute value");
+  const illegal: [string, string][] = [
+    ["NUL", "a\u0000b"], ["a C0 control", "a\u0001b"], ["vertical tab", "a\u000Bb"], ["form feed", "a\u000Cb"], ["ESC", "a\u001Bb"],
+    ["a lone high surrogate", "a\uD800b"], ["a lone low surrogate", "a\uDC00b"], ["reversed surrogates", "a\uDC00\uD800b"],
+    ["U+FFFE", "a\uFFFEb"], ["U+FFFF", "a\uFFFFb"],
+    ["&#0;", "&#0;"], ["&#x0;", "&#x0;"], ["&#1;", "&#1;"], ["&#x8;", "&#x8;"], ["&#xB;", "&#xB;"], ["&#x1F;", "&#x1F;"],
+    ["&#xD800;", "&#xD800;"], ["&#xDFFF;", "&#xDFFF;"], ["&#55296;", "&#55296;"], ["&#xFFFE;", "&#xFFFE;"], ["&#xFFFF;", "&#xFFFF;"],
+    ["&#x110000;", "&#x110000;"], ["&#1114112;", "&#1114112;"], ["&#x;", "&#x;"], ["&#;", "&#;"], ["&#-1;", "&#-1;"], ["&#x-1;", "&#x-1;"],
+    ["&#X41; (uppercase X)", "&#X41;"], ["&#x 41;", "&#x 41;"], ["&#65 (no semicolon)", "&#65"], ["]]> in character data", "a]]>b"],
+  ];
+  for (const [name, value] of illegal) assert.throws(() => listingHasHistory(withName(value), prefix), FenceAuthorityStoreError, name);
+  for (const [name, value] of [["NUL in an attribute", "\u0000"], ["&#0; in an attribute", "&#0;"], ["&#xFFFE; in an attribute", "&#xFFFE;"], ["a lone surrogate in an attribute", "\uD800"]]) {
+    assert.throws(() => listingHasHistory(emptyListing(prefix).replace('xmlns="http://s3.amazonaws.com/doc/2006-03-01/"', `xmlns="${value}"`), prefix),
+      FenceAuthorityStoreError, name);
+  }
+  assert.throws(() => listingHasHistory(emptyListing(prefix).replace("<MaxKeys>", "\u0007<MaxKeys>"), prefix), FenceAuthorityStoreError, "a control between elements");
+  assert.throws(() => listingHasHistory(emptyListing(prefix).replace("<IsTruncated>false", "<IsTruncated>\u00A0false"), prefix), FenceAuthorityStoreError,
+    "IsTruncated padded with a non-XML space");
+  assert.throws(() => listingHasHistory(`${emptyListing(prefix)}\u0000`, prefix), FenceAuthorityStoreError, "NUL after the root");
+});
+
+test("a malformed declaration, an illegal character or invalid UTF-8 through the real S3 store fails closed with zero PUTs; valid controls write", async (t) => {
+  const prefix = `${KEY_ROOT}/${ORG}/`;
+  const empty = emptyListing(prefix);
+  const bareRoot = empty.replace(/^<\?xml[^>]*\?>\n?/, "");
+  const cases: [string, string | Buffer, ProvisionOutcome][] = [
+    ["a malformed declaration (version 1.1)", `<?xml version="1.1"?>${bareRoot}`, "failed"],
+    ["a malformed declaration (encoding ISO-8859-1)", `<?xml version="1.0" encoding="ISO-8859-1"?>${bareRoot}`, "failed"],
+    ["a malformed declaration (no version)", `<?xml encoding="UTF-8"?>${bareRoot}`, "failed"],
+    ["a malformed declaration (junk pseudo-attribute)", `<?xml version="1.0" x="y"?>${bareRoot}`, "failed"],
+    ["a byte-order mark", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(empty)]), "failed"],
+    ["a raw NUL", empty.replace(`<Name>${BUCKET}`, `<Name>${BUCKET}\u0000`), "failed"],
+    ["a raw U+FFFE", empty.replace(`<Name>${BUCKET}`, `<Name>${BUCKET}\uFFFE`), "failed"],
+    ["&#0;", empty.replace(`<Name>${BUCKET}`, `<Name>${BUCKET}&#0;`), "failed"],
+    ["&#xD800;", empty.replace(`<Name>${BUCKET}`, `<Name>${BUCKET}&#xD800;`), "failed"],
+    ["&#x110000;", empty.replace(`<Name>${BUCKET}`, `<Name>${BUCKET}&#x110000;`), "failed"],
+    ["invalid UTF-8 (lone continuation byte)", Buffer.concat([Buffer.from(empty.split(`<Name>${BUCKET}`)[0]! + "<Name>"), Buffer.from([0x80]), Buffer.from(`${BUCKET}${empty.split(`<Name>${BUCKET}`)[1]!}`)]), "failed"],
+    ["invalid UTF-8 (encoded surrogate)", Buffer.concat([Buffer.from(empty.split(`<Name>${BUCKET}`)[0]! + "<Name>"), Buffer.from([0xed, 0xa0, 0x80]), Buffer.from(`${BUCKET}${empty.split(`<Name>${BUCKET}`)[1]!}`)]), "failed"],
+    ["invalid UTF-8 (overlong)", Buffer.concat([Buffer.from(empty.split(`<Name>${BUCKET}`)[0]! + "<Name>"), Buffer.from([0xc0, 0xbc]), Buffer.from(`${BUCKET}${empty.split(`<Name>${BUCKET}`)[1]!}`)]), "failed"],
+    ["a valid control: S3's own declaration", empty, "written"],
+    ["a valid control: no declaration", bareRoot, "written"],
+    ["a valid control: full declaration, single quotes", `<?xml version='1.0' encoding='utf-8' standalone='yes'?>${bareRoot}`, "written"],
+    ["a valid control: legal references and astral text", empty.replace(`<Name>${BUCKET}`, `<Name>${BUCKET}&#x9;&#xFFFD;&#x10FFFF;\u{1F600}é`), "written"],
+  ];
+  for (const [name, body, outcome] of cases) {
+    const bucket = new MemoryBucket();
+    seedReceipt(bucket);
+    const { requests, store } = await fakeS3(t, (req) => {
+      if (req.method === "GET" && req.url.includes("versions")) {
+        // Each of the org's prefixes is listed; the body echoes the one asked for
+        // (bytes kept exact through latin1, so a malformed byte stays malformed).
+        const asked = new URL(req.url, "http://x").searchParams.get("prefix")!;
+        const echo = (text: string) => text.replace(`<Prefix>${prefix}</Prefix>`, `<Prefix>${asked}</Prefix>`);
+        return { status: 200, body: typeof body === "string" ? echo(body) : Buffer.from(echo(body.toString("latin1")), "latin1") };
+      }
+      const key = decodeURIComponent(new URL(req.url, "http://x").pathname.slice(`/${BUCKET}/`.length));
+      if (req.method === "PUT") {
+        bucket.objects.set(key, Buffer.from(req.body));
+        return { status: 200 };
+      }
+      const stored = bucket.objects.get(key);
+      return stored ? { status: 200, body: Buffer.from(stored) } : { status: 404 };
+    });
+    const p = new OrgFenceAuthorityProvisioner({
+      store, keyRoot: KEY_ROOT, rearm: { expectation: EXPECTATION, maxAgeMs: MAX_AGE_MS }, now: () => NOW, log: () => {}, readbackDelayMs: 0,
+    });
+    assert.equal(await p.provision(ORG), outcome, name);
+    assert.equal(requests.filter((req) => req.method === "PUT").length, outcome === "written" ? 1 : 0, name);
+  }
 });
 
 test("a malformed or truncated 200 listing through the real S3 store fails closed with zero PUTs", async (t) => {

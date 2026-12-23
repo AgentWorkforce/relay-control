@@ -238,7 +238,7 @@ export class S3FenceAuthorityStore implements FenceAuthorityStore {
     }
     const bytes = await limitedBytes(response, 256 * 1024);
     if (bytes === null) throw new FenceAuthorityStoreError("list", response.status);
-    return listingHasHistory(Buffer.from(bytes).toString("utf8"), prefix);
+    return listingHasHistory(decodeUtf8Strict(bytes), prefix);
   }
 }
 
@@ -248,36 +248,82 @@ type XmlElement = { name: string; attributes: Record<string, string>; children: 
 
 const XML_NAME = /^[A-Za-z_][A-Za-z0-9._:-]*/;
 const XML_MAX_DEPTH = 16;
+/** XML 1.0 `S`: only these four, never other Unicode spaces. */
+const XML_SPACE = /^[ \t\r\n]$/;
+/**
+ * Anything outside XML 1.0 `Char` (#x9 | #xA | #xD | [#x20-#xD7FF] |
+ * [#xE000-#xFFFD] | [#x10000-#x10FFFF]); with the `u` flag a lone surrogate
+ * is its own code point and matches too.
+ */
+const XML_NOT_CHAR = /[^\t\n\r\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
+/**
+ * XML 1.0 `XMLDecl` (2.8), narrowed: version exactly 1.0 (1.1 has other
+ * character rules), encoding only UTF-8 (the bytes are decoded as UTF-8),
+ * standalone yes or no, in that order, separated by `S` only.
+ */
+const XML_DECLARATION = new RegExp(
+  "^<\\?xml"
+  + "[ \\t\\r\\n]+version[ \\t\\r\\n]*=[ \\t\\r\\n]*(?:\"1\\.0\"|'1\\.0')"
+  + "(?:[ \\t\\r\\n]+encoding[ \\t\\r\\n]*=[ \\t\\r\\n]*(?:\"[Uu][Tt][Ff]-8\"|'[Uu][Tt][Ff]-8'))?"
+  + "(?:[ \\t\\r\\n]+standalone[ \\t\\r\\n]*=[ \\t\\r\\n]*(?:\"(?:yes|no)\"|'(?:yes|no)'))?"
+  + "[ \\t\\r\\n]*\\?>",
+);
 
 function xmlFail(): never {
   throw new FenceAuthorityStoreError("list", 200);
 }
 
-/** Character data with only the five predefined entities and numeric references; anything else refuses. */
-function xmlText(raw: string): string {
-  if (raw.includes("<")) xmlFail();
+/** UTF-8 or refuse: a malformed byte never becomes U+FFFD, and a byte-order mark is kept (and then refused). */
+function decodeUtf8Strict(bytes: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return xmlFail();
+  }
+}
+
+/** Trim XML whitespace (`S`) only. */
+function xmlTrim(value: string): string {
+  return value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+}
+
+function xmlChar(code: number): boolean {
+  return code === 0x9 || code === 0xa || code === 0xd || (code >= 0x20 && code <= 0xd7ff)
+    || (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff);
+}
+
+/**
+ * Character data (or an attribute value) with only the five predefined
+ * entities and numeric references whose value is an XML 1.0 `Char`; anything
+ * else refuses. Character data may not contain `]]>`.
+ */
+function xmlText(raw: string, kind: "text" | "attribute"): string {
+  if (raw.includes("<") || (kind === "text" && raw.includes("]]>"))) xmlFail();
   return raw.replace(/&([^;]*);?/g, (match, ref: string) => {
     if (!match.endsWith(";")) xmlFail();
     const named: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: "\"", apos: "'" };
     if (Object.hasOwn(named, ref)) return named[ref]!;
-    const code = /^#x([0-9A-Fa-f]{1,6})$/.exec(ref) ? Number.parseInt(ref.slice(2), 16)
-      : /^#([0-9]{1,7})$/.test(ref) ? Number(ref.slice(1)) : Number.NaN;
-    if (!Number.isInteger(code) || code < 1 || code > 0x10ffff) xmlFail();
+    const code = /^#x[0-9A-Fa-f]{1,6}$/.test(ref) ? Number.parseInt(ref.slice(2), 16)
+      : /^#[0-9]{1,7}$/.test(ref) ? Number(ref.slice(1)) : Number.NaN;
+    if (!Number.isInteger(code) || !xmlChar(code)) xmlFail();
     return String.fromCodePoint(code);
   });
 }
 
 /**
- * Parses a whole document or throws: an optional XML declaration, exactly one
- * root element, only whitespace after it. Elements, attributes, character
- * data and the predefined entities only: no comments, CDATA, processing
- * instructions or DOCTYPE. Every element must be closed by its own name.
+ * Parses a whole document or throws: an optional XML declaration (strict
+ * XML 1.0 grammar, first byte of the document), exactly one root element,
+ * only whitespace after it. Every character, raw or by numeric reference,
+ * must be an XML 1.0 `Char`. Elements, attributes, character data and the
+ * predefined entities only: no comments, CDATA, processing instructions or
+ * DOCTYPE. Every element must be closed by its own name.
  */
 export function parseXmlStrict(input: string): XmlElement {
+  if (XML_NOT_CHAR.test(input)) xmlFail();
   let at = 0;
   const rest = () => input.slice(at);
-  const skipSpace = () => { while (at < input.length && /\s/.test(input[at]!)) at++; };
-  const declaration = /^<\?xml\s[^<>?]*\?>/.exec(input);
+  const skipSpace = () => { while (at < input.length && XML_SPACE.test(input[at]!)) at++; };
+  const declaration = XML_DECLARATION.exec(input);
   if (declaration) at = declaration[0].length;
   else if (input.startsWith("<?")) xmlFail();
   skipSpace();
@@ -299,9 +345,9 @@ export function parseXmlStrict(input: string): XmlElement {
         break;
       }
       if (at === before) xmlFail(); // an attribute must follow whitespace
-      const attribute = /^([A-Za-z_][A-Za-z0-9._:-]*)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/.exec(rest()) ?? xmlFail();
+      const attribute = /^([A-Za-z_][A-Za-z0-9._:-]*)[ \t\r\n]*=[ \t\r\n]*(?:"([^"<]*)"|'([^'<]*)')/.exec(rest()) ?? xmlFail();
       if (Object.hasOwn(attributes, attribute[1]!)) xmlFail();
-      attributes[attribute[1]!] = xmlText(attribute[2] ?? attribute[3] ?? "");
+      attributes[attribute[1]!] = xmlText(attribute[2] ?? attribute[3] ?? "", "attribute");
       at += attribute[0].length;
     }
     const children: XmlElement[] = [];
@@ -324,7 +370,7 @@ export function parseXmlStrict(input: string): XmlElement {
       }
       const next = input.indexOf("<", at);
       if (next === -1) xmlFail();
-      text += xmlText(input.slice(at, next));
+      text += xmlText(input.slice(at, next), "text");
       at = next;
     }
   };
@@ -350,7 +396,7 @@ const LIST_VERSIONS_ENTRIES = new Set(["Version", "DeleteMarker"]);
  */
 export function listingHasHistory(body: string, prefix: string): boolean {
   const root = parseXmlStrict(body);
-  if (root.name !== "ListVersionsResult" || root.text.trim() !== "") xmlFail();
+  if (root.name !== "ListVersionsResult" || xmlTrim(root.text) !== "") xmlFail();
   if (Object.keys(root.attributes).some((name) => name !== "xmlns")) xmlFail();
   let entries = 0;
   const leaves = new Map<string, string[]>();
@@ -365,8 +411,8 @@ export function listingHasHistory(body: string, prefix: string): boolean {
   const prefixes = leaves.get("Prefix") ?? [];
   if (prefixes.length !== 1 || prefixes[0] !== prefix) xmlFail();
   const truncated = leaves.get("IsTruncated") ?? [];
-  if (truncated.length !== 1 || !["true", "false"].includes(truncated[0]!.trim())) xmlFail();
-  return entries > 0 || truncated[0]!.trim() === "true";
+  if (truncated.length !== 1 || !["true", "false"].includes(xmlTrim(truncated[0]!))) xmlFail();
+  return entries > 0 || xmlTrim(truncated[0]!) === "true";
 }
 
 /**

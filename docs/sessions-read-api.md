@@ -319,7 +319,12 @@ protected process) on any doubt:
 2. no object version or delete marker under `<keyRoot>/<org>/`,
    `<keyRoot>/.admission-inbox/<org>/` or `<keyRoot>/.upload-inbox/<org>/`,
    judged only from a complete ListVersionsResult that echoes the requested
-   prefix with an explicit `IsTruncated` false (anything else fails closed);
+   prefix with an explicit `IsTruncated` false (anything else fails closed).
+   The body must be strict UTF-8 (no byte-order mark) and well-formed XML 1.0:
+   an optional declaration exactly `version="1.0"`, encoding UTF-8 if given,
+   standalone `yes` or `no` if given; every character, raw or by numeric
+   reference, an XML 1.0 `Char`; no `]]>` in text; no comments, CDATA,
+   DOCTYPE or processing instructions;
 3. no deployment-wide stop (`.ledger/fence-authority/.stop.json`);
 4. a fresh, clean, full pass receipt of the configured sweeper
    (`SELFHOST_HISTORY_UPLOAD_REARM_*`) in the org's own scope or `.all`,
