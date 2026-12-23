@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { INBOX_REQUEST_ID, InboxError, inboxRequestStatus, OwnerInbox, type InboxActor, type InboxDatabase, type InboxDeps,
   type InboxOwner, type InboxRow, type InboxSql } from "./engine.js";
@@ -134,6 +134,42 @@ export async function openDedupeHolder(tx: InboxSql, owner: InboxOwner, dedupeKe
   return null;
 }
 
+/**
+ * Dedupe replays. A submission answered by an open dedupe holder records its
+ * own idempotency key against that holder, so a retry with the same key
+ * returns the same request after the holder settles, when the open-item slot
+ * would otherwise accept it as a new filing or hand it another holder. A
+ * replay is bound to the submission's terms: a retry with other terms
+ * conflicts. Call under the owner's inbox quota lock, after resolving the
+ * caller's own idempotent replay and before checking the current holder.
+ * `idempotencyRef` is the key the kind replays by (an approval's
+ * deterministic request id, a question's idempotency key).
+ */
+export function dedupeReplayFingerprint(terms: unknown): string {
+  return createHash("sha256").update(JSON.stringify(["dedupe-replay-v1", terms])).digest("hex");
+}
+
+export async function dedupeReplay(tx: InboxSql, owner: InboxOwner, input: { requesterAgentIds: string[];
+  itemKind: "approval" | "question"; idempotencyRef: string; fingerprint: string }):
+  Promise<{ requestId: string; requesterAgentId: string; sameTerms: boolean } | null> {
+  const rows = (await tx.query<{ request_id: string; requester_agent_id: string; terms_fingerprint: string }>(`SELECT request_id,
+      requester_agent_id, terms_fingerprint FROM human_inbox_dedupe_replays
+    WHERE workspace_id=$1 AND owner_user_id=$2 AND item_kind=$3 AND idempotency_ref=$4
+      AND requester_agent_id IN (SELECT jsonb_array_elements_text($5::jsonb))`,
+  [owner.workspaceId, owner.ownerUserId, input.itemKind, input.idempotencyRef, JSON.stringify(input.requesterAgentIds)])).rows;
+  // The caller's identities in its own order, as its idempotent replay resolves them.
+  const row = input.requesterAgentIds.map(id => rows.find(candidate => candidate.requester_agent_id === id)).find(Boolean);
+  return row ? { requestId: row.request_id, requesterAgentId: row.requester_agent_id, sameTerms: row.terms_fingerprint === input.fingerprint } : null;
+}
+
+export async function recordDedupeReplay(tx: InboxSql, owner: InboxOwner, input: { requesterAgentId: string;
+  itemKind: "approval" | "question"; idempotencyRef: string; fingerprint: string; requestId: string; now: Date }) {
+  await tx.query(`INSERT INTO human_inbox_dedupe_replays (workspace_id, owner_user_id, requester_agent_id, item_kind, idempotency_ref,
+      request_id, terms_fingerprint, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
+  [owner.workspaceId, owner.ownerUserId, input.requesterAgentId, input.itemKind, input.idempotencyRef, input.requestId,
+    input.fingerprint, input.now]);
+}
+
 /** Records lineage for a request inserted in this same transaction. */
 export async function linkTaskRequest(tx: InboxSql, owner: InboxOwner, input: { requestId: string; task: TaskLineage;
   createdByAgentId: string; now: Date; escalation?: TaskEscalation; principals?: TaskPrincipals }): Promise<void> {
@@ -208,13 +244,16 @@ export async function withTaskView<T extends { request_id: string; status: strin
 /**
  * A dedupe hit as the caller sees it. The caller's own item: its full view.
  * Another identity's item: only routing facts and lineage, never its text,
- * actions or requester, so dedupe is no cross-agent read path.
+ * actions or requester, so dedupe is no cross-agent read path. A replay can
+ * reach a settled item, so the free-text note on its resolution is withheld too.
  */
 export function dedupedView<T extends { request_id: string; kind: string; status: string; severity: string;
   created_at: string | null; expires_at: string | null; task?: TaskBlock }>(view: T, ownItem: boolean):
   (T | Pick<T, "kind" | "request_id" | "status" | "severity" | "created_at" | "expires_at" | "task">) & { deduplicated: true } {
-  return ownItem ? { ...view, deduplicated: true } : { kind: view.kind, request_id: view.request_id, status: view.status,
-    severity: view.severity, created_at: view.created_at, expires_at: view.expires_at, task: view.task, deduplicated: true };
+  if (ownItem) return { ...view, deduplicated: true };
+  const task = view.task?.resolution ? { ...view.task, resolution: { ...view.task.resolution, reason_detail: null } } : view.task;
+  return { kind: view.kind, request_id: view.request_id, status: view.status,
+    severity: view.severity, created_at: view.created_at, expires_at: view.expires_at, task, deduplicated: true };
 }
 
 /**

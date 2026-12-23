@@ -5,8 +5,8 @@ import { enforceInboxCreationRate, enqueueInboxAlerts, InboxError, lockInboxQuot
 import { signalInboxAlerts } from "./alert-wake.js";
 import { choiceIdSchema, InvalidQuestionShape, questionShape, questionShapeInput, questionShapeView, resolveSelection, sameQuestionShape,
   selectionView, type InboxChoice, type InboxQuestionSource } from "./choices.js";
-import { dedupedView, dedupeKeyRefusal, escalationLineage, linkTaskRequest, openDedupeHolder, requireTaskController, sameDedupeKind,
-  sameTaskLineage, withTaskView,
+import { dedupedView, dedupeKeyRefusal, dedupeReplay, dedupeReplayFingerprint, escalationLineage, linkTaskRequest, openDedupeHolder,
+  recordDedupeReplay, requireTaskController, sameDedupeKind, sameTaskLineage, taskLineageFingerprint, withTaskView,
   type EscalationInput, type TaskEscalation, type TaskLineage } from "./task-ledger.js";
 
 export const severitySchema = z.enum(["blocking", "urgent", "normal"]);
@@ -135,6 +135,15 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
     if (!await sameTaskLineage(tx, owner, replay.id, options.task, options.escalation?.kind)) throw new InboxKeyConflict();
     return options.task ? withTaskView(tx, owner, view(replay, now)) : view(replay, now);
   }
+  // The terms a dedupe replay is bound to: what a direct replay compares, so inbox_version counts only through the lifetime it sets.
+  const terms = dedupeReplayFingerprint([input.question, input.severity, lifetime, shape,
+    options.task ? taskLineageFingerprint(options.task, options.escalation?.kind) : null]);
+  async function replayDeduped(tx: SqlExecutor, owner: Owner, requestId: string, sameTerms: boolean, now: Date) {
+    if (!sameTerms) throw new InboxKeyConflict();
+    const held = (await tx.query<QuestionRow>(`SELECT ${COLUMNS} FROM human_inbox_questions WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3`,
+      [owner.workspaceId, owner.ownerUserId, requestId])).rows[0]!;
+    return dedupedView(await withTaskView(tx, owner, view(held, now)), held.requester_agent_id === requester.agentId);
+  }
   let notify = "ownerUserId" in caller && input.severity !== "normal";
   const result = await database.transaction(async tx => {
     if ("agentIdentityId" in caller) {
@@ -150,6 +159,18 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
         if (!await memberRole(tx, caller.workspaceId, replay.owner_user_id)) throw new InboxQuestionRecipientUnavailable();
         return replayQuestion(tx, { workspaceId: caller.workspaceId, ownerUserId: replay.owner_user_id }, replay,
           await questionTime(tx, clock));
+      }
+      // A key answered by a dedupe holder stays with that holder's recipient too, before a new recipient is chosen.
+      const [receipt] = (await tx.query<{ owner_user_id: string; request_id: string; terms_fingerprint: string }>(
+        `SELECT owner_user_id, request_id, terms_fingerprint FROM human_inbox_dedupe_replays
+          WHERE workspace_id=$1 AND requester_agent_id=$2 AND item_kind='question' AND idempotency_ref=$3
+          ORDER BY created_at, owner_user_id LIMIT 1`,
+        [caller.workspaceId, caller.agentIdentityId, input.idempotency_key])).rows;
+      if (receipt) {
+        await lockWorkspaceQuestionAgent(tx, caller, requester.agentId);
+        if (!await memberRole(tx, caller.workspaceId, receipt.owner_user_id)) throw new InboxQuestionRecipientUnavailable();
+        return replayDeduped(tx, { workspaceId: caller.workspaceId, ownerUserId: receipt.owner_user_id }, receipt.request_id,
+          receipt.terms_fingerprint === terms, await questionTime(tx, clock));
       }
     }
     const { creatorUserId, ...owner } = await lockQuestionOwner(tx, caller);
@@ -169,12 +190,20 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
       WHERE workspace_id=$1 AND owner_user_id=$2 AND requester_agent_id=$3 AND idempotency_key=$4`,
     [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key])).rows[0];
     if (replay) return replayQuestion(tx, owner, replay, now);
+    // A key that was answered by a dedupe holder replays that holder, whatever its status now.
+    const aliased = await dedupeReplay(tx, owner, { requesterAgentIds: [requester.agentId], itemKind: "question",
+      idempotencyRef: input.idempotency_key, fingerprint: terms });
+    if (aliased) return replayDeduped(tx, owner, aliased.requestId, aliased.sameTerms, now);
     if (options.task?.dedupe_key) {
       const holder = await openDedupeHolder(tx, owner, options.task.dedupe_key, now);
       // Only the same kind of item answers: a plain question never stands in for an escalation, nor one escalation kind for another.
       if (holder && !sameDedupeKind(holder, "question", options.escalation?.kind)) throw new InboxError("dedupe_kind_conflict", 409);
-      if (holder) return dedupedView(await withTaskView(tx, owner, view(holder.row as unknown as QuestionRow, now)),
-        holder.row.requester_agent_id === requester.agentId);
+      if (holder) {
+        await recordDedupeReplay(tx, owner, { requesterAgentId: requester.agentId, itemKind: "question",
+          idempotencyRef: input.idempotency_key, fingerprint: terms, requestId: holder.requestId, now });
+        return dedupedView(await withTaskView(tx, owner, view(holder.row as unknown as QuestionRow, now)),
+          holder.row.requester_agent_id === requester.agentId);
+      }
     }
     await enforceInboxCreationRate(tx,owner,requester.agentId);
     const quota = (await tx.query<{ total: string; per_agent: string }>(`SELECT count(*)::text AS total,

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { runOwnerInboxTaskLedgerContract } from "../contracts/owner-inbox/v1/suite.mjs";
+import { InboxKeyConflict } from "../src/human-inbox/questions.js";
 import { taskLedgerFixture } from "./support/task-ledger-fixture.js";
 
 test("owner-inbox v1 Task Ledger contract, Control adapter and production stores", async t => {
@@ -29,6 +30,38 @@ test("the open-dedupe index refuses a second open holder even without the quota 
     created_by_agent_id,created_at) VALUES ('huq_indexbackstop',$1,$2,'question',$3,'index-backstop','agent',now())`,
   [f.owner.workspaceId, f.owner.ownerUserId, lineage.task_id]), /duplicate key/u);
   assert.equal((await f.ask("agent", { idempotency_key: "b", task: lineage })).request_id, first.request_id);
+});
+
+test("a dedupe replay never shows another agent the owner's dismissal note", async t => {
+  const f = await taskLedgerFixture(t);
+  for (const file of [f.ask, f.requestApproval]) {
+    const task = { task_id: randomUUID(), dedupe_key: randomUUID() }, own = randomUUID(), alias = randomUUID(), hit = randomUUID();
+    const held = await file("holder", { idempotency_key: own, task });
+    for (const [agent, idempotency_key] of [["holder", alias], ["other", hit]] as const) {
+      assert.equal((await file(agent, { idempotency_key, task })).request_id, held.request_id);
+    }
+    await f.dismiss(held.request_id, { idempotency_key: randomUUID(), reason_detail: "private owner note" });
+    const other = await file("other", { idempotency_key: hit, task });
+    assert.equal(other.request_id, held.request_id);
+    assert.equal(JSON.stringify(other).includes("private owner note"), false);
+    const resolution = (other as { task?: { resolution: Record<string, unknown> | null } }).task?.resolution;
+    assert.equal(resolution?.resolution, "dismissed");
+    assert.equal(resolution?.reason_detail, null);
+    // The holder's own identity still reads its full item.
+    assert.equal(JSON.stringify(await file("holder", { idempotency_key: alias, task })).includes("private owner note"), true);
+  }
+});
+
+test("a deduplicated question retry compares the lifetime inbox_version sets, not the flag", async t => {
+  const { openQuestion } = await import("../src/human-inbox/questions.js");
+  const f = await taskLedgerFixture(t), task = { task_id: randomUUID(), dedupe_key: "version-retry" };
+  const ask = (terms: { inbox_version?: 1; expires_in_minutes?: number }) => openQuestion(f.db, f.owner, { agentId: "other", name: "Other" },
+    { question: "Which branch?", severity: "normal", idempotency_key: "retry", ...terms }, f.clock, { task });
+  const held = await f.ask("holder", { idempotency_key: "holder", task });
+  assert.equal((await ask({ expires_in_minutes: 60 })).request_id, held.request_id);
+  assert.equal((await ask({ inbox_version: 1 })).request_id, held.request_id);
+  // Without either, the question would never expire: other terms.
+  await assert.rejects(ask({}), { constructor: InboxKeyConflict });
 });
 
 test("Task Ledger owner calls lock membership before the caller's credential (cloud#7177 review)", async t => {

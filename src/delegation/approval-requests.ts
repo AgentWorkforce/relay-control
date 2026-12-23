@@ -4,7 +4,8 @@ import { inboxKeySchema, severitySchema, type Severity } from "../human-inbox/qu
 import { z } from "zod";
 import { signalInboxAlerts } from "../human-inbox/alert-wake.js";
 import { InboxError, type InboxSql } from "../human-inbox/engine.js";
-import { dedupedView, dedupeKeyRefusal, linkTaskRequest, openDedupeHolder, sameDedupeKind, taskLineageFingerprint, withTaskView,
+import { dedupedView, dedupeKeyRefusal, dedupeReplay, linkTaskRequest, openDedupeHolder, recordDedupeReplay, sameDedupeKind,
+  taskLineageFingerprint, withTaskView,
   type TaskLineage } from "../human-inbox/task-ledger.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { loadPolicy, memberRole, mintId, recordDelegationAudit, type DelegationPolicy } from "./service.js";
@@ -203,10 +204,27 @@ export async function openApprovalRequest(database: Database, input: { workspace
     const now = at ?? new Date((await tx.query<{at:Date|string}>("SELECT clock_timestamp() at")).rows[0]!.at);
     const expiresAt = new Date(now.getTime()+minutes*60_000);
     // An idempotent retry resolves before dedupe, exactly as without lineage.
-    if (task?.dedupe_key && !(key && (await tx.query("SELECT 1 FROM delegation_approval_requests WHERE id=$1", [id])).rows.length)) {
+    const keyed = key !== undefined && (await tx.query("SELECT 1 FROM delegation_approval_requests WHERE id=$1", [id])).rows.length > 0;
+    // A key that was answered by a dedupe holder replays that holder, whatever its status now.
+    if (key && !keyed) {
+      const aliased = await dedupeReplay(tx as InboxSql, owner, { requesterAgentIds: [input.requester.agentId], itemKind: "approval",
+        idempotencyRef: id, fingerprint: fingerprint! });
+      if (aliased) {
+        if (!aliased.sameTerms) throw new ApprovalRequestRefused("idempotency_conflict", "This request key was used for a different approval request");
+        const held = (await tx.query<ApprovalRequestRow>(`SELECT ${COLUMNS} FROM delegation_approval_requests
+          WHERE id=$1 AND workspace_id=$2 AND owner_user_id=$3 FOR UPDATE`, [aliased.requestId, input.workspaceId, input.ownerUserId])).rows[0]!;
+        const current = held.status === "pending" && new Date(held.expires_at) <= now ? await expireRequestRow(tx, held, now) ?? held : held;
+        return { request: recordFrom(current), deduplicatedFrom: held.requester_agent_id };
+      }
+    }
+    if (task?.dedupe_key && !keyed) {
       const holder = await openDedupeHolder(tx as InboxSql, owner, task.dedupe_key, now);
       if (holder && !sameDedupeKind(holder, "approval")) throw new InboxError("dedupe_kind_conflict", 409);
-      if (holder) return { request: recordFrom(holder.row as unknown as ApprovalRequestRow), deduplicatedFrom: holder.row.requester_agent_id };
+      if (holder) {
+        if (key) await recordDedupeReplay(tx as InboxSql, owner, { requesterAgentId: input.requester.agentId, itemKind: "approval",
+          idempotencyRef: id, fingerprint: fingerprint!, requestId: holder.requestId, now });
+        return { request: recordFrom(holder.row as unknown as ApprovalRequestRow), deduplicatedFrom: holder.row.requester_agent_id };
+      }
     }
     const row = (await tx.query<ApprovalRequestRow>(
       `INSERT INTO delegation_approval_requests
