@@ -11,7 +11,7 @@ import { recordAudit } from "../admin/audit.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import { decryptSecret, encryptSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
-import { RelaycastCallError, WorkspaceLeaderIdentityMismatchError, type RosterAgent } from "../messaging/relaycast.js";
+import { addressAgentNames, addressNamesAgent, RelaycastCallError, WorkspaceLeaderIdentityMismatchError, type RosterAgent } from "../messaging/relaycast.js";
 import {
   bindDesktopSession, CanonicalDesktopIdentityChanged, codexMissingSenderReason, DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES, findDesktopIdentityByAddress,
   findDesktopIdentityByName, findDesktopIdentityBySession, linkedDesktopIdentity, unbindDesktopSession, verifyDesktopIdentity,
@@ -521,6 +521,8 @@ export async function hasActiveLaunches(executor: SqlExecutor, workspaceId: stri
   return result.rows.length > 0;
 }
 
+/** Most `agent@machine` readings one address may have; an address with more is refused unread. */
+const ADDRESS_READINGS_MAX = 8;
 const UNKNOWN_CARD_AGENT = "Unknown agent name or stale machine address in this workspace. Use list_relay_agents.";
 const CARD_NEEDS_IDENTITY = "This MCP session has no relay identity to publish a card for. Call join_relay with desktop_address (from GET /whoami on the relay socket) to publish your Agent Relay Desktop identity's card, or join_relay to use a hosted participant, then retry.";
 const CARD_IDENTITY_CHANGED = "Your relay identity is no longer available or changed. Call relay_status, join_relay again if needed, then retry.";
@@ -1234,13 +1236,37 @@ function createRelayService(context: McpContext) {
     }
   }
 
-  /** A name or `name@machine` address, resolved by name without listing the roster. */
+  /**
+   * A name or `name@machine` address, resolved by name without listing the
+   * roster. An address must name the agent's current machine, except that a
+   * person agent's address matches on any machine (its sent messages carry
+   * `<person>@<device id>` or `<person>@direct`), as the engine resolves it.
+   * Names may contain `@`, so every reading of the address is looked up in one
+   * bounded lookup; an address that names more than one agent is refused, as
+   * the engine refuses it (`ambiguous_address`), never resolved to one of them.
+   */
   async function explicitAgent(target: string, dir: Directory = directory()): Promise<RosterAgent | null> {
-    const separator = target.lastIndexOf("@");
-    const name = separator < 0 ? target : target.slice(0, separator);
-    if (!name) return null;
-    const agent = await dir.via.findAgentByName(dir.credential, name) ?? await dir.via.getRosterAgent(dir.credential, name);
-    return agent?.name === name && (separator < 0 || agent.address === target) ? agent : null;
+    if (!target.includes("@")) {
+      if (!target) return null;
+      const agent = await dir.via.findAgentByName(dir.credential, target) ?? await dir.via.getRosterAgent(dir.credential, target);
+      return agent?.name === target ? agent : null;
+    }
+    const names = addressAgentNames(target);
+    if (!names.length || names.length > ADDRESS_READINGS_MAX) return null;
+    const found = new Map<string, RosterAgent[]>();
+    for (const row of await dir.via.findAgentsByNames(dir.credential, names)) {
+      if (names.includes(row.name)) found.set(row.name, [...found.get(row.name) ?? [], row]);
+    }
+    // Several rows with one name is a broken answer and fails closed (findAgentByName).
+    if ([...found.values()].some(rows => rows.length > 1)) throw new RelaycastCallError(502, "", true);
+    // The last separator's reading falls back to the single-agent read, as a lone name does.
+    const last = names.at(-1)!;
+    if (!found.has(last)) {
+      const agent = await dir.via.getRosterAgent(dir.credential, last);
+      if (agent?.name === last) found.set(last, [agent]);
+    }
+    const matches = [...found.values()].flat().filter(agent => addressNamesAgent(agent, target));
+    return matches.length === 1 ? matches[0]! : null;
   }
 
   async function recipient(to: string, people: readonly McpMember[], dir: Directory = directory()) {
@@ -2346,7 +2372,7 @@ function createRelayService(context: McpContext) {
 
     join,
 
-    /** get_relay_agent_card: any listed agent in this workspace, by name or exact machine address. Read-only. */
+    /** get_relay_agent_card: any listed agent in this workspace, by name or machine address (explicitAgent). Read-only. */
     async getCard(input: { agent: string; as?: string }) {
       const agent = await explicitAgent(input.agent.trim(), await callerDirectory(input.as));
       if (!agent || agent.status === "released" || !isListedRelayAgent(agent)) throw new RelayToolError(UNKNOWN_CARD_AGENT);

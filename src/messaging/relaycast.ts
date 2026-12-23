@@ -82,6 +82,40 @@ export type RosterAgent = RemoteAgent & {
   lastSeen: string | null;
 };
 
+/** The roster `type` (RosterAgent.kind) of a person's own agent, as the engine's PERSON_AGENT_TYPE. */
+export const PERSON_AGENT_KIND = "human";
+
+/**
+ * Whether `target` (`name@machine`) names `agent`, as the Relaycast engine's
+ * `machineMatches` reads it (packages/engine/src/engine/address.ts).
+ *
+ * A person agent's machine part is display only. Since engine 15 its messages
+ * carry the sender address `<person>@<device id>`, or `<person>@direct` for an
+ * unknown device, while its roster address is unchanged; the engine delivers
+ * an address to a person whatever its machine part, so any machine names it
+ * here too, provided the person is on a node (has a roster address).
+ * Every other agent must match its roster address exactly, so a stale machine
+ * is refused instead of reaching the agent somewhere else.
+ */
+export function addressNamesAgent(agent: Pick<RosterAgent, "name" | "kind" | "address">, target: string): boolean {
+  if (agent.address !== null && target === agent.address) return true;
+  if (agent.kind !== PERSON_AGENT_KIND || agent.address === null) return false;
+  return target.length > agent.name.length + 1 && target.startsWith(`${agent.name}@`);
+}
+
+/**
+ * The agent name of every `agent@machine` reading of `target`, as the engine's
+ * `addressSplits`: agent names and machines may both contain `@`, so each
+ * separator with text on both sides is a candidate split.
+ */
+export function addressAgentNames(target: string): string[] {
+  const names: string[] = [];
+  for (let at = target.indexOf("@"); at !== -1; at = target.indexOf("@", at + 1)) {
+    if (at > 0 && at < target.length - 1) names.push(target.slice(0, at));
+  }
+  return names;
+}
+
 /** The engine's workspace leaders setting: patterns plus the registered agents they match. */
 export type WorkspaceLeaders = { leaders: Array<{ name: string; agentId: string }>; patterns: string[] };
 
@@ -536,7 +570,7 @@ export function createRelaycastClient(input: {
     async registerHuman(workspaceKey: string, name: string, owner: PersonOwner): Promise<RegisteredHuman> {
       const data = record(await call("POST", "/v1/agents", workspaceKey, {
         name,
-        type: "human",
+        type: PERSON_AGENT_KIND,
         auto_join_general: false,
         ...(owner.displayName ? { persona: owner.displayName } : {}),
         metadata: personMetadata(owner),
