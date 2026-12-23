@@ -924,3 +924,18 @@ test("a partial held observation invalidates readiness without refreshing prior 
   await run({ ...refresh, revision: (await get()).revision, state:"review" }, proof);
   await run({ ...close, revision: (await get()).revision });
 });
+
+test("partial label evidence never reverts a newer live review head", async t => {
+  const { apply, run, get, taskId, refresh, proof, review } = await readinessFixture(t,"pulls");
+  await apply();
+  const head = "e".repeat(40);
+  await run({ ...refresh, head, review:{...review, head}, revision:0, state:"review", approvalRef:"newer" },
+    { ...proof, head });
+  await apply({ head, mergeHold:true, ready:false, errors:["checks_truncated"] });
+  const task = await get();
+  assert.equal((task.details as {head?:string}).head,head);
+  assert.equal(task.details.approvalRef,undefined);
+  assert.deepEqual(task.details.watchBlock?.reasons,["merge_hold"]);
+  const history = (await run({action:"history",taskId})).items as {action:string}[];
+  assert.equal(history.filter(h=>h.action==="github_head_changed").length,0);
+});

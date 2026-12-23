@@ -354,7 +354,7 @@ export async function recordTriageFailure(tx: SqlExecutor, s: LedgerScope, taskI
   await audit(tx, s, r, now, "ci_failure", failure);
 }
 
-async function resetHead(tx: SqlExecutor, r: Row, head: string) {
+async function resetHead(tx: SqlExecutor, r: Row, head: string | undefined) {
   const d = r.details;
   if (r.pr_url && d.head) d.reviewRequired = true;
   if (head !== d.head) delete d.reviewedBase;
@@ -451,7 +451,9 @@ export async function invalidateWatchedHeads(
   items: readonly WatchItem[],
   startedAt: Date,
   now: Date,
+  evidence: "complete" | "labels_only" = "complete",
 ) {
+  const labelsOnly = evidence === "labels_only" && workflow === "pulls";
   const refs = new Map<string, WatchItem>();
   for (const item of items) {
     if (item.errors.length || !sha.safeParse(item.head).success || !sha.safeParse(item.base).success) continue;
@@ -475,7 +477,7 @@ export async function invalidateWatchedHeads(
     const d = r.details;
     const resource = d.resources.find(key => refs.has(key));
     const item = resource && refs.get(resource);
-    if (!item || (d.branch !== undefined && d.branch !== item.branch)) continue;
+    if (!item || (!labelsOnly && d.branch !== undefined && d.branch !== item.branch)) continue;
     if (workflow === "pulls" && r.pr_url !== `https://github.com/${s.repo}/pull/${item.number}`) continue;
     // Never overwrite a PR snapshot from an independent branch ref, even
     // on a legacy task or after an operator changes the workflow.
@@ -483,21 +485,26 @@ export async function invalidateWatchedHeads(
     if (item.terminal && r.pr_state===item.terminal.state && d.head===item.head &&
         r.pr_checked_at && +r.pr_checked_at>Date.parse(item.terminal.closedAt)) continue;
     const previous = d.head ?? null;
-    const changedHead = previous !== item.head;
-    const reasons = item.terminal ? ["pull_"+item.terminal.state] : watchReasons(item, workflow);
+    // Label evidence applies to the PR regardless of head. Never substitute
+    // a previous observation's head for a newer live review.
+    const nextHead = labelsOnly ? d.head : item.head;
+    const changedHead = previous !== (nextHead ?? null);
+    const reasons = labelsOnly
+      ? [...new Set([...(d.watchBlock?.reasons ?? []), item.mergeHold ? "merge_hold" : "labels_unverified"])]
+      : item.terminal ? ["pull_"+item.terminal.state] : watchReasons(item, workflow);
     if (!changedHead && workflow === "branches" && d.reviewedBase && d.reviewedBase !== item.base)
       reasons.push("base_changed");
     const base = workflow === "branches" ? item.base : undefined;
     if (!changedHead) {
       if (!reasons.length) continue;
-      if (item.ci === "unknown" && d.watchBlock?.reasons.some(reason => reason.startsWith("ci_")))
+      if (!labelsOnly && item.ci === "unknown" && d.watchBlock?.reasons.some(reason => reason.startsWith("ci_")))
         reasons.push("ci_unknown");
       if (d.watchBlock && d.watchBlock.base === base && d.watchBlock.reasons.join() === reasons.join()) continue;
     }
     // Refusal must roll back the batch CAS and observations too. Otherwise
     // the next writer could lose the invalidation or change a pending intent.
     if (s.writerEpoch !== undefined) await requireDispatchWriter(tx, s, r.id);
-    await resetHead(tx, r, item.head);
+    await resetHead(tx, r, nextHead);
     if (reasons.length) d.watchBlock = { reasons, base };
     d.watchRefresh = workflow;
     // Older writers block completion on reviewRequired but ignore watchRefresh.
@@ -508,7 +515,7 @@ export async function invalidateWatchedHeads(
     r.next_check_at = now;
     await save(tx, s, r, now);
     if (changedHead) await audit(tx, s, r, now, "github_head_changed", {ref: item.key, previous, head: item.head});
-    else await audit(tx, s, r, now, "github_readiness_blocked", {ref: item.key, head: item.head, ...d.watchBlock});
+    else await audit(tx, s, r, now, "github_readiness_blocked", {ref: item.key, head: nextHead, ...d.watchBlock});
   }
 }
 

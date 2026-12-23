@@ -147,9 +147,9 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
         WHERE NOT (o.evidence ? 'terminal') RETURNING evidence, changed_at=$5 AS changed`,
         [...keys,now,JSON.stringify(records)]);
       for (const row of rows.rows) if (row.changed) changed.push(row.evidence.key);
-      // Only invalidate. Use the last known head and never take approval,
+      // Only invalidate. Preserve the task head and never take approval,
       // CI or closure evidence from an incomplete observation.
-      await invalidateWatchedHeads(tx,b,"pulls",rows.rows.map(({evidence})=>({...evidence,errors:[]})),startedAt,now);
+      await invalidateWatchedHeads(tx,b,"pulls",rows.rows.map(({evidence})=>({...evidence,errors:[]})),startedAt,now,"labels_only");
     }
   }
   if(valid.length){
