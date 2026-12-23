@@ -37,7 +37,7 @@ async function githubCounts(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
   };
   if (!b.workflow) return { ...metadata, coverage: "disabled" };
   if (!state || !attempt) return { ...metadata, coverage: "unknown" };
-  if (state.fault || state.cursor.after || state.cursor.partial || !complete || +attempt !== +complete)
+  if (state.fault || state.cursor.after || state.cursor.partial || state.closures?.pending || state.closures?.lagging || !complete || +attempt !== +complete)
     return { ...metadata, coverage: state.fault === "shepherd_repo_denied" ? "denied" : "partial" };
   if (typeof first !== "number" || !Number.isSafeInteger(first) || first < 0 || first > +complete || +complete > +now)
     return { ...metadata, coverage: "unknown" };
@@ -48,7 +48,7 @@ async function githubCounts(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
     "stale" | "fresh" | "landed" | "unlanded" | "unresolved" | "resolved" | "candidates", number>;
   const [row] = (await tx.query<Counts>(`
     WITH refs AS (
-      SELECT verified_at < $5 AS historical, verified_at > $6 AS future,
+      SELECT (verified_at < $5 OR ($4='pulls' AND evidence ? 'terminal')) AS historical, verified_at > $6 AS future,
         (evidence->>'key'=ref_key AND evidence->>'head' ~ '^[0-9a-f]{40}$'
           AND evidence->>'base' ~ '^[0-9a-f]{40}$' AND evidence->'errors'='[]'::jsonb
           AND CASE WHEN $4='pulls' THEN ref_key ~ '^pull:[1-9][0-9]*$' AND ref_key='pull:'||(evidence->>'number')

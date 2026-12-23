@@ -268,3 +268,29 @@ callbacks and requests cannot be correlated from these logs.
   `reply_refused`, `reply_error` or `reply_success`. A successful send
   confirms a Relay receipt only. An error may follow an accepted write.
   Reconcile the original message before taking any further action.
+
+### Missed PR closures
+
+For pull-based repositories the worker independently reads closed and merged
+PRs before open discovery. A new checkpoint starts ten minutes before the last
+attempt or initial cycle. The upper boundary trails the cycle by a minute to
+allow for indexing. Each cycle starts up to four additional pages of 20 within
+a 30-second scheduling budget. A continuation compares the first 20 PR numbers
+and update times. On drift it reads through the remaining pages before
+replaying the time window. A failed page restarts the window.
+The closure checkpoint lives on a separate `closures` workflow row under
+the same grant and open-scan transaction. Legacy writers cannot discard the
+time boundary. A generation mismatch signals an old writer. Older readers
+return unknown coverage on a new checkpoint. Drain legacy writers before
+rollout and rollback. Verify both workflows advance after a version change.
+A busy repository may remain partial. GitHub pagination is not a snapshot.
+A PR closed and reopened between reads can disappear from the closed feed.
+
+Use `shepherd_changes` and follow `nextOffset` to read persisted observations.
+The closures section reports the time window and partial coverage.
+An observation with `evidence.terminal` includes the state, close time and
+merge commit (null for an unmerged close). Check the current PR independently.
+A reopen replaces the terminal observation. Terminal records count as historical
+and cannot be readiness candidates. An alert includes at most 20 closure
+receipts. No closure grants approval, completes a task or changes its assignee.
+Recheck the final head and post-merge checks before marking work done.

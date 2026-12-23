@@ -377,7 +377,10 @@ async function observed(tx: SqlExecutor, s: LedgerScope, r: Row, workflow: "pull
   const item = row.evidence;
   if (!item || row.fault === "shepherd_repo_denied" || item.key !== key || item.errors.length ||
       !sha.safeParse(item.head).success || !sha.safeParse(item.base).success) fail("verification_blocked");
-  if (r.details.branch !== undefined && item.branch !== r.details.branch) return;
+  if (r.details.branch !== undefined && item.branch !== r.details.branch) {
+    if (item.terminal) fail("verification_blocked");
+    return;
+  }
   return { ...item, verifiedAt: row.verified_at };
 }
 
@@ -385,7 +388,8 @@ async function observed(tx: SqlExecutor, s: LedgerScope, r: Row, workflow: "pull
 // the start of that read (never the write time) both at settlement and close.
 function stalePull(item: StoredWatchItem & { verifiedAt: Date },
     state: string | null, head: string | undefined, checkedAt: Date | null) {
-  const conflicts = state === "merged" || state === "closed" || item.head !== head;
+  const conflicts = item.head !== head || (item.terminal
+    ? state !== item.terminal.state : state === "merged" || state === "closed");
   return !checkedAt || (conflicts && +item.verifiedAt >= +checkedAt) ||
     (item.lastBlockedAt !== undefined && item.lastBlockedAt >= +checkedAt);
 }
@@ -452,9 +456,11 @@ export async function invalidateWatchedHeads(
     // Never overwrite a PR snapshot from an independent branch ref, even
     // on a legacy task or after an operator changes the workflow.
     if (workflow === "branches" && (r.pr_url || d.branch !== item.branch)) continue;
+    if (item.terminal && r.pr_state===item.terminal.state && d.head===item.head &&
+        r.pr_checked_at && +r.pr_checked_at>Date.parse(item.terminal.closedAt)) continue;
     const previous = d.head ?? null;
     const changedHead = previous !== item.head;
-    const reasons = watchReasons(item, workflow);
+    const reasons = item.terminal ? ["pull_"+item.terminal.state] : watchReasons(item, workflow);
     if (!changedHead && workflow === "branches" && d.reviewedBase && d.reviewedBase !== item.base)
       reasons.push("base_changed");
     const base = workflow === "branches" ? item.base : undefined;
@@ -856,7 +862,11 @@ export async function runLedger(
         if (item && stalePull(item, review.prState, review.head, proof.startedAt)) fail("verification_blocked");
         if (item && stalePull(item, r.pr_state, d.head, r.pr_checked_at)) delete d.approvalRef;
         if (cleanReview && review.prState !== "merged" && review.prState !== "closed") {
-          if (d.watchBlock && (!item || item.head !== review.head || item.ci !== "passing" || item.unresolved !== 0))
+          // A newer exact live proof may show a reopened PR before open
+          // discovery catches up. Only supersede a pure closure fence here.
+          const closureOnly = item?.terminal && d.watchBlock?.reasons.length===1 &&
+            d.watchBlock.reasons[0]==="pull_"+item.terminal.state;
+          if (d.watchBlock && !closureOnly && (!item || item.head !== review.head || item.ci !== "passing" || item.unresolved !== 0))
             fail("verification_blocked");
           if (item && item.head === review.head && watchReasons(item, "pulls").length) fail("verification_blocked");
         }

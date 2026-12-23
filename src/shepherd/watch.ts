@@ -9,6 +9,7 @@ export type WatchCursor = { after?: string };
 export type WatchItem = {
   key: string;
   number?: number;
+  terminal?: { state:"merged"|"closed"; closedAt:string; mergeCommit:string|null };
   branch: string;
   head: string;
   base: string;
@@ -34,6 +35,7 @@ const ref = z.string().min(1).max(1024).refine(value =>
   !/[\x00-\x20\x7f~^:?*\[\\]/u.test(value) && !value.includes("..") &&
   !value.includes("@{") && !value.endsWith(".") &&
   value.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock")));
+export const watchRef = ref;
 const cursorValue = githubInput.shape.cursor.unwrap();
 const oid = z.object({ oid: sha });
 const page = z.object({ nodes: z.array(z.unknown()).max(50), pageInfo: z.object({ hasNextPage: z.boolean() }) });
