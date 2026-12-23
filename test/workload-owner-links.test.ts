@@ -64,7 +64,18 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
     dashboardUrl: origin, port: 0, host: "127.0.0.1",
   };
   await assert.rejects(loadWorkloadRuntime("fixture.json", config, db, readRuntime(hashSecret(lookupToken))), /credentials must be separate/);
-  const runtime = await loadWorkloadRuntime("fixture.json", config, db, readRuntime(hashSecret(linkToken)));
+  const readLink = readRuntime(hashSecret(linkToken));
+  await assert.rejects(loadWorkloadRuntime("fixture.json", { ...config, introspectSecret: linkToken }, db, readLink),
+    /link credentials must be separate from introspection/);
+  const scoped = (credential: string) => async (file: string) => file === "fixture-key" ? key : JSON.stringify({
+    issuers: JSON.parse(await readLink(file)),
+    introspection_credentials: { [resource]: [hashSecret(credential)] },
+  });
+  await assert.rejects(loadWorkloadRuntime("fixture.json", config, db, scoped(linkToken)),
+    /link credentials must be separate from introspection/);
+  const introspection = opaqueToken("relay_wic_");
+  const runtime = await loadWorkloadRuntime("fixture.json", config, db, scoped(introspection));
+  assert.equal(runtime?.workloadIntrospectionCredentials.audienceFor(introspection), resource);
   assert(runtime?.workloadOwnerLinks);
   const server = createServer(createApp({ config, store: new ControlPlaneStore(db, keyring),
     workloadOwnerLinks: runtime.workloadOwnerLinks, workloadOwnerLookup: runtime.workloadOwnerLookup }));
@@ -83,6 +94,17 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   assert.equal((await request(local, confirmPath, { method: "POST", body: proof, token: account })).status, 401);
   assert.equal((await confirm(proof, { ...browser, headers: { origin: cloud } })).status, 403);
   const readOnly = await session(["rth:read"]);
+  const delegated = await session(["account"]);
+  const { rows: [issuedSession] } = await db.query<{ id: string }>(
+    "UPDATE token_sessions SET non_personal_sign_in = true WHERE access_token_hash = $1 RETURNING id", [hashSecret(delegated)]);
+  assert(issuedSession);
+  assert.equal((await confirm(proof, { ...browser, cookie: `agent_relay_session=${delegated}` })).status, 401);
+  // Recheck the stored origin under lock even if the earlier browser check passed.
+  const locked = await runtime.workloadOwnerLinks.confirm({
+    sessionId: issuedSession.id, userId: owner, workspaceId: workspace, organizationId: org,
+    accessHash: hashSecret(delegated),
+  }, proof);
+  assert.equal(locked.status, 403);
   assert.equal((await confirm(proof, { ...browser, cookie: `agent_relay_session=${readOnly}` })).status, 403);
   assert.equal((await confirm(proof, browser, confirmPath.replace(workspace, randomUUID()))).status, 404);
   assert.equal((await confirm({ ...proof, registration_revision: revision - 1 })).status, 404);
@@ -119,9 +141,6 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   } finally {
     db.transaction = transaction;
   }
-  const delegated = await session(["account"]);
-  await db.query("UPDATE token_sessions SET non_personal_sign_in = true WHERE access_token_hash = $1", [hashSecret(delegated)]);
-  assert.equal((await confirm(proof, { ...browser, cookie: "agent_relay_session=" + delegated })).status, 403);
   const screen = await fetch(local + `/cloud/workload-owner-links/confirm?registration_id=${registrationId}`, {
     headers: { cookie: browser.cookie },
   });
@@ -139,6 +158,8 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   const previewPath = `/cloud/workload-owner-links/confirm?registration_id=${registrationId}`;
   const mismatch = await fetch(local + previewPath, { headers: { cookie: `agent_relay_session=${wrongWorkspace}` } });
   assert.match(await mismatch.text(), /Switch to <strong>Example workspace<\/strong>/);
+  const blocked = await fetch(local + previewPath, { headers: { cookie: `agent_relay_session=${delegated}` } });
+  assert.doesNotMatch(await blocked.text(), /owner@example\.test|Example workspace/);
   const signedOut = await fetch(local + previewPath);
   assert.doesNotMatch(await signedOut.text(), /Example workspace/);
 

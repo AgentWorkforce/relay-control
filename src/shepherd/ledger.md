@@ -1,5 +1,11 @@
 # Repo shepherd ledger
 
+For the offline [writer fence rehearsal](../../docs/shepherd-effect-fence.md),
+a configured `writerEpoch` disables manual dispatch, caller-supplied delivery
+receipts, `check.followedUp` and all native worker operations. Keep these
+bindings off live systems. Only server-verified follow-ups on existing
+assignment threads are eligible in that rehearsal.
+
 `relay_tasks` is the workspace task tree. Each managed task has one
 `shepherd_tasks` extension for work identity, checkpoints and workflow state.
 Keep task titles, expected outcomes, next steps and results suitable for

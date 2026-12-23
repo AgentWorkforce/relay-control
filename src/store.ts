@@ -3052,6 +3052,7 @@ export class ControlPlaneStore {
     const issued = await this.database.transaction((tx) =>
       this.issueTokens(tx, { ...input, label: "relay-launch-check" }, {
         scopes: LAUNCH_CHECK_SCOPES,
+        useTransactionTime: true,
         accessTtlMs: LAUNCH_CHECK_TTL_MS,
         refreshTtlMs: LAUNCH_CHECK_TTL_MS,
       }),
@@ -3069,6 +3070,7 @@ export class ControlPlaneStore {
     },
     options: {
       scopes: readonly string[];
+      useTransactionTime?: true;
       accessTtlMs?: number;
       refreshTtlMs?: number;
       tokenFamilyId?: string;
@@ -3083,8 +3085,8 @@ export class ControlPlaneStore {
   ): Promise<IssuedTokens> {
     const personalColumns = await this.sharePersonalOriginAvailable(tx);
     const browserTime = options.browserAuthenticatedAt && !options.nonPersonalSignIn && await this.hasBrowserTime(tx);
-    const context = await tx.query<{ valid: boolean }>(
-      `SELECT true AS valid
+    const context = await tx.query<{ valid: boolean; issued_at: Date | string }>(
+      `SELECT true AS valid, now() AS issued_at
          FROM organizations o
          JOIN organization_memberships m
            ON m.organization_id = o.id AND m.user_id = $2
@@ -3101,8 +3103,11 @@ export class ControlPlaneStore {
     const sessionId = randomUUID();
     const accessToken = opaqueToken("sh_at_");
     const refreshToken = opaqueToken("sh_rt_");
-    const accessExpires = new Date(Date.now() + (options.accessTtlMs ?? ACCESS_TOKEN_TTL_MS));
-    const refreshExpires = new Date(Date.now() + (options.refreshTtlMs ?? REFRESH_TOKEN_TTL_MS));
+    // A launch check is measured from token_sessions.created_at, which
+    // defaults to PostgreSQL transaction time even after a slow admission.
+    const issuedAt = options.useTransactionTime ? new Date(context.rows[0].issued_at).getTime() : Date.now();
+    const accessExpires = new Date(issuedAt + (options.accessTtlMs ?? ACCESS_TOKEN_TTL_MS));
+    const refreshExpires = new Date(issuedAt + (options.refreshTtlMs ?? REFRESH_TOKEN_TTL_MS));
     await tx.query(
       `INSERT INTO token_sessions
         (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,

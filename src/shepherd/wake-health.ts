@@ -1,0 +1,102 @@
+import type { SqlExecutor } from "../database.js";
+import { catalogEvent } from "../mcp/chatgpt-events/event-catalog.js";
+import { providerAllowed } from "../mcp/chatgpt-events/service.js";
+import { wakeAudiences } from "../mcp/chatgpt-events/shepherd-wake.js";
+import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "../mcp/chatgpt-events/workspace.js";
+import type { ShepherdBinding } from "./bindings.js";
+
+type Subscription = {
+  id: string; event_name: string; arguments: Record<string, unknown>;
+  active: boolean; realm: string; destination_ciphertext: string;
+};
+type Counts = {
+  accepted: number; firstReads: number; stalledUnread: number; sharedReadTimes: number;
+  lastStartedAt: Date | null; lastReadAt: Date | null;
+};
+const empty: Counts = { accepted: 0, firstReads: 0, stalledUnread: 0, sharedReadTimes: 0, lastStartedAt: null, lastReadAt: null };
+
+// Called under the grant lock. An absent, moved or foreign subscription must
+// not reveal whether its ID exists elsewhere. Only display a 1-based pin index.
+export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
+  const pins = b.wakeSubscriptionIds;
+  if (!pins?.length) return null;
+  const from = new Date(+now - 3_600_000);
+  const { rows } = await tx.query<Subscription>(`
+    SELECT s.id,s.event_name,s.arguments,s.destination_ciphertext,p.relaycast_workspace_id AS realm,
+      (s.status='active' AND NOT s.retired AND s.refresh_before>$9 AND s.relay_left_at IS NULL) AS active
+    FROM mcp_chat_event_subscriptions s
+    JOIN mcp_oauth_grants g ON g.id=s.grant_id AND g.revoked_at IS NULL AND g.chatgpt_events
+      AND g.scopes @> ARRAY['relay:events','relay:mcp']::text[]
+    JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
+    JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.role<>'guest'
+    JOIN hosted_relay_participants p ON p.id=s.participant_id AND p.chat_grant_id=g.id
+      AND p.user_id=g.user_id AND p.workspace_id=w.id AND p.agent_name=s.agent_name
+      AND p.relaycast_workspace_id=w.relaycast_workspace_id
+    JOIN mcp_chat_identities i ON i.id=s.chat_identity_id AND i.grant_id=g.id AND i.participant_id=p.id
+    WHERE g.id=$1 AND g.user_id=$2 AND g.workspace_id=$3 AND p.id=$4 AND i.id=$5
+      AND p.agent_name=$6 AND p.agent_remote_id=$7 AND s.id=ANY($8::text[])
+      AND nullif(btrim(s.relay_workspace_id),'')=nullif(btrim(w.relaycast_workspace_id),'')`,
+    [b.grantId,b.userId,b.workspaceId,b.participantId,b.identityId,b.agentName,b.agentId,pins,now]);
+  const scoped = rows.filter(s => (s.event_name === "relay.message" || catalogEvent(s.event_name)) &&
+    providerAllowed(b,s.event_name,s.arguments));
+  // Sender filters restrict which DMs the worker queues. Only general
+  // reconciliation requires an unfiltered pin (see pinnedSubscription).
+  const active = scoped.filter(s => s.active);
+  const sources = active.map(s => ({
+    id:s.id, event:s.event_name, realm:s.realm, channel:s.arguments.channel,
+    audiences:wakeAudiences(b,s.realm,s.destination_ciphertext),
+  }));
+
+  // A delivery's first send time survives retries. A shared inbox event may
+  // have multiple callbacks, each with its own claim but just one journal read
+  // timestamp. Never attribute a sibling's read or timestamp to this pin.
+  const counts = sources.length ? (await tx.query<Counts & { id:string; kind:string }>(`
+    WITH accepted AS (
+      SELECT pin.id,d.send_started_at,c.expires_at,
+        CASE WHEN e.payload->>'name'='relay.channel_message' THEN 'channel'
+             WHEN pin.event='relay.message' AND e.payload#>'{data,shepherdWake}'='true'::jsonb THEN 'reconciliation'
+             ELSE 'primary' END AS kind,
+        c.session_hash IS NOT NULL AND e.wake_read_at <= $7 AS claimed,
+        e.wake_read_at,
+        EXISTS (SELECT 1 FROM shepherd_wake_claims other WHERE other.event_id=e.id
+          AND other.subscription_id<>pin.id AND other.session_hash IS NOT NULL) AS shared
+      FROM jsonb_to_recordset($1::jsonb) pin(id text,event text,realm text,channel text,audiences text[])
+      JOIN mcp_chat_event_deliveries d ON d.subscription_id=pin.id
+      JOIN shepherd_wake_claims c ON c.subscription_id=d.subscription_id AND c.event_id=d.event_id
+        AND c.attempt=d.attempts AND c.audience_hash=ANY(pin.audiences)
+      JOIN mcp_chat_events e ON e.id=d.event_id AND e.grant_id=$2 AND e.participant_id=$3 AND e.agent_name=$4
+      WHERE d.status='delivered' AND d.disposition IS DISTINCT FROM 'handed_over'
+        AND d.send_started_at>$6 AND d.send_started_at<=$7
+        AND NOT e.history_only AND e.check_subscription_id IS NULL
+        AND e.payload->>'eventId'=e.id AND e.payload#>>'{data,agent}'=$4
+        AND ${READABLE_EVENT_WORKSPACE} AND ${RELAY_WAKE_ALLOWED}
+        AND CASE WHEN pin.event='relay.message' THEN
+          e.payload->>'name' IN ('relay.message','relay.channel_message')
+          AND (e.payload#>'{data,shepherdWake}' IS DISTINCT FROM 'true'::jsonb OR e.payload#>>'{detail,repoId}'=$5)
+        ELSE e.payload->>'name'=pin.event AND e.provider_relay_workspace_id=pin.realm AND
+          CASE WHEN pin.event LIKE 'github.%' THEN lower(e.payload#>>'{data,repo}')=lower($8)
+               WHEN pin.event LIKE 'slack.%' THEN upper(e.payload#>>'{data,channel}')=upper(pin.channel)
+               ELSE false END
+        END
+    )
+    SELECT id,kind,count(*)::int AS accepted,count(*) FILTER (WHERE claimed)::int AS "firstReads",
+      count(*) FILTER (WHERE NOT claimed AND expires_at<=$7)::int AS "stalledUnread",
+      count(*) FILTER (WHERE claimed AND shared)::int AS "sharedReadTimes",
+      max(send_started_at) AS "lastStartedAt",
+      max(wake_read_at) FILTER (WHERE claimed AND NOT shared AND wake_read_at>=send_started_at) AS "lastReadAt"
+    FROM accepted GROUP BY id,kind`,
+    [JSON.stringify(sources),b.grantId,b.participantId,b.agentName,b.repoId,from,now,b.repo])).rows : [];
+  const subscriptions = pins.map((id,index) => {
+    const pin = index+1;
+    const sub = scoped.find(s => s.id===id);
+    if (!sub) return {pin,state:"missing"};
+    const event = sub.event_name;
+    if (!sub.active) return {pin,event,state:"inactive"};
+    const totals: Record<string,Counts> = {};
+    for (const {id:source,kind,...values} of counts) if (source===id) totals[kind]=values;
+    return {pin,event,state:"active",...(totals.primary ?? empty),
+      ...(totals.channel && {channel:totals.channel}),
+      ...(totals.reconciliation && {reconciliation:totals.reconciliation})};
+  });
+  return {from,through:now,subscriptions};
+}

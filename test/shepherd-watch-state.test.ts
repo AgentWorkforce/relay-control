@@ -1,3 +1,5 @@
+import { advanceWriter, freezeWriter, reserveEffect } from "../src/shepherd/effect-fence.js";
+import { installTestWriter } from "./support/shepherd-writer-functions.js";
 import { readinessBrief } from "../src/shepherd/brief.js";
 import { runLedger, sweepLedger } from "../src/shepherd/ledger.js";
 import type { PullProof } from "../src/shepherd/github.js";
@@ -84,6 +86,50 @@ test("GitHub watch preserves checkpoints, isolates repositories and rejects stal
   assert.equal((await batch(21,{},true))?.fault,null);
   assert.equal((await observations(db,b,{})).fault,null);
   assert.equal(+(await checkpoint(db,b))!.completed_at!,now+21);
+});
+
+test("fenced watch rolls back checkpoints and task changes until the writer and task are clear", async t => {
+  const {db,b} = await setup(t);
+  b.mode = "lead";
+  b.writerEpoch = "1";
+  b.wakeSubscriptionIds = ["sub_" + "a".repeat(32)];
+  await installTestWriter(db,b);
+  const writer = {binding:b,epoch:"1"};
+  const time = Date.now();
+  const old = "a".repeat(40);
+  const head = "b".repeat(40);
+  const item = {key:"pull:4",number:4,branch:"review/writer",head,base:"2".repeat(40),ci:"passing" as const,
+    failedChecks:[],requested:[],unresolved:0,stale:false,ready:true,errors:[]};
+  const scan = {items:[item],next:{},wrapped:true,errors:[]};
+  const created = await db.transaction(tx => runLedger(tx,b,{
+    action:"create",workKey:"writer",title:"Inspect",source:"issue",doneWhen:"verified",nextStep:"check",
+    branch:item.branch,pullNumber:item.number,head:old,
+  }, new Date(time)));
+  const taskId = (created.task as {id:string}).id;
+  const apply = (scope = b) => db.transaction(tx => saveBatch(tx,scope,new Date(time+1000),{scan}));
+  const state = async () => (await db.query(`SELECT t.revision,s.next_wake_at,s.details
+    FROM relay_tasks t JOIN shepherd_tasks s ON s.task_id=t.id WHERE t.id=$1`,[taskId])).rows;
+  const original = await state();
+  const unchanged = async () => {
+    assert.deepEqual(await state(),original);
+    assert.equal(await checkpoint(db,b),undefined);
+    assert.deepEqual((await observations(db,b,{})).items,[]);
+  };
+  await db.transaction(tx => reserveEffect(tx,writer,{taskId,id:randomUUID(),generation:1,kind:"assignment",
+    target:"worker",payloadHash:"c".repeat(64)}));
+  await assert.rejects(apply(), /writer_fenced/);
+  const sweep = await db.transaction(tx => sweepLedger(tx,b,new Date(time+86400000)));
+  assert.deepEqual(sweep.items,[]);
+  await unchanged();
+  await freezeWriter(db,writer);
+  await assert.rejects(apply(), /writer_fenced/);
+  await unchanged();
+  const next = await advanceWriter(db,writer,b);
+  await assert.rejects(apply(), /writer_fenced/);
+  await unchanged();
+  await apply({...b,writerEpoch:next});
+  assert.equal((await checkpoint(db,b))?.generation,"1");
+  assert.equal(((await state())[0]!.details as {head:string}).head,head);
 });
 
 test("verified watch invalidates only the live exact ledger claim and requires new evidence", async t => {

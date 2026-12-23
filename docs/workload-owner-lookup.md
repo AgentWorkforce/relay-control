@@ -6,7 +6,7 @@
 
 An optional `owner_lookup` object on the existing WAG workspace configuration enables lookup for that pair. Its `registration_id` and positive integer `registration_revision` identify the pair. The `relaycast_workspace` is the immutable provider workspace ID. The exact `resource` must belong to the configured public RelayCast or RelayGate origin and grant `relay:message:send` under the workspace policy. Control derives the issuer and Control workspace from the WAG registration.
 
-Use a dedicated opaque bearer with prefix `relay_wol_` followed by 32 random bytes encoded as unpadded base64url. `credential_sha256` holds the lowercase SHA-256 hex digest of that bearer. Each configured pair uses its own ID and bearer. Removing the pair disables its lookup on reload. Updating the pair’s binding requires a new revision and corresponding configuration on the caller.
+Use a dedicated opaque bearer with prefix `relay_wol_` followed by 32 random bytes encoded as unpadded base64url. `credential_sha256` holds the lowercase SHA-256 hex digest of that bearer. Each configured pair uses its own ID and bearer. Startup rejects reuse of a shared or scoped introspection credential for lookup. Removing the pair disables its lookup on reload. Updating the pair’s binding requires a new revision and corresponding configuration on the caller.
 
 The configuration supplies a fixed registration for this server-side contract. The dual-admin registration and human account-link flows are separate implementation steps required for activation.
 

@@ -3,7 +3,12 @@
 **Status:** Control's half is built and **off by default**, behind
 `SESSION_AUDIENCE_FENCES_ENABLED` and `SESSION_CREATED_INTAKE_ENABLED` (see
 [team-scoped-sessions.md](../team-scoped-sessions.md#defaults-for-new-sessions)).
-The race tests below are in `test/session-audience.test.ts`. Until the
+The race tests below are in `test/session-audience.test.ts` (PGlite, one
+connection) and, for the row-lock races, in
+`test/session-audience-postgres.test.ts` on real PostgreSQL with concurrent
+connections (`npm run test:postgres`). Both use a model of relaygate,
+compared rule by rule in
+[session-audience-fakegate.md](../session-audience-fakegate.md). Until the
 pipeline publishes the event and both flags are on, relaygate's
 `sessionDefaults` keep every new session private.
 
@@ -85,7 +90,9 @@ The pipeline RFC (relayhistory-pipeline `docs/design/session-created-v1.md`,
   - `attribution` is `verified` or `unknown`.
   - `source` is `live`, `replay`, `reconstruction`, `legacy_replay` or
     `unknown`.
-  - `accepted_at` is an RFC 3339 UTC string.
+  - `accepted_at` is an RFC 3339 UTC string. Retain the original instant in
+    the decision inputs. Compare at PostgreSQL microsecond precision, dropping
+    excess fractional digits so a later transition never applies early.
   - An unknown field, or a malformed one, gets a **422**. That's a
     permanent rejection, and the pipeline quarantines the event. A missing
     or mismatched `Idempotency-Key` also gets a 422, and so does
@@ -385,7 +392,17 @@ reads the current policy and writes over A's result if they differ.
      default.
    - Otherwise check eligibility, then resolve the default as of
      `accepted_at` from the history of the workspace setting and team
-     membership. `single_team` gives the team when the uploader was in
+     membership. The decision holds the creator's membership row `FOR SHARE`.
+     Assignment, access-member and role changes lock this row. Intake also
+     holds the workspace audience setting `FOR SHARE` before reading its history.
+     Both history reads use fresh snapshots after waiting for writers. An
+     invisible first setting or missing primary assignment history means private.
+     During a move the assignment windows touch but the history triggers can
+     record different instants. An assignment covering `accepted_at` without a
+     corresponding primary history row vetoes sharing (`primary_history_gap`).
+     This check can only narrow the audience. Team archival uses a separate
+     lock and is outside this ordering guarantee.
+     `single_team` gives the team when the uploader was in
      exactly one, private when in several (teams are never unioned), and
      `workspace` when in none, recorded with reason `no_team`. A guest never
      gets `workspace`, and missing history means private.
