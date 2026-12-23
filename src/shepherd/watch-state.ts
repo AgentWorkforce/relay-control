@@ -121,6 +121,37 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
       for (const row of priorReopens.rows) if (reopened.get(row.ref_key)===row.marker) reopened.delete(row.ref_key);
     }
   }
+  // An unrelated partial connection cannot lift or hide a PR label hold.
+  // Carry only negative evidence forward. Never refresh the prior head, CI
+  // or verification timestamp, and never supersede a terminal observation.
+  if (b.workflow==="pulls" && fault!=="shepherd_repo_denied") {
+    const partial = scan.items.filter(i=>i.errors.length && i.mergeHold!==false &&
+      i.number && i.key==="pull:"+i.number && !valid.some(v=>v.key===i.key));
+    if (partial.length) {
+      const records=partial.map(item=>{
+        const block:WatchItem={key:item.key,number:item.number,branch:item.branch,head:item.head,base:item.base,
+          ci:"unknown",failedChecks:[],requested:[],unresolved:null,stale:null,ready:false,
+          mergeHold:item.mergeHold??null,errors:["partial_label_observation"]};
+        return {ref_key:item.key,fingerprint:hashSecret(JSON.stringify(block)),evidence:{...block,lastBlockedAt:+now}};
+      });
+      const rows=await tx.query<{evidence:WatchItem;changed:boolean}>(`INSERT INTO shepherd_observations AS o
+          (workspace_id,user_id,repo_id,workflow,ref_key,verified_at,changed_at,fingerprint,evidence)
+        SELECT $1,$2,$3,$4,r.ref_key,$5,$5,r.fingerprint,r.evidence
+        FROM jsonb_to_recordset($6::jsonb) AS r(ref_key text,fingerprint text,evidence jsonb)
+        ON CONFLICT(workspace_id,user_id,repo_id,workflow,ref_key) DO UPDATE SET
+          changed_at=CASE WHEN o.fingerprint<>EXCLUDED.fingerprint THEN EXCLUDED.changed_at ELSE o.changed_at END,
+          fingerprint=EXCLUDED.fingerprint,
+          evidence=o.evidence || jsonb_build_object(
+            'mergeHold',CASE WHEN o.evidence->'mergeHold'='true' THEN 'true'::jsonb ELSE EXCLUDED.evidence->'mergeHold' END,
+            'ready',false,'errors',EXCLUDED.evidence->'errors','lastBlockedAt',EXCLUDED.evidence->'lastBlockedAt')
+        WHERE NOT (o.evidence ? 'terminal') RETURNING evidence, changed_at=$5 AS changed`,
+        [...keys,now,JSON.stringify(records)]);
+      for (const row of rows.rows) if (row.changed) changed.push(row.evidence.key);
+      // Only invalidate. Use the last known head and never take approval,
+      // CI or closure evidence from an incomplete observation.
+      await invalidateWatchedHeads(tx,b,"pulls",rows.rows.map(({evidence})=>({...evidence,errors:[]})),startedAt,now);
+    }
+  }
   if(valid.length){
     // A scan racing a task edit may only update the observation. Keep the
     // latest regression across green scans, outside the change fingerprint.

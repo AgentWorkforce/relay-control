@@ -904,3 +904,23 @@ test("Work pages use the scoped watch generation and reject drift without leakin
   assert.equal((await status()).generation,"9007199254740993");
   assert.equal((await page({expectedGeneration:"9007199254740993"})).items.length,20);
 });
+
+test("a partial held observation invalidates readiness without refreshing prior check evidence", async t => {
+  const { db, b, apply, run, get, refresh, close, proof } = await readinessFixture(t, "pulls");
+  await apply();
+  await run({ ...refresh, revision: 0, state: "review", approvalRef: "old" }, proof);
+  const read = async () => (await observations(db,b,{})).items![0]!;
+  const before = await read();
+  await apply({ ci:"unknown", mergeHold:true, errors:["checks_truncated"], ready:false });
+  await assert.rejects(run({ ...close, revision: (await get()).revision }), /verification_blocked/);
+  const held = await read();
+  assert.deepEqual(held.verified_at,before.verified_at);
+  assert.equal((held.evidence as WatchItem).mergeHold,true);
+  assert.equal((held.evidence as WatchItem).ci,"passing");
+  assert.equal((held.evidence as WatchItem).ready,false);
+  assert.equal((await get()).details.approvalRef,undefined);
+  await apply();
+  await assert.rejects(run({ ...close, revision: (await get()).revision }), /verification_blocked/);
+  await run({ ...refresh, revision: (await get()).revision, state:"review" }, proof);
+  await run({ ...close, revision: (await get()).revision });
+});
