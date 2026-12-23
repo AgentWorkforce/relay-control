@@ -4,6 +4,8 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- MCP sends and message status now report recipient acceptance and explicit consumption separately. ACKs alone leave Read unknown.
+
 
 - Added: `GET /api/v1/workspaces/{ws}/sessions/{id}/summary` (also under `/cloud`) now answers `{summary, title}`. `title` is the session's cached brief title from the session backend's `/v1/sessions/titles`, read at the same time as the summary. It is the latest stored title whatever the brief's freshness, so it can come with an `empty` summary and is not guaranteed to reflect the latest revisions. It is `null` when there is none or the backend does not serve titles (501, including a workspace off `READ_API_BRIEF_TITLES_WORKSPACES`, or 404); the summary is unchanged either way. A malformed or unattested titles page fails the request (502). Concurrent reads for one caller now share one read-token handoff. No migration.
 - Fixed: invalid request targets return HTTP 400 before routing or request telemetry.
