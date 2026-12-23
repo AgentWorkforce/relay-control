@@ -1,3 +1,4 @@
+import { wakeHealth } from "./wake-health.js";
 import { assignWorker, assignmentInput, type AssignmentTransaction } from "./assignment.js";
 import { requireDispatchWriter } from "./effect-fence.js";
 import { readinessBrief } from "./brief.js";
@@ -82,10 +83,11 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     return bound(async tx => projectTasks(tx,b,output));
   })));
   server.registerTool("shepherd_status",{
-    description:"Check this chat's pinned repo, mode, execution targets, open ledger counts and stored GitHub scan coverage. No targets means no launch. Verify live evidence separately.",
+    description:"Check this chat's pinned repo, mode, execution targets, open ledger counts, stored GitHub scan coverage and one-hour wake health by subscription. Accepted callbacks may be unread. Relay message counts cover DMs separately from channel and reconciliation wakes. No targets means no launch. Verify live evidence separately.",
     inputSchema:{},annotations:{readOnlyHint:true},
   },async()=>result(()=>bound(async (tx,b,now)=>({
     ...(await readinessBrief(tx,b,now)),
+    wakeHealth: await wakeHealth(tx,b,now),
     ...(pilotOpen(b,now)?{workerPilot:{...b.workerPilot,workKeys:pilotKeys(b)}}:{}),
     repo:b.repo,repoId:b.repoId,mode:b.mode,agent:b.agentName,targets:context.launch && !context.relay.gateClient?b.targets:[],
     ...(b.assignmentWorkers ? {assignmentWorkers:b.assignmentWorkers} : {}),

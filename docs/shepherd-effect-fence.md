@@ -10,7 +10,10 @@ tests exercise the integration against disposable databases and simulated DMs.
 Omit `writerEpoch` from each `SELFHOST_REPO_SHEPHERDS` entry for the existing
 behavior. A positive decimal string pins a server-configured lead to one
 writer epoch. It requires a pinned wake subscription, one primary identity,
-no alternate identity, no pilot and no launch targets. The API never accepts
+no alternate writer, no pilot and no launch targets. A pinned
+`wakeOnlyIdentityId` is read-only by default. Adding,
+rotating or removing this transport changes the writer digest and
+requires a drained transfer to a fresh epoch. The API never accepts
 an epoch from a tool or message. Missing grants, absent or frozen rows and
 mismatched writer pins reject new mutations. Ledger reads remain available.
 This flag is configuration, not persistent protection against older binaries
@@ -49,8 +52,8 @@ or removal of the flag. Drain every previous writer before changing it.
   and native spawn, status and release. The Events endpoint does not install
   the generic worker launch or task tools. Fenced primary chats have an
   explicit tool allowlist at call time. Generic sends, channel posts, identity
-  changes, owner actions and automatic wake replies are disabled. Pooled
-  wakes retain event reads only. The epoch changes the wake audience. Drain
+  changes and owner actions are disabled. Wake replies default off, including
+  for pooled wakes. See the staging exception below. The epoch changes the wake audience. Drain
   prior claims before activation, rotation or rollback.
 - Enroll named peers before opting in. A missing or unknown session on the
   same grant cannot use generic writes or create a new identity. Existing
@@ -91,6 +94,21 @@ and advancing the epoch. The observation pilot remains separate.
    messages, verifies the exact reply and settles the existing operation
    without sending. An ambiguous result requires operator reconciliation.
 
+### When an assignment never arrived
+
+A rejected transport call can still leave a committed sending record.
+Check the original operation ID, worker, generation, epoch and Relay receipt
+against durable transport evidence. A timeout, an empty search, a worker
+denial or a failed HTTP response alone cannot establish non-delivery.
+Use recovery for a verified send. If the transport operator proves that
+the write never happened, freeze the lane and preserve that evidence.
+Escalate to the Control operator for reviewed reconciliation of both the
+effect and the matching task dispatch under the original epoch. The runtime
+has no negative settlement tool. Setting only the effect to `not_sent`
+leaves a pending ledger dispatch. Never forge a positive receipt, remove
+a row, rotate the epoch or dispatch again to clear the hold. Verify both
+records agree and all unresolved sends are accounted for before transfer.
+
 ## Restricted client contract
 
 Configured leads use only these functions in the existing grant and ledger
@@ -106,6 +124,92 @@ There is no direct-table fallback.
 | `record_verified` | The reservation arguments and a verified `relay-reply:<decimal message ID>` text receipt |
 | `reserve_assignment` | Task UUID, effect UUID, generation integer, intent hash text and worker ID text |
 | `record_assignment` | The assignment arguments and a verified `relay-reply:<decimal message ID>` text receipt |
+| `reserve_wake_reply` | Canonical event ID text and intent hash text |
+| `record_wake_reply` | The wake arguments and an independently verified `relay-reply:<decimal message ID>` text receipt |
+
+## Optional staging DM replies
+
+Only in staging, set `SELFHOST_SHEPHERD_WRITER_REPLY_WORKSPACE` to the same
+reviewed workspace UUID as `SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE`. Only the
+Control and Relay App pilot repo IDs, names, workflows and lead names qualify.
+This is a runtime setting. Never add it to binding JSON. Use the resolved
+binding from `loadMcpOAuthConfig` for operator installation or transfer.
+The setting changes both the writer digest and the callback audience.
+Drain all claims and transfer to a fresh epoch before changing it in either
+direction. Verify a pre-change proof fails and a fresh test DM succeeds.
+
+The redeeming session alone may answer one verified original DM with
+existing consent. The primary chat can disable replies for its own inbox
+with `answer_reply_question` and `reply=false`, even during a freeze.
+Re-enabling or expanding consent is unavailable in writer mode. Do not answer worker reports, threaded DMs, private
+draft requests, approvals or sensitive questions. An active writer and
+the original proof are checked under lock before the single send. Confirm
+the DM pair, parent and immutable sender before sending. Afterward Control
+reads back the reply ID, sender, conversation, thread and exact text
+before committing both receipts. This does not establish recipient action.
+
+The optional installer creates a private `shepherd_dispatch.wake_replies`
+journal and a guard on writer changes. A null receipt blocks transfer,
+even after callback expiry. Freeze the writer and reconcile using independent
+Relay evidence. Do not resend or delete the reservation. Only an exact
+verified positive receipt for that event, intent and writer may settle during freeze.
+If independent evidence is unavailable, keep the hold. There is no automatic
+negative settlement. A pending reply prevents rotation even to disable
+the setting. Revoke consent immediately if needed. For definitive refusals
+only, obtain separate operator approval, stop senders, freeze and lock the
+exact writer row in a transaction, then require independently recorded
+transport evidence proving this intent was never sent. Match workspace,
+repo, epoch, user, agent, event, intent hash and a null receipt under lock.
+The table owner may set that single receipt to `operator-refused:` followed
+by the 64 lowercase hex SHA-256 digest of the retained evidence. Require
+one affected row, recheck before commit and audit separately. Expiry,
+absence from a page, connection failure and timeouts are insufficient.
+Never use this to retry the event. Runtime functions cannot do this.
+
+The installer adds a public writer-table trigger. Run Cloud import
+verification on the clean migration schema **before** installation. The
+strict migration manifest intentionally rejects the extra trigger after
+installation. Never disable the guard to pass a check. Keep imports on
+a separate clean target unless the manifest policy is reviewed separately.
+
+### Accepted DM without a local receipt
+
+1. Stop senders and freeze the original epoch. Keep that lane and its
+   resolved configuration. Do not replay, resubscribe or rotate any pin.
+2. Obtain the original canonical event ID and subscription ID from the
+   delivery records and an independent Relay receipt linked to this send
+   by transport evidence. Confirm the receipt belongs to this event.
+   A similar reply, elapsed time or a matching message body alone does
+   not establish that relationship. Without this evidence keep the hold.
+3. In a separately authorized operator process, use the original binding
+   and the same trusted transport as the reminder reconciler. Call
+   [recoverWakeReceipt](../src/shepherd/wake-receipt.ts) with the operator
+   database, transport, resolved binding and the evidence shown below.
+   No callback credential, user-provided text, runtime grants or new
+   message are involved. Never expose this operation through MCP.
+
+   ```ts
+   const result = await recoverWakeReceipt(operatorDb, transport, binding, {
+     event, subscription, conversation, peerId, peerName, parent, receipt,
+   });
+   ```
+
+4. The helper authenticates the original sender and independently reads
+   the exact pair, root and reply. It recomputes the original intent
+   from the read-back text. The frozen writer, pin, reservation and
+   retained journal must all match. One transaction updates the journal
+   and records the single positive receipt. An expired journal returns
+   `journal: "expired"` and is never recreated. Retain the evidence and
+   verify the exact receipt in the private journal before any transfer.
+   A mismatch or error leaves the hold. The tests simulate lost receipt
+   commits both with and without the event row.
+5. Revoking reply consent stops new assignments and reminders. Prior pending sends of either kind still
+   use read-only receipt reconciliation for this staging setting, even
+   while frozen. They never use the operator wake reply helper.
+
+Grant the two wake functions separately from worker
+assignment functions. Never grant runtime table access or trigger ownership.
+Older installations need a reviewed upgrade before using this path.
 
 ## Optional database installation
 

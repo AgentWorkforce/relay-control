@@ -42,7 +42,10 @@ const binding = z.strictObject({
     cwd: z.string().startsWith("/").max(512).refine(p => !p.split("/").includes("..")) })).max(16).default([]),
 });
 // Runtime-only scope. The strict binding JSON cannot opt into a staging capability.
-export type ShepherdBinding = z.infer<typeof binding> & { stagingEventTriageWorkspace?: string };
+export type ShepherdBinding = z.infer<typeof binding> & {
+  stagingEventTriageWorkspace?: string;
+  stagingWriterReplies?: true;
+};
 
 export function parseShepherds(raw?: string): ShepherdBinding[] {
   if (!raw) return [];
@@ -51,7 +54,7 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
     const used = new Set<string>();
     for (const row of rows) {
       if (row.writerEpoch !== undefined && (row.mode !== "lead" || !row.wakeSubscriptionIds?.length ||
-          row.automationIdentityIds.length || row.workerPilot || row.wakeOnlyIdentityId || row.targets.length)) throw Error();
+          row.automationIdentityIds.length || row.workerPilot || row.targets.length)) throw Error();
       if (row.assignmentWorkers) {
         const ids = new Set<string>(), names = new Set<string>();
         if (!row.writerEpoch) throw Error();
@@ -74,7 +77,7 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
       }
       if (row.mode === "observe" && row.targets.length) throw Error();
       if (row.wakeSubscriptionIds && row.automationIdentityIds.length) throw Error();
-      if (row.wakeOnlyIdentityId && (row.mode !== "observe" || !row.wakeSubscriptionIds)) throw Error();
+      if (row.wakeOnlyIdentityId && (!row.wakeSubscriptionIds || (row.mode !== "observe" && !row.writerEpoch))) throw Error();
       const ids = [row.identityId, ...row.automationIdentityIds, row.participantId];
       if (row.wakeOnlyIdentityId) ids.push(row.wakeOnlyIdentityId);
       for (const key of [...(row.wakeSubscriptionIds ?? []),...ids.map(value => value.toLowerCase()),
