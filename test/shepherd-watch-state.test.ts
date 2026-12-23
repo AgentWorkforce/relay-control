@@ -666,3 +666,18 @@ test("discovering an independently verified final push later does not invalidate
   assert.equal((await get()).revision,1);
   await run({...close,head,revision:1});
 });
+
+test("a same-head reopen does not erase failing CI hidden by a concurrent task edit",async t=>{
+  const {now,apply,run,proof,refresh,check,close}=await readinessFixture(t,"pulls");
+  await apply();
+  await run({...refresh,revision:0,approvalRef:"before"},proof);
+  const started=now();
+  await run({...check,revision:1});
+  await apply({ci:"failing",ready:false},started);
+  await apply({terminal:{state:"closed",closedAt:now().toISOString(),mergeCommit:null},
+    ci:"unknown",ready:false,stale:null,unresolved:null});
+  await assert.rejects(run({...refresh,revision:3},proof),/verification_blocked/);
+  await apply();
+  await run({...refresh,revision:3},proof);
+  await run({...close,revision:4});
+});

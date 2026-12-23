@@ -350,7 +350,6 @@ async function resetHead(tx: SqlExecutor, r: Row, head: string) {
 // a missing item, and a later green scan never accept work on their own.
 type StoredWatchItem = WatchItem & { lastBlockedAt?: number; requiresPassingCi?: boolean };
 export function watchReasons(item: StoredWatchItem, workflow: "pulls" | "branches") {
-  if (workflow==="pulls" && item.terminal) return [];
   const reasons: string[] = [];
   if (item.ci === "failing" || item.ci === "pending" || (item.ci === "unknown" && item.requiresPassingCi))
     reasons.push("ci_" + item.ci);
