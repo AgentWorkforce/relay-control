@@ -308,6 +308,26 @@ reads only where the installation grants them. With Actions disabled,
 disabled, `deployments` and `deployment_statuses` return
 `github_deployments_unavailable`.
 
+For a branch workflow, use `shepherd_github` with
+`{"action":"review_snapshot","branch":"review/example","baseBranch":"alpha","sha":"<full review head>","number":123}`.
+Use the Actions run ID as the number. Confirm the intended target from
+the round before choosing main or alpha. The automatic branch watch
+compares against main only. Its comparison cannot establish alpha freshness.
+
+The response verifies one dispatched Desktop, Agent or Mobile CI run
+against the current review ref, snapshot branch naming convention, sole
+parent and identical source tree. The snapshot branch may already be
+deleted. The run status and attempt are a point-in-time observation.
+`commitsBehind` counts commits unique to the selected base. A positive
+count means the review ref lacks changes on that base. A clean tree
+merge can still encounter a conflict when replaying individual commits.
+
+Check the current workflow ID and definition, latest applicable dispatch,
+selected lanes, job pages for the reported attempt and any deferred lanes.
+Repeat after checking jobs to catch a changed base, head or rerun.
+Do not accept a queued or missing run, or substitute one snapshot for
+another. This read gives no review approval or authority to land.
+
 For a short interactive review, use `shepherd_github` with
 `{"action":"pull_evidence","numbers":[681,682]}`. Request one to four
 distinct PR numbers from this repository. One pinned GraphQL request

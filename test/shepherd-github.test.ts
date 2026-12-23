@@ -250,3 +250,83 @@ test("pull evidence reports unknown checks, incomplete pages and absent merge re
   assert.equal(rows[1]!.rollup,null);
   assert.equal(rows[1]!.mergeCommit,null);
 });
+
+const review = { action: "review_snapshot", number: 100, branch: "review/app", baseBranch: "alpha", sha };
+const appScope = { ...scope, workflow: "branches" as const };
+function snapshotData() {
+  const tip = "b".repeat(40), tree = "c".repeat(40), baseOid = "d".repeat(40);
+  const run = {
+    id: 100, head_sha: tip, head_commit: { id: tip, tree_id: tree, message: "CI snapshot (flows/ci.flow.ts)" },
+    head_branch: "ci/" + tip.slice(0, 12), repository: repo, head_repository: repo, event: "workflow_dispatch",
+    name: "Desktop CI", path: ".github/workflows/desktop-ci.yml", workflow_id: 1200,
+    run_attempt: 2, status: "completed", conclusion: "success", logs_url: token,
+  };
+  const node = {
+    id: repo.node_id, nameWithOwner: repo.full_name,
+    source: { prefix: "refs/heads/", name: review.branch, target: { oid: sha, tree: { oid: tree } },
+      compare: { aheadBy: 3, behindBy: 1, headTarget: { oid: baseOid }, baseTarget: { oid: sha } } },
+    base: { prefix: "refs/heads/", name: "alpha", target: { oid: baseOid } },
+    snapshot: { oid: tip, tree: { oid: tree }, parents: { totalCount: 1, nodes: [{ oid: sha }] } },
+  };
+  return { tip, tree, baseOid, node, run };
+}
+
+test("review snapshot links a dispatch to a single exact source and reports base drift separately", async () => {
+  const { run, node, tip, tree, baseOid } = snapshotData();
+  const f = fixture([repo, run, { data: { node } }]);
+  const result = await runShepherdGithub(f.context, appScope, review);
+  assert.deepEqual(f.calls.map(c => c.url), [base, base+"/actions/runs/100", "https://api.github.com/graphql"]);
+  assert.deepEqual(JSON.parse(String(f.calls[2]!.init!.body)).variables,
+    { id: repo.node_id, branch: "refs/heads/review/app", base: "refs/heads/alpha", snapshot: tip });
+  assert.deepEqual(result.evidence, { head: sha, snapshot: tip, tree, baseBranch: "alpha", base: baseOid,
+    commitsBehind: 3, commitsAhead: 1, workflowId: 1200, workflow: "Desktop CI", run: 100, attempt: 2,
+    status: "completed", conclusion: "success" });
+  assert.doesNotMatch(JSON.stringify(result), /private-connection-token|logs_url|ready":true/);
+});
+
+test("review snapshot rejects absent pins, incorrect scope and inputs before requesting a token", async () => {
+  const f = fixture([]);
+  for (const input of [{...review, baseBranch: undefined}, {...review, number: undefined}, {...review, branch: "main"},
+    {...review, sha: undefined}, {...review, baseBranch:"other"}, {...review, page:1}, {...review, attempt:1},
+    {action:"branch",branch:"review/app",baseBranch:"main"}]) {
+    assert.deepEqual(await runShepherdGithub(f.context, appScope, input), {error:"invalid_github_request"});
+  }
+  assert.deepEqual(await f.run(review), {error:"invalid_github_request"});
+  const context = {...f.context, shepherdGithub: () => ({allowed:true, optionalReads:[], ...f.context.taskGithub!})} as McpContext;
+  assert.deepEqual(await runShepherdGithub(context, appScope, review), {error:"github_actions_unavailable"});
+  assert.deepEqual(f.lookups, []);
+});
+
+test("review snapshot rejects a moved head, fork, unrelated run, shared or changed tree and incomplete comparison", async () => {
+  const mutations: ((f:ReturnType<typeof snapshotData>)=>void)[] = [
+    f=>f.run.head_repository={...repo,id:321}, f=>f.run.head_branch="main", f=>f.run.id++,
+    f=>f.run.head_commit.tree_id=sha, f=>f.node.snapshot.tree.oid=sha, f=>f.run.event="push",
+    f=>f.node.id="other", f=>f.node.snapshot.parents.totalCount++, f=>f.node.snapshot.parents.nodes[0]!.oid=f.tip,
+    f=>f.node.source.target.oid=f.tip, f=>f.node.source.compare.headTarget.oid=sha, f=>f.node.base.name="main",
+    f=>f.run.path=".github/workflows/other.yml", f=>f.node.source.name="review/elsewhere",
+  ];
+  for(const mutate of mutations) {
+    const data=snapshotData();
+    mutate(data);
+    const f=fixture([repo,data.run,{data:{node:data.node}}]);
+    assert.deepEqual(await runShepherdGithub(f.context,appScope,review),{error:"github_unavailable"});
+  }
+});
+
+test("snapshot discovery accepts watched Unicode and plus refs only as GraphQL variables", async () => {
+  const branch = "review/naïve+修正";
+  const { run, node, tip } = snapshotData();
+  node.source.name = branch;
+  const f = fixture([repo, run, { data: { node } }]);
+  const result = await runShepherdGithub(f.context, appScope, { ...review, branch });
+  assert.equal((result.evidence as {snapshot?:string})?.snapshot, tip);
+  const request = JSON.parse(String(f.calls[2]!.init!.body));
+  assert.equal(request.variables.branch, "refs/heads/" + branch);
+  assert.ok(!request.query.includes(branch));
+  const denied = fixture([]);
+  for (const action of ["branch", "commits", "runs"])
+    assert.deepEqual(await denied.run({action,branch}), {error:"invalid_github_request"});
+  for (const name of ["review/../bad", "review/.hide", "review/bad.lock", "review/a?b", "review//bad"])
+    assert.deepEqual(await runShepherdGithub(denied.context,appScope,{...review,branch:name}),{error:"invalid_github_request"});
+  assert.deepEqual(denied.lookups, []);
+});

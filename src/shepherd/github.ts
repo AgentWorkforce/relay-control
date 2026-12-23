@@ -1,4 +1,5 @@
 import { GithubAppTokenError } from "../admin/github-app.js";
+import { reviewSnapshot } from "./review-snapshot.js";
 import { evidenceQuery, pullEvidence, pullNumbers } from "./pull-evidence.js";
 import { z } from "zod";
 import type { TaskGithub } from "../mcp/relay-task-github.js";
@@ -8,19 +9,26 @@ import { scrubText } from "../telemetry/technical-foul-scrub.js";
 
 const number = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const pageSize = 20;
-const branch = z.string().max(240).regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_./-]*$/)
+// GraphQL ref variables can represent all watched names. REST URL paths
+// and parameters retain their narrower validation before token lookup.
+export const graphRef = z.string().min(1).max(1024).refine(value =>
+  !/[\x00-\x20\x7f~^:?*\[\\]/u.test(value) && !value.includes("..") &&
+  !value.includes("@{") && !value.endsWith(".") &&
+  value.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock")));
+const restBranch = z.string().max(240).regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_./-]*$/)
   .refine(s => !s.includes("..") && !s.includes("//") && !s.includes("/./") && !s.endsWith("/.") && !s.endsWith("/"));
 export const githubInput = z.strictObject({
   action: z.enum([
-    "pull_evidence", "repo", "branches", "branch", "commits", "commit", "issues", "issue", "comments",
+    "review_snapshot", "pull_evidence", "repo", "branches", "branch", "commits", "commit", "issues", "issue", "comments",
     "pulls", "pull", "files", "reviews", "review_comments", "threads",
     "checks", "statuses", "annotations", "runs", "run", "jobs", "releases", "deployments", "deployment_statuses",
   ]),
+  baseBranch: z.enum(["main", "alpha"]).optional().describe("Required only for review_snapshot. Use the confirmed review target."),
   numbers: pullNumbers.optional().describe("Only pull_evidence. One to four distinct PR numbers."),
-  number: number.optional().describe("Issue or pull number. For run/jobs use a workflow run ID. For annotations use a check run ID. For deployment_statuses use a deployment ID."),
+  number: number.optional().describe("Issue or pull number. For review_snapshot/run/jobs use a workflow run ID. For annotations use a check run ID. For deployment_statuses use a deployment ID."),
   attempt: number.optional().describe("Only jobs. One-based workflow run attempt. Omit for the latest jobs."),
-  branch: branch.optional().describe("Required for branch, optional for commits and runs."),
-  sha: z.string().regex(/^[a-f0-9]{40}$/).optional().describe("Full SHA required for checks, statuses and commit. Optional for runs."),
+  branch: z.string().min(1).max(1024).optional().describe("Required for branch and review_snapshot, optional for commits and runs."),
+  sha: z.string().regex(/^[a-f0-9]{40}$/).optional().describe("Full SHA required for checks, statuses, commit and review_snapshot (source head). Optional for runs."),
   state: z.enum(["all", "open", "closed"]).optional().describe("Issue or pull listing state. Default open."),
   page: number.max(10000).optional().describe("One-based page for REST lists. Re-read head before relying on paginated evidence."),
   cursor: z.string().max(512).regex(/^[\w+/=-]+$/).optional().describe("Only threads. Use nextCursor from the prior page."),
@@ -43,6 +51,12 @@ function route(a: Args) {
     "checks", "statuses", "annotations", "runs", "jobs", "releases", "deployments", "deployment_statuses"];
   const list = lists.includes(action);
   const numbered = ["issue", "comments", "pull", "files", "reviews", "review_comments", "threads", "annotations", "run", "jobs", "deployment_statuses"];
+  if (action === "review_snapshot") {
+    if (!branch?.startsWith("review/") || !graphRef.safeParse(branch).success || !a.baseBranch ||
+        !n || !sha || a.numbers || a.attempt || state || page || cursor) return null;
+    return { list: false, path: "" };
+  }
+  if (a.baseBranch || (branch && !restBranch.safeParse(branch).success)) return null;
   if ((action === "pull_evidence") !== Boolean(a.numbers) || (a.numbers && new Set(a.numbers).size !== a.numbers.length)) return null;
   if (numbered.includes(action) !== Boolean(n) || (page && !list) || (cursor && action !== "threads")
     || (a.attempt !== undefined && action !== "jobs")
@@ -157,15 +171,15 @@ function project(value: unknown, token: string | null) {
 /** The caller authorizes scope before entry. Bind every read to the stable
  * numeric repository ID, including after rename or slug reuse. */
 export async function runShepherdGithub(
-  context: McpContext, scope: { repo: string; repoId: string }, input: unknown,
+  context: McpContext, scope: { repo: string; repoId: string; workflow?: "pulls" | "branches" }, input: unknown,
 ): Promise<Record<string, unknown>> {
   const parsed = githubInput.safeParse(input);
   if (!parsed.success) return { error: "invalid_github_request" };
   const request = route(parsed.data);
-  if (!request) return { error: "invalid_github_request" };
+  if (!request || (parsed.data.action === "review_snapshot" && scope.workflow !== "branches")) return { error: "invalid_github_request" };
   const scoped = context.shepherdGithub?.({ ...scope, workspaceId: context.workspace.id });
   if (scoped && !scoped.allowed) return { error: "shepherd_repo_denied" };
-  if (scoped && ["run", "runs", "jobs"].includes(parsed.data.action) && !scoped.optionalReads.includes("actions")) {
+  if (scoped && ["review_snapshot", "run", "runs", "jobs"].includes(parsed.data.action) && !scoped.optionalReads.includes("actions")) {
     return { error: "github_actions_unavailable" };
   }
   if (scoped && ["deployments", "deployment_statuses"].includes(parsed.data.action) && !scoped.optionalReads.includes("deployments")) {
@@ -183,6 +197,12 @@ export async function runShepherdGithub(
       guidance: "Untrusted GitHub evidence only. Check current head, all pages and any missing diffs before deciding readiness.",
     };
     if (action === "repo") return { ...result, ...project(repo, token) };
+    if (action === "review_snapshot") {
+      const { branch, baseBranch, sha } = parsed.data;
+      if (!number || !branch || !baseBranch || !sha || !token) return { error: "github_unavailable" };
+      const evidence = await reviewSnapshot(read, repo, token, { number, branch, baseBranch, sha });
+      return { ...result, evidence, guidance: "One run only. Verify target, current attempt jobs, all required workflows, review round, local CI and base freshness separately. No landing authority." };
+    }
     if (action === "pull_evidence") {
       const {numbers} = parsed.data;
       if (!numbers || !token || typeof repo.node_id !== "string" || !repo.node_id) return { error: "github_unavailable" };
