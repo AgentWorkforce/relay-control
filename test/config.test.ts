@@ -46,6 +46,20 @@ test("approval environment defaults to production and validates stage names", ()
   assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_ENVIRONMENT: "Preview !" }));
 });
 
+test("Cloud's dashboard workspace selector leaves both Control MCP reader modes unchanged", () => {
+  for (const mode of ["true", "false"]) {
+    const env = { ...completeEnv, SESSION_READ_API_MCP_READS: mode };
+    const baseline = loadConfig(env);
+    const selected = loadConfig({
+      ...env,
+      SESSIONS_READ_96BULLS_DASHBOARD_RECORDED_WORKSPACE: "11111111-2222-4333-8444-555555555555",
+    });
+    assert.equal(selected.sessionReadMcpReads, mode === "true");
+    assert.deepEqual(selected.sessionReadApi, baseline.sessionReadApi);
+    assert.equal(selected.relayhistoryUrl, baseline.relayhistoryUrl);
+  }
+});
+
 test("customer support uses an optional complete dedicated service connection, never a customer allowlist", () => {
   assert.equal(loadConfig(completeEnv).customerSupport, null);
   const support = { SELFHOST_CUSTOMER_SUPPORT_URL: "https://support.example.test/", SELFHOST_CUSTOMER_SUPPORT_TOKEN: "s".repeat(32) };
@@ -182,6 +196,18 @@ test("SELFHOST_RELAY_NODE_SELF_MINT defaults on and is strictly boolean", () => 
   }
   for (const bad of ["yes", "no", "disabled", "2"]) {
     assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_RELAY_NODE_SELF_MINT: bad }), /SELFHOST_RELAY_NODE_SELF_MINT/, bad);
+  }
+});
+
+test("SELFHOST_TEAM_SYNC_BACKFILL defaults off and is strictly boolean", () => {
+  assert.equal(loadConfig(completeEnv).teamSyncBackfill, false);
+  for (const off of ["", "  ", "false"]) {
+    assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: off }).teamSyncBackfill, false, off);
+  }
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: "true" }).teamSyncBackfill, true);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: " true " }).teamSyncBackfill, true);
+  for (const bad of ["1", "on", "yes", "TRUE"]) {
+    assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: bad }), /SELFHOST_TEAM_SYNC_BACKFILL/, bad);
   }
 });
 

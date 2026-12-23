@@ -172,6 +172,7 @@ type Dispatch = {
   manualProof?: string;
 };
 type Details = {
+  latestCiFailure?: { head: string; observedAt: string };
   resources: string[];
   dependencies: string[];
   links: string[];
@@ -335,6 +336,19 @@ async function save(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date) {
   );
   r.revision++;
 }
+// Only the verified watch may attach a CI observation. Do not replace the
+// task's review head, next step, ownership, or schedule with a wake's data.
+export async function recordTriageFailure(tx: SqlExecutor, s: LedgerScope, taskId: string, head: string,
+  observedAt: string, now: Date) {
+  const r = await load(tx, s, taskId, true);
+  if (closed(r) || r.owner_agent_id || r.spawn_id) fail("triage_unavailable");
+  const failure = { head, observedAt };
+  if (r.details.latestCiFailure?.head === head && r.details.latestCiFailure.observedAt === observedAt) return;
+  r.details.latestCiFailure = failure;
+  await save(tx, s, r, now);
+  await audit(tx, s, r, now, "ci_failure", failure);
+}
+
 async function resetHead(tx: SqlExecutor, r: Row, head: string) {
   const d = r.details;
   if (r.pr_url && d.head) d.reviewRequired = true;

@@ -71,6 +71,7 @@ async function startHistory(t: TestContext) {
   const sessions: Session[] = [];
   const overrides = new Map<string, (request: IncomingMessage, url: URL) => {
     status?: number;
+    waitFor?: Promise<void>;
     body?: unknown;
     /** A null value removes the header (for example, the workspace attestation). */
     headers?: Record<string, string | null>;
@@ -146,6 +147,7 @@ async function startHistory(t: TestContext) {
     if (scope) response.setHeader("x-relayhistory-workspace-id", scope);
     const override = overrides.get(url.pathname)?.(request, url);
     if (override) {
+      if (override.waitFor) await override.waitFor;
       const delayMs = (override as { delayMs?: number }).delayMs;
       if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
       if (response.destroyed || response.writableEnded) return;
@@ -525,6 +527,180 @@ test("an unattested or mis-attested History response is never returned", async (
   assert(!JSON.stringify(unattested.body).includes("Beta secret"));
 });
 
+const PER_SESSION_RESOURCES = ["events", "turns", "summary", "timing", "catalog"] as const;
+
+test("per-session reads: an upstream 503 stays a retryable 503 and passes a numeric Retry-After through", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const base = `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1`;
+  for (const resource of PER_SESSION_RESOURCES) {
+    const upstream = `/v1/sessions/alpha-1/${resource}`;
+    for (const [retryAfter, expected] of [
+      ["7", "7"],
+      [undefined, null],
+      // Only delta-seconds pass; a date or junk is dropped, never guessed at.
+      ["Wed, 21 Oct 2026 07:28:00 GMT", null],
+      ["-1", null],
+      ["0", "0"],
+      // Dashboard reads retain the six-digit contract. Live refusals cap at four.
+      ["999999", "999999"],
+      ["9999999", null],
+    ] as const) {
+      env.history.overrides.set(upstream, () => ({
+        status: 503,
+        headers: retryAfter === undefined ? {} as Record<string, string> : { "retry-after": retryAfter as string },
+        body: { error: { code: "buffered_fenced" }, private: "must-not-echo" },
+      }));
+      const before = env.history.requests.length;
+      const response = await call(env.origin, `${base}/${resource}?source=codex`, { token });
+      const label = `${resource} retry-after ${JSON.stringify(retryAfter)}`;
+      assert.equal(response.status, 503, label);
+      assert.equal(response.headers.get("retry-after"), expected, label);
+      assert.equal(response.headers.get("cache-control"), "no-store", label);
+      assert.deepEqual(response.body, {
+        error: "relayhistory_session_failed",
+        stage: "read",
+        upstreamStatus: 503,
+        reason: "buffered_fenced",
+      }, label);
+      // One upstream read: a 503 is never retried inside the request.
+      assert.deepEqual(env.history.requests.slice(before).filter((entry) => entry.path.startsWith("/v1/"))
+        .map((entry) => entry.path), [upstream], label);
+    }
+    env.history.overrides.delete(upstream);
+  }
+});
+
+test("per-session reads: other upstream failures and attestation failures stay 502 without Retry-After or the body", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const base = `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1`;
+  for (const resource of PER_SESSION_RESOURCES) {
+    const upstream = `/v1/sessions/alpha-1/${resource}`;
+    const failures: Array<[string, { status?: number; headers: Record<string, string | null>; body: unknown }]> = [
+      ["500", { status: 500, headers: { "retry-after": "7" }, body: { private: "must-not-echo" } }],
+      ["502", { status: 502, headers: { "retry-after": "7" }, body: { private: "must-not-echo" } }],
+      ["unattested", { headers: { "x-relayhistory-workspace-id": null, "retry-after": "7" }, body: { private: "must-not-echo" } }],
+      ["mis-attested", { headers: { "x-relayhistory-workspace-id": env.beta, "retry-after": "7" }, body: { private: "must-not-echo" } }],
+    ];
+    for (const [name, failure] of failures) {
+      env.history.overrides.set(upstream, () => failure);
+      const response = await call(env.origin, `${base}/${resource}?source=codex`, { token });
+      const label = `${resource} ${name}`;
+      assert.equal(response.status, 502, label);
+      assert.equal(response.headers.get("retry-after"), null, label);
+      assert.equal(response.body.error, "relayhistory_session_failed", label);
+      assert(!JSON.stringify(response.body).includes("must-not-echo"), label);
+    }
+    env.history.overrides.delete(upstream);
+  }
+});
+
+test("dashboard reads: stalled 501, agent-filter 400 and 503 bodies time out without forwarding a retry hint", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const base = `/cloud/api/v1/workspaces/${env.alpha}/sessions`;
+  assert.equal((await call(env.origin, base, { token })).status, 200);
+  const realFetch = globalThis.fetch;
+  let status = 501;
+  let failure: Error = new DOMException("Deadline elapsed", "TimeoutError");
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin === env.history.origin && (url.pathname === "/v1/sessions" || url.pathname === "/v1/sessions/alpha-1/events")) {
+      return new Response(new ReadableStream({ start(controller) { controller.error(failure); } }), {
+        status, headers: { "retry-after": "9" },
+      });
+    }
+    return realFetch(input, init);
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  for (const code of [501, 400, 503]) {
+    status = code;
+    const path = code === 400 ? "?agent=builder" : "/alpha-1/events?source=codex";
+    const result = await call(env.origin, base + path, { token });
+    assert.equal(result.status, 503, String(code));
+    assert.equal(result.headers.get("retry-after"), null);
+    assert.deepEqual(result.body, { error: "relayhistory_session_failed", stage: "read", upstreamStatus: null });
+  }
+  failure = new SyntaxError("invalid JSON");
+  status = 501;
+  const unsupported = await call(env.origin, base + "/alpha-1/events?source=codex", { token });
+  assert.equal(unsupported.status, 501);
+  assert.equal(unsupported.body.reason, "unsupported_by_backend");
+  status = 400;
+  const rejected = await call(env.origin, base + "?agent=builder", { token });
+  assert.equal(rejected.status, 502);
+  assert.equal(rejected.body.upstreamStatus, 400);
+});
+
+test("per-session reads: an upstream read timeout is a retryable 503; other transport failures stay 502", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const base = `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1`;
+  // Hold a read credential first, so only the read itself is intercepted.
+  assert.equal((await call(env.origin, `/cloud/api/v1/workspaces/${env.alpha}/sessions`, { token })).status, 200);
+  const realFetch = globalThis.fetch;
+  let failure: Error | null = null;
+  let afterHeaders = false;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (failure && url.origin === env.history.origin && url.pathname.startsWith("/v1/sessions/alpha-1/")) {
+      if (!afterHeaders) throw failure;
+      return new Response(new ReadableStream({ start(controller) { controller.error(failure); } }), {
+        headers: { "x-relayhistory-workspace-id": env.alpha, "retry-after": "9" },
+      });
+    }
+    return realFetch(input, init);
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  for (const resource of PER_SESSION_RESOURCES) {
+    failure = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    const timedOut = await call(env.origin, `${base}/${resource}?source=codex`, { token });
+    assert.equal(timedOut.status, 503, `${resource} timeout`);
+    // No upstream Retry-After exists for a timeout, so none is invented.
+    assert.equal(timedOut.headers.get("retry-after"), null, `${resource} timeout`);
+    assert.deepEqual(timedOut.body, { error: "relayhistory_session_failed", stage: "read", upstreamStatus: null });
+
+    afterHeaders = true;
+    const delayedBody = await call(env.origin, `${base}/${resource}?source=codex`, { token });
+    assert.equal(delayedBody.status, 503, `${resource} body timeout`);
+    assert.deepEqual(delayedBody.body, timedOut.body);
+    assert.equal(delayedBody.headers.get("retry-after"), null);
+    failure = new DOMException("Cancelled", "AbortError");
+    const cancelled = await call(env.origin, `${base}/${resource}?source=codex`, { token });
+    assert.equal(cancelled.status, 502, `${resource} other abort`);
+    afterHeaders = false;
+    failure = new TypeError("fetch failed");
+    const unreachable = await call(env.origin, `${base}/${resource}?source=codex`, { token });
+    assert.equal(unreachable.status, 502, `${resource} network failure`);
+    assert.equal(unreachable.headers.get("retry-after"), null, `${resource} network failure`);
+    assert(!JSON.stringify(unreachable.body).includes("fetch failed"), `${resource} network failure`);
+  }
+  failure = null;
+  assert.equal((await call(env.origin, `${base}/events?source=codex`, { token })).status, 200);
+});
+
+test("per-session reads: a cursor the read API cannot continue answers 410 cursor_expired", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const base = `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1`;
+  for (const resource of ["events", "turns"] as const) {
+    env.history.overrides.set(`/v1/sessions/alpha-1/${resource}`, () => ({
+      status: 410, headers: { "retry-after": "7" }, body: { error: { code: "cursor_expired" }, private: "must-not-echo" },
+    }));
+    const response = await call(env.origin, `${base}/${resource}?source=codex&cursor=opaque-cursor`, { token });
+    assert.equal(response.status, 410, resource);
+    assert.equal(response.headers.get("retry-after"), null, resource);
+    assert.deepEqual(response.body, {
+      error: "cursor_expired",
+      message: "This session cursor has expired. Restart from the first page.",
+    }, resource);
+    env.history.overrides.delete(`/v1/sessions/alpha-1/${resource}`);
+  }
+});
+
 test("per-session events and turns with a missing or different attestation give 502 without the upstream body", async (t) => {
   const env = await setup(t);
   const token = await env.login(env.ownerId, env.alpha);
@@ -554,6 +730,17 @@ test("per-session events and turns with a missing or different attestation give 
     }
     env.history.overrides.delete(`/v1/sessions/alpha-1/${resource}`);
   }
+});
+
+test("the Control dashboard list rejects the direct reader's recorded-list parameter before forwarding", async t => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const before = env.history.requests.length;
+  const response = await call(env.origin,
+    `/cloud/api/v1/workspaces/${env.alpha}/sessions?includeShortSummary=recorded`, { token });
+  assert.equal(response.status, 400);
+  assert.equal(response.body.message, "Invalid session parameter: includeShortSummary");
+  assert.equal(env.history.requests.length, before);
 });
 
 test("members: names for the dashboard without a History read", async (t) => {
@@ -1623,11 +1810,11 @@ test("recorded summaries preserve provenance and workspace isolation through the
   env.history.overrides.set(upstream, () => ({ body: { summary: ready } }));
   const response = await call(env.origin, path, { token });
   assert.equal(response.status, 200);
-  assert.deepEqual(response.body, { summary: ready });
+  // No titles route on this backend (404): the summary is unchanged, with no title.
+  assert.deepEqual(response.body, { summary: ready, title: null });
   assert.ok(ready.summary.length > 320);
   assert.equal(response.headers.get("cache-control"), "no-store");
-  const request = env.history.requests.at(-1)!;
-  assert.equal(request.path, upstream);
+  const request = lastRequest(env.history.requests, (entry) => entry.path === upstream)!;
   assert.deepEqual(request.query, { source: "codex", kind: "short", workspace: env.alpha });
   // The read uses the internal issuer's read token, never the caller's own token.
   assert.match(request.token ?? "", /^rth_at_read_/);
@@ -1658,9 +1845,9 @@ test("recorded summaries fail closed on missing provenance, tenant attestation a
     assert.equal((await call(env.origin, path, { token })).status, 502);
   }
   env.history.overrides.set(upstream, () => ({ body: { summary: { status: "empty", kind: "short", state: null } } }));
-  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: { status: "empty", kind: "short", state: null } });
+  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: { status: "empty", kind: "short", state: null }, title: null });
   env.history.overrides.set(upstream, () => ({ status: 404, body: { error: "missing" } }));
-  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: { status: "empty", kind: "short", state: null } });
+  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: { status: "empty", kind: "short", state: null }, title: null });
   const reads = () => env.history.requests.filter((entry) => entry.path === upstream).length;
   for (const status of [401, 403, 501, 503]) {
     env.history.overrides.set(upstream, () => ({ status, body: { error: { code: "unsupported_by_backend", reason: "summary_unqualified" } } }));
@@ -1670,6 +1857,143 @@ test("recorded summaries fail closed on missing provenance, tenant attestation a
     // A 401 evicts the cached read token and retries once with a fresh handoff.
     assert.equal(reads(), before + (status === 401 ? 2 : 1));
   }
+});
+
+// The summary's brief title, from the read API's /v1/sessions/titles.
+
+const TITLES = "/v1/sessions/titles";
+const titlePage = (title = "Fix inbox scrolling") => ({
+  body: { titles: [{ source: "codex", sessionId: "alpha-1", title }], correlationId: "c" },
+});
+const readySummary = {
+  status: "ready", kind: "short", summary: "The agent is fixing inbox scrolling.",
+  model: "recorded-model", builtAt: "2026-11-02T18:00:00Z", state: null,
+};
+const emptySummary = { status: "empty", kind: "short", state: null };
+
+test("summary title: read beside the summary for the caller's workspace, with one read token", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const path = `/api/v1/workspaces/${env.alpha}/sessions/alpha-1/summary?source=codex&kind=short`;
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ body: { summary: readySummary } }));
+  env.history.overrides.set(TITLES, () => titlePage());
+  const response = await call(env.origin, path, { token });
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body, { summary: readySummary, title: "Fix inbox scrolling" });
+  const titles = lastRequest(env.history.requests, (entry) => entry.path === TITLES)!;
+  assert.deepEqual(titles.query, { key: "codex:alpha-1", workspace: env.alpha });
+  assert.deepEqual(titles.workspaceParams, [env.alpha]);
+  const summary = lastRequest(env.history.requests, (entry) => entry.path === "/v1/sessions/alpha-1/summary")!;
+  // The two reads run together on one minted read session.
+  assert.equal(env.history.mints, 1);
+  assert.equal(titles.token, summary.token);
+  assert.match(titles.token ?? "", /^rth_at_read_/);
+
+  // The stored title is served while the summary is empty (a brief later
+  // uploads made stale, which the summary read does not serve), or 404.
+  env.history.overrides.set(TITLES, () => titlePage("Older title"));
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ body: { summary: emptySummary } }));
+  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: emptySummary, title: "Older title" });
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ status: 404, body: {} }));
+  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: emptySummary, title: "Older title" });
+  // An in-band unsupported summary keeps its shape; the title stays beside it.
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ body: { summary: { status: "unsupported" } } }));
+  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: { status: "unsupported" }, title: "Older title" });
+
+  // Another workspace's path is refused before either read.
+  const before = env.history.requests.length;
+  const foreign = await call(env.origin, `/api/v1/workspaces/${env.beta}/sessions/beta-1/summary?source=claude`, { token });
+  assert.equal(foreign.status, 404);
+  assert.equal(env.history.requests.length, before);
+});
+
+test("summary title: a late 401 reuses the replacement read token", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const path = `/api/v1/workspaces/${env.alpha}/sessions/alpha-1/summary?source=codex`;
+  let releaseTitle!: () => void;
+  const retried = new Promise<void>(resolve => { releaseTitle = resolve; });
+  let summaries = 0;
+  let titles = 0;
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => {
+    if (++summaries === 1) return { status: 401, body: {} };
+    releaseTitle();
+    return { body: { summary: readySummary } };
+  });
+  env.history.overrides.set(TITLES, () => ++titles === 1
+    ? { status: 401, body: {}, waitFor: retried }
+    : titlePage());
+  const response = await call(env.origin, path, { token });
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body, { summary: readySummary, title: "Fix inbox scrolling" });
+  assert.equal(summaries, 2);
+  assert.equal(titles, 2);
+  assert.equal(env.history.mints, 2);
+});
+
+test("summary title: null when titles are not served, never a worse summary", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const path = `/api/v1/workspaces/${env.alpha}/sessions/alpha-1/summary?source=codex`;
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ body: { summary: readySummary } }));
+  for (const upstream of [
+    { status: 501, body: { error: { code: "unsupported_by_backend", reason: "brief_titles_workspace_not_enabled" } } },
+    { status: 501, body: { error: { code: "unsupported_by_backend", reason: "brief_titles_not_migrated" } } },
+    { status: 404, body: { error: { code: "not_found" } } },
+    { body: { titles: [], correlationId: "c" } },
+  ]) {
+    env.history.overrides.set(TITLES, () => upstream);
+    const response = await call(env.origin, path, { token });
+    assert.equal(response.status, 200, JSON.stringify(upstream));
+    assert.deepEqual(response.body, { summary: readySummary, title: null });
+  }
+  // A 501 keeps the cached read token.
+  assert.equal(env.history.mints, 1);
+
+  // A source that is no harness name has no titles key: no titles read.
+  const titleReads = env.history.requests.filter((entry) => entry.path === TITLES).length;
+  const odd = await call(env.origin, `/api/v1/workspaces/${env.alpha}/sessions/alpha-1/summary?source=Codex`, { token });
+  assert.deepEqual(odd.body, { summary: readySummary, title: null });
+  assert.equal(env.history.requests.filter((entry) => entry.path === TITLES).length, titleReads);
+
+  // The summary's own outcome comes first: a 501 summary is a 501 whatever the title read says.
+  env.history.overrides.set(TITLES, () => ({ body: { titles: "malformed" } }));
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({
+    status: 501, body: { error: { code: "unsupported_by_backend", reason: "summary_not_configured" } },
+  }));
+  const unsupported = await call(env.origin, path, { token });
+  assert.equal(unsupported.status, 501);
+  assert.equal(unsupported.body.reason, "summary_not_configured");
+});
+
+test("summary title: a malformed, misattributed or failed titles read fails closed", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const path = `/api/v1/workspaces/${env.alpha}/sessions/alpha-1/summary?source=codex`;
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ body: { summary: readySummary } }));
+  for (const titles of [
+    [{ source: "codex", sessionId: "beta-1", title: "Beta secret" }],
+    [{ source: "claude", sessionId: "alpha-1", title: "Beta secret" }],
+    [{ source: "codex", sessionId: "alpha-1", title: "A" }, { source: "codex", sessionId: "alpha-1", title: "B" }],
+    [{ source: "codex", sessionId: "alpha-1", title: " " }],
+    [{ source: "codex", sessionId: "alpha-1", title: "x".repeat(91) }],
+    "not-a-list",
+  ]) {
+    env.history.overrides.set(TITLES, () => ({ body: { titles } }));
+    const result = await call(env.origin, path, { token });
+    assert.equal(result.status, 502, JSON.stringify(titles));
+    assert(!JSON.stringify(result.body).includes("Beta secret"));
+    assert(!JSON.stringify(result.body).includes("inbox scrolling"));
+  }
+  for (const attestation of [env.beta, ""]) {
+    env.history.overrides.set(TITLES, () => ({ ...titlePage(), headers: { "x-relayhistory-workspace-id": attestation } }));
+    assert.equal((await call(env.origin, path, { token })).status, 502, `attestation=${attestation}`);
+  }
+  // The same read API refusing or unavailable answers as the summary would.
+  env.history.overrides.set(TITLES, () => ({ status: 503, body: {} }));
+  assert.equal((await call(env.origin, path, { token })).status, 503);
+  env.history.overrides.set(TITLES, () => ({ status: 400, body: { error: { code: "bad_request" } } }));
+  assert.equal((await call(env.origin, path, { token })).status, 502);
 });
 
 // Usage page (docs/usage.md): owner-only, counts only.

@@ -22,8 +22,9 @@ export type NewWorkspaceOptions = {
  * implicit default, so its history trigger records it as of creation: the
  * as-of decision for a session accepted in this workspace reads that row.
  * Without it, or for a workspace made before this, there is no row: it stays
- * off until an operator turns it on (PATCH .../session-audience), which
- * records the switch at that instant.
+ * off until an operator turns it on (PATCH .../session-audience), or the
+ * opt-in backfill does (SELFHOST_TEAM_SYNC_BACKFILL, src/teams/team-sync-backfill.ts),
+ * which records the switch at that instant.
  */
 export async function insertWorkspace(tx: SqlExecutor, workspace: {
   id: string;

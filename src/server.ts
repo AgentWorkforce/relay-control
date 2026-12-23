@@ -70,6 +70,7 @@ import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
 import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_HUNG_MS, DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewalQueue, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
 import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
 import { directoryRenewalWorkspaceIds, syncTeamDirectory } from "./teams/directory-sync.js";
+import { teamSyncBackfill } from "./teams/team-sync-backfill.js";
 import { createMessagingPolicySync, relaycastMessagingPolicyEngine } from "./messaging/messaging-policy-sync.js";
 
 const config = loadConfig();
@@ -299,6 +300,14 @@ const audienceEngine = sessionAudienceEngine(config, database, {
   log: (event, fields) => console.error(`[session-audience] ${event}`, fields),
 });
 let audienceRecoveryTimer: ReturnType<typeof setInterval> | null = null;
+// Team sync on for workspaces that never chose: off unless SELFHOST_TEAM_SYNC_BACKFILL=true, and only
+// where per-session access is configured (docs/team-scoped-sessions.md, "Backfilling existing workspaces").
+const teamSyncBackfillPass = teamSyncBackfill({
+  database,
+  enabled: config.teamSyncBackfill === true,
+  sessionAccess: sessionAccessConfigured(config),
+  log: (event, fields) => console.log(`[session-audience] ${event}`, fields),
+});
 // Messaging policy push to the Relaycast engine: off unless SELFHOST_MESSAGING_POLICY_SYNC=true,
 // which config validation allows only with RELAYCAST_INTERNAL_SECRET (docs/messaging-scope.md).
 const messagingPolicySync = config.messagingPolicySync && identityConfig.relaycastInternalSecret
@@ -380,6 +389,7 @@ async function start(): Promise<void> {
   if (bootstrapAbort.signal.aborted) return;
   directoryRenewalTimer = startDirectoryRenewal();
   messagingPolicySync?.start();
+  teamSyncBackfillPass.start();
   if (audienceEngine) {
     // Recovery of open fence, revoke and default obligations (deny-only; never as the person).
     let recovering = false;
@@ -430,6 +440,7 @@ async function start(): Promise<void> {
     },
     replicas: { enabled: replicas.config.enabled },
     messagingPolicySync: messagingPolicySync !== null,
+    teamSyncBackfill: config.teamSyncBackfill === true,
   });
   emitServiceStarted(analytics, {
     componentVersion: relaycontrolVersion,
@@ -539,6 +550,8 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   // Waits briefly for running pushes, then releases the leases this replica still holds.
   const messagingPolicySyncStopped = messagingPolicySync?.stop();
   if (audienceRecoveryTimer) clearInterval(audienceRecoveryTimer);
+  // Lets the batch in flight commit (each is bounded to a few seconds); no new batch starts.
+  const teamSyncBackfillStopped = teamSyncBackfillPass.stop();
   if (connectExpiryTimer) clearInterval(connectExpiryTimer);
   if (connectWakeTimer) clearInterval(connectWakeTimer);
   if (assistantTimer) clearInterval(assistantTimer);
@@ -560,7 +573,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await chatEventsWorker?.stop();
   await factory.stop();
   identity.stop();
-  await Promise.all([httpStopped, tlsStopped, inboxStopped, messagingPolicySyncStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
+  await Promise.all([httpStopped, tlsStopped, inboxStopped, messagingPolicySyncStopped, teamSyncBackfillStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
   await inboxMaintenance.close();
   process.exit(0);
 }

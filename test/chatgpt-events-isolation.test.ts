@@ -86,6 +86,47 @@ test("history binds encrypted messages to the original Relaycast realm at captur
   assert.ok((await rows()).every(r => r.status==="refused" && !r.payload_ciphertext && !r.consumed_at));
 });
 
+test("History discovery follows the connected grant while writes require an assigned session", async t => {
+  const f = await shepherdFixture(t);
+  const name = "save_shepherd_history";
+  const args = { kind: "handoff", key: "handoff-1", summary: "Check CI", source: "review" };
+  const list = async (session?: string) => (await f.rpc("tools/list", {}, session)).tools.filter(
+    (tool: { name: string }) => tool.name === name,
+  );
+  const denied = async (session?: string) =>
+    assert.equal((await f.rpc("tools/call", { name, arguments: args }, session)).isError, true);
+  assert.deepEqual(await list(), []);
+  await denied("work");
+  f.binding.historySync = "activity";
+  for (const field of ["workspaceId", "userId", "grantId"] as const) {
+    const original = f.binding[field];
+    f.binding[field] = randomUUID();
+    assert.deepEqual(await list(), [], field);
+    f.binding[field] = original;
+  }
+  const catalog = await list();
+  assert.equal(catalog.length, 1);
+  for (const value of [f.binding.identityId, f.binding.participantId, f.binding.repo, f.binding.agentName,
+    f.binding.workspaceId, f.binding.userId, f.binding.grantId]) assert.ok(!JSON.stringify(catalog).includes(value));
+  assert.deepEqual(await list("work"), catalog);
+  await denied();
+  await denied("unassigned");
+  f.binding.historySync = "messages";
+  assert.deepEqual(await list("unassigned"), catalog);
+  assert.deepEqual((await f.database.query("SELECT 1 FROM shepherd_history_outbox")).rows, []);
+  assert.equal((await f.tool(name, args, "work")).queued, true);
+});
+
+test("Events-only consent excludes History even for a configured grant", async t => {
+  const f = await fixture(t, ["relay:events"]);
+  const { workspaceId, userId, grantId } = f.owner;
+  f.shepherds.push(...parseShepherds(JSON.stringify([{
+    workspaceId, userId, grantId, identityId: randomUUID(), participantId: randomUUID(),
+    agentName: "gpt-repo-example", agentId: "example", repo: "acme/repo", repoId: "42", historySync: "activity",
+  }])));
+  assert.ok(!(await f.rpc("tools/list")).tools.some((tool: { name: string }) => tool.name === "save_shepherd_history"));
+});
+
 test("pinned history captures explicit notes and opted-in trusted DMs before callback", async t => {
   const f = await fixture(t);
   const agent = "gpt-repo-history";
@@ -109,7 +150,7 @@ test("pinned history captures explicit notes and opted-in trusted DMs before cal
   assert.deepEqual(await rows(), []);
   binding.historySync = "activity";
   assert.equal(await available("lead"), true);
-  assert.equal(await available("peer"), false);
+  assert.equal(await available("peer"), true);
   assert.equal((await f.tool("relay_events_status", {}, "peer")).session_history, undefined);
   const activity = (await status()).session_history;
   assert.equal(activity.mode, "activity");

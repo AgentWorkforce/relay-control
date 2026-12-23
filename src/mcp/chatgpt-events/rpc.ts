@@ -1,5 +1,6 @@
 import { wakeDiagnostic } from "./wake-diagnostic.js";
-import { wakeTool } from "./shepherd-wake.js";
+import { TRIAGE_TOOL, triageEnabled } from "../../shepherd/event-triage.js";
+import { wakeTool, triageInput } from "./shepherd-wake.js";
 import { registerShepherdTools } from "../../shepherd/tools.js";
 import { enqueueHistory, historyProgress } from "../../shepherd/history.js";
 import { historySessionId, noteRecord, toolRecords, type RelayHistoryRecord } from "../../shepherd/history-records.js";
@@ -89,7 +90,13 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     }
   }
   const oauth = context.oauth!;
+  const canTriage = (method === "tools/list" || (method === "tools/call" && params.name === TRIAGE_TOOL)) &&
+    oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE) && service.shepherds.some(b =>
+      triageEnabled(b) && b.grantId === oauth.access.grantId && b.workspaceId === context.workspace.id &&
+      b.userId === oauth.access.principal.userId);
+  const triage = method === "tools/call" && params.name === TRIAGE_TOOL;
   const session = chatSessionHash(params, headers);
+  if (triage && (!session || !canTriage)) return error(-32003, "This operation requires an eligible wake.");
   if (!session && aliasRead) wakeDiagnostic("read_no_session");
   if (!session && autoReply) wakeDiagnostic("reply_no_session");
   const relay = context.workspace.relaycastWorkspaceId;
@@ -111,6 +118,14 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         if (row.named && service.shepherds.some(b => b.grantId === grant && b.wakeOnlyIdentityId === row.named))
           return row.named;
       });
+      if (triage) {
+        if (route) return ok(await wakeTool(service, context, session, TRIAGE_TOOL, args, false,
+          route === "pooled" ? undefined : {kind:"secondary", id:route}));
+        const current = await service.resolveSession(oauth, session, relay);
+        if (!current || current.id !== assigned(service.shepherds, oauth, current)?.identityId)
+          return error(-32003, "This operation requires an eligible wake.");
+        return ok(await wakeTool(service, context, session, TRIAGE_TOOL, args, false, {kind:"primary", id:current.id}));
+      }
       if (route && route !== "pooled") {
         if (method !== "tools/call" || (params.name !== "get_event" && params.name !== "send_relay_message"))
           return error(-32003, "This session is restricted to its wake.");
@@ -219,8 +234,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
   async function tools(): Promise<Response> {
     const sdk = new McpServer(SERVER, { instructions: INSTRUCTIONS });
     const tool = String(params.name);
-    const current = service.shepherds.length && session &&
-      (method === "tools/call" || service.shepherds.some(b => b.historySync))
+    const current = service.shepherds.length && session && method === "tools/call"
       ? await service.resolveSession(oauth, session, relay) : null;
     const pinned = assigned(service.shepherds, oauth, current);
     const writers = service.shepherds.filter(b => b.writerEpoch !== undefined &&
@@ -428,6 +442,11 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         ],
       });
     }
+    if (canTriage) sdk.registerTool(TRIAGE_TOOL, {
+      description: "Record unassigned triage only when get_event offers it for this wake. Use its returned eventId before any reply.",
+      inputSchema: triageInput,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, async () => identityError("This operation requires an eligible wake."));
     sdk.registerTool("get_event", {
       description: "Fetch an Agent Relay event by callback eventId. Follow its next steps. For automatic replies use the eventId returned by this tool, which can differ from the callback.",
       inputSchema: { eventId: z.string().regex(/^evt_w?[a-f0-9]{32}$/) },
@@ -482,7 +501,12 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     });
 
     if (oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) registerShepherdTools(sdk,context,service,session);
-    if (history) sdk.registerTool("save_shepherd_history", {
+    // ChatGPT can discover tools before it supplies a session. Advertise only
+    // static metadata for the connected grant. Calls still require a live pin.
+    const listHistory = method === "tools/list" && oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE) &&
+      service.shepherds.some(b => b.historySync && b.workspaceId === context.workspace.id &&
+        b.userId === oauth.access.principal.userId && b.grantId === oauth.access.grantId);
+    if (history || listHistory) sdk.registerTool("save_shepherd_history", {
       description: "Queue one explicit non-sensitive repo decision or handoff for this shepherd's history. Use a stable key per note. Never include conversation transcripts, private approvals, credentials or unrelated messages.",
       inputSchema: {
         kind: z.enum(["decision", "handoff"]), key: z.string().trim().min(1).max(128),
@@ -490,6 +514,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async ({ kind, key, summary, source }) => {
+      if (!history) return identityError("History is unavailable for this chat.");
       try {
         const note = noteRecord(history, kind, summary + "\nSource: " + source, key, service.clock());
         const original = await capture([note]);

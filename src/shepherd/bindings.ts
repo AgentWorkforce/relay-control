@@ -35,7 +35,8 @@ const binding = z.strictObject({
   targets: z.array(z.strictObject({ node: label, harness: label,
     cwd: z.string().startsWith("/").max(512).refine(p => !p.split("/").includes("..")) })).max(16).default([]),
 });
-export type ShepherdBinding = z.infer<typeof binding>;
+// Runtime-only scope. The strict binding JSON cannot opt into a staging capability.
+export type ShepherdBinding = z.infer<typeof binding> & { stagingEventTriageWorkspace?: string };
 
 export function parseShepherds(raw?: string): ShepherdBinding[] {
   if (!raw) return [];
