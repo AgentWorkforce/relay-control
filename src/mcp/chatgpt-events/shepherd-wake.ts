@@ -41,6 +41,16 @@ export function wakeAudience(b: ShepherdBinding, relay: string, destination: str
   );
 }
 
+// One-way overlap for staging activation. Recompute from the live binding
+// with only triage removed. Never accept another destination, pin, or realm.
+// Only the first audience can issue new claims or authorize triage.
+export function wakeAudiences(binding: ShepherdBinding, relay: string, destination: string): [string, string?] {
+  const current = wakeAudience(binding, relay, destination);
+  if (!triageEnabled(binding)) return [current];
+  const { stagingEventTriageWorkspace: _flag, ...previous } = binding;
+  return [current, wakeAudience(previous, relay, destination)];
+}
+
 function wakeCandidates(keyring: EncryptionKeyring, input: string) {
   return [keyring.active, ...(keyring.previous ? [keyring.previous] : [])].map(({ key }) => {
     const wakeKey = createHmac("sha256", key).update("mcp-shepherd-wake:v1").digest();
@@ -54,8 +64,8 @@ export function existingWakeToken(binding: ShepherdBinding, relay: string, row: 
   event_id: string; event_seq: string; subscription_id: string; destination_ciphertext: string;
   audience_hash: string; token_hash: string;
 }, keyring: EncryptionKeyring) {
-  const scope = wakeAudience(binding, relay, row.destination_ciphertext);
-  if (scope !== row.audience_hash) return null;
+  const scope = row.audience_hash;
+  if (!wakeAudiences(binding, relay, row.destination_ciphertext).includes(scope)) return null;
   return wakeCandidates(keyring, JSON.stringify([row.event_id, row.event_seq, row.subscription_id, scope]))
     .find(candidate => candidate.hash === row.token_hash)?.token ?? null;
 }
@@ -72,10 +82,12 @@ export async function issueWake(
   now: Date,
   keyring: EncryptionKeyring,
 ) {
-  const scope = wakeAudience(binding, relay, row.destination_ciphertext);
+  const [scope, previous] = wakeAudiences(binding, relay, row.destination_ciphertext);
   // The journal sequence distinguishes a later re-ingest of the same deterministic event ID.
-  const input = JSON.stringify([row.event_id, row.event_seq, row.subscription_id, scope]);
-  const candidates = wakeCandidates(keyring, input);
+  const forScope = (audience: string) =>
+    wakeCandidates(keyring, JSON.stringify([row.event_id, row.event_seq, row.subscription_id, audience]));
+  const candidates = forScope(scope);
+  const prior = previous ? forScope(previous) : [];
   const result = await db.query<{ token_hash: string; dispatch_cursor: string | null }>(
     `INSERT INTO shepherd_wake_claims
     (token_hash,event_id,subscription_id,attempt,audience_hash,expires_at,dispatch_cursor)
@@ -89,8 +101,9 @@ export async function issueWake(
       AND ${READABLE_EVENT_WORKSPACE} AND ${RELAY_WAKE_ALLOWED} AND ${EVENT_WORKSPACE}=nullif(btrim(s.relay_workspace_id),'')
     ON CONFLICT(event_id,subscription_id) DO UPDATE SET attempt=excluded.attempt
     WHERE shepherd_wake_claims.attempt < excluded.attempt AND shepherd_wake_claims.session_hash IS NULL
-      AND shepherd_wake_claims.audience_hash=excluded.audience_hash
-      AND shepherd_wake_claims.expires_at>$7 AND shepherd_wake_claims.token_hash=ANY($8::text[])
+      AND shepherd_wake_claims.expires_at>$7
+      AND ((shepherd_wake_claims.audience_hash=excluded.audience_hash AND shepherd_wake_claims.token_hash=ANY($8::text[]))
+        OR (shepherd_wake_claims.audience_hash=$11 AND shepherd_wake_claims.token_hash=ANY($12::text[])))
     RETURNING token_hash,dispatch_cursor::text`,
     [
       candidates[0]!.hash,
@@ -103,9 +116,11 @@ export async function issueWake(
       candidates.map(({ hash }) => hash),
       row.event_seq,
       row.cursor,
+      previous ?? null,
+      prior.map(({ hash }) => hash),
     ],
   );
-  const token = candidates.find(({ hash }) => hash === result.rows[0]?.token_hash)?.token ?? null;
+  const token = [...candidates, ...prior].find(({ hash }) => hash === result.rows[0]?.token_hash)?.token ?? null;
   if (token) await db.query(`UPDATE mcp_chat_events SET wake_started_at=coalesce(wake_started_at,$2) WHERE id=$1`, [row.event_id, now]);
   return token ? { token, cursor: result.rows[0]!.dispatch_cursor } : null;
 }
@@ -209,13 +224,11 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       b.agentName === row.agent_name &&
       b.wakeSubscriptionIds?.includes(row.subscription_id),
   );
-  if (
-    !binding ||
-    wakeAudience(binding, relay, row.destination_ciphertext) !== row.audience_hash ||
-    row.payload.eventId !== row.event_id ||
-    !eventAllowed(binding, row.payload)
-  )
-    return;
+  if (!binding || row.payload.eventId !== row.event_id || !eventAllowed(binding, row.payload)) return;
+  const [current, previous] = wakeAudiences(binding, relay, row.destination_ciphertext);
+  const legacy = row.audience_hash !== current;
+  if (legacy && (!previous || row.audience_hash !== previous || row.claimed_session === triageSession ||
+      (!claim && op.triage))) return;
   // Secondary routing bypasses ordinary session resolution. Preserve its
   // normal last_seen_at heartbeat so pruning cannot retire an active chat.
   if (claim && secondary) {
@@ -243,7 +256,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
     ]);
   // Only an eligible first authenticated read can grant triage. Neither
   // replay nor a later change in sender membership or consent can add it.
-  const subject = row.claimed_session === null || row.claimed_session === triageSession
+  const subject = !legacy && (row.claimed_session === null || row.claimed_session === triageSession)
     ? triageSubject(binding, event) : undefined;
   if (claim && row.claimed_session === null)
     await tx.query("UPDATE shepherd_wake_claims SET session_hash=$2 WHERE token_hash=$1",

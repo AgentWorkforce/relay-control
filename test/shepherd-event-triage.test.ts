@@ -4,7 +4,10 @@ import test from "node:test";
 import { loadMcpOAuthConfig } from "../src/mcp/oauth/config.js";
 import { chatSessionHash } from "../src/mcp/chatgpt-events/protocol.js";
 import { triageEnabled, triageSubject, TRIAGE_TOOL } from "../src/shepherd/event-triage.js";
-import { hashSecret } from "../src/crypto.js";
+import { checkpoint, saveBatch } from "../src/shepherd/watch-state.js";
+import { drainCiFailures } from "../src/shepherd/ci-intake.js";
+import { runLedger } from "../src/shepherd/ledger.js";
+import type { WatchItem } from "../src/shepherd/watch.js";
 import { eventEnvelope, rotatingWakeFixture } from "./chatgpt-events.fixture.js";
 
 async function pilot(t: test.TestContext, app = false) {
@@ -39,7 +42,67 @@ test("triage is off by default and pre-opt-in proofs cannot gain ledger access",
   assert.doesNotMatch(event.nextSteps,/triage_shepherd_event/);
   await f.deny("pool",TRIAGE_TOOL,{eventId:event.eventId});
   Object.assign(f.b,f.config("on"));
+  assert.deepEqual(await f.get(alias,"pool"),event);
   await f.deny("pool",TRIAGE_TOOL,{eventId:event.eventId});
+  assert.deepEqual(await f.tasks(),[]);
+});
+
+test("activation preserves the old alias and deadline through lost ACK and unread recovery without triage", async t => {
+  const f = await pilot(t);
+  f.callback.status = 503;
+  const {alias, canonical, reply} = await f.deliver("original recipient");
+  const proof = async () => (await f.database.query(
+    "SELECT audience_hash,token_hash,expires_at,dispatch_cursor FROM shepherd_wake_claims WHERE event_id=$1",
+    [canonical])).rows[0];
+  const before = await proof();
+  assert.ok(before);
+  Object.assign(f.b, f.config("on"));
+  f.advance();
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET next_attempt_at=$2 WHERE event_id=$1",[canonical,f.clock()]);
+  f.callback.status = 202;
+  await f.worker.deliver();
+  f.advance(5 * 60_000);
+  await f.worker.recoverUnreadWakes();
+  assert.deepEqual(f.callbacks.map(c => c.eventId), [alias,alias,alias]);
+  assert.deepEqual(await proof(), before);
+  const event = await f.get(alias, "pool");
+  assert.doesNotMatch(event.nextSteps,/triage_shepherd_event/);
+  assert.deepEqual(await f.get(alias, "pool"),event);
+  await f.deny("pool", TRIAGE_TOOL, {eventId:event.eventId});
+  await f.deny("other", "get_event", {eventId:alias});
+  const args = {...reply, automatic_event_id:event.eventId};
+  await f.deny("pool","send_relay_message",{...args,to:"other"});
+  await f.tool("send_relay_message",args,"pool");
+  await f.deny("pool","send_relay_message",args);
+  assert.deepEqual(await f.tasks(),[]);
+});
+
+test("overlap refuses scope changes, expiry, and new proofs after rollback", async t => {
+  const f = await pilot(t,true);
+  const old = await f.deliver("before activation");
+  Object.assign(f.b,f.config("on"));
+  f.b.wakeOnlyIdentityId = randomUUID();
+  await f.deny("work","get_event",{eventId:old.alias});
+  delete f.b.wakeOnlyIdentityId;
+  const legacy = await f.get(old.alias,"work");
+  assert.doesNotMatch(legacy.nextSteps,/triage_shepherd_event/);
+  await f.deny("work",TRIAGE_TOOL,{eventId:legacy.eventId});
+  const latest = await f.deliver("after activation");
+  const read = await f.get(latest.alias,"work");
+  assert.match(read.nextSteps,/triage_shepherd_event/);
+  const pending = await f.deliver("pending rollback");
+  delete f.b.stagingEventTriageWorkspace;
+  await f.deny("work","get_event",{eventId:latest.alias});
+  await f.deny("work","get_event",{eventId:pending.alias});
+  await f.deny("work","send_relay_message",{...latest.reply,automatic_event_id:read.eventId});
+  await f.deny("work",TRIAGE_TOOL,{eventId:read.eventId});
+  f.advance(5 * 60_000);
+  const count = f.callbacks.length;
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length,count);
+  Object.assign(f.b,f.config("on"));
+  f.advance(5 * 60_000);
+  await f.deny("work","get_event",{eventId:old.alias});
   assert.deepEqual(await f.tasks(),[]);
 });
 
@@ -102,35 +165,60 @@ test("untrusted DMs, reports, threads, consent changes and expired claims cannot
   assert.deepEqual(await f.tasks(),[]);
 });
 
-test("GitHub receipts coalesce per ref and respect incumbent CI claims",async t=>{
-  const f=await pilot(t);
+for (const app of [false,true]) test("wake triage and verified CI share one task for " + (app ? "branches" : "PRs"), async t => {
+  const f = await pilot(t,app);
   Object.assign(f.b,f.config("on"));
-  const repo=f.b.repo;
-  const sub=await f.sub("github.pull_request",{repo},"pr","work");
+  const repo = f.b.repo;
+  const name = app ? "github.branch" : "github.pull_request";
+  const sub = await f.sub(name,{repo},"github","work");
   f.b.wakeSubscriptionIds!.push(sub.id);
-  const deliver=async(pullNumber:number)=>{
-    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,{sourceId:randomUUID(),fields:{
-      repo,pullNumber,event:"pull_request",action:"opened",title:"private PR",actor:"untrusted",
-    }})),[202,{queued:1}]);
+  const branch = (n: number) => "review/untrusted-" + n;
+  const deliver = async (n: number) => {
+    const fields = app ? {repo,branch:branch(n),action:"created"} :
+      {repo,pullNumber:n,event:"pull_request",action:"opened",title:"private PR",actor:"untrusted"};
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,{name,sourceId:randomUUID(),fields})),[202,{queued:1}]);
     await f.worker.deliver();
-    const read=await f.get(f.callbacks.at(-1)!.eventId,"pool");
+    const read = await f.get(f.callbacks.at(-1)!.eventId,"pool");
     assert.match(read.nextSteps,/triage_shepherd_event/);
     return read.eventId;
   };
-  const a=await deliver(7), b=await deliver(7);
-  await f.triage("pool",a);
-  await f.triage("pool",b);
-  await f.triage("pool",b);
-  const rows=await f.tasks();
-  assert.equal(rows.filter(r=>r.action==="create").length,1);
-  assert.equal(rows.filter(r=>r.action==="wake_triage").length,2);
-  assert.doesNotMatch(JSON.stringify(rows),/private PR|untrusted/);
-  await f.database.query(`INSERT INTO shepherd_claims(workspace_id,repo_id,resource,task_id)
-    SELECT $1,$2,$3,task_id FROM shepherd_tasks`,[f.b.workspaceId,f.b.repoId,"work:ci-failure:"+f.b.repoId+":"+hashSecret("pull:8")+":test"]);
+  const scan = async (head?: string) => {
+    f.advance();
+    const items: WatchItem[] = [7,8].map(n => ({
+      key:app?"branch:"+branch(n):"pull:"+n, ...(app?{landed:false}:{number:n}), branch:branch(n),
+      head:head ?? "1".repeat(40), base:"2".repeat(40), ci:head?"failing":"passing", failedChecks:["untrusted"],
+      requested:[],unresolved:0,stale:false,ready:false,errors:[],
+    }));
+    const prior = await checkpoint(f.database,f.b);
+    await f.database.transaction(tx => saveBatch(tx,f.b,f.clock(),{
+      prior,stagingCiIntake:f.b.workspaceId,scan:{items,errors:[],wrapped:true,next:{}},
+    }));
+    await f.database.transaction(tx => drainCiFailures(tx,f.b,f.clock(),f.b.workspaceId));
+  };
+  await scan();
+  await f.triage("pool",await deliver(7));
+  const task = (await f.database.query<{id:string;revision:number}>("SELECT id,revision FROM relay_tasks")).rows[0]!;
+  await f.database.transaction(tx => runLedger(tx,f.b,{action:"check", taskId:task.id, revision:task.revision,
+    state:"active",note:"Following up",nextStep:"Review evidence"},f.clock()));
+  if (!app) await f.database.query(`INSERT INTO shepherd_claims(workspace_id,repo_id,resource,task_id)
+    VALUES ($1,$2,'pr:7',$3)`,[f.b.workspaceId,f.b.repoId,task.id]);
+  await scan("3".repeat(40));
+  await scan("4".repeat(40));
+  await scan("4".repeat(40));
+  const next = await deliver(7);
+  await f.triage("pool",next);
+  await f.triage("pool",next);
   await f.deny("pool",TRIAGE_TOOL,{eventId:await deliver(8)});
-  assert.equal((await f.tasks()).length,rows.length);
+  const rows = await f.tasks();
+  assert.equal(rows.filter(r=>r.action==="create").length,2);
+  assert.equal(rows.filter(r=>r.action==="wake_triage").length,2);
+  assert.equal(rows.filter(r=>r.action==="ci_failure").length,2);
+  assert.ok(rows.every(r=>r.owner_kind===null && r.spawn_id===null));
+  assert.doesNotMatch(JSON.stringify(rows),/private PR|untrusted/);
+  const current = await f.database.query(`SELECT s.state,s.details->'latestCiFailure'->>'head' AS head,t.next_step
+    FROM shepherd_tasks s JOIN relay_tasks t ON t.id=s.task_id WHERE t.id=$1`,[task.id]);
+  assert.deepEqual(current.rows,[{state:"active",head:"4".repeat(40),next_step:"Review evidence"}]);
   const input={name:"github.workflow_run",eventId:"",timestamp:"",cursor:"",trustedSender:false,replyMode:"never",data:{repo,agent:f.agent}};
   assert.equal(triageSubject(f.b,input),undefined);
   assert.equal(triageSubject(f.b,{...input,name:"github.issue",data:{...input.data,issueNumber:4}})?.ref,"issue:4");
-  assert.equal(triageSubject(f.b,{...input,name:"github.branch",data:{...input.data,branch:"review/fix"}})?.ref,"branch:review/fix");
 });

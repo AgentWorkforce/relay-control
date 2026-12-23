@@ -245,7 +245,10 @@ For rollback unset the workspace setting. Inventory existing ci-failure keys and
 and the same approved CI intake workspace and observer bindings above. It
 defaults off. Enabling or disabling it changes the wake audience, so drain
 outstanding callbacks first and refresh the connector tool catalog afterward.
-Old proofs cannot pick up the new permission. To roll back, unset the switch.
+An unexpired pre-activation proof for the exact same binding and destination
+retains only its original read and verified reply capabilities. Retries reuse
+its original proof and deadline without adding triage. To roll back, unset
+the switch. Proofs issued with triage enabled then fail closed.
 Existing tasks and receipts remain in the ledger.
 
 When `get_event` offers triage, decide whether follow-up is needed. Before
@@ -261,7 +264,12 @@ reports, threads, channels, reconciliation notices and workflow runs. CI
 investigations continue through the verified watch. The first eligible request
 creates one unassigned task with a server-generated label and inbox cursor.
 Further events on that ref append receipts only to an open unassigned triage
-item. Existing ref and CI claims take precedence. A recorded event cannot
-open another item after closure. No body, branch text, sender, proof or private
+item, including one marked active. A linked ref on that same task still counts
+as one item. A separate incumbent ref or CI claim takes precedence. When
+triage comes first, verified CI failures on that ref update
+`details.latestCiFailure` with the failing head and observation time, and
+append a `ci_failure` history entry without replacing review evidence. This
+is the last observed failure, not proof of current CI status. A recorded
+event cannot open another item after closure. No body, branch text, sender, proof or private
 event ID is copied. Wake access grants no general ledger operations, launches,
 assignments or provider writes.

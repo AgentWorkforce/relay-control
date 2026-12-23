@@ -3,7 +3,7 @@ import type { SqlExecutor } from "../database.js";
 import type { RelayEvent } from "../mcp/chatgpt-events/service.js";
 import { reportLike } from "../mcp/chatgpt-events/replies.js";
 import type { ShepherdBinding } from "./bindings.js";
-import { eligibleIntake } from "./ci-intake.js";
+import { eligibleIntake, intakeClaim, triagePrefix } from "./ci-intake.js";
 import { lockLedger, runLedger } from "./ledger.js";
 
 export const TRIAGE_TOOL = "triage_shepherd_event";
@@ -39,7 +39,7 @@ export async function triageEvent(tx: SqlExecutor, b: ShepherdBinding, subject: 
   if (!triageEnabled(b) || !/^\d+$/.test(cursor)) throw Error();
   await lockLedger(tx, b);
   const ref = hashSecret(subject.ref);
-  const prefix = "wake-triage:" + b.repoId + ":" + ref + ":";
+  const prefix = triagePrefix(b,ref);
   const receipt = "wake:" + hashSecret(canonical);
   const scope = [b.workspaceId, b.repoId, b.userId, b.agentId, prefix];
   // A closed occurrence still consumes its receipt. Multiple subscriptions
@@ -49,16 +49,9 @@ export async function triageEvent(tx: SqlExecutor, b: ShepherdBinding, subject: 
     AND t.created_by_user_id=$3 AND t.orchestrator_agent_id=$4 AND starts_with(s.work_key,$5)
     AND h.action='wake_triage' AND h.receipt_id=$6`, [...scope,receipt]);
   if (prior.rows.length) return;
-  const held = await tx.query<{ id: string; eligible: boolean }>(`SELECT t.id,
-    (t.created_by_user_id=$3 AND t.orchestrator_agent_id=$4 AND starts_with(s.work_key,$5)
-     AND s.state='open' AND s.next_check_at IS NOT NULL AND t.owner_kind IS NULL AND t.spawn_id IS NULL
-     AND EXISTS (SELECT 1 FROM shepherd_history h WHERE h.task_id=t.id AND h.action='wake_triage')) AS eligible
-    FROM shepherd_claims c JOIN shepherd_tasks s ON s.task_id=c.task_id JOIN relay_tasks t ON t.id=s.task_id
-    WHERE c.workspace_id=$1 AND c.repo_id=$2 AND (starts_with(c.resource,'work:'||$5)
-      OR c.resource=$6 OR starts_with(c.resource,$7)) FOR UPDATE OF s,t`,
-    [...scope, subject.resource ?? null, "work:ci-failure:" + b.repoId + ":" + ref + ":"]);
-  if (held.rows.length > 1 || (held.rows.length && !held.rows[0]?.eligible)) throw Error();
-  let id = held.rows[0]?.id;
+  const held = await intakeClaim(tx,b,ref,subject.resource);
+  if (held === "occupied") throw Error();
+  let id = held?.triageId;
   if (!id) {
     const result = await runLedger(tx, b, {
       action: "create", workKey: prefix + receipt,

@@ -1,7 +1,7 @@
 import type { SqlExecutor } from "../database.js";
 import { hashSecret } from "../crypto.js";
 import type { ShepherdBinding } from "./bindings.js";
-import { lockLedger, runLedger } from "./ledger.js";
+import { lockLedger, recordTriageFailure, runLedger } from "./ledger.js";
 import type { WatchItem } from "./watch.js";
 
 export function eligibleIntake(b:ShepherdBinding, workspace?:string) {
@@ -15,6 +15,24 @@ export function actionable(i:WatchItem,b:ShepherdBinding){
   return !i.terminal && !i.errors.length && i.ci==="failing" && /^[a-f0-9]{40}$/.test(i.head) &&
     (b.workflow==="pulls" ? !!i.number && Number.isSafeInteger(i.number) && i.number>0 && i.key==="pull:"+i.number
     : i.landed===false && i.branch.startsWith("review/") && i.key==="branch:"+i.branch);
+}
+
+export const triagePrefix = (b: ShepherdBinding, ref: string) => "wake-triage:" + b.repoId + ":" + ref + ":";
+
+// Both producers hold the workspace ledger lock. Match the hashed ref in
+// occurrence keys without acquiring an assignment or persisting branch text.
+export async function intakeClaim(tx: SqlExecutor, b: ShepherdBinding, ref: string, resource?: string) {
+  const held = await tx.query<{ id: string; eligible: boolean }>(`SELECT t.id,
+    (t.created_by_user_id=$3 AND t.orchestrator_agent_id=$4 AND starts_with(s.work_key,$5)
+     AND s.next_check_at IS NOT NULL AND t.owner_kind IS NULL AND t.spawn_id IS NULL
+     AND EXISTS (SELECT 1 FROM shepherd_history h WHERE h.task_id=t.id AND h.action='wake_triage')) AS eligible
+    FROM shepherd_claims c JOIN shepherd_tasks s ON s.task_id=c.task_id JOIN relay_tasks t ON t.id=s.task_id
+    WHERE c.workspace_id=$1 AND c.repo_id=$2 AND (starts_with(c.resource,'work:'||$5)
+      OR c.resource=$6 OR starts_with(c.resource,$7)) FOR UPDATE OF s,t`,
+    [b.workspaceId,b.repoId,b.userId,b.agentId,triagePrefix(b,ref),resource ?? null,"work:ci-failure:"+b.repoId+":"+ref+":"]);
+  if (!held.rows.length) return;
+  if (!held.rows[0]?.eligible || held.rows.some(r => r.id !== held.rows[0]!.id)) return "occupied" as const;
+  return { triageId: held.rows[0].id };
 }
 
 // Separate transaction after the checkpoint commits. The observation itself
@@ -40,9 +58,9 @@ export async function drainCiFailures(tx:SqlExecutor,b:ShepherdBinding,now:Date,
     const resource=b.workflow==="pulls"?"pr:"+item.number:item.key;
     // Never steal a claim from an earlier owner or create a second active
     // task for another failing head on this ref. Closed incidents get a new occurrence key.
-    const held=await tx.query(`SELECT 1 FROM shepherd_claims WHERE workspace_id=$1 AND repo_id=$2
-      AND (resource=$4 OR starts_with(resource,$3)) LIMIT 1`,[b.workspaceId,b.repoId,"work:"+prefix,resource]);
-    if(!held.rows.length)await runLedger(tx,b,{
+    const held=await intakeClaim(tx,b,ref,resource);
+    if(held && held!=="occupied")await recordTriageFailure(tx,b,held.triageId,item.head,item.ciPending,now);
+    if(!held)await runLedger(tx,b,{
       action:"create",workKey:prefix+item.head+":"+item.ciPending,
       title:"Investigate failed CI on "+label,
       source:"GitHub watch "+b.repo+" "+label+" "+item.head+" "+item.ciPending,
