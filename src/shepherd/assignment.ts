@@ -45,8 +45,8 @@ export async function assignWorker(db:Database, transport:FollowUpTransport, bin
       SELECT 1 FROM hosted_relay_participants p
       JOIN mcp_chat_event_subscriptions s ON s.participant_id=p.id
       WHERE p.workspace_id=$1 AND p.relaycast_workspace_id=$2 AND p.agent_remote_id=$3
-        AND s.event_name='relay.message' AND s.status='active' AND NOT s.retired LIMIT 1`,
-      [b.workspaceId,row.relaycast_workspace_id,target.recipient])).rows.length)
+        AND s.event_name='relay.message' AND s.status='active' AND NOT s.retired AND s.refresh_before>$4 LIMIT 1`,
+      [b.workspaceId,row.relaycast_workspace_id,target.recipient,now])).rows.length)
       throw new RelayTaskError(409,"worker_threaded_reports_unsupported");
     const assignment = await prepareAssignment(tx,b,input,target,now);
     const effect:Effect = {kind:"assignment",id:assignment.id,generation:assignment.generation,

@@ -831,11 +831,22 @@ test("writer assignment requires an enrolled owner, a primary session and a work
 
 test("writer assignment refuses a worker whose Relay Events automation cannot answer threaded DMs", async t => {
   const f = await assignmentFixture(t);
-  await f.subscribe("worker-events",{},"peer");
+  const workerSub = await f.subscribe("worker-events",{},"peer");
   await f.deny("work","shepherd_assign",f.send);
   assert.equal(f.posts().length,0);
   assert.deepEqual(await f.effects(),[]);
   assert.equal((await f.read()).revision,f.send.revision);
+  // Active rows can outlive delivery. The exact cutoff is already expired.
+  const refresh = (delta:number) => f.database.query(
+    "UPDATE mcp_chat_event_subscriptions SET refresh_before=$2 WHERE id=$1 AND status='active' AND NOT retired",
+    [workerSub.id,new Date(+f.clock()+delta)]);
+  await refresh(1);
+  await f.deny("work","shepherd_assign",f.send);
+  assert.equal(f.posts().length,0);
+  await refresh(0);
+  const sent = await f.tool("shepherd_assign",f.send,"work");
+  assert.equal(sent.state,"sent");
+  assert.equal(f.posts().length,1);
 });
 
 test("writer assignment sends once under contention and keeps reminders and progress on the original worker thread", async t => {
