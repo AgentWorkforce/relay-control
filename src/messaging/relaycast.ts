@@ -377,6 +377,14 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+// Relaycast joins the conversation onto the message. Preserve older envelope-only
+// deliveries, but never choose between conflicting IDs or infer one from a channel.
+function inboxConversationId(nested: unknown, envelope: unknown): string | null {
+  if (nested != null && envelope != null && nested !== envelope) return null;
+  const id = text(nested ?? envelope);
+  return id && !/[\s\p{Cc}\p{Surrogate}]/u.test(id) ? id : null;
+}
+
 function payload(parsed: unknown): unknown {
   const wrapper = record(parsed);
   if (wrapper && "data" in wrapper) return wrapper.data;
@@ -1058,7 +1066,7 @@ export function createRelaycastClient(input: {
           sender_id: text(message?.agent_id),
           text: typeof message?.text === "string" ? message.text : "",
           thread_id: text(message?.thread_id),
-          conversation_id: text(delivery?.conversation_id),
+          conversation_id: inboxConversationId(message?.conversation_id, delivery?.conversation_id),
           reason: text(delivery?.reason),
           channel_id: text(delivery?.channel_id) ?? text(message?.channel_id),
           created_at: text(message?.created_at),

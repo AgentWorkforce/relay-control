@@ -355,7 +355,8 @@ export function createRelaycastWorld(roster: unknown[]) {
       return ok(deliveries.map((row, index) => ({ row, seq: index + 1 }))
         .filter(({ row, seq }) => row.agent === caller.name && !row.acked && seq > cursor).slice(0, limit)
         .map(({ row, seq }) => ({
-          id: row.id, seq, conversation_id: row.message.conversation_id, reason: row.reason, channel_id: row.message.channel_id, message: row.message,
+          // Relaycast joins the DM conversation onto the message, not the delivery.
+          id: row.id, seq, reason: row.reason, channel_id: row.message.channel_id, message: row.message,
         })));
     }
     if ((match = /^\/v1\/deliveries\/by-message\/([^/]+)$/.exec(path)) && method === "GET" && caller) {

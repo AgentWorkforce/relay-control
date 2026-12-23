@@ -46,6 +46,9 @@ for (const session of ["work","secondary","rotating"]) test("writer replies only
   const f=await setup(t,session==="secondary");
   const {alias,reply,canonical}=await f.deliver("status?");
   const event=await f.get(alias,session);
+  const conversation=f.world.messages.get(reply.reply_to!)!.conversation_id;
+  assert.ok(conversation);
+  assert.equal(event.data.conversationId,conversation);
   assert.equal(event.trustedSender,true);
   assert.equal(event.replyMode,"answer");
   const input={...reply,automatic_event_id:event.eventId};
@@ -57,6 +60,25 @@ for (const session of ["work","secondary","rotating"]) test("writer replies only
   assert.deepEqual(await f.receipts(),[{event_id:canonical,receipt_id:"relay-reply:"+sent.message_id}]);
   await f.deny(session,"send_relay_message",input);
   assert.equal((await f.database.query("SELECT wake_reply_message_id FROM mcp_chat_events WHERE id=$1",[canonical])).rows[0]?.wake_reply_message_id,sent.message_id);
+});
+
+test("a verified DM without its conversation stays notes-only even when the pair exists", async t=>{
+  const f=await setup(t);
+  const handle=f.world.handle;
+  f.world.handle=async (...args)=>{
+    const response=await handle(...args);
+    if (args[1]==="/v1/deliveries" && response?.status===200) {
+      const {data}=response.body as {data:{message:{conversation_id?:string|null}}[]};
+      for (const delivery of data) delete delivery.message.conversation_id;
+    }
+    return response;
+  };
+  const {alias,reply}=await f.deliver("missing conversation");
+  const event=await f.get(alias,"rotating");
+  assert.equal(event.data.conversationId,null);
+  assert.equal(event.replyMode,"notes-only");
+  await f.deny("rotating","send_relay_message",{...reply,automatic_event_id:event.eventId});
+  assert.deepEqual(await f.receipts(),[]);
 });
 
 test("freeze after a read prevents both the reservation and the external send",async t=>{

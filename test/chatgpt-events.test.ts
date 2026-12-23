@@ -472,6 +472,24 @@ test("the shared capability report directs ChatGPT to the enabled Events endpoin
   assert.ok(events?.tools.includes("release_relay_identity"));
 });
 
+test("hosted inbox preserves only unambiguous DM conversation IDs from Relaycast", async () => {
+  const cases = [
+    ["nested", undefined, "nested"], [undefined, "legacy", "legacy"], ["same", "same", "same"],
+    ["one", "other", null], [undefined, undefined, null], ["", "legacy", null],
+    [" ", undefined, null], ["bad\u0000id", undefined, null], [123, "legacy", null],
+  ] as const;
+  const data = cases.map(([nested, envelope], index) => ({
+    id: "delivery-" + index, seq: index + 1, conversation_id: envelope, reason: "dm", channel_id: "channel",
+    message: { id: "message-" + index, conversation_id: nested, channel_id: "channel", text: "hello" },
+  }));
+  const relay = createRelaycastClient({ internalOrigin: "https://fixture.invalid", fetchImpl: async () =>
+    Response.json({ ok: true, data }) });
+  for (const cursor of [undefined, 0]) {
+    const inbox = await relay.readHostedInbox("fixture", undefined, cursor);
+    assert.deepEqual(inbox.map(row => row.conversation_id), cases.map(([, , expected]) => expected));
+  }
+});
+
 test("cursor inbox reads reject an invalid sequence rather than silently reread the page", async () => {
   const relay = createRelaycastClient({ internalOrigin: "https://fixture.invalid", fetchImpl: async () =>
     Response.json({ ok: true, data: [{ id: "delivery-1", message: { id: "message-1", text: "hello" } }] }) });
