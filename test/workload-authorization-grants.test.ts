@@ -551,6 +551,12 @@ test("explicit runtime file enables the normal discovery composition with isolat
       resource, credential_sha256: hashSecret(lookupToken) };
     const paired = await loadWorkloadRuntime("fixture.json", config, unusedDb, readText([{ ...workspaceEntry, owner_lookup: ownerLookup }]));
     assert.equal(paired?.workloadOwnerLookup?.(lookupToken)?.registrationId, ownerLookup.registration_id);
+    await assert.rejects(loadWorkloadRuntime("fixture.json", { ...config, introspectSecret: lookupToken }, unusedDb,
+      readText([{ ...workspaceEntry, owner_lookup: ownerLookup }])), /separate from introspection/);
+    await assert.rejects(loadWorkloadRuntime("fixture.json", config, unusedDb, readText({
+      issuers: [{ ...workspaceEntry, owner_lookup: ownerLookup }],
+      introspection_credentials: { [resource]: [ownerLookup.credential_sha256] },
+    })), /separate from introspection/);
     const pairedScoped = await loadWorkloadRuntime("fixture.json", config, unusedDb, readText({
       issuers: [{ ...workspaceEntry, owner_lookup: ownerLookup }],
       introspection_credentials: { [resource]: [digest] },

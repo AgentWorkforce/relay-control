@@ -2,6 +2,7 @@ import { createPrivateKey } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import type { SelfhostConfig } from "../config.js";
+import { hashSecret } from "../crypto.js";
 import type { Database } from "../database.js";
 import { WagIssuer, WagVerifier, httpsIdentifier, localEs256Signer, parseScopes } from "./assertion.js";
 import { WagAuthority, WORKLOAD_MESSAGE_SEND_SCOPE } from "./authority.js";
@@ -98,9 +99,14 @@ export async function loadWorkloadRuntime(
   }
   const store = new PostgresWagStore(db);
   const resources = new Set(entries.flatMap(([, policy]) => Object.keys(policy.resources)));
+  const scopedCredentials = Array.isArray(source) ? {} : source.introspection_credentials;
   const workloadIntrospectionCredentials = createWagIntrospectionCredentials(
-    Array.isArray(source) ? {} : source.introspection_credentials, resources, config.introspectSecret,
+    scopedCredentials, resources, config.introspectSecret,
   );
+  const reserved = new Set([hashSecret(config.introspectSecret), ...Object.values(scopedCredentials).flat()]);
+  if (ownerLookupRegistrations.some(pair => reserved.has(pair.credential_sha256))) {
+    throw new Error("Workload owner lookup credentials must be separate from introspection credentials");
+  }
   const authority = new WagAuthority({
     verifier,
     store,
