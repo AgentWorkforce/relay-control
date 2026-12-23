@@ -361,9 +361,12 @@ workspace" marker. Every read is already scoped to the authorized workspace
 and an empty page is answered as an empty page.
 
 `SESSION_READ_API_MCP_READS=true` additionally gives MCP its own per-user read
-pair through Control (see the README); without it MCP reads use the same
-dashboard path above. Both paths use the read API, so cursors stay valid
-whichever one is selected.
+pair through Control for native user sessions (see the README). By default
+MCP reads use the same dashboard path above. Both paths use the read API, so cursors stay valid
+whichever one is selected. `SESSION_READ_API_POINT_SUMMARY_WORKSPACE`, when set
+to one workspace UUID, selects the per-user pair for that workspace's native
+MCP point summaries only. Staff, Desktop and OAuth grants always use the
+workspace reader (see [Authority and failures](session-summaries.md#authority-and-failures)).
 
 ## Session access
 
