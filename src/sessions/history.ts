@@ -166,12 +166,12 @@ const RETRY_SECONDS = /^\d{1,6}$/u;
  * seconds are kept; nothing else from the body leaves here. Any other status
  * releases the body and carries only its status.
  */
-export async function upstreamReadFailure(response: Response): Promise<UpstreamError> {
+export async function upstreamReadFailure(response: Response, signal?: AbortSignal): Promise<UpstreamError> {
   if (response.status !== 503) {
     await response.body?.cancel().catch(() => {});
     return new UpstreamError("read", response.status);
   }
-  const code = await unsupportedReason(response);
+  const code = await unsupportedReason(response, signal);
   const retryAfter = response.headers.get("retry-after")?.trim() ?? "";
   return new UpstreamError(
     "read",
@@ -183,8 +183,11 @@ export async function upstreamReadFailure(response: Response): Promise<UpstreamE
   );
 }
 
-export async function unsupportedReason(response: Response): Promise<string> {
-  const body: unknown = await response.json().catch(() => null);
+export async function unsupportedReason(response: Response, signal?: AbortSignal): Promise<string> {
+  const body: unknown = await response.json().catch((error: unknown) => {
+    if (signal && readTimedOut(error, signal)) throw new UpstreamError("read", undefined, undefined, true);
+    return null;
+  });
   if (isRecord(body)) {
     if (nonEmptyString(body.reason)) return body.reason;
     // The native read API uses { error: { code, reason, message } }.
@@ -256,10 +259,10 @@ export async function readWorkspaceHistory(
     }
     if (response.status === 501) {
       // json() consumes the body (or fails, which releases it).
-      return { status: "unsupported", reason: await unsupportedReason(response) };
+      return { status: "unsupported", reason: await unsupportedReason(response, signal) };
     }
     if (response.status === 400 && options.agentFilter) {
-      const code = await unsupportedReason(response);
+      const code = await unsupportedReason(response, signal);
       if (code.startsWith("agent_")) return { status: "agent_rejected", code };
       throw new UpstreamError("read", response.status);
     }
@@ -271,7 +274,7 @@ export async function readWorkspaceHistory(
         await response.body?.cancel().catch(() => {});
         throw new ReadCursorExpiredError();
       }
-      throw await upstreamReadFailure(response);
+      throw await upstreamReadFailure(response, signal);
     }
     if (response.headers.get(WORKSPACE_ATTESTATION_HEADER) !== identity.workspaceId) {
       await response.body?.cancel().catch(() => {});

@@ -540,6 +540,7 @@ test("per-session reads: an upstream 503 stays a retryable 503 and passes a nume
       ["Wed, 21 Oct 2026 07:28:00 GMT", null],
       ["-1", null],
       ["0", "0"],
+      // Dashboard reads retain the six-digit contract. Live refusals cap at four.
       ["999999", "999999"],
       ["9999999", null],
     ] as const) {
@@ -591,6 +592,44 @@ test("per-session reads: other upstream failures and attestation failures stay 5
     }
     env.history.overrides.delete(upstream);
   }
+});
+
+test("dashboard reads: stalled 501, agent-filter 400 and 503 bodies time out without forwarding a retry hint", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const base = `/cloud/api/v1/workspaces/${env.alpha}/sessions`;
+  assert.equal((await call(env.origin, base, { token })).status, 200);
+  const realFetch = globalThis.fetch;
+  let status = 501;
+  let failure: Error = new DOMException("Deadline elapsed", "TimeoutError");
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin === env.history.origin && (url.pathname === "/v1/sessions" || url.pathname === "/v1/sessions/alpha-1/events")) {
+      return new Response(new ReadableStream({ start(controller) { controller.error(failure); } }), {
+        status, headers: { "retry-after": "9" },
+      });
+    }
+    return realFetch(input, init);
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  for (const code of [501, 400, 503]) {
+    status = code;
+    const path = code === 400 ? "?agent=builder" : "/alpha-1/events?source=codex";
+    const result = await call(env.origin, base + path, { token });
+    assert.equal(result.status, 503, String(code));
+    assert.equal(result.headers.get("retry-after"), null);
+    assert.deepEqual(result.body, { error: "relayhistory_session_failed", stage: "read", upstreamStatus: null });
+  }
+  failure = new SyntaxError("invalid JSON");
+  status = 501;
+  const unsupported = await call(env.origin, base + "/alpha-1/events?source=codex", { token });
+  assert.equal(unsupported.status, 501);
+  assert.equal(unsupported.body.reason, "unsupported_by_backend");
+  status = 400;
+  const rejected = await call(env.origin, base + "?agent=builder", { token });
+  assert.equal(rejected.status, 502);
+  assert.equal(rejected.body.upstreamStatus, 400);
 });
 
 test("per-session reads: an upstream read timeout is a retryable 503; other transport failures stay 502", async (t) => {

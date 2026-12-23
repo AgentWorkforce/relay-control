@@ -325,9 +325,12 @@ routes (`/cloud/api/v1/workspaces/{ws}/sessions...`):
 | 401 | cached token dropped, one new handoff and retry |
 | 410 | `410 {"error":"cursor_expired"}`: the client restarts from the first page |
 | 503 (dormant or refusing, for example a fenced or buffered session) | `503 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":503}`, retryable. A validated upstream error code can also appear as `reason`. The cached token is kept. A numeric (delta-seconds, at most 6 digits) upstream `Retry-After` is passed through. All other forms are dropped. |
-| read timed out before headers or during an attested response body | `503 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":null}`, retryable, without `Retry-After` |
+| read timed out before headers or while reading a body (including 501, agent-filter 400 and 503 errors) | `503 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":null}`, retryable, without `Retry-After` |
 | missing or different workspace attestation | `502 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":<status>}`. No upstream body or `Retry-After` |
 | other failures (including an unreachable read API) | `502 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":<status or null>}`. No retry, upstream body or `Retry-After` |
+
+The six-digit limit applies to dashboard reads. Live stream refusals retain
+their separate four-digit limit.
 
 Handoff failures report `stage: "exchange"` the same way. Redirects are
 refused and never followed. The MCP shared-sessions tools report a 501 as an
