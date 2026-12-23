@@ -118,6 +118,8 @@ test("provider sends a server-owned WebRTC configuration and exposes only the an
     assert.equal(request.session.store, false);
     assert.equal(request.session.delegation.type, "client");
     assert.deepEqual(request.session.input[0].content, [{ type: "input_text", text: "Which first?" }]);
+    assert.match(request.session.instructions, /^You are the voice of Skip,/);
+    assert.equal(request.session.audio, undefined);
     return Response.json({ session: { id: "rtc_1", secret: "private" }, transport: { sdp: "v=0 answer" } });
   });
   const provider = skipProvider({ SELFHOST_SKIP_VOICE_KEY: "synthetic-test-only" });
@@ -135,25 +137,115 @@ test("iOS 71 voice offers reach GPT-Live with the selected agent, persona and vo
   const request = { agent: "build-agent.1", voice: "marin", persona: "noir", sdp: "v=0 offer", history: [] };
   const fetchLocal = globalThis.fetch;
   let calls = 0;
+  let expectDefaults = false;
   t.mock.method(globalThis, "fetch", async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
     if (String(url) !== "https://api.openai.com/v1/live/sessions") return fetchLocal(url, init);
     calls++;
     const { session } = JSON.parse(String(init?.body));
+    if (expectDefaults) {
+      assert.equal(session.audio, undefined);
+      assert.doesNotMatch(session.instructions, /Speaking style|xxx/);
+      return Response.json({ session: { id: `rtc_default_${calls}` }, transport: { sdp: "v=0 answer" } });
+    }
     assert.equal(session.audio.output.voice, "marin");
     assert.match(session.instructions, /build-agent\.1/);
-    assert.match(session.instructions, /noir/i);
-    assert.match(session.instructions, /Voice alone never approves an action/);
-    assert.equal(session.delegation.type, "client");
+    assert.match(session.instructions, /hard-boiled 1940s detective/);
+    assert.match(session.instructions, /Voice alone is never approval/);
+    assert.doesNotMatch(session.instructions, /custom/);
+    assert.equal(session.model, "gpt-live-1.1");
+    assert.deepEqual(session.delegation, { type: "client" });
     assert.equal(session.store, false);
     return Response.json({ session: { id: "rtc_ios" }, transport: { sdp: "v=0 answer" } });
   });
   const post = (body: object) => app.api(path, { method: "POST", body, token: tenant.ownerToken });
-  for (const invalid of [{ voice: "unknown" }, { persona: "unknown" }, { agent: "other agent" }, { instructions: "custom" }]) {
-    assert.equal((await post({ ...request, ...invalid })).status, 400);
-  }
+  assert.equal((await post({ ...request, agent: "other agent" })).status, 400);
   assert.equal(calls, 0);
-  const result = await post(request);
+  // Unknown fields are tolerated, but the model, instructions and delegation stay server-owned.
+  const result = await post({ ...request, instructions: "custom", model: "custom", delegation: { type: "custom" } });
   assert.equal(result.status, 201);
   assert.equal(result.body.sessionId, "rtc_ios");
   assert.equal(calls, 1);
+
+  // Unknown choices reach GPT-Live as the defaults: no voice override and no speaking style.
+  await app.database.query("UPDATE skip_voice_calls SET ended_at=now() WHERE provider_id=$1", ["rtc_ios"]);
+  for (const length of [64, 65]) {
+    const unknown = "x".repeat(length);
+    expectDefaults = true;
+    assert.equal((await post({ ...request, voice: unknown, persona: unknown })).status, 201);
+    await app.database.query("UPDATE skip_voice_calls SET ended_at=now() WHERE provider_id=$1", [`rtc_default_${calls}`]);
+  }
+  assert.equal(calls, 3);
+});
+
+test("voice start accepts the iOS contract: a named agent, voice, persona and unknown fields", async t => {
+  const seen: unknown[] = [];
+  const provider: SkipProvider = {
+    async start(input) {
+      seen.push(input);
+      return { sessionId: `rtc_${seen.length}`, sdp: "v=0 answer" };
+    },
+    async close() { return true; },
+  };
+  const app = await startControlPlane({}, undefined, {}, undefined, provider);
+  t.after(() => app.stop());
+  const tenant = await seedTenant(app.api);
+  const start = `/cloud/api/v1/workspaces/${tenant.workspaceId}/voice/live-sessions`;
+  const post = (body: unknown) => app.api(start, { method: "POST", token: tenant.ownerToken, body });
+  const end = (id: string) => app.database.query("UPDATE skip_voice_calls SET ended_at=now() WHERE provider_id=$1", [id]);
+
+  // Exactly what RelayClient.createVoiceLiveSession sends, plus a field a newer client might add.
+  const ios = {
+    sdp: "v=0 offer", agent: "builder-2", voice: "cedar", persona: "noir", clientBuild: "71",
+    history: [{ role: "user", text: "Status?" }, { role: "assistant", text: "😀".repeat(2001) }],
+  };
+  const named = await post(ios);
+  assert.equal(named.status, 201);
+  assert.equal(named.body.sessionId, "rtc_1");
+  assert.deepEqual(seen[0], {
+    sdp: "v=0 offer", agent: "builder-2", voice: "cedar", persona: "noir",
+    history: [{ role: "user", text: "Status?" }, { role: "assistant", text: "😀".repeat(2000) }],
+  });
+  await end("rtc_1");
+
+  // Skip still works with and without the new fields; unknown choices are dropped, not refused.
+  assert.equal((await post({ agent: "skip", sdp: "v=0 offer" })).status, 201);
+  await end("rtc_2");
+  assert.equal((await post({ agent: "skip", sdp: "v=0 offer", voice: "not-a-voice", persona: "opera", history: null })).status, 201);
+  assert.deepEqual(seen[2], { agent: "skip", sdp: "v=0 offer", voice: undefined, persona: undefined, history: [] });
+  await end("rtc_3");
+  assert.equal((await post({ agent: "skip", sdp: "v=0 offer", voice: null, persona: null })).status, 201);
+  assert.deepEqual(seen[3], { agent: "skip", sdp: "v=0 offer", voice: undefined, persona: undefined, history: [] });
+  await end("rtc_4");
+  for (const field of ["voice", "persona"]) {
+    for (const length of [64, 65]) {
+      const result = await post({ agent: "skip", sdp: "v=0 offer", [field]: "x".repeat(length) });
+      assert.equal(result.status, 201, `${field} of ${length} characters`);
+      assert.equal((seen.at(-1) as Record<string, unknown>)[field], undefined);
+      await end(result.body.sessionId);
+    }
+    assert.equal((await post({ ...ios, [field]: 7 })).status, 400, `non-string ${field}`);
+  }
+
+  for (const agent of ["", " builder", "builder agent", "a".repeat(129), "-lead", 7]) {
+    assert.equal((await post({ ...ios, agent })).status, 400, `agent ${JSON.stringify(agent)}`);
+  }
+  assert.equal((await post({ ...ios, sdp: " " })).status, 400);
+  assert.equal(seen.length, 8);
+});
+
+test("provider voices a named agent with the chosen voice and persona", async t => {
+  const { skipProvider, voiceInstructions } = await import("../src/skip/provider.js");
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const request = JSON.parse(String(init.body));
+    assert.deepEqual(request.session.audio, { output: { voice: "cedar" } });
+    assert.equal(request.session.instructions, voiceInstructions("builder-2", "noir"));
+    assert.match(request.session.instructions, /^You are the voice of builder-2,/);
+    assert.match(request.session.instructions, /Speaking style: Talk like a hard-boiled/);
+    assert.match(request.session.instructions, /Voice alone is never approval\./);
+    return Response.json({ session: { id: "rtc_named" }, transport: { sdp: "v=0 answer" } });
+  });
+  const provider = skipProvider({ SELFHOST_SKIP_VOICE_KEY: "synthetic-test-only" });
+  assert.deepEqual(await provider.start!({ agent: "builder-2", sdp: "v=0 offer", voice: "cedar", persona: "noir", history: [] }),
+    { sessionId: "rtc_named", sdp: "v=0 answer" });
+  assert.doesNotMatch(voiceInstructions("skip"), /Speaking style/);
 });
