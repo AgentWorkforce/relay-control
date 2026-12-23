@@ -225,7 +225,8 @@ test("parallel Node shards cover the full npm test command exactly once", () => 
       assert.deepEqual(args, shardArgs(shard, [...input].reverse()));
       const first = args.findIndex(arg => arg.startsWith("test/"));
       assert.ok(first > 0);
-      assert.equal(["node", ...args.slice(0, first), "test/*.test.ts"].join(" "), pkg.scripts.test);
+      assert.equal(args[0], "--liftoff-only");
+      assert.equal(["node", ...args.slice(1, first), "test/*.test.ts"].join(" "), pkg.scripts.test);
       return args.slice(first);
     });
     assert.deepEqual(all.sort(), [...input].sort());
