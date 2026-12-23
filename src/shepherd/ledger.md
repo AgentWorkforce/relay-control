@@ -298,7 +298,11 @@ reconciliation pass groups these stalls by PR, review or comment kind and
 GitHub object ID, including discussion after a merge. Each ten-minute interval
 can produce one observation-only alert with up to 40 references. An edit
 supersedes the prior version of the same object. Synthetic alerts carry no
-original text or callback proof and cannot recursively generate another page.
+original text or callback proof. A reference can appear once more after
+30 minutes only if the original summary was delivered and expired unread on
+the current pinned route. First reports take priority. A read summary, a
+pending send and an uncertain delivery do not produce another notification.
+Keep the ten-minute minimum between batches even if a sweep starts early.
 The receipt hashes in retained alerts mean the references were queued. They
 do not establish that a human or chat read or resolved them.
 

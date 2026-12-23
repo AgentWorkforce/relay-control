@@ -77,7 +77,7 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
   // The second pass after a GitHub scan must not enqueue another page.
   if (!batch && stalled && b.workflow === "pulls" && b.wakeSubscriptionIds?.length) {
     const gaps = await unreadReviews(tx,b,now,b.wakeSubscriptionIds);
-    if (gaps.length) await enqueue(["unread_reviews",gaps.map(g=>g.receipt)],gaps.length,{
+    if (gaps.length) await enqueue(["unread_reviews",gaps.map(g=>[g.receipt,g.round])],gaps.length,{
       unreadReviews:gaps, guidance:"Missed GitHub reads. Verify current reviews, review_comments or comments by ID, even after merge. Observation only. Never replay or reply.",
     });
   }

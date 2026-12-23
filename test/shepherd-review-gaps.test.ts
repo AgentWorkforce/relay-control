@@ -127,3 +127,38 @@ test("a newer read suppresses an older unread version, including tied receive ti
   assert.equal((await f.reconciler.runOnce(f.clock()))[0]!.queued,0);
   assert.deepEqual(await gaps(),[]);
 });
+
+test("an expired unread alert gets one final summary after 30 minutes, never a third",async t=>{
+  const {f,post,expire,gaps}=await setup(t);
+  await post(); await expire();
+  const run=()=>f.reconciler.runOnce(f.clock());
+  await run(); await expire();
+  f.advance(900000);
+  assert.equal((await run())[0]!.queued,1);
+  await expire(); f.advance(3600000);
+  assert.equal((await run())[0]!.queued,0);
+  assert.deepEqual((await gaps()).map(a=>a.items.map(i=>i.objectId)),[["123"],["123"]]);
+});
+
+test("a read alert never receives a follow-up summary",async t=>{
+  const {f,post,expire,gaps}=await setup(t);
+  await post(); await expire();
+  await f.reconciler.runOnce(f.clock());
+  await f.worker.deliver();
+  await f.get(f.callbacks.at(-1)!.eventId,"pool");
+  f.advance(3600000);
+  await f.worker.recoverUnreadWakes();
+  await f.reconciler.runOnce(f.clock());
+  assert.equal((await gaps()).length,1);
+});
+
+for(const exclusion of ["live","audience","repository"] as const)
+test("stalled review excludes "+exclusion+" mismatch",async t=>{
+  const {f,post,expire,gaps}=await setup(t);
+  await post(); await expire();
+  if(exclusion==="live") await f.database.query("UPDATE shepherd_wake_claims SET expires_at=$1",[new Date(+f.clock()+60000)]);
+  if(exclusion==="audience") await f.database.query("UPDATE shepherd_wake_claims SET audience_hash=repeat('1',64)");
+  if(exclusion==="repository") await f.database.query("UPDATE mcp_chat_events SET payload=jsonb_set(payload,'{data,repo}',to_jsonb('other/repo'::text)) WHERE payload->>'name'='github.pull_request'");
+  assert.equal((await f.reconciler.runOnce(f.clock()))[0]!.health,"wake_stalled");
+  assert.deepEqual(await gaps(),[]);
+});
