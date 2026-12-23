@@ -129,7 +129,9 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 24
+          # Match the Dockerfile for the test shards. Node 24.24.0 crashed
+          # inside V8 in runs 51352937840 and 51355273298 (jit_page.has_value).
+          node-version: 24.23.0
           cache: npm
 
       - name: Install dependencies
