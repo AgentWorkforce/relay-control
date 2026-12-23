@@ -5,7 +5,7 @@
 // (docs/specs/grok-bot-dynamic-prompt.md, Phase 1). Keep the strings identical.
 
 /** Cloud also has "workspace member" and "in your trusted group"; this copy trusts only the person's own agents. */
-export type SenderTrustReason = "your agent";
+export type SenderTrustReason = "your agent" | "your private assistant inbox";
 export type SenderTrust = { trusted: boolean; reason: SenderTrustReason | null };
 export const UNTRUSTED: SenderTrust = Object.freeze({ trusted: false, reason: null });
 
@@ -55,6 +55,7 @@ export function repliesAutomatically(settings: Pick<EventsSettings, "replyConsen
 /** How a woken chat is told who Agent Relay verified, per trust reason. */
 const VERIFIED_AS: Record<SenderTrustReason, string> = {
   "your agent": "one of the person's own agents",
+  "your private assistant inbox": "the person's own private assistant inbox",
 };
 
 /**
@@ -116,7 +117,7 @@ export function eventSteps(settings: Pick<EventsSettings, "noteEveryMessage" | "
     "notes-only": null,
   }[settings.replyMode];
   const noteStep = settings.noteEveryMessage
-    ? `${replyStep ? "then " : ""}post a short note to the person: who wrote, a one-line summary, what you replied (or that you are waiting on them, or that the reply was not sent), and data.observerUrl when present;`
+    ? `${replyStep ? "then " : ""}post a short note to the person: who wrote, a one-line summary, what you replied (or that you are waiting on them, or that the reply was not sent); never paste links containing keys into answers or chats;`
     : "do not post a note (the person turned notes off);";
   const steps = [
     // get_event's own steps start after the fetch, so they never send the agent back to it.

@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { PresenceRow, RosterAgent } from "../messaging/relaycast.js";
 import { type McpContext, type McpMember, SharedSessionsToolError, sessionCitation, toolError } from "./context.js";
 import { assertEventScope, boundedContent, buildDirectEventsPath, resolveWorkspace, SessionEventsPageSchema } from "./shared-session-reads.js";
+import { SUPPORT_SENDER_SOURCE } from "../messaging/support-identity.js";
 
 /**
  * list_team_activity, ported from Cloud's `lib/mcp/team-activity.ts`,
@@ -141,10 +142,15 @@ const record = (value: unknown): Record<string, unknown> =>
 const isRecordValue = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
-/** Persona deployments are retired; renamed desktop addresses are not separate agents. */
+/**
+ * Persona deployments are retired; renamed desktop addresses are not separate
+ * agents. The Agent Relay Support sender (messaging/support-identity.ts) only
+ * sends notices and nothing reads its inbox, so it is not offered as a peer.
+ */
 export function isListedRelayAgent(agent: Pick<RosterAgent, "metadata">): boolean {
   const renamed = agent.metadata.renamed_to;
   return agent.metadata.source !== "cloud-persona-deploy" && agent.metadata.source !== "cloud-persona" &&
+    agent.metadata.source !== SUPPORT_SENDER_SOURCE && agent.metadata.source !== "control-connect-notice" &&
     !(typeof renamed === "string" && renamed.trim());
 }
 
@@ -184,6 +190,11 @@ export function relayAgentSessionId(metadata: Record<string, unknown>): { sessio
     ? metadata.session_kind.trim() : null };
 }
 
+/** The session kind a roster row shows for an agent with no validated session binding. */
+export function metadataSessionKind(metadata: Record<string, unknown>): string | null {
+  return text(metadata.session_kind);
+}
+
 export function rosterAgent(agent: RosterAgent, people: readonly McpMember[], userId: string, workspaceId: string,
   trustedOwner?: McpMember) {
   const meta = agent.metadata;
@@ -203,7 +214,7 @@ export function rosterAgent(agent: RosterAgent, people: readonly McpMember[], us
     description: description.replace(/\s+/g, " ").slice(0, 4000),
     owner: owner ? { user_id: owner.userId, name: owner.name ?? owner.email ?? owner.userId } : null,
     is_mine: owner?.userId === userId,
-    session_id: session?.sessionId ?? null, session_kind: session?.sessionKind ?? text(meta.session_kind),
+    session_id: session?.sessionId ?? null, session_kind: session?.sessionKind ?? metadataSessionKind(meta),
     session_attribution: session ? "declared" as const : null,
   };
 }
@@ -283,13 +294,13 @@ export function activityCandidate(agent: TeamAgent): ActivityCandidate | null {
 }
 
 /** A missing or unparseable last_seen is no evidence of recency: it ranks last. */
-function seenAt(agent: TeamAgent): number {
+function seenAt(agent: Pick<TeamAgent, "last_seen">): number {
   const seen = agent.last_seen === null ? NaN : Date.parse(agent.last_seen);
   return Number.isFinite(seen) ? seen : -Infinity;
 }
 
 /** Corroborated presence first, then live roster status, then recency. */
-export function rankTeamAgents<T extends TeamAgent>(agents: T[]): T[] {
+export function rankTeamAgents<T extends Pick<TeamAgent, "online" | "last_seen"> & { liveness?: AgentLiveness }>(agents: T[]): T[] {
   return [...agents].sort((a, b) =>
     Number(b.liveness === "confirmed-online") - Number(a.liveness === "confirmed-online") ||
     Number(b.online) - Number(a.online) || Math.sign(seenAt(b) - seenAt(a)) || 0);
@@ -321,10 +332,8 @@ export function mergeActivity(agents: TeamAgent[], reads: Map<string, ActivityRe
 /**
  * Session ids the caller has proven readable with its own read token: an
  * activity read that returned a page for exactly that session, then one
- * metadata probe per remaining id in ranking order (bounded, see
- * BINDING_PROBE_MAX). An activity read that failed is not probed again.
- * Anything else (refused, not found, timeout, transport error, a mismatched
- * or unrecognised answer, over the bound or past the deadline) is unproven.
+ * metadata probe per remaining id in ranking order (see probeReadableSessions).
+ * An activity read that failed is not probed again.
  */
 async function readableBindings(
   context: McpContext, agents: TeamAgent[], candidates: ActivityCandidate[], reads: Map<string, ActivityRead>, deadline: number,
@@ -337,8 +346,24 @@ async function readableBindings(
     tried.add(sessionId);
     if (read.status !== "unavailable") readable.add(sessionId);
   }
-  const pending = [...new Set(rankTeamAgents(agents).flatMap(agent => agent.session_id ? [agent.session_id] : []))]
-    .filter(sessionId => !tried.has(sessionId)).slice(0, BINDING_PROBE_MAX);
+  const pending = rankTeamAgents(agents).flatMap(agent => agent.session_id ? [agent.session_id] : [])
+    .filter(sessionId => !tried.has(sessionId));
+  return probeReadableSessions(context, pending, deadline, readable);
+}
+
+/**
+ * One metadata probe per distinct id, in the given order, with the caller's
+ * own read token: at most BINDING_PROBE_MAX ids, BINDING_PROBE_CONCURRENCY at
+ * a time, none started past `deadline`. A probe proves an id readable only
+ * when it answers for exactly that session; anything else (refused, not
+ * found, timeout, transport error, a mismatched or unrecognised answer, over
+ * the bound or past the deadline) leaves it unproven. Proven ids are added to
+ * `readable`, which is returned.
+ */
+async function probeReadableSessions(
+  context: Pick<McpContext, "readHistory">, sessionIds: readonly string[], deadline: number, readable = new Set<string>(),
+): Promise<Set<string>> {
+  const pending = [...new Set(sessionIds)].filter(sessionId => !readable.has(sessionId)).slice(0, BINDING_PROBE_MAX);
   let next = 0;
   const worker = async () => {
     while (next < pending.length) {
@@ -356,6 +381,23 @@ async function readableBindings(
   };
   await Promise.all(Array.from({ length: Math.min(BINDING_PROBE_CONCURRENCY, pending.length) }, worker));
   return readable;
+}
+
+/**
+ * The roster session bindings a caller may be shown, by list_team_activity's
+ * rule, for another tool's roster rows (list_relay_agents). Null when session
+ * reads do not follow per-session access: every binding is shown as declared,
+ * as list_team_activity shows them. Otherwise the ids proven readable by
+ * probeReadableSessions (ids in priority order); none for a caller the
+ * History reader would refuse ("none"). Never throws: any failure proves
+ * nothing, so the bindings stay hidden.
+ */
+export async function readableSessionBindings(
+  context: Pick<McpContext, "readHistory" | "sessionBindings">, sessionIds: readonly string[], deadline: number,
+): Promise<Set<string> | null> {
+  if (!context.sessionBindings) return null;
+  if (context.sessionBindings !== "probe" || !sessionIds.length) return new Set();
+  return probeReadableSessions(context, sessionIds, deadline).catch(() => new Set<string>());
 }
 
 /** The roster entry without its session binding; the agent itself stays listed. */

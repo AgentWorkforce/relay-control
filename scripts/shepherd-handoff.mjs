@@ -1,0 +1,156 @@
+// Offline, report only. Never imports credentials or invokes a worker.
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
+
+const id = z.string().trim().min(1).max(512);
+const sha = z.string().regex(/^[0-9a-f]{64}$/);
+const categories = ['tasks', 'commitments', 'approvals', 'branches', 'reviews',
+  'releases', 'timers', 'workers', 'routes', 'subscriptions', 'holds'];
+const coverage = z.strictObject(Object.fromEntries(categories.map(k => [k, id])));
+const record = z.strictObject({
+  category: z.enum(categories), key: sha, state: sha,
+  disposition: z.enum(['tracked', 'held', 'uncertain', 'incumbent-only']),
+});
+const assessment = z.strictObject({
+  sources: coverage, items: z.array(record), canDispatch: z.boolean(), canLand: z.boolean(),
+});
+const ledger = z.array(z.record(z.string(), z.unknown()));
+const snapshot = z.strictObject({
+  version: z.literal(1), workspace: id, repository: id, incumbent: id, shepherd: id,
+  sweep: z.int().positive(), capturedAt: z.iso.datetime(), fenceReceipt: id,
+  ledger, layered: assessment, thread: assessment,
+  closed: z.array(z.strictObject({ category: z.enum(categories), key: sha, evidence: id })),
+});
+const bindings = new Map([
+  ['AgentWorkforce/relay-control', ['layered-control', 'gpt-repo-relay-control-shepherd']],
+  ['AgentWorkforce/relay-app', ['layered-relay-app', 'gpt-repo-relay-app-shepherd']],
+]);
+const digest = data => createHash('sha256').update(JSON.stringify(data, (_, value) =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+    : value)).digest('hex');
+const issues = [];
+const issue = (reason, key) => issues.push({ reason, key });
+const read = file => JSON.parse(readFileSync(file, 'utf8'));
+const identity = row => row.category + '/' + row.key;
+
+function inventory(rows) {
+  const archived = [], items = [];
+  const seen = new Set(), resources = new Set();
+  const knownClosed = new Set(['done', 'dropped', 'failed', 'closed', 'merged', 'superseded']);
+  const present = v => typeof v === 'string' && v.trim().length > 0;
+  for (const [i, row] of ledger.parse(rows).entries()) {
+    const managed = row.tracking_version === 1 && present(row.activity_id);
+    const key = digest(managed ? row.activity_id : ['legacy', i, row]);
+    const state = digest(row);
+    if (seen.has(key)) issue('duplicate-activity', key);
+    seen.add(key);
+    const dispatch = row.dispatch?.state;
+    const uncertain = ['sending', 'uncertain'].includes(dispatch);
+    if (knownClosed.has(row.status) && !uncertain) {
+      archived.push({ key, state, managed });
+      continue;
+    }
+    for (const resource of [
+      ...(Array.isArray(row.claims) ? row.claims.map(c => ['claim', c]) : []),
+      ...['work_key', 'branch', 'pr', 'dispatch_task_id'].filter(k => row[k]).map(k => [k, row[k]]),
+    ]) {
+      const ref = digest(resource);
+      if (resources.has(ref)) issue('overlapping-resource', key);
+      resources.add(ref);
+    }
+    const complete = managed && ['open', 'working', 'waiting', 'blocked', 'review'].includes(row.status)
+      && (present(row.branch) || present(row.pr) || present(row.non_code)) && [row.agent, row.work_key, row.done_when, row.checkpoint,
+      row.dispatch_task_id].every(present) && Number.isSafeInteger(row.delegation) && row.delegation > 0
+      && Array.isArray(row.claims) && row.claims.every(present)
+      && (['none', 'not-sent'].includes(dispatch) || (dispatch === 'sent' && present(row.dispatch.message_id)));
+    const disposition = uncertain ? 'uncertain' : complete ? 'tracked' : 'held';
+    if (disposition !== 'tracked') issue(uncertain ? 'reconcile-original-dispatch' : 'retain-incumbent-hold', key);
+    items.push({ category: managed ? 'tasks' : 'holds', key, state, disposition });
+  }
+  return { items, archived };
+}
+
+function index(assessment, label) {
+  const map = new Map();
+  for (const row of assessment.items) {
+    const key = identity(row);
+    if (map.has(key)) issue(label + '-duplicate', key);
+    map.set(key, row);
+    if (row.category === 'approvals') {
+      if (row.disposition !== 'incumbent-only') issue('approval-transfer-forbidden', key);
+    } else if (row.category === 'holds' || row.disposition !== 'tracked') {
+      issue(label + '-unresolved', key);
+    }
+  }
+  return map;
+}
+
+function inspect(s, writer) {
+  const pair = bindings.get(s.repository);
+  if (!pair || pair[0] !== s.incumbent || pair[1] !== s.shepherd) issue('binding-mismatch');
+  for (const side of ['layered', 'thread']) {
+    if (s[side].canDispatch !== (side === writer) || s[side].canLand !== (side === writer)) {
+      issue(side + '-writer-fence');
+    }
+  }
+  for (const category of categories) {
+    if (s.layered.sources[category] === s.thread.sources[category]) issue('shared-assessment-' + category);
+  }
+  const layered = index(s.layered, 'layered');
+  const thread = index(s.thread, 'thread');
+  for (const category of ['routes', 'subscriptions', 'timers']) {
+    if (!s.layered.items.some(row => row.category === category)) issue('missing-' + category);
+  }
+  for (const key of new Set([...layered.keys(), ...thread.keys()])) {
+    if (!isDeepStrictEqual(layered.get(key), thread.get(key))) issue('assessment-mismatch', key);
+  }
+  for (const row of inventory(s.ledger).items) {
+    if (!isDeepStrictEqual(layered.get(identity(row)), row)) issue('missing-ledger-state', identity(row));
+  }
+  return layered;
+}
+
+function check(before, after, rollback) {
+  const a = inspect(before, rollback ? 'thread' : 'layered');
+  const b = inspect(after, rollback ? null : 'layered');
+  for (const field of ['workspace', 'repository', 'incumbent', 'shepherd']) {
+    if (before[field] !== after[field]) issue('scope-mismatch');
+  }
+  const elapsed = Date.parse(after.capturedAt) - Date.parse(before.capturedAt);
+  if (before.sweep + 1 !== after.sweep || elapsed <= 0 || elapsed > 15 * 60000 ||
+      (!rollback && elapsed < 10 * 60000) || Date.parse(after.capturedAt) > Date.now()) issue('invalid-sweep-window');
+  if (before.fenceReceipt === after.fenceReceipt) issue('replayed-fence-receipt');
+  for (const side of ['layered', 'thread']) {
+    for (const category of categories) {
+      if (before[side].sources[category] === after[side].sources[category]) issue('replayed-' + side + '-' + category);
+    }
+  }
+  const closed = new Set();
+  for (const row of after.closed) {
+    const key = identity(row);
+    if (closed.has(key) || b.has(key) || !a.has(key)) issue('invalid-closure', key);
+    closed.add(key);
+  }
+  for (const key of a.keys()) {
+    if (!b.has(key) && !closed.has(key)) issue('lost-without-evidence', key);
+  }
+  return { before: a.size, after: b.size, closed: closed.size };
+}
+
+const [mode, ...paths] = process.argv.slice(2);
+try {
+  let result;
+  if (mode === 'inventory' && paths.length === 1) result = inventory(read(paths[0]));
+  else if (mode === 'fingerprint' && paths.length === 1) result = { digest: digest(read(paths[0])) };
+  else if (['compare', 'rollback'].includes(mode) && paths.length === 2) {
+    result = check(snapshot.parse(read(paths[0])), snapshot.parse(read(paths[1])), mode === 'rollback');
+  } else throw new Error();
+  console.log(JSON.stringify({ mode, authorized: false, ...result, issues }));
+  process.exitCode = issues.length ? 1 : 0;
+} catch {
+  console.error(JSON.stringify({ authorized: false, error: 'Invalid arguments or input. See docs/shepherd-handoff.md' }));
+  process.exitCode = 2;
+}

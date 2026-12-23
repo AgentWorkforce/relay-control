@@ -1,11 +1,18 @@
+import { evaluateConditions } from "./conditions.js";
 import { drainBody } from "../drain-body.js";
 import type { SqlExecutor } from "../database.js";
 import { GITHUB_ACTIONS_OIDC_ISSUER, OidcKeysUnavailable, type WorkflowClaims, type WorkflowOidcVerifier } from "./oidc.js";
 import { logAuditWriteFailed, logRefused, logRepositoryMismatch, logUnavailable } from "./observe.js";
-import { actionIsValid, canonicalAction, releaseTargetSha, type Action, type ActionClass, type Condition, type ReasonCode } from "./scope.js";
+import type { TrustProof } from "./trust.js";
+import { actionIsValid, approvalEnvironment, canonicalAction, issuingApprovalEnvironment, releaseTargetSha,
+  type Action, type ActionClass, type ApprovalEnvironment, type Condition, type ReasonCode } from "./scope.js";
 import {
   actionConsumed,
   consumeAction,
+  approverIdentityRefusal,
+  approverTargetRefusal,
+  approverClaim,
+  type ApproverClaim,
   delegateStillBound,
   decideUnderLocks,
   getTrustRule,
@@ -14,7 +21,6 @@ import {
   trustProver,
   freshRefusal,
   legacySpentStamp,
-  evaluateConditions,
   loadPolicy,
   loadTargetOwners,
   memberRole,
@@ -196,6 +202,7 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
   oidcToken: string;
   approvalId: string;
   action: { class: ActionClass; target: string };
+  targetEnvironment?: ApprovalEnvironment;
   dryRun?: boolean;
   /**
    * The repository's default branch read live from GitHub (the workspace's
@@ -328,24 +335,40 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
     let ruleId: string | null = null;
     let chain: ReturnType<typeof chainUnderLock>;
     let grantOwnerUserId: string | null = null;
+    let reliedChain: TrustProof | null = null;
+    // A granted approver's evidence, recorded on gate.redeemed (Cloud's twin, cloud#6730).
+    let approverEvidence: ApproverClaim | undefined;
     if (approval.tier === "D") {
       const grant = approval.grant_id ? (await deps.database.query<GrantRow>(
         "SELECT * FROM delegation_grants WHERE id = $1 AND workspace_id = $2", [approval.grant_id, workspace.id],
       )).rows[0] : undefined;
       if (!grant || grant.status === "revoked") return await refuse("revoked");
       if (grant.status === "expired" || time(grant.expires_at) <= now.getTime()) return await refuse("expired");
+      // The chain an owner-made grant to a connected assistant stands on is
+      // read BEFORE the binding check, and that same proof is what the
+      // deciding transaction re-checks under share locks (chainUnderLock). Read
+      // after it, a connector disconnected in between read as "no chain" and
+      // the lock-time check was skipped (Cloud's twin, Devin on cloud train #6652).
+      reliedChain = await reliedProof(trustProver(deps, workspace, false), grant);
       // A dry run writes nothing: a delegate found unbound is refused, not revoked.
       const unbound = await delegateStillBound(deps, workspace, grant, true, { durable: !dryRun });
       if (unbound) return await refuse(unbound);
+      // A granted approver's approval redeems only while it is the exact identity pinned (cloud#6709).
+      const mismatch = await approverIdentityRefusal(deps, workspace, grant);
+      if (mismatch) return await refuse(mismatch);
+      // And only for a release it could attribute, which needs GitHub reads relay-control does not make.
+      const unattributed = approverTargetRefusal(grant, action);
+      if (unattributed) return await refuse(unattributed);
       const outOfScope = scopeRefusal([action], grant, policy, "");
       if (outOfScope) return await refuse(outOfScope);
       if (tierOClasses(policy, grant).has(action.class)) return await refuse("tier_o_required");
+      approverEvidence = approverClaim(grant);
       // The rule behind the grant, locked with it in the deciding transaction.
       ruleId = grant.trust_rule_id ?? null;
       grantOwnerUserId = grant.owner_user_id;
       // The ownership chain the grant (rule-backed, or owner-made to a connected
       // assistant) stands on, re-read in the deciding transaction under share locks.
-      chain = chainUnderLock(workspace, grant, await reliedProof(trustProver(deps, workspace, false), grant));
+      chain = chainUnderLock(workspace, grant, reliedChain);
     } else {
       if (!await memberRole(deps.database, workspace.id, approval.owner_user_id)) return await refuse("revoked");
       if (policy.allowed_classes && !policy.allowed_classes.includes(action.class)) return await refuse("out_of_scope");
@@ -355,6 +378,9 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
     // only ever re-redeem the very action it consumed, and only while the
     // approval is unexpired, in standing and its conditions still hold.
     if (time(approval.expires_at) <= now.getTime()) return await refuse("expired");
+    if ((input.targetEnvironment ?? issuingApprovalEnvironment()) !== approvalEnvironment(approval.environment)) {
+      return await refuse("wrong_environment");
+    }
     // The gate's owner stands where a recipient's owner would (§5.4); with
     // overlapping gates, the first whose owner is still a member and has
     // standing serves.
@@ -378,8 +404,9 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
       return await refuse(unqualified && unqualified === candidates.length ? "gate_owner_unqualified" : "recipient_policy");
     }
     gate = standingGate;
-    const conditions = evaluateConditions(action.conditions ?? [], now);
-    if (conditions.kind === "unavailable") return await refuse("condition_unavailable");
+    const { github } = deps;
+    const conditions = await evaluateConditions(action, action.conditions ?? [], github && (() => github(workspace.id)), now);
+    if (conditions.kind === "unavailable") return await refuse(conditions.reason);
     if (conditions.kind === "unmet") return await refuse("condition_unmet", conditions.unmet);
     // A spent action answers only the run that consumed it: another job of the
     // same workflow run, or a later attempt of it (single use is per action).
@@ -389,7 +416,7 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
     // The relay and OIDC calls above take time: the policy, approval, grant,
     // memberships and clock as they are now decide, not the ones read before.
     const fresh = await currentGateAuthority(deps, workspace, approval.id, action, standingGate.owner_user_id,
-      deps.now().getTime(), !dryRun);
+      deps.now().getTime(), !dryRun, input.targetEnvironment ?? issuingApprovalEnvironment(), reliedChain);
     if (fresh) return await refuse(fresh);
 
     if (dryRun) {
@@ -424,6 +451,9 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
       // Refusals and consumptions are kept apart: a refusal reason (even
       // "consumed") can never read as a successful first consumption.
       if (stale) return { refused: stale };
+      if ((input.targetEnvironment ?? issuingApprovalEnvironment()) !== approvalEnvironment(state.approval!.environment)) {
+        return { refused: "wrong_environment" as const };
+      }
       // Qualification (an org owner or admin), not only membership, as read
       // from the share-locked membership row: a demotion that committed after
       // the plain read decides (#278 review).
@@ -443,7 +473,8 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
       if (result === "expired") return { refused: "expired" as const };
       // Another run consumed the action first: this run is refused (#278 review).
       if (result === "taken") return { refused: "consumed" as const };
-      await audit("gate.redeemed", null, { same_run: result === "same_run" }, tx);
+      await audit("gate.redeemed", null, { same_run: result === "same_run",
+        ...(approverEvidence ? { approver: approverEvidence } : {}) }, tx);
       return { consumed: result } as const;
     });
     if ("refused" in outcome) return await refuse(outcome.refused);
@@ -524,7 +555,8 @@ export async function consumeForGateRun(tx: SqlExecutor, input: { workspaceId: s
  * allowed. Null when all hold.
  */
 async function currentGateAuthority(deps: DelegationDeps, workspace: DelegationWorkspace, approvalId: string, action: Action,
-  gateOwnerId: string, atMs: number, durable: boolean): Promise<ReasonCode | null> {
+  gateOwnerId: string, atMs: number, durable: boolean, targetEnvironment: ApprovalEnvironment,
+  reliedChain: TrustProof | null = null): Promise<ReasonCode | null> {
   const executor = deps.database;
   const workspaceId = workspace.id;
   const policy = await loadPolicy(executor, workspaceId);
@@ -534,6 +566,7 @@ async function currentGateAuthority(deps: DelegationDeps, workspace: DelegationW
   )).rows[0];
   if (!approval || approval.invalidated_at) return "revoked";
   if (time(approval.expires_at) <= atMs) return "expired";
+  if (targetEnvironment !== approvalEnvironment(approval.environment)) return "wrong_environment";
   if (approval.tier === "D") {
     const grant = approval.grant_id ? (await executor.query<GrantRow>(
       "SELECT * FROM delegation_grants WHERE id = $1 AND workspace_id = $2", [approval.grant_id, workspaceId],
@@ -547,9 +580,13 @@ async function currentGateAuthority(deps: DelegationDeps, workspace: DelegationW
     // ownership chain still proves out, read now (never from a cached walk): a
     // dry run (which takes no lock) answers revoked the moment a hop drops,
     // and writes nothing.
-    if (grant.trust_rule_id) {
-      const rule = await getTrustRule(executor, workspaceId, grant.trust_rule_id);
-      if (!rule || rule.revoked_at) return "revoked";
+    // So does an owner-made grant that stood on a connector root (reliedChain):
+    // its connector is re-proved now, so a dry run refuses once it is disconnected.
+    if (grant.trust_rule_id || reliedChain) {
+      if (grant.trust_rule_id) {
+        const rule = await getTrustRule(executor, workspaceId, grant.trust_rule_id);
+        if (!rule || rule.revoked_at) return "revoked";
+      }
       const unbound = await delegateStillBound(deps, workspace, grant, true, { durable });
       if (unbound) return unbound;
     }
@@ -566,13 +603,13 @@ async function currentGateAuthority(deps: DelegationDeps, workspace: DelegationW
 /**
  * The redeem route's HTTP status, as Cloud's gateRedeemStatus: 200 for a
  * redeem or any dry run (report-only); otherwise 401 (`oidc_invalid`), 503
- * (`unavailable`, `condition_unavailable`: retry) or 403 (final). The body is
+ * (`unavailable`, `condition_unavailable`, `github_unavailable`: retry) or 403 (final). The body is
  * the same either way, so a plain `curl -f` step fails closed.
  */
 export function gateRedeemStatus(result: GateRedeemResult): number {
   if (result.ok || ("dry_run" in result && result.dry_run)) return 200;
   if (result.reason === "oidc_invalid") return 401;
-  return result.reason === "unavailable" || result.reason === "condition_unavailable" ? 503 : 403;
+  return ["unavailable", "condition_unavailable", "github_unavailable"].includes(result.reason) ? 503 : 403;
 }
 
 /** GitHub's stable ids for a repository, its canonical `owner/name`, and its default branch. */

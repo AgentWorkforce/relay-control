@@ -1,0 +1,174 @@
+openapi: 3.1.0
+info:
+  title: Personal assistant partner API
+  version: 0.1.0-pilot
+  description: Local sandbox. Use fictional data only. Owner operations are intentionally absent.
+servers:
+  - url: http://127.0.0.1:47932/v1
+security:
+  - partner: []
+paths:
+  /connections:
+    get:
+      operationId: listOrganizationConnections
+      responses:
+        '200':
+          description: Latest 100, including disconnected accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connections]
+                properties:
+                  connections:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/Connection'
+                        - type: object
+                          required: [userId, connectedAt, revokedAt]
+                          properties:
+                            userId: {type: string}
+                            connectedAt: {type: string, format: date-time}
+                            revokedAt: {type: [string, 'null'], format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/connections:
+    parameters: [{$ref: '#/components/parameters/User'}]
+    get:
+      operationId: listUserConnections
+      responses:
+        '200':
+          description: Active bindings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connections]
+                properties:
+                  connections:
+                    type: array
+                    items: {$ref: '#/components/schemas/Connection'}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/connections/{id}/requests:
+    parameters: [{$ref: '#/components/parameters/User'}, {$ref: '#/components/parameters/Id'}]
+    post:
+      operationId: askAssistant
+      requestBody: {$ref: '#/components/requestBodies/Question'}
+      responses:
+        '200': {$ref: '#/components/responses/Request'}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/threads/{id}/requests:
+    parameters: [{$ref: '#/components/parameters/User'}, {$ref: '#/components/parameters/Id'}]
+    post:
+      operationId: askFollowUp
+      requestBody: {$ref: '#/components/requestBodies/Question'}
+      responses:
+        '200': {$ref: '#/components/responses/Request'}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/requests:
+    parameters: [{$ref: '#/components/parameters/User'}]
+    get:
+      operationId: listRequests
+      responses:
+        '200':
+          description: Latest 100 questions for this user
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requests]
+                properties:
+                  requests:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/Request'
+                        - type: object
+                          required: [question, createdAt, expiresAt]
+                          properties:
+                            question: {type: string}
+                            createdAt: {type: string, format: date-time}
+                            expiresAt: {type: string, format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/requests/{id}:
+    parameters: [{$ref: '#/components/parameters/User'}, {$ref: '#/components/parameters/Id'}]
+    get:
+      operationId: getRequest
+      responses:
+        '200': {$ref: '#/components/responses/Request'}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/requests/{id}/cancel:
+    parameters: [{$ref: '#/components/parameters/User'}, {$ref: '#/components/parameters/Id'}]
+    post:
+      operationId: cancelRequest
+      responses:
+        '200': {$ref: '#/components/responses/Request'}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    partner: {type: http, scheme: bearer}
+  parameters:
+    User:
+      in: path
+      name: userId
+      required: true
+      schema: {type: string, pattern: '^[a-zA-Z0-9_-]{1,128}$'}
+    Id:
+      in: path
+      name: id
+      required: true
+      schema: {type: string, format: uuid}
+  requestBodies:
+    Question:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [text, idempotencyKey, expiresAt]
+            additionalProperties: false
+            properties:
+              text: {type: string, minLength: 1, maxLength: 8000}
+              idempotencyKey: {type: string, minLength: 1, maxLength: 512}
+              expiresAt: {type: string, format: date-time}
+  responses:
+    Request:
+      description: Current partner-visible request
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Request'}
+    Error:
+      description: Invalid input, authentication, missing resource, conflict or service unavailable
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: {type: string}
+  schemas:
+    Connection:
+      type: object
+      required: [id, provider]
+      properties:
+        id: {type: string, format: uuid}
+        provider: {type: string, enum: [dot, grok-bot]}
+    Request:
+      type: object
+      required: [id, threadId, connectionId, status]
+      properties:
+        id: {type: string, format: uuid}
+        threadId: {type: string, format: uuid}
+        connectionId: {type: string, format: uuid}
+        status: {type: string, enum: [pending, answered, cancelled, expired]}
+        answer:
+          type: object
+          required: [text, approvedAt]
+          properties:
+            text: {type: string}
+            approvedAt: {type: string, format: date-time}
+      if:
+        properties:
+          status: {const: answered}
+      then: {required: [answer]}
+      else: {not: {required: [answer]}}

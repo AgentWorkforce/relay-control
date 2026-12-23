@@ -755,7 +755,7 @@ in without a reset email.
   emailed and never shown again. A newer one replaces the older; canceling the
   invite cancels it.
 - Owners (and the bootstrap bearer) may set one for anyone; admins only for a
-  member. A user principal needs the dashboard's account session (not a CLI
+  member or guest. A user principal needs the dashboard's account session (not a CLI
   or Desktop token). Refused with 409 `member_of_other_organizations` for
   someone who also belongs to another organization, so an owner here cannot
   take over an account that is used elsewhere.
@@ -772,6 +772,188 @@ in without a reset email.
   it, and redeeming it is refused if the person belongs to (or would accept an
   invite to) any other organization by then.
 - With SMTP configured, emailed verification, invites and reset are unchanged.
+
+### Setting and resetting passwords without email
+
+On an install without working SMTP, people still choose and reset their own
+passwords. Neither path below needs email delivery, so they work the same
+whether SMTP is not configured or configured but failing. When SMTP works, the
+address still gets the usual "password added" or "password changed" notice
+afterwards; a failed notice does not affect the result:
+
+- **Invite link.** Opening a valid invite link (`/login?invite=sh_inv_...`)
+  for an address with no password shows "Set password and join" instead of the
+  password sign-in form. It posts to `POST /login/password/invite` (JSON:
+  `POST /api/v1/auth/password/invite {invite, email?, password}`). The invite
+  token is the proof: it must be open (not accepted, canceled, replaced or
+  expired), the password goes to the invited address only (a different
+  `email` answers 403 `invite_email_mismatch`), and only while that address
+  has no password (409 `password_already_set`: sign in instead) and neither
+  belongs to nor has an open invite to another organization (409
+  `member_of_other_organizations`; a later password sign-in would otherwise
+  accept that other invite on the strength of this one). `/login` offers the
+  form only when it would be accepted. Spending the
+  invite, writing the credential and issuing the session commit in one
+  transaction that row-locks the invite, so the link works once (a second use
+  answers 410 `invite_invalid`). The person lands in the invited organization
+  with the invited role. An outstanding temporary password for the address is
+  canceled. This works with SMTP configured too; the emailed invite carries
+  the same link. Refusals for a known, open invite (wrong address, a
+  password already set, another organization, including those found in the
+  transaction) are audited as `password.invite.refused`. An unknown or spent
+  link (410 `invite_invalid`) and a password the policy rejects are not
+  audited, like the same answers on registration.
+- **Reset link from an owner, an admin or the bootstrap bearer.** Settings >
+  Members can create a single-use reset link for a member:
+  `POST /api/v1/organizations/{id}/memberships/{userId}/password-reset-link`
+  answers `201 {userId, email, resetUrl, expiresAt}`. The link is the emailed
+  reset's: `<site>/login/password/reset#token=sh_pr_...`, 30 minutes, stored
+  only as a SHA-256 hash, and completing it revokes every session and pending
+  grant exactly like an emailed reset. As with an emailed reset, two kinds of
+  session can survive it: one that a concurrent device poll or Desktop handoff
+  exchange issues at that moment, and one minted from an enrollment key
+  (relay-control#439). The same rules as temporary passwords decide who may
+  create one (owners and the bootstrap bearer for anyone,
+  admins for members and guests, from the dashboard's account session). Both roles are
+  read again inside the creating transaction, under share locks, so a
+  promotion or demotion that lands after the route's own check still counts
+  (403 `forbidden`). A path segment that is not valid percent-encoding
+  answers 400 `invalid_request`; a user id that decodes but is not a UUID
+  answers 404 `membership_not_found`, like a UUID with no membership. The link belongs to the organization it was created in
+  (migration 0112), and creation and use are checked separately:
+  - Creation answers 404 `membership_not_found` when the person is not a
+    member of that organization, and 409 `member_of_other_organizations` when
+    they belong to, or have an unexpired open invite to, another one.
+  - The transaction that completes an existing link answers 409
+    `reset_link_not_applicable` (audited as `password.reset.refused`) when the
+    person has since left that organization, or now belongs to, or has an
+    open invite to, another one.
+
+  Creation takes the person's identity lock, so a link either precedes a
+  concurrent reset (which spends it) or follows it.
+  60 per signed-in actor per hour (the bootstrap bearer is break-glass and
+  exempt, as for temporary passwords and invitations) and 3 per member every
+  10 minutes whoever creates them; both limits are in memory and per
+  replica, like the other password limits. Audited as
+  `password.reset_link.create`; completion as `password.reset.completed`.
+- **Scoped to the organization that asserted the address.** A password
+  chosen from an invite link or an organization-bound reset link (created by
+  an owner, an admin or the bootstrap bearer) proves only what that
+  organization asserted, not the mailbox (`password_credentials.address_proven`,
+  migration 0112). It is confined to that organization
+  (`password_credentials.confined_organization_id`):
+  - Signing in with it is not treated as a verified address. It accepts no
+    other organization's open invite, and earns no `SELFHOST_ADMIN_EMAILS`
+    grant or domain auto-join, in either tenancy mode
+    (`SELFHOST_AUTO_JOIN_DOMAINS` included).
+  - It signs in only while the person is a member of that organization. Once
+    removed, signing in with that password neither works nor rejoins the
+    person, even while a new invitation to that organization is open: without
+    the invitation's link it is not accepted. Other paths still can: a new invitation's link, or, where an
+    auto-join domain covers the address (`SELFHOST_AUTO_JOIN_DOMAINS` or an
+    organization domain), an emailed sign-in link, which proves the mailbox
+    for that session. Either way the stored password stays confined until an
+    emailed password reset.
+  - Creating another organization (self-serve) is refused with 409
+    `password_confined` while the person's password is confined: the new
+    owner membership would delete it and sign them out everywhere, which on a
+    password-only installation leaves no way back in. What lifts it is an
+    emailed password reset (`POST /api/v1/auth/password/reset`, then
+    `POST /api/v1/auth/password/reset/complete` with the mailed token): the
+    reset proves the mailbox for the stored password and clears the
+    confinement, and the person signs in again with the new password. An
+    emailed sign-in link proves the mailbox only for the session it starts,
+    so the password stays confined and creation is still refused. Without
+    working SMTP there is no way to lift it.
+  - When the person joins any other organization, by whatever path (an
+    emailed link, an invite, an admin adding them), a database
+    trigger deletes the password. It also revokes every existing session of
+    the person, their approved-but-uncollected device logins and every device
+    credential (the shared web one included), so no existing session can
+    switch into the new membership. The sign-in that joined issues its own
+    session after the trigger runs, and that session stays. The person then
+    signs in by email or gets a new reset link. A device approval
+    (`POST /api/v1/auth/device/approve`) and a workspace switch take the same
+    identity lock before anything else, so an approval either commits first
+    (the trigger then expires it) or sees its own session revoked (401
+    `session_revoked`), and a switch never holds a session row that the
+    trigger's revocation is waiting for. Desktop issuance from an existing
+    session (the browser handoff and `POST /api/v1/auth/desktop/workspaces`)
+    takes the same lock and rechecks that its source session is live (401
+    `session_revoked`), so a request authenticated just before the join
+    cannot mint a session in the new organization.
+  - Every writer that adds a membership takes the person's identity lock, as
+    password sign-in does, so the two never interleave. A password sign-in
+    also re-reads the credential `FOR SHARE` as its last step, which
+    serializes it with the trigger even without that lock. Removing a
+    membership does not take that lock and does not need it: a removal never
+    grants access anywhere, and a confined password then no longer signs in
+    (it would need a new membership, which fires the trigger).
+  - Deleting that organization deletes the password.
+
+  An emailed password reset (`POST /api/v1/auth/password/reset`, then its
+  link) proves the address again and lifts the confinement; nothing else
+  does (an emailed sign-in link proves only its own session). Credentials that existed before 0112, and temporary passwords,
+  keep today's behaviour.
+- Without SMTP configured, `/login` and the reset page tell people to ask an
+  owner or admin for a reset link. With SMTP configured, the reset page and its
+  "check your email" answer add that hint in case no email arrives (a failing
+  send is not visible to the person, by design: the answer never reveals
+  whether an address has an account). `GET /api/v1/auth/methods` reports
+  `invitePasswordSetup` and `passwordResetLinks` so the dashboard can offer
+  both.
+
+### Changing your own password
+
+A signed-in person changes their password in the dashboard (Settings >
+Account), which calls `POST /api/v1/me/password {currentPassword, newPassword}`
+with the dashboard's account session. No email is involved, so it works on an
+install without working SMTP. The details:
+
+- The current password is checked like a login, with the same lockout, rate
+  limit and audit. A temporary password does not count: at sign-in, it is
+  replaced through `POST /api/v1/auth/password/change` instead.
+- The new password must pass the password policy and differ from the current
+  one.
+- In one transaction under the identity lock:
+  - the credential is replaced, unless a reset or another change replaced it
+    meanwhile (409 `credential_changed`);
+  - outstanding reset links, temporary passwords, registration and
+    set-password tokens and emailed sign-in links stop working;
+  - every other session of the person ends: web, CLI device tokens, Desktop
+    sessions and unexchanged Desktop handoffs. So do their MCP grants and
+    unredeemed MCP codes, device authorizations they approved that were not
+    yet collected, their Desktop relay identities and their web-device
+    credential.
+  - Every Desktop enrollment key bound to the person is revoked, whether the
+    person or an admin minted it, so no key can mint a session afterwards. An
+    admin mints a new key if a machine still needs enrolling.
+  - A session that a concurrent device poll, Desktop handoff exchange or
+    enrollment-key exchange is issuing at that moment ends too. The change
+    waits for that transaction, then revokes again.
+- What survives, and why:
+  - The calling sign-in (its token family) stays signed in. Its holder just
+    proved the current password.
+  - Workspace API tokens of every other purpose survive: `agent-runtime`,
+    `workflow`, `deployment`, `relayfile-agent`, `acquisition-operator`,
+    `relay-node` and `enrollment-operator`. That includes tokens the person
+    created. Why: they are bound to the workspace, not to a person (`user_id`
+    is NULL; `created_by_user_id` only records who minted them). They
+    authenticate as the workspace or one of its agents, never as the person,
+    so the person's password is not what protects them. Revoking them when
+    one owner changes a password would stop running agents, workflows and
+    deployments. An owner who suspects the old password was misused should
+    review the workspace's tokens (`GET /api/v1/workspaces/{id}/deployment-api-tokens`)
+    and revoke any they do not recognise.
+- Password reset does not revoke enrollment keys yet (relay-control#439).
+- A password that is confined to one organization (set from an invite or
+  reset link, see "Setting and resetting passwords without email") stays
+  confined after a change: knowing the current password does not prove the
+  mailbox.
+- With SMTP configured, the address gets a "password changed" notice.
+- 10 changes per person an hour, per replica (the limiter is in memory, like
+  the other per-person limits), audited as `password.changed`.
+  `GET /api/v1/auth/methods` reports `passwordChange`.
 
 ### Break-glass: the bootstrap bearer
 
@@ -1037,6 +1219,13 @@ It can:
   `subscribe_relay_channel`, `unsubscribe_relay_channel`,
   `post_relay_channel`, `read_relay_channel`) and `describe_capabilities`,
   which reports `auth_mode: "agent_identity"`;
+- use `ask_owner_question` and `get_owner_question` when the owner inbox is
+  enabled, before or after joining Relay. New questions go to the identity's
+  original creator while they are a workspace member, or to the longest-serving
+  organization owner with current access to the workspace. Polling and replay
+  require the original recipient to retain workspace access. If they have left,
+  use a new idempotency key to submit a new question. Use `blocking` when work has
+  stopped and `urgent` when the decision is time-sensitive;
 - act only as its own agent. `join_relay` with no arguments joins as that
   agent. A `join_relay` `name`, or an `as` on any other tool, must equal the
   token's name, ignoring letter case (`name` accepts only lowercase letters,
@@ -1174,6 +1363,9 @@ only):
   `enrollment_key_revoked`. Desktop relay identities are keyed by source,
   not by session, so they are not deleted; they cannot be used without a
   live session.
+- When the person changes their own password (`POST /api/v1/me/password`),
+  every key bound to them is revoked, admin-minted ones included ("Changing
+  your own password").
 
 The employee can see, mint and revoke their own keys with a signed-in user
 token (`cli:auth` or `account` scope) in the token's organization:
@@ -1632,10 +1824,43 @@ Audit actions:
 | Role | Can |
 |---|---|
 | `owner` | Everything, including granting or removing `owner` |
-| `admin` | Invite `admin`/`member`, change and remove admins and members, manage workspace settings |
+| `admin` | Invite `admin`/`member`/`guest`, change and remove admins, members and guests, manage workspace settings |
 | `member` | Use the workspace and view settings and members |
+| `guest` | Nothing by default: their own account, and sessions shared with them by link |
 
 The last owner cannot be demoted or removed.
+
+### Guests
+
+`guest` ranks below `member` and is denied by default. A guest sees no member
+list, workspace list, sessions, policy or Relay messages.
+
+- **What a guest can call** is the list in `src/auth/guest-access.ts`: who they
+  are, changing their own password, the installation's capabilities, the
+  organizations they belong to, and claiming and reading sessions shared with
+  them by link (docs/session-shares.md). Every other route answers 403
+  `guest_forbidden`, or 401 where it authenticates on its own. A new route is
+  closed to guests until it is listed there.
+- **Only the first workspace** of the organization is named to a guest. Their
+  sign-in has to be bound to one.
+- **Other services** see `role: "guest"` with empty `scopes` from token
+  introspection, so a service that does not know the role grants nothing. Control
+  mints no session-read token for a guest.
+- **Making a member a guest** ends what removal ends, because the membership row
+  is replaced: they are signed out everywhere and lose MCP connections, desktop
+  enrollment keys, Relay and Desktop identities, provider bindings, machines,
+  Connect host seats, team and directory membership, and the shares they
+  created. They sign in again as a guest. Sessions shared with them stay. As on
+  removal, a Relaycast workspace key their machine already holds is not rotated,
+  and a session-read token issued earlier works until it expires.
+- **New checks of membership** must exclude guests (`role <> 'guest'`) unless
+  they serve the routes above. A membership row alone does not mean access.
+- Auto-join domains and enrollment keys add people as `member`. Auto-join does
+  not change an existing guest, and an enrollment key for one is refused (409
+  `guest_not_allowed`).
+
+Per-person and per-group session access (relaygate) does not reach guests:
+Control gives them no read token, and they see only sessions shared by link. Migration 0127 allows the role.
 
 ## Tenancy
 
@@ -1721,6 +1946,7 @@ capability scope:
 |---|---|---|
 | `GET /cloud/api/auth/session` | `account` | The person, the current organization and workspace, and every organization and workspace they belong to |
 | `POST /cloud/api/auth/workspace` `{workspaceId}` | `account`, same-origin cookie | Replaces the session with one bound to that workspace (a new cookie), revokes the old access and refresh tokens, remembers the choice |
+| `POST /cloud/api/auth/logout` | same-origin cookie, or nothing | Signs this browser out; see [Browser sign-out](#browser-sign-out) |
 | `GET /api/v1/auth/desktop/workspaces` | `desktop:workspaces` (bearer) | The person's workspaces across organizations |
 | `POST /api/v1/auth/desktop/workspaces` `{workspaceId}` | `desktop:workspaces` (bearer) | A new Desktop access/refresh pair bound to that workspace, in the same token family |
 | `/api/v1/cli/login` picker | `account` | Lists every member workspace; a session without `account` stays bound to its own workspace |
@@ -1728,6 +1954,55 @@ capability scope:
 
 Membership is checked live on every request and mint, so removing a person
 from an organization takes effect on their next request.
+
+### Browser sign-out
+
+`POST /cloud/api/auth/logout` signs the browser out. Send it from the
+dashboard page with `Content-Type: application/json` (the body, if any, is
+ignored) and the browser's own `Origin`, exactly like
+`POST /cloud/api/auth/workspace`:
+
+- A cross-origin request, a request with neither a configured `Origin` nor
+  `Sec-Fetch-Site: same-origin`, or one without the JSON content type gets
+  `403 csrf_rejected` and changes nothing. A bearer token gets `401`: this
+  route never signs out the CLI or Desktop (they use
+  `POST /api/v1/auth/token/revoke`).
+- The session the `/cloud` cookie carries is revoked
+  (`revoked_reason = signed_out`) if it is a browser session. Its row holds
+  the access and the refresh token, so both stop working at once and a copied
+  cookie is dead when replayed. Messaging credentials bound to that session
+  are ended. The person's other sessions, other browsers, the CLI, Desktop
+  (including a Desktop sign-in this browser started) and MCP grants are
+  untouched.
+- Only a browser session is revoked. A session counts as one when its label
+  is `relay-dashboard` (`/login`) or `Browser sign-in (...)` (OIDC,
+  Microsoft, password, email link, Cloud bridge; a workspace switch keeps it),
+  its scopes are within `cli:auth rth:read rth:sync account` (so a browser
+  session from before the `account` scope still counts), and it has no
+  Desktop handoff, enrollment key or Desktop client telemetry. A CLI, Desktop,
+  handoff or enrollment token planted as the cookie is left alone; the answer
+  is still `204` with the cleared cookie, and nothing is audited.
+- The answer does not wait for Relaycast: the upstream revoke of those
+  messaging credentials starts after the `204` is sent, with the same
+  5-second bound on its Relaycast calls as `/api/v1/auth/token/revoke`.
+  Anything it does not finish stays pending for a later sweep (the next
+  sign-out or the organization's next messaging credential request).
+- The answer is `204` with `Cache-Control: no-store` and
+  `Set-Cookie: agent_relay_session=; Path=/cloud; Max-Age=0; Secure; HttpOnly; SameSite=Lax`.
+  Cloud's own `agent_relay_session` cookie on `Path=/` is not touched.
+- It is idempotent: no cookie, an unknown cookie or one already signed out
+  also gets `204` and the cleared cookie.
+- A revocation writes one `session.signed_out` audit row (actor the person,
+  target `session=<id>`) in the session's organization and workspace.
+- Because the revocation is not a workspace switch, it also fences the Cloud
+  session bridge: a Cloud sign-in older than the sign-out cannot bridge again.
+  The sign-out takes the person's user lock before it revokes, the lock the
+  bridge sign-in holds while it reads that fence, so a bridge sign-in either
+  commits first or sees the fence.
+
+There is no server-rendered `GET /logout` page. Control's own pages are the
+sign-in forms, which have no signed-in state to leave; the dashboard calls the
+route and then shows `/login`.
 
 ### Person messaging credential
 
@@ -1893,7 +2168,8 @@ per-identity handouts stop too:
 - MCP join and spawn keep their participant tokens server-side and return
   none to callers, so they are unchanged.
 - Person identities Control registers server-side (messaging conversation
-  sends, customer-support reply notices) get names starting `control-`.
+  sends) and the Agent Relay Support sender for customer-support reply
+  notices (`control-agent-relay-support`) get names starting `control-`.
   relaygate reserves that prefix at `/v1/register`, so a desktop-enrolled name
   never collides with one. Only new registrations get it: identities that
   already exist keep their stored names and are not renamed.
@@ -1961,6 +2237,20 @@ launched agent presents to relaygate's `POST /v1/register`:
   `relay_launch.credential.redeemed` (actor: the launching user; target: the
   credential id, spawn id, node name and agent name, plus the expiry on
   issue). The token and its hash are never logged or audited.
+
+#### Membership check
+
+A launched or hosted agent presents its credential once and then renews its own
+relaygate token, so relaygate asks Control whether the person behind it is still
+a member, at each renewal and in a regular sweep:
+`POST /internal/v1/auth/membership` with
+`{"members": [{"user": "<uuid>", "org": "<uuid>"}]}`, 1 to 100 entries,
+authenticated with `RELAYCONTROL_INTROSPECT_SECRET` like introspection (unset:
+404). It answers the same list with `role`: the current organization role, or
+null for someone who is not a member. `org` may be null, for an agent enrolled
+before relaygate kept it: the role is then the person's highest in any
+organization of this install. Nothing is cached or held. Upgrade Control before
+relaygate: a relaygate that gets a 404 here renews without the check.
 
 #### Launch check
 
@@ -2230,3 +2520,48 @@ remembered selections, the kill-switch overrides, and the organization
 attribution of queued issue reports. Sessions issued with `account` or
 `desktop:workspaces` keep working on the old image, which ignores scopes it
 does not know. Upgrading again re-applies the migration.
+
+
+### Desktop device-code proof and consent
+
+Desktop device-code sign-in binds `desktop_code_challenge` (base64url SHA-256),
+`desktop_code_challenge_method: "S256"` and `desktop_host_name` at start. All
+three fields are required together. Mixed iOS/Desktop bindings, malformed
+challenges and missing hosts are refused. A client name or host alone grants
+no authority. Every poll of the bound request requires `desktop_code_verifier`
+(43–128 RFC 7636 characters), including after an ordinary approval.
+
+The dashboard must show the normalized lookup host and explicitly submit
+`desktop_consent: true` plus that same `desktop_host_name` from an authenticated
+account browser cookie. The decision rechecks the live session, account scope,
+expiry, the presented cookie digest and selected workspace membership after lock
+waits. A refreshed credential on the same session row cannot extend an old
+cookie's consent. The submitted host echo must match the displayed normalized
+host verbatim; it is not normalized again at approval. A requested workspace
+on a proof-bound grant must match the decision. Within the device-code flow,
+only this consent plus the local verifier can mint a session with
+`desktop_host_name` and `desktop_verified_at`. Enrollment-key consent is a
+separate contract and is unchanged.
+The device scopes stay unchanged. CLI/bootstrap bearers and MCP approval cannot
+grant Desktop consent. A valid ordinary approval without the matching consent
+clears the host but keeps the challenge: collection remains proof-bound and the
+result has ordinary device scopes. Its retained Desktop-flow origin still
+excludes it from the staff-only read-grant routes. Denial, invalid origin, revoked/expired session
+and failed workspace authorization are refusals, never ordinary approvals.
+
+Migration 0118 fences mixed-version writers with an internal proof-required
+marker, decision timestamp and successful-exchange timestamp. Older approval or
+poll writers cannot complete a new bound grant; a failing consumed update rolls
+back its token insert. The challenge cannot be cleared on a bound grant to
+turn it into an ordinary request. Existing unbound rows remain ordinary, and
+new poll code refuses a supplied Desktop verifier against such a row. An entirely
+old start/poll pair remains unverified. There is no backfill or promotion of
+already-issued credentials. After deployment, an affected user needs a fresh,
+properly consented sign-in; a healthy whoami alone is not Desktop verification.
+
+Rollout dependency: the serving dashboard must display the normalized host and
+send both consent fields. The Cloud UI source supports that wire contract;
+the actual staging dashboard version still needs runtime qualification. Source
+and synthetic tests do not prove the live pod revision or a historical session.
+The migration adds CHECK constraints, so its merge/deployment requires the
+contract-migration owner gate, separate from code review and test success.

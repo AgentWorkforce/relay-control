@@ -17,6 +17,15 @@ export async function revokeMcpOAuthGrantRows(tx:SqlExecutor,id:string,reason:st
     grantId:id,tokenFamilyId:grant.token_family_id,userId:grant.user_id,
     organizationId:grant.organization_id,workspaceId:grant.workspace_id,
   },`oauth_grant_${grant.revoked_reason??reason}`,now);
+  // A device this connector approved (approve_relay_device) holds its own
+  // session. Disconnecting the connector ends that session's whole token
+  // family too, and voids an approval the device has not collected yet.
+  await tx.query(`UPDATE token_sessions SET revoked_at=$2,revoked_reason='oauth_grant_revoked',updated_at=$2
+    WHERE revoked_at IS NULL AND token_family_id IN (
+      SELECT s.token_family_id FROM device_authorizations d JOIN token_sessions s ON s.id=d.api_token_session_id
+       WHERE d.approved_by_oauth_grant_id=$1)`,[id,now]);
+  await tx.query(`UPDATE device_authorizations SET status='denied',updated_at=$2
+    WHERE approved_by_oauth_grant_id=$1 AND status='approved'`,[id,now]);
   await tx.query(`INSERT INTO mcp_oauth_revocations
     (id,grant_id,token_family_id,user_id,organization_id,workspace_id,client_id,agent_name,agent_remote_id,reason,created_at)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (grant_id) DO NOTHING`,

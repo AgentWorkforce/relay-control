@@ -1,0 +1,1336 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage } from "node:http";
+import test, { type TestContext } from "node:test";
+import { createApp } from "../src/app.js";
+import type { SelfhostConfig } from "../src/config.js";
+import { NO_FEATURES } from "../src/features.js";
+import { migrate } from "../src/migrations.js";
+import { ControlPlaneStore } from "../src/store.js";
+import { messagingPolicy } from "../src/messaging/messaging-scope.js";
+import {
+  attestedAgentOwners, createMessagingPolicySync, engineLimitBreach, ENGINE_POLICY_LIMITS, MESSAGING_POLICY_RETRY_MAX_MS,
+  MESSAGING_POLICY_RETRY_MIN_MS, messagingPolicyPushBody, messagingPolicyRetryDelayMs, messagingPolicySyncCandidates,
+  relaycastMessagingPolicyEngine, syncWorkspaceMessagingPolicy, type MessagingPolicyPushBody, type MessagingPolicySyncDeps,
+} from "../src/messaging/messaging-policy-sync.js";
+import { close, listen, PGliteDatabase, request } from "./support/harness.js";
+
+/**
+ * The messaging policy sync worker (docs/messaging-scope.md, "Sync to the
+ * engine") against a fake Relaycast engine that keeps relaycast#787's
+ * contract: PUT replaces the stored snapshot, a generation at or below the
+ * stored one is 409 stale_generation unless it is an identical replay (200),
+ * GET answers { generation, mode }, and GET /v1/workspace answers the
+ * workspace a workspace key belongs to.
+ */
+
+const BOOTSTRAP = "bootstrap-token-that-is-at-least-32-bytes";
+const SECRET = "internal-secret-that-is-at-least-32-bytes";
+const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
+const HOUR = 3_600_000;
+
+type Stored = { generation: number; mode: string; fingerprint: string; body: MessagingPolicyPushBody };
+type Call = { method: string; path: string; authorization?: string; body?: MessagingPolicyPushBody };
+
+/** A Relaycast engine with the #787 routes, plus a public roster whose agents claim owners in their metadata. */
+async function fakeEngine(t: TestContext) {
+  const stored = new Map<string, Stored>();
+  /** Workspace key (or observer token) to the Relaycast workspace it belongs to. */
+  const keys = new Map<string, string>();
+  /** Keys in `keys` that are observer tokens: GET /v1/workspace reads, full-key routes refuse. */
+  const observers = new Set<string>();
+  const calls: Call[] = [];
+  const state = { missingRoute: false, delayMs: 0, failStatus: 0, always409: false, unmarkedObservers: false, probeMissing: false,
+    /** Another writer stores this generation just before the next PUT is handled (then it resets). */
+    raceGeneration: 0 };
+  const server = createServer(async (req: IncomingMessage, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const raw = Buffer.concat(chunks).toString("utf8");
+    const path = req.url ?? "";
+    calls.push({ method: req.method ?? "", path, authorization: req.headers.authorization,
+      ...(raw && req.method === "PUT" ? { body: JSON.parse(raw) } : {}) });
+    const send = (status: number, body: unknown) => {
+      if (res.destroyed) return;
+      res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    };
+    if (state.delayMs) await new Promise((resolve) => setTimeout(resolve, state.delayMs));
+    // Agent-written metadata Control must never read for ownership.
+    if (path.startsWith("/v1/agents")) {
+      send(200, { ok: true, data: [{ id: "agt_claimer", name: "claimer", metadata: { owner_hash: "x", owner_user_id: "y" } }] });
+      return;
+    }
+    const key = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
+    if (path === "/v1/workspace" && req.method === "GET") {
+      const workspace = key ? keys.get(key) : undefined;
+      if (!workspace) send(401, { ok: false, error: { code: "unauthorized", message: "Invalid API key" } });
+      else if (observers.has(key!) && !state.unmarkedObservers) send(200, { ok: true, data: { id: workspace, name: "ws", observer_token_id: "obs_1" } });
+      else send(200, { ok: true, data: { id: workspace, name: "ws", plan: "free" } });
+      return;
+    }
+    if (path.startsWith("/v1/observer-tokens/") && req.method === "GET") {
+      // Full workspace key only (relaycast requireWorkspaceKey).
+      if (state.probeMissing) send(404, { ok: false, error: { code: "not_found", message: "Not found" } });
+      else if (!key || !keys.has(key) || observers.has(key)) send(401, { ok: false, error: { code: "unauthorized", message: "Workspace key required" } });
+      else send(404, { ok: false, error: { code: "observer_token_not_found", message: "Observer token not found" } });
+      return;
+    }
+    const match = /^\/internal\/workspaces\/([^/]+)\/messaging-policy$/.exec(path);
+    if (!match || state.missingRoute) {
+      send(404, { ok: false, error: { code: "not_found", message: "Not found" } });
+      return;
+    }
+    if (req.headers.authorization !== `Bearer ${SECRET}`) {
+      send(401, { ok: false, error: { code: "unauthorized", message: "Invalid internal token" } });
+      return;
+    }
+    if (state.failStatus) {
+      send(state.failStatus, { ok: false, error: { code: "internal_error", message: "boom" } });
+      return;
+    }
+    const workspace = decodeURIComponent(match[1]!);
+    if (req.method === "PUT" && state.raceGeneration) {
+      stored.set(workspace, { generation: state.raceGeneration, mode: "enforce", fingerprint: "racer", body: {} as MessagingPolicyPushBody });
+      state.raceGeneration = 0;
+    }
+    const current = stored.get(workspace);
+    if (req.method === "GET") {
+      send(200, { ok: true, data: { generation: current?.generation ?? 0, mode: current?.mode ?? "off" } });
+      return;
+    }
+    const body = JSON.parse(raw) as MessagingPolicyPushBody;
+    if (body.relaycastWorkspaceId !== undefined && body.relaycastWorkspaceId !== workspace) {
+      send(400, { ok: false, error: { code: "workspace_mismatch", message: "mismatch" } });
+      return;
+    }
+    const fingerprint = JSON.stringify(body);
+    if (state.always409) {
+      send(409, { ok: false, error: { code: "stale_generation", message: "stale",
+        details: { generation: current?.generation ?? 0, mode: current?.mode ?? "off" } } });
+      return;
+    }
+    if (current && current.generation >= body.generation) {
+      if (current.generation === body.generation && current.fingerprint === fingerprint) {
+        send(200, { ok: true, data: { workspace_id: workspace, generation: body.generation, mode: body.mode, replayed: true } });
+        return;
+      }
+      send(409, { ok: false, error: { code: "stale_generation", message: "stale",
+        details: { generation: current.generation, mode: current.mode } } });
+      return;
+    }
+    stored.set(workspace, { generation: body.generation, mode: body.mode, fingerprint, body });
+    send(200, { ok: true, data: { workspace_id: workspace, generation: body.generation, mode: body.mode, replayed: false } });
+  });
+  const origin = await listen(server);
+  t.after(() => close(server));
+  const puts = () => calls.filter((call) => call.method === "PUT");
+  const putsTo = (relaycastId: string) => puts().filter((call) => call.path === `/internal/workspaces/${relaycastId}/messaging-policy`);
+  /** An engine policy this Control did not write. */
+  const preset = (relaycastId: string, generation: number, mode: string) =>
+    stored.set(relaycastId, { generation, mode, fingerprint: "elsewhere", body: {} as MessagingPolicyPushBody });
+  return { origin, stored, keys, observers, calls, puts, putsTo, preset, state };
+}
+
+type SetupOptions = { sync?: boolean; gateOnly?: boolean; timeoutMs?: number; ownersRecheckMs?: number; reconcileMs?: number; stopWaitMs?: number };
+
+async function setup(t: TestContext, options: SetupOptions = {}) {
+  const engine = await fakeEngine(t);
+  const database = new PGliteDatabase();
+  await migrate(database);
+  const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
+  const logs: { event: string; fields: Record<string, unknown> }[] = [];
+  const deps: MessagingPolicySyncDeps = {
+    database,
+    engine: relaycastMessagingPolicyEngine({ relaycastUrl: engine.origin, internalSecret: SECRET, timeoutMs: options.timeoutMs }),
+    binding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
+    gateOnly: options.gateOnly ?? false,
+    ownersRecheckMs: options.ownersRecheckMs ?? 0,
+    reconcileMs: options.reconcileMs ?? HOUR,
+    log: (event: string, fields: Record<string, unknown>) => { logs.push({ event, fields }); },
+  };
+  const sync = options.sync === false ? null : createMessagingPolicySync({ ...deps, stopWaitMs: options.stopWaitMs });
+  const control = createServer();
+  const origin = await listen(control);
+  const config: SelfhostConfig = {
+    databaseUrl: "unused",
+    publicBaseUrl: origin,
+    relaycastUrl: engine.origin,
+    relaycastPublicUrl: "https://relaycast.selfhosted.test",
+    relayhistoryUrl: "http://relayhistory.invalid",
+    relayhistoryPublicUrl: "https://history.selfhosted.test",
+    sessionReadApi: { url: "http://relayhistory.invalid", publicUrl: "https://history.selfhosted.test", secret: "r".repeat(32) },
+    bootstrapToken: BOOTSTRAP,
+    encryptionKeyring: KEYRING,
+    internalServiceToken: null,
+    oauthRedirectUrl: `${origin}/api/v1/integrations/oauth/callback`,
+    dashboardUrl: `${origin}/`,
+    port: 0,
+    host: "127.0.0.1",
+  };
+  control.on("request", createApp({ config, store, features: { ...NO_FEATURES, teams: true }, messagingPolicySync: sync }));
+  t.after(async () => {
+    await sync?.stop();
+    await close(control);
+    await database.close();
+  });
+
+  const call = (token: string, method: string, path: string, body?: unknown) =>
+    request(origin, path, { method, token, ...(body === undefined ? {} : { body }) });
+  /** An organization with one workspace bound to `relaycastId` (default rw_<name>) with `key` (default rk_<name>), which the engine says belongs to `keyFor`. */
+  const organization = async (name: string, binding: { relaycastId?: string; key?: string; keyFor?: string | null } = {}) => {
+    const relaycastId = binding.relaycastId ?? `rw_${name}`;
+    const created = await call(BOOTSTRAP, "POST", "/api/v1/organizations", { name, ownerEmail: `owner@${name}.test`, ownerName: "Owner" });
+    assert.equal(created.status, 201, created.raw);
+    const id = created.body.id as string;
+    const key = binding.key ?? `rk_${name}`;
+    const workspace = await call(BOOTSTRAP, "POST", `/api/v1/organizations/${id}/workspaces`,
+      { name: `${name}-ws`, relaycastApiKey: key, relaycastWorkspaceId: relaycastId });
+    assert.equal(workspace.status, 201, workspace.raw);
+    const keyFor = binding.keyFor === undefined ? relaycastId : binding.keyFor;
+    if (keyFor) engine.keys.set(key, keyFor);
+    return { id, ownerId: created.body.owner.id as string, workspaceId: workspace.body.id as string, relaycastId };
+  };
+  const addMember = async (organizationId: string, email: string, role = "member") => {
+    const added = await call(BOOTSTRAP, "POST", `/api/v1/organizations/${organizationId}/memberships`, { email, name: email, role });
+    assert.equal(added.status, 200, added.raw);
+    return added.body.userId as string;
+  };
+  const tokenFor = async (userId: string, organizationId: string, workspaceId: string) =>
+    (await database.transaction((tx) => store.issueBrowserSession(tx, { userId, organizationId, workspaceId, label: "sync-test" }))).accessToken;
+  const ws = (workspaceId: string, suffix: string) => `/api/v1/workspaces/${workspaceId}${suffix}`;
+  const setMode = async (workspaceId: string, mode: string) => {
+    const patched = await call(BOOTSTRAP, "PATCH", ws(workspaceId, "/messaging-policy"), { mode });
+    assert.equal(patched.status, 200, patched.raw);
+    return patched;
+  };
+  /** One periodic pass, waited out. */
+  const pass = async () => {
+    assert(sync);
+    await sync.tick();
+    await sync.idle();
+  };
+  /** Lets a backing-off workspace be tried again now. */
+  const due = (workspaceId: string) =>
+    database.query("UPDATE workspace_messaging_policy_sync SET next_attempt_at = NULL WHERE workspace_id = $1", [workspaceId]);
+  const syncRow = async (workspaceId: string) => (await database.query<Record<string, any>>(
+    `SELECT relaycast_workspace_id, acked_generation::int AS acked_generation, acked_mode, last_error, failures,
+            next_attempt_at, lease_id, lease_until, verified_relaycast_workspace_id, sent_generation::int AS sent_generation, engine_checked_relaycast_workspace_id,
+            adopt_engine_policy, owned_agents, ambiguous_agents
+       FROM workspace_messaging_policy_sync WHERE workspace_id = $1`, [workspaceId])).rows[0] as Record<string, any>;
+  const retirements = async () => (await database.query<Record<string, any>>(
+    "SELECT relaycast_workspace_id, generation::int AS generation, reason, attempts FROM messaging_policy_retirements ORDER BY relaycast_workspace_id")).rows;
+  const generation = async (workspaceId: string) => (await messagingPolicy(database, workspaceId)).generation;
+  const a = await organization("acme");
+  const memberId = await addMember(a.id, "member@acme.test");
+  return { engine, database, store, sync, deps, logs, origin, call, organization, addMember, tokenFor, ws, setMode, pass, due, syncRow,
+    retirements, generation, a, memberId };
+}
+
+/** Rows Control writes when it registers, launches or verifies an agent for a person (only the columns the mapping reads matter). */
+function owners(database: PGliteDatabase) {
+  return {
+    person: (workspaceId: string, userId: string, agentId: string, relaycastId: string) => database.query(
+      `INSERT INTO person_identities (id, workspace_id, user_id, agent_name, agent_remote_id, token_ciphertext, relaycast_workspace_id)
+       VALUES ($1, $2, $3, $4, $5, 'sealed', $6)`, [randomUUID(), workspaceId, userId, `person-${agentId}`, agentId, relaycastId]),
+    hosted: (workspaceId: string, userId: string, agentId: string, relaycastId: string) => database.query(
+      `INSERT INTO hosted_relay_participants (id, workspace_id, user_id, relaycast_workspace_id, agent_name, agent_remote_id, token_ciphertext)
+       VALUES ($1, $2, $3, $4, $5, $6, 'sealed')`, [randomUUID(), workspaceId, userId, relaycastId, `hosted-${agentId}`, agentId]),
+    desktop: (workspaceId: string, organizationId: string, userId: string, agentId: string, relaycastId: string) => database.query(
+      `INSERT INTO desktop_relay_identities (id, workspace_id, organization_id, user_id, relaycast_workspace_id, source_id, agent_name,
+         agent_remote_id, address, token_ciphertext)
+       VALUES ($1, $2, $3, $4, $5, 'source-1', $6, $7, $8, 'sealed')`,
+      [randomUUID(), workspaceId, organizationId, userId, relaycastId, `desk-${agentId}`, agentId, `desk-${agentId}@node`]),
+    launch: (workspaceId: string, userId: string, agentId: string, relaycastId: string, state = "ready") => database.query(
+      `INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash, request_hash,
+         agent_name, cli, node_id, state, worker_id, audit)
+       VALUES ($1, $2, $3, 'a', $4, 'actor', $5, 'r', $6, 'codex', 'node', $7, $8, '[]')`,
+      [randomUUID(), workspaceId, userId, relaycastId, randomUUID(), `launch-${agentId}`, state, agentId]),
+    capy: (workspaceId: string, organizationId: string, userId: string, agentId: string, relaycastId: string, state = "bound") => database.query(
+      `INSERT INTO capy_bindings (id, workspace_id, organization_id, user_id, thread_id, state, connection_digest, relaycast_workspace_id,
+         agent_name, agent_remote_id, token_ciphertext)
+       VALUES ($1, $2, $3, $4, $5, $6, 'd', $7, $8, $9, $10)`,
+      [randomUUID(), workspaceId, organizationId, userId, `thread-${agentId}`, state, relaycastId, `capy-${agentId}`, agentId,
+        state === "bound" ? "sealed" : null]),
+    factory: (workspaceId: string, organizationId: string, userId: string, agentId: string, state = "bound") => database.query(
+      `INSERT INTO factory_bindings (id, workspace_id, organization_id, user_id, session_id, computer_id, state, relay_agent_name, relay_agent_id)
+       VALUES ($1, $2, $3, $4, $5, 'computer', $6, $7, $8)`,
+      [randomUUID(), workspaceId, organizationId, userId, `session-${agentId}`, state, `factory-${agentId}`, agentId]),
+    assistant: (workspaceId: string, userId: string, agentId: string, relaycastId: string) => database.query(
+      `INSERT INTO assistant_inboxes (workspace_id, user_id, relaycast_workspace_id, agent_name, agent_remote_id, token_ciphertext)
+       VALUES ($1, $2, $3, $4, $5, 'sealed')`, [workspaceId, userId, relaycastId, `assistant-${agentId}`, agentId]),
+    eventsSender: (workspaceId: string, userId: string, agentId: string, relaycastId: string) => database.query(
+      `INSERT INTO events_shim_agent_links (shim_id, workspace_id, user_id, relaycast_workspace_id, agent_name, agent_kind, binding_id,
+         agent_remote_id, sender_name, sender_remote_id, sender_token_ciphertext, secret_hash, linked_at)
+       VALUES ($1, $2, $3, $4, 'capy-x', 'capy', $5, 'agt_events_target', $6, $7, 'sealed', 'h', now())`,
+      [randomUUID(), workspaceId, userId, relaycastId, randomUUID(), `events-${agentId}`, agentId]),
+  };
+}
+
+const path = (relaycastId: string) => `/internal/workspaces/${relaycastId}/messaging-policy`;
+
+test("flag off: no worker, so no engine call, and the operator sees sync disabled", async (t) => {
+  const env = await setup(t, { sync: false });
+  await env.setMode(env.a.workspaceId, "enforce");
+  const member = await env.tokenFor(env.memberId, env.a.id, env.a.workspaceId);
+  assert.equal((await env.call(member, "PUT", env.ws(env.a.workspaceId, "/messaging-scope/me"), { scope: "teams" })).status, 200);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(env.engine.calls.length, 0);
+  const status = await env.call(BOOTSTRAP, "GET", env.ws(env.a.workspaceId, "/messaging-policy"));
+  assert.equal(status.body.sync.enabled, false);
+  assert.equal(status.body.sync.ackedGeneration, null);
+});
+
+test("mode off stays off: a workspace never pushed is checked with the engine once and not pushed", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  const member = await env.tokenFor(env.memberId, a.id, a.workspaceId);
+  assert.equal((await env.call(member, "PUT", env.ws(a.workspaceId, "/messaging-scope/me"), { scope: "only" })).status, 200);
+  await env.sync!.idle();
+  await env.pass();
+  assert.ok(await env.generation(a.workspaceId) > 0);
+  assert.deepEqual(env.engine.calls.map((c) => `${c.method} ${c.path}`),
+    ["GET /v1/workspace", "GET /v1/observer-tokens/control_messaging_policy_key_check", `GET ${path(a.relaycastId)}`]);
+  // The key check carries the workspace's own key, never the internal secret; the status read the reverse.
+  assert.equal(env.engine.calls[0]!.authorization, "Bearer rk_acme");
+  assert.equal(env.engine.calls[1]!.authorization, "Bearer rk_acme");
+  assert.equal(env.engine.calls[2]!.authorization, `Bearer ${SECRET}`);
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.engine_checked_relaycast_workspace_id, a.relaycastId);
+  assert.equal(row.verified_relaycast_workspace_id, a.relaycastId);
+  assert.equal(row.acked_generation, null);
+  assert.equal(row.lease_id, null);
+  // Checked once: later passes and direct runs call nothing.
+  await env.pass();
+  assert.equal(await messagingPolicySyncCandidates(env.database).then((ids) => ids.includes(a.workspaceId)), false);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "skipped_off");
+  assert.equal(env.engine.calls.length, 3);
+});
+
+test("mode off, never pushed, but the engine holds a policy: foreign_policy, nothing pushed, until the operator adopts", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  env.engine.preset(a.relaycastId, 7, "enforce");
+  await env.pass();
+  assert.equal(env.engine.puts().length, 0, "a policy this Control never wrote is not overwritten");
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.last_error, "foreign_policy");
+  assert.equal(row.engine_checked_relaycast_workspace_id, null);
+  assert.ok(new Date(row.next_attempt_at).getTime() - Date.now() > MESSAGING_POLICY_RETRY_MAX_MS - 60_000);
+  assert.ok(await env.generation(a.workspaceId) < 7, "no generation moved past the engine's");
+  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.engine_not_off"));
+  // The operator adopts: the push turns it off, past the engine's generation.
+  assert.equal((await env.call(BOOTSTRAP, "POST", env.ws(a.workspaceId, "/messaging-policy/sync/adopt"))).status, 200);
+  await env.sync!.idle();
+  const puts = env.engine.putsTo(a.relaycastId);
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0]!.body!.mode, "off");
+  assert.equal(puts[0]!.body!.generation, 8);
+  assert.equal((await env.syncRow(a.workspaceId)).acked_generation, 8);
+});
+
+test("more than one Control workspace on one Relaycast workspace: neither is synced, and the sync block says so", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  assert.equal(env.engine.puts().length, 1);
+  // Another organization binds the same Relaycast workspace (the store allows it with the same key).
+  const b = await env.organization("globex", { relaycastId: a.relaycastId, key: "rk_acme" });
+  await env.setMode(b.workspaceId, "enforce");
+  // acme is otherwise current: only the read-only look can see the sharing.
+  await env.pass();
+  assert.equal(env.engine.puts().length, 1, "neither workspace pushes");
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "shared_binding");
+  assert.equal((await env.syncRow(b.workspaceId)).last_error, "shared_binding");
+  const status = await env.call(BOOTSTRAP, "GET", env.ws(a.workspaceId, "/messaging-policy"));
+  assert.equal(status.body.sync.sharedBinding, true);
+  assert.equal(status.body.sync.lastError, "shared_binding");
+  // Sharing that starts after the look is caught under the lease.
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rw_globex' WHERE id = $1", [b.workspaceId]);
+  await env.due(a.workspaceId);
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 1 WHERE workspace_id = $1", [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId, {
+    afterLook: async () => { await env.database.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [b.workspaceId, a.relaycastId]); },
+  }), "failed");
+  assert.equal(env.engine.puts().length, 1);
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "shared_binding");
+  // One of them moves away: the other syncs again.
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rw_globex' WHERE id = $1", [b.workspaceId]);
+  await env.due(a.workspaceId);
+  await env.pass();
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, await env.generation(a.workspaceId));
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, null);
+  assert.equal((await env.call(BOOTSTRAP, "GET", env.ws(a.workspaceId, "/messaging-policy"))).body.sync.sharedBinding, false);
+});
+
+test("initial push after a settings write, no re-push without a change, then pushes on scope, team, membership and mode changes", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  let puts = env.engine.puts();
+  assert.equal(puts.length, 1, "the PATCH kicked one push");
+  assert.equal(puts[0]!.path, path(a.relaycastId));
+  // The key was checked first, with the workspace's own key.
+  // The key was checked, then the engine read (nothing there yet), then the PUT.
+  assert.deepEqual(env.engine.calls.slice(0, 4).map((c) => `${c.method} ${c.path}`),
+    ["GET /v1/workspace", "GET /v1/observer-tokens/control_messaging_policy_key_check", `GET ${path(a.relaycastId)}`, `PUT ${path(a.relaycastId)}`]);
+  const first = puts[0]!.body!;
+  assert.equal(first.mode, "audit");
+  assert.equal(first.relaycastWorkspaceId, a.relaycastId);
+  assert.equal(first.generation, await env.generation(a.workspaceId));
+  assert.deepEqual(first.people.map((p) => p.personId).sort(), [a.ownerId, env.memberId].sort());
+  assert.deepEqual(first.agents, []);
+  assert.deepEqual(Object.keys(first).sort(), ["agents", "defaultScope", "generation", "guestGrants", "mode", "people", "relaycastWorkspaceId"]);
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.acked_generation, first.generation);
+  assert.equal(row.acked_mode, "audit");
+  assert.equal(row.last_error, null);
+  assert.equal(row.lease_until, null);
+  assert.equal(row.lease_id, null);
+
+  // Nothing changed: periodic passes push nothing, and the key is not checked again.
+  await env.pass();
+  await env.pass();
+  assert.equal(env.engine.puts().length, 1);
+  assert.equal(env.engine.calls.filter((c) => c.path === "/v1/workspace").length, 1);
+
+  // A person's own scope (kicked by the route).
+  const member = await env.tokenFor(env.memberId, a.id, a.workspaceId);
+  assert.equal((await env.call(member, "PUT", env.ws(a.workspaceId, "/messaging-scope/me"), { scope: "only", allow: [a.ownerId] })).status, 200);
+  await env.sync!.idle();
+  puts = env.engine.puts();
+  assert.equal(puts.length, 2);
+  const scoped = puts[1]!.body!;
+  assert.ok(scoped.generation > first.generation);
+  assert.deepEqual(scoped.people.find((p) => p.personId === env.memberId), {
+    personId: env.memberId, scope: "only", allow: [a.ownerId], teams: [], admin: false, guest: false,
+  });
+
+  // A team change reaches the engine through the 0165 triggers and the periodic pass.
+  const team = (await env.call(BOOTSTRAP, "POST", `/api/v1/organizations/${a.id}/teams`, { name: "Platform" })).body.id as string;
+  assert.equal((await env.call(BOOTSTRAP, "PUT", `/api/v1/organizations/${a.id}/teams/${team}/members/${env.memberId}`)).status, 200);
+  await env.pass();
+  puts = env.engine.puts();
+  assert.equal(puts.length, 3);
+  assert.deepEqual(puts[2]!.body!.people.find((p) => p.personId === env.memberId)!.teams, [team]);
+
+  // A membership change: a new member appears.
+  const joined = await env.addMember(a.id, "joined@acme.test");
+  await env.pass();
+  puts = env.engine.puts();
+  assert.equal(puts.length, 4);
+  assert.ok(puts[3]!.body!.people.some((p) => p.personId === joined));
+
+  // Back to off: once pushed, off is pushed too, so the engine stops evaluating.
+  await env.setMode(a.workspaceId, "off");
+  await env.sync!.idle();
+  puts = env.engine.puts();
+  assert.equal(puts.length, 5);
+  assert.equal(puts[4]!.body!.mode, "off");
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "off");
+
+  const status = await env.call(BOOTSTRAP, "GET", env.ws(a.workspaceId, "/messaging-policy"));
+  assert.equal(status.status, 200);
+  assert.equal(status.body.sync.enabled, true);
+  assert.equal(status.body.sync.ackedGeneration, puts[4]!.body!.generation);
+  assert.equal(status.body.sync.ackedMode, "off");
+  assert.equal(status.body.sync.relaycastWorkspaceId, a.relaycastId);
+  assert.equal(status.body.sync.verifiedRelaycastWorkspaceId, a.relaycastId);
+  assert.equal(status.body.sync.lastError, null);
+  assert.equal(status.body.sync.ownedAgents, 0);
+  assert.equal(status.body.sync.ambiguousAgents, 0);
+  assert.equal(typeof status.body.sync.lastPushAt, "string");
+});
+
+test("the sync state is shown to the operator and to owners and admins, never to members", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  const adminId = await env.addMember(a.id, "admin@acme.test", "admin");
+  const route = env.ws(a.workspaceId, "/messaging-policy");
+  const owner = await env.call(await env.tokenFor(a.ownerId, a.id, a.workspaceId), "GET", route);
+  const admin = await env.call(await env.tokenFor(adminId, a.id, a.workspaceId), "GET", route);
+  const member = await env.call(await env.tokenFor(env.memberId, a.id, a.workspaceId), "GET", route);
+  assert.equal(owner.body.sync.enabled, true);
+  assert.equal(admin.body.sync.enabled, true);
+  assert.equal(member.status, 200);
+  assert.equal(member.body.sync, undefined);
+  assert.deepEqual(Object.keys(member.body).sort(), ["defaultScope", "generation", "mode", "updatedAt"]);
+});
+
+test("an agent-mapping change bumps the generation and pushes the attested owners, with the counts shown", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  const add = owners(env.database);
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  assert.equal(env.engine.puts().length, 1);
+  const before = await env.generation(a.workspaceId);
+
+  await add.person(a.workspaceId, env.memberId, "agt_member_person", a.relaycastId);
+  await add.hosted(a.workspaceId, a.ownerId, "agt_owner_hosted", a.relaycastId);
+  await add.person(a.workspaceId, a.ownerId, "agt_two_owners", a.relaycastId);
+  await add.hosted(a.workspaceId, env.memberId, "agt_two_owners", a.relaycastId);
+  await env.pass();
+  let puts = env.engine.puts();
+  assert.equal(puts.length, 2);
+  assert.equal(await env.generation(a.workspaceId), before + 1, "the worker bumped the generation for the mapping");
+  assert.equal(puts[1]!.body!.generation, before + 1);
+  assert.deepEqual(puts[1]!.body!.agents, [
+    { agentId: "agt_member_person", personId: env.memberId },
+    { agentId: "agt_owner_hosted", personId: a.ownerId },
+  ]);
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.owned_agents, 2);
+  assert.equal(row.ambiguous_agents, 1);
+  const pushed = env.logs.filter((line) => line.event === "messaging_policy.sync.pushed").at(-1)!;
+  assert.equal(pushed.fields.owned_agents, 2);
+  assert.equal(pushed.fields.ambiguous_agents, 1);
+
+  // Unchanged mapping: nothing more.
+  await env.pass();
+  assert.equal(env.engine.puts().length, 2);
+
+  // A launch turning ready is a mapping change too.
+  await add.launch(a.workspaceId, env.memberId, "agt_launched", a.relaycastId);
+  await env.pass();
+  puts = env.engine.puts();
+  assert.equal(puts.length, 3);
+  assert.ok(puts[2]!.body!.agents.some((agent) => agent.agentId === "agt_launched" && agent.personId === env.memberId));
+});
+
+test("a current workspace's owners are rebuilt at most once per recheck interval, read only", async (t) => {
+  const env = await setup(t, { ownersRecheckMs: 1_000 });
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  assert.equal(env.engine.puts().length, 1);
+  await owners(env.database).person(a.workspaceId, env.memberId, "agt_new", a.relaycastId);
+  await env.pass();
+  assert.equal(env.engine.puts().length, 1, "within the interval the mapping is not rebuilt");
+  // A pass on a current workspace takes no lease and writes nothing.
+  const updated = (await env.database.query<{ updated_at: Date }>(
+    "SELECT updated_at FROM workspace_messaging_policy_sync WHERE workspace_id = $1", [a.workspaceId])).rows[0]!.updated_at;
+  await env.pass();
+  assert.deepEqual((await env.database.query<{ updated_at: Date }>(
+    "SELECT updated_at FROM workspace_messaging_policy_sync WHERE workspace_id = $1", [a.workspaceId])).rows[0]!.updated_at, updated);
+  await new Promise((resolve) => setTimeout(resolve, 1_100));
+  await env.pass();
+  assert.equal(env.engine.puts().length, 2);
+  assert.deepEqual(env.engine.puts()[1]!.body!.agents, [{ agentId: "agt_new", personId: env.memberId }]);
+});
+
+test("only attested sources map agents: each source in and out of its state, other workspaces, other orgs on the same Relaycast id", async (t) => {
+  const env = await setup(t);
+  const { a, database } = env;
+  const add = owners(database);
+  const otherId = await env.addMember(a.id, "other@acme.test");
+  const leaverId = await env.addMember(a.id, "leaver@acme.test");
+  // Another workspace of the same organization, bound elsewhere.
+  const sibling = await env.call(BOOTSTRAP, "POST", `/api/v1/organizations/${a.id}/workspaces`,
+    { name: "acme-two", relaycastApiKey: "rk_acme_two", relaycastWorkspaceId: "rw_acme_two" });
+  assert.equal(sibling.status, 201, sibling.raw);
+  const siblingId = sibling.body.id as string;
+  // Another organization bound to the same Relaycast workspace id.
+  const b = await env.organization("globex", { relaycastId: a.relaycastId, key: "rk_acme" });
+  const m = env.memberId;
+  // The same person belongs to both organizations.
+  assert.equal(await env.addMember(b.id, "member@acme.test"), m);
+
+  // Attested, in their required state: one per source.
+  await add.person(a.workspaceId, m, "agt_person", a.relaycastId);
+  await add.hosted(a.workspaceId, m, "agt_hosted", a.relaycastId);
+  await add.desktop(a.workspaceId, a.id, otherId, "agt_desktop", a.relaycastId);
+  await add.launch(a.workspaceId, otherId, "agt_launch", a.relaycastId);
+  await add.capy(a.workspaceId, a.id, m, "agt_capy", a.relaycastId);
+  await add.factory(a.workspaceId, a.id, otherId, "agt_factory");
+  await add.assistant(a.workspaceId, otherId, "agt_assistant", a.relaycastId);
+
+  // Out of their required state.
+  await add.launch(a.workspaceId, otherId, "agt_launch_pending", a.relaycastId, "accepted");
+  await add.capy(a.workspaceId, a.id, m, "agt_capy_preparing", a.relaycastId, "preparing");
+  await add.capy(a.workspaceId, a.id, m, "agt_capy_retired", a.relaycastId, "retired");
+  await add.factory(a.workspaceId, a.id, otherId, "agt_factory_preparing", "preparing");
+  await add.factory(a.workspaceId, a.id, otherId, "agt_factory_retired", "retired");
+
+  // The same Relaycast id in another workspace (a sibling's stale row, and another org's): never this workspace's.
+  for (const [workspaceId, organizationId, tag] of [[siblingId, a.id, "sibling"], [b.workspaceId, b.id, "globex"]] as const) {
+    await add.person(workspaceId, m, `agt_${tag}_person`, a.relaycastId);
+    await add.hosted(workspaceId, m, `agt_${tag}_hosted`, a.relaycastId);
+    await add.desktop(workspaceId, organizationId, m, `agt_${tag}_desktop`, a.relaycastId);
+    await add.launch(workspaceId, m, `agt_${tag}_launch`, a.relaycastId);
+    await add.capy(workspaceId, organizationId, m, `agt_${tag}_capy`, a.relaycastId);
+    await add.factory(workspaceId, organizationId, m, `agt_${tag}_factory`);
+    await add.assistant(workspaceId, m, `agt_${tag}_assistant`, a.relaycastId);
+    await add.eventsSender(workspaceId, m, `agt_${tag}_events`, a.relaycastId);
+  }
+  // This workspace's rows for another Relaycast workspace (a former binding).
+  await add.person(a.workspaceId, leaverId, "agt_old_person", "rw_previous");
+  await add.hosted(a.workspaceId, m, "agt_old_hosted", "rw_previous");
+  await add.desktop(a.workspaceId, a.id, m, "agt_old_desktop", "rw_previous");
+  await add.launch(a.workspaceId, m, "agt_old_launch", "rw_previous");
+  await add.capy(a.workspaceId, a.id, otherId, "agt_old_capy", "rw_previous");
+  await database.query("DELETE FROM assistant_inboxes WHERE workspace_id = $1 AND user_id = $2", [a.workspaceId, otherId]);
+  await add.assistant(a.workspaceId, leaverId, "agt_old_assistant", "rw_previous");
+  await add.assistant(a.workspaceId, otherId, "agt_assistant", a.relaycastId);
+
+  // Events-inbox senders relay untrusted webhook content: never owned.
+  await add.eventsSender(a.workspaceId, m, "agt_events_sender", a.relaycastId);
+  // A workspace agent identity's participant: owned by the workspace, not a person.
+  const identity = randomUUID();
+  await database.query("INSERT INTO agent_identities (id, workspace_id, organization_id, agent_name) VALUES ($1, $2, $3, 'ops-bot')",
+    [identity, a.workspaceId, a.id]);
+  await database.query(
+    `INSERT INTO hosted_relay_participants (id, workspace_id, agent_identity_id, relaycast_workspace_id, agent_name, agent_remote_id, token_ciphertext)
+     VALUES ($1, $2, $3, $4, 'ops-bot', 'agt_workspace_identity', 'sealed')`, [randomUUID(), a.workspaceId, identity, a.relaycastId]);
+  // Two people for one agent id: ambiguous, so unowned.
+  await add.person(a.workspaceId, otherId, "agt_contested", a.relaycastId);
+  await add.hosted(a.workspaceId, m, "agt_contested", a.relaycastId);
+  // Ids the engine refuses (its id rule): left unowned, never sent.
+  await add.launch(a.workspaceId, m, "agt with space", a.relaycastId);
+  await add.launch(a.workspaceId, m, 'agt"quote', a.relaycastId);
+  await add.launch(a.workspaceId, m, "a".repeat(65), a.relaycastId);
+
+  const expected = [
+    { agentId: "agt_assistant", personId: otherId },
+    { agentId: "agt_capy", personId: m },
+    { agentId: "agt_desktop", personId: otherId },
+    { agentId: "agt_factory", personId: otherId },
+    { agentId: "agt_hosted", personId: m },
+    { agentId: "agt_launch", personId: otherId },
+    { agentId: "agt_person", personId: m },
+  ];
+  const mapped = await attestedAgentOwners(database, { workspaceId: a.workspaceId, relaycastWorkspaceId: a.relaycastId, gateOnly: false });
+  assert.deepEqual(mapped.owners, expected);
+  assert.equal(mapped.ambiguous, 1);
+  assert.equal(mapped.invalid, 3);
+
+  // A person who left: their rows stay, but they are not in `people`, so their agents are not sent.
+  await add.hosted(a.workspaceId, leaverId, "agt_leaver", a.relaycastId);
+  const removed = await env.call(BOOTSTRAP, "DELETE", `/api/v1/organizations/${a.id}/memberships/${leaverId}`);
+  assert.equal(removed.status, 204, removed.raw);
+
+  // Two workspaces on one Relaycast workspace are never synced (shared_binding): globex moves away, its rows stay.
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rw_globex' WHERE id = $1", [b.workspaceId]);
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  const body = env.engine.putsTo(a.relaycastId).at(-1)!.body!;
+  assert.deepEqual(body.agents, expected);
+  // The engine's public roster, whose agent metadata claims owners, is never read.
+  // (The membership removal above revoked the leaver's identity there; nothing reads an agent.)
+  assert.deepEqual(env.engine.calls.filter((c) => c.method === "GET" && c.path.startsWith("/v1/agents")), []);
+
+  // Gate-only installs: Desktop rows hold relaygate's id, not the engine's, so they are left out.
+  const gated = await attestedAgentOwners(database, { workspaceId: a.workspaceId, relaycastWorkspaceId: a.relaycastId, gateOnly: true });
+  assert.deepEqual(gated.owners.map((owner) => owner.agentId).filter((id) => id !== "agt_leaver"), expected.map((owner) => owner.agentId).filter((id) => id !== "agt_desktop"));
+
+  // The other organization on the same Relaycast id gets its own sources only, from its own workspace.
+  const theirs = await attestedAgentOwners(database, { workspaceId: b.workspaceId, relaycastWorkspaceId: a.relaycastId, gateOnly: false });
+  assert.deepEqual(theirs.owners.map((owner) => owner.agentId),
+    ["agt_globex_assistant", "agt_globex_capy", "agt_globex_desktop", "agt_globex_factory", "agt_globex_hosted", "agt_globex_launch", "agt_globex_person"]);
+});
+
+test("the push target is verified: a key that belongs to another Relaycast workspace, or a refused key, pushes nothing", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  // An engine workspace no Control workspace here is bound to (another tenant of the same engine).
+  env.engine.preset("rw_victim", 4, "enforce");
+  const victim = env.engine.stored.get("rw_victim")!;
+  // Another organization's admin binds their workspace to it, with their own key.
+  const mallory = await env.organization("mallory", { relaycastId: "rw_victim", keyFor: "rw_mallory" });
+  await env.setMode(mallory.workspaceId, "enforce");
+  await env.sync!.idle();
+  assert.equal(env.engine.putsTo("rw_victim").length, 0, "nothing reaches the victim's engine workspace");
+  assert.equal(env.engine.stored.get("rw_victim"), victim);
+  const row = await env.syncRow(mallory.workspaceId);
+  assert.equal(row.last_error, "key_mismatch");
+  assert.equal(row.verified_relaycast_workspace_id, null);
+  assert.ok(new Date(row.next_attempt_at).getTime() - Date.now() > MESSAGING_POLICY_RETRY_MAX_MS - 60_000);
+  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.failed" && line.fields.error === "key_mismatch"));
+
+  // An observer token for the workspace, marked as one in the answer.
+  const watcher = await env.organization("watcher", { relaycastId: "rw_watched" });
+  env.engine.observers.add("rk_watcher");
+  await env.setMode(watcher.workspaceId, "enforce");
+  await env.sync!.idle();
+  assert.equal(env.engine.putsTo("rw_watched").length, 0);
+  assert.equal((await env.syncRow(watcher.workspaceId)).last_error, "key_rejected:observer_token");
+  // An observer token the answer does not mark: the full-key route refuses it.
+  env.engine.state.unmarkedObservers = true;
+  await env.due(watcher.workspaceId);
+  await env.pass();
+  assert.equal(env.engine.putsTo("rw_watched").length, 0);
+  assert.equal((await env.syncRow(watcher.workspaceId)).last_error, "key_rejected:not_workspace_key");
+  assert.equal((await env.syncRow(watcher.workspaceId)).verified_relaycast_workspace_id, null);
+
+  // A full-key probe that answers anything else (here a bare 404) proves nothing.
+  env.engine.state.unmarkedObservers = false;
+  env.engine.state.probeMissing = true;
+  const probed = await env.organization("probed");
+  await env.setMode(probed.workspaceId, "enforce");
+  await env.sync!.idle();
+  assert.equal(env.engine.putsTo(probed.relaycastId).length, 0);
+  assert.equal((await env.syncRow(probed.workspaceId)).last_error, "engine_not_found:not_found");
+  assert.equal((await env.syncRow(probed.workspaceId)).verified_relaycast_workspace_id, null);
+  env.engine.state.probeMissing = false;
+
+  // A key the engine does not know.
+  const stray = await env.organization("stray", { keyFor: null });
+  await env.setMode(stray.workspaceId, "enforce");
+  await env.sync!.idle();
+  assert.equal(env.engine.putsTo(stray.relaycastId).length, 0);
+  assert.equal((await env.syncRow(stray.workspaceId)).last_error, "key_rejected");
+});
+
+test("409 on a Relaycast workspace never pushed from here: foreign_policy, no bump, until the operator adopts it", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  env.engine.preset(a.relaycastId, 100, "enforce");
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  const before = await env.generation(a.workspaceId);
+  assert.equal(env.engine.putsTo(a.relaycastId).length, 0, "the engine read before the PUT found it");
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, 100);
+  assert.ok(before < 100, "the generation did not move past the engine's");
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.last_error, "foreign_policy");
+  assert.equal(row.acked_generation, null);
+  assert.ok(new Date(row.next_attempt_at).getTime() - Date.now() > MESSAGING_POLICY_RETRY_MAX_MS - 60_000);
+
+  // Only the operator adopts.
+  const adminId = await env.addMember(a.id, "admin@acme.test", "admin");
+  const adopt = env.ws(a.workspaceId, "/messaging-policy/sync/adopt");
+  const denied = await env.call(await env.tokenFor(adminId, a.id, a.workspaceId), "POST", adopt);
+  assert.equal(denied.status, 403, denied.raw);
+  const adopted = await env.call(BOOTSTRAP, "POST", adopt);
+  assert.equal(adopted.status, 200, adopted.raw);
+  await env.sync!.idle();
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, 101);
+  const healed = await env.syncRow(a.workspaceId);
+  assert.equal(healed.acked_generation, 101);
+  assert.equal(healed.adopt_engine_policy, false, "adoption is for one push");
+  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.foreign"));
+  const audit = await env.database.query("SELECT 1 FROM admin_audit_events WHERE action = 'messaging_policy.sync.adopt' AND workspace_id = $1", [a.workspaceId]);
+  assert.equal(audit.rows.length, 1);
+});
+
+test("409 on a workspace pushed from here: its own lost push is moved past once; a newer writer is foreign", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  // Its own push whose acknowledgement was lost: sent (recorded before the PUT) but never acked,
+  // and the engine holds that generation with another body.
+  const current = await env.generation(a.workspaceId);
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 1 WHERE workspace_id = $1", [a.workspaceId]);
+  await env.database.query("UPDATE workspace_messaging_policy_sync SET sent_generation = $2 WHERE workspace_id = $1", [a.workspaceId, current + 1]);
+  env.engine.preset(a.relaycastId, current + 1, "audit");
+  await env.pass();
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, current + 2);
+  assert.equal((await env.syncRow(a.workspaceId)).acked_generation, current + 2);
+  // Ahead of every generation this Control made: another writer, left to the operator.
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 1 WHERE workspace_id = $1", [a.workspaceId]);
+  const ours = await env.generation(a.workspaceId);
+  env.engine.preset(a.relaycastId, current + 40, "enforce");
+  await env.pass();
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, current + 40);
+  assert.equal(await env.generation(a.workspaceId), ours);
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "foreign_policy");
+});
+
+test("a 409 that keeps coming is retried once, then left to the backoff", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  const puts = env.engine.puts().length;
+  env.engine.state.always409 = true;
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 1 WHERE workspace_id = $1", [a.workspaceId]);
+  const generation = await env.generation(a.workspaceId);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal(env.engine.puts().length, puts + 2, "the first push and one re-push");
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.last_error, "stale_generation");
+  assert.equal(row.failures, 1);
+  assert.ok(new Date(row.next_attempt_at).getTime() > Date.now());
+  // One bump past the engine's generation (it answered the same one), no more.
+  assert.equal(await env.generation(a.workspaceId), generation + 1);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "backing_off");
+  assert.equal(env.engine.puts().length, puts + 2);
+});
+
+test("a foreign policy at a lower generation is never overwritten: never pushed here", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'audit', 21) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'audit', generation = 21",
+    [a.workspaceId]);
+  env.engine.preset(a.relaycastId, 1, "enforce");
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal(env.engine.puts().length, 0);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "enforce");
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.last_error, "foreign_policy");
+  assert.equal(row.acked_generation, null);
+});
+
+test("a foreign policy at a lower generation is never overwritten: written after this Control's acknowledged push", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'audit', 2) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'audit', generation = 2",
+    [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "pushed");
+  assert.equal((await env.syncRow(a.workspaceId)).acked_generation, 2);
+  // Another writer stores 4; Control moves to 4 (a 409 would look like its own).
+  env.engine.preset(a.relaycastId, 4, "enforce");
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = 4 WHERE workspace_id = $1", [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal(env.engine.puts().length, 1);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, 4);
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "foreign_policy");
+  // Control above the other writer (no 409 would ever come): still not overwritten.
+  await env.due(a.workspaceId);
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = 6 WHERE workspace_id = $1", [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal(env.engine.puts().length, 1);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "enforce");
+  assert.equal((await env.syncRow(a.workspaceId)).sent_generation, 2, "nothing more was recorded as sent");
+});
+
+test("a foreign policy at a lower generation is never overwritten: acknowledged elsewhere, then rebound onto it", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'audit', 10) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'audit', generation = 10",
+    [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "pushed");
+  assert.equal((await env.syncRow(a.workspaceId)).acked_generation, 10);
+  // Rebound onto a Relaycast workspace where someone else already stored a policy, lower than 10.
+  engineKeyMoves(env, "rk_acme", "rw_acme_new");
+  env.engine.preset("rw_acme_new", 3, "enforce");
+  const moved = await env.call(BOOTSTRAP, "PUT", `/api/v1/organizations/${a.id}/workspaces/${a.workspaceId}`, { relaycastWorkspaceId: "rw_acme_new" });
+  assert.equal(moved.status, 200, moved.raw);
+  // The rebind kicks the worker.
+  await waitFor(async () => (await env.syncRow(a.workspaceId)).last_error === "foreign_policy");
+  await env.sync!.idle();
+  assert.equal(env.engine.putsTo("rw_acme_new").length, 0, "what was acknowledged on the old id does not count here");
+  assert.equal(env.engine.stored.get("rw_acme_new")!.mode, "enforce");
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "foreign_policy");
+});
+
+test("a lease taken over during the engine read: nothing is recorded as sent, and nothing is sent", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'audit', 3) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'audit', generation = 3",
+    [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "pushed");
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = 4 WHERE workspace_id = $1", [a.workspaceId]);
+  const reads = () => env.engine.calls.filter((c) => c.method === "GET" && c.path === path(a.relaycastId)).length;
+  const before = reads();
+  env.engine.state.delayMs = 300;
+  const run = syncWorkspaceMessagingPolicy(env.deps, a.workspaceId);
+  await waitFor(() => reads() > before);
+  await env.database.query("UPDATE workspace_messaging_policy_sync SET lease_id = gen_random_uuid() WHERE workspace_id = $1", [a.workspaceId]);
+  assert.equal(await run, "busy");
+  env.engine.state.delayMs = 0;
+  assert.equal(env.engine.puts().length, 1, "no PUT without the lease");
+  assert.equal((await env.syncRow(a.workspaceId)).sent_generation, 3);
+});
+
+test("another writer between the engine read and the PUT: the 409 is foreign, and the sent record is put back", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  const acked = (await env.syncRow(a.workspaceId)).acked_generation as number;
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 1 WHERE workspace_id = $1", [a.workspaceId]);
+  env.engine.state.raceGeneration = acked + 9;
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, acked + 9);
+  assert.equal(env.engine.puts().length, 2, "one PUT, refused; no second one past the racer");
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.last_error, "foreign_policy");
+  assert.equal(row.sent_generation, acked, "the refused generation is not counted as sent");
+  assert.equal(await env.generation(a.workspaceId), acked + 1, "no generation moved past the racer");
+});
+
+test("a workspace stopped on a foreign policy is read back on its next attempt, without waiting for the reconcile interval", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  const acked = (await env.syncRow(a.workspaceId)).acked_generation as number;
+  env.engine.preset(a.relaycastId, acked + 2, "audit");
+  // A run without the worker's memory reads the engine back and finds another writer.
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "foreign_policy");
+  // The worker read the engine minutes ago by its own clock; a stopped workspace is read again anyway.
+  env.engine.preset(a.relaycastId, acked, "enforce");
+  await env.due(a.workspaceId);
+  await env.pass();
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, null);
+});
+
+test("rebound during the PUT: not acknowledged, and the engine workspace just pushed is retired one above", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'enforce', 5) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'enforce', generation = 5",
+    [a.workspaceId]);
+  env.engine.state.delayMs = 200;
+  const run = syncWorkspaceMessagingPolicy(env.deps, a.workspaceId);
+  await waitFor(() => env.engine.puts().length === 1);
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rw_elsewhere' WHERE id = $1", [a.workspaceId]);
+  const outcome = await run;
+  env.engine.state.delayMs = 0;
+  assert.equal(outcome, "unbound");
+  const pushed = env.engine.puts()[0]!.body!.generation;
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.acked_generation, null);
+  assert.equal(row.lease_id, null);
+  assert.deepEqual((await env.retirements()).map((r) => [r.relaycast_workspace_id, r.generation, r.reason]),
+    [[a.relaycastId, pushed + 1, "rebound"]]);
+});
+
+test("an identical replay of an acknowledged generation is accepted without a new generation", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  const pushed = env.engine.puts().length;
+  // Control lost its acknowledgement (a crash before the write): it pushes the same body again.
+  await env.database.query("UPDATE workspace_messaging_policy_sync SET acked_generation = acked_generation - 1 WHERE workspace_id = $1", [a.workspaceId]);
+  const generation = await env.generation(a.workspaceId);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "replayed");
+  assert.equal(env.engine.puts().length, pushed + 1);
+  assert.equal(await env.generation(a.workspaceId), generation);
+  assert.equal((await env.syncRow(a.workspaceId)).acked_generation, generation);
+});
+
+test("reconcile: an engine behind what it acknowledged is pushed again; one ahead or changed is another writer", async (t) => {
+  const env = await setup(t, { reconcileMs: 0 });
+  const { a } = env;
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  const acked = (await env.syncRow(a.workspaceId)).acked_generation as number;
+  // In step: a read back, no push.
+  await env.pass();
+  assert.equal(env.engine.puts().length, 1);
+  assert.ok(env.engine.calls.some((c) => c.method === "GET" && c.path === path(a.relaycastId)));
+  // The engine was reset (behind): pushed again at the acknowledged generation.
+  env.engine.stored.delete(a.relaycastId);
+  await env.pass();
+  assert.equal(env.engine.puts().length, 2);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, acked);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "enforce");
+  // Another mode at the same generation: someone else wrote it. Not overwritten.
+  env.engine.preset(a.relaycastId, acked, "off");
+  await env.pass();
+  assert.equal(env.engine.puts().length, 2);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "off");
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "foreign_policy");
+  // Back in step: the error clears on the next attempt.
+  env.engine.preset(a.relaycastId, acked, "enforce");
+  await env.due(a.workspaceId);
+  await env.pass();
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, null);
+  // Ahead of what it acknowledged: another writer too.
+  env.engine.preset(a.relaycastId, acked + 3, "audit");
+  await env.pass();
+  assert.equal(env.engine.puts().length, 2);
+  assert.equal(await env.generation(a.workspaceId), acked);
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "foreign_policy");
+  // The operator adopts: the next push moves past it.
+  assert.equal((await env.call(BOOTSTRAP, "POST", env.ws(a.workspaceId, "/messaging-policy/sync/adopt"))).status, 200);
+  await env.sync!.idle();
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, acked + 4);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "enforce");
+  assert.equal(env.logs.filter((line) => line.event === "messaging_policy.sync.drift").length, 4);
+});
+
+test("an engine older than relaycast#787 (404): logged once per workspace, the longest backoff, no spam", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  env.engine.state.missingRoute = true;
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.last_error, "engine_not_found:not_found");
+  assert.equal(row.failures, 1);
+  assert.equal(row.lease_until, null);
+  const wait = new Date(row.next_attempt_at).getTime() - Date.now();
+  assert.ok(wait > MESSAGING_POLICY_RETRY_MAX_MS - 60_000, `backoff ${wait}`);
+  // Backing off: neither the periodic pass nor a kick calls the engine again.
+  const calls = env.engine.calls.length;
+  await env.pass();
+  env.sync!.kick(a.workspaceId);
+  await env.sync!.idle();
+  assert.equal(env.engine.calls.length, calls);
+  // Due again and still 404: no second log line (the key stays verified, so one call).
+  await env.due(a.workspaceId);
+  await env.pass();
+  assert.equal(env.engine.calls.length, calls + 1);
+  assert.equal((await env.syncRow(a.workspaceId)).failures, 2);
+  assert.equal(env.logs.filter((line) => line.event === "messaging_policy.sync.failed").length, 1);
+  // The engine is upgraded: the next due attempt pushes, and recovery is logged once.
+  env.engine.state.missingRoute = false;
+  await env.due(a.workspaceId);
+  await env.pass();
+  assert.equal(env.engine.stored.get(a.relaycastId)?.mode, "enforce");
+  const healed = await env.syncRow(a.workspaceId);
+  assert.equal(healed.last_error, null);
+  assert.equal(healed.failures, 0);
+  assert.equal(env.logs.filter((line) => line.event === "messaging_policy.sync.recovered").length, 1);
+});
+
+test("timeouts and outages back off exponentially within bounds", async (t) => {
+  const env = await setup(t, { timeoutMs: 100 });
+  const { a } = env;
+  env.engine.state.delayMs = 1_000;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.last_error, "timeout");
+  assert.equal(row.failures, 1);
+  assert.equal(row.acked_generation, null);
+  const wait = new Date(row.next_attempt_at).getTime() - Date.now();
+  assert.ok(wait > 0 && wait <= MESSAGING_POLICY_RETRY_MIN_MS, `backoff ${wait}`);
+
+  env.engine.state.delayMs = 0;
+  env.engine.state.failStatus = 503;
+  await env.due(a.workspaceId);
+  await env.pass();
+  const outage = await env.syncRow(a.workspaceId);
+  assert.equal(outage.last_error, "unavailable:internal_error");
+  assert.equal(outage.failures, 2);
+
+  assert.equal(messagingPolicyRetryDelayMs(1, "unavailable"), MESSAGING_POLICY_RETRY_MIN_MS);
+  assert.equal(messagingPolicyRetryDelayMs(2, "timeout"), 2 * MESSAGING_POLICY_RETRY_MIN_MS);
+  assert.equal(messagingPolicyRetryDelayMs(50, "unavailable"), MESSAGING_POLICY_RETRY_MAX_MS);
+  for (const error of ["engine_not_found", "foreign_policy", "key_mismatch", "key_rejected", "over_limit"] as const) {
+    assert.equal(messagingPolicyRetryDelayMs(1, error), MESSAGING_POLICY_RETRY_MAX_MS, error);
+  }
+
+  env.engine.state.failStatus = 0;
+  await env.due(a.workspaceId);
+  await env.pass();
+  assert.equal((await env.syncRow(a.workspaceId)).acked_generation, await env.generation(a.workspaceId));
+});
+
+test("candidates leave out workspaces backing off, leased, or off and already checked", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  const b = await env.organization("globex");
+  await env.setMode(a.workspaceId, "audit");
+  await env.setMode(b.workspaceId, "audit");
+  await env.sync!.idle();
+  const candidates = () => messagingPolicySyncCandidates(env.database);
+  assert.deepEqual((await candidates()).sort(), [a.workspaceId, b.workspaceId].sort());
+  await env.database.query("UPDATE workspace_messaging_policy_sync SET next_attempt_at = now() + interval '1 minute' WHERE workspace_id = $1", [a.workspaceId]);
+  assert.deepEqual(await candidates(), [b.workspaceId]);
+  await env.database.query("UPDATE workspace_messaging_policy_sync SET lease_until = now() + interval '1 minute' WHERE workspace_id = $1", [b.workspaceId]);
+  assert.deepEqual(await candidates(), []);
+  await env.due(a.workspaceId);
+  assert.deepEqual(await candidates(), [a.workspaceId]);
+  // A backing-off workspace is not pushed by a pass.
+  await env.database.query("UPDATE workspace_messaging_policy_sync SET next_attempt_at = now() + interval '1 minute' WHERE workspace_id = $1", [a.workspaceId]);
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 1 WHERE workspace_id = $1", [a.workspaceId]);
+  const puts = env.engine.puts().length;
+  await env.pass();
+  assert.equal(env.engine.puts().length, puts);
+});
+
+test("the mode is checked again under the lease: turned off since the look, a never-pushed workspace is not pushed", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'enforce', 3) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'enforce', generation = 3",
+    [a.workspaceId]);
+  const outcome = await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId, {
+    afterLook: async () => { await env.database.query("UPDATE workspace_messaging_policy SET mode = 'off' WHERE workspace_id = $1", [a.workspaceId]); },
+  });
+  assert.equal(outcome, "skipped_off");
+  assert.equal(env.engine.calls.length, 0);
+  assert.equal((await env.syncRow(a.workspaceId)).lease_id, null);
+});
+
+test("a rebind since the look pushes nothing to either Relaycast workspace", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  // Never verified: the binding read sees the new id.
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'enforce', 3) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'enforce', generation = 3",
+    [a.workspaceId]);
+  const rebind = (id: string) => async () => {
+    await env.database.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [a.workspaceId, id]);
+  };
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId, { afterLook: rebind("rw_moved") }), "unbound");
+  assert.equal(env.engine.calls.length, 0);
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [a.workspaceId, a.relaycastId]);
+  await env.due(a.workspaceId);
+  // Verified and pushed: the snapshot sees the new id before the PUT.
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "pushed");
+  const puts = env.engine.puts().length;
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 1 WHERE workspace_id = $1", [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId, { afterLook: rebind("rw_moved_again") }), "unbound");
+  assert.equal(env.engine.puts().length, puts);
+});
+
+test("a rebind or a deletion tells the former engine workspace off, once, without waiting", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  const acked = (await env.syncRow(a.workspaceId)).acked_generation as number;
+  // Rebind (the Relaycast behind it was replaced): the old engine workspace is retired.
+  engineKeyMoves(env, "rk_acme", "rw_acme_new");
+  const moved = await env.call(BOOTSTRAP, "PUT", `/api/v1/organizations/${a.id}/workspaces/${a.workspaceId}`, { relaycastWorkspaceId: "rw_acme_new" });
+  assert.equal(moved.status, 200, moved.raw);
+  await waitFor(() => env.engine.stored.get(a.relaycastId)?.mode === "off");
+  const retired = env.engine.putsTo(a.relaycastId).at(-1)!.body!;
+  assert.equal(retired.generation, acked + 1);
+  assert.deepEqual([retired.people, retired.guestGrants, retired.agents], [[], [], []]);
+  await waitFor(async () => (await env.retirements()).length === 0);
+  // The retirement is forgotten before it is logged: let the worker finish first.
+  await env.sync!.idle();
+  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.retired" && line.fields.reason === "rebound"));
+  // The new binding is verified and pushed on its own.
+  await waitFor(() => env.engine.stored.get("rw_acme_new")?.mode === "enforce");
+  // The engine stores the push before Control records the acknowledgement: let the worker finish.
+  await env.sync!.idle();
+  const settled = await env.syncRow(a.workspaceId);
+  assert.equal(settled.relaycast_workspace_id, "rw_acme_new");
+  assert.equal(settled.acked_generation, env.engine.stored.get("rw_acme_new")!.generation);
+
+  // Deletion: the workspace is gone at once; its engine workspace is told off after.
+  const ackedNew = settled.acked_generation as number;
+  env.engine.state.delayMs = 1_000;
+  const started = Date.now();
+  const deleted = await env.call(BOOTSTRAP, "DELETE", `/api/v1/organizations/${a.id}/workspaces/${a.workspaceId}`);
+  assert.equal(deleted.status, 204, deleted.raw);
+  assert.ok(Date.now() - started < 1_000, "the deletion does not wait on the engine");
+  assert.deepEqual((await env.retirements()).map((row) => [row.relaycast_workspace_id, row.generation, row.reason]),
+    [["rw_acme_new", ackedNew + 1, "deleted"]]);
+  await waitFor(() => env.engine.stored.get("rw_acme_new")?.mode === "off");
+  await waitFor(async () => (await env.retirements()).length === 0);
+});
+
+test("a retirement past which the engine moved on is dropped, not forced", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  env.engine.preset(a.relaycastId, 500, "enforce");
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rw_elsewhere' WHERE id = $1", [a.workspaceId]);
+  assert.equal((await env.retirements()).length, 1);
+  await env.pass();
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, 500);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "enforce");
+  assert.deepEqual(await env.retirements(), []);
+  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.retirement_dropped" && line.fields.cause === "newer_generation"));
+});
+
+test("a retirement is dropped while a Control workspace is bound to that Relaycast workspace again", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rw_acme_next' WHERE id = $1", [a.workspaceId]);
+  assert.equal((await env.retirements()).length, 1);
+  // Before the retirement runs, another workspace binds the old Relaycast workspace and pushes its own policy.
+  const b = await env.organization("globex", { relaycastId: a.relaycastId, key: "rk_acme" });
+  env.engine.preset(a.relaycastId, 900, "enforce");
+  await env.pass();
+  assert.equal(env.engine.putsTo(a.relaycastId).filter((call) => call.body!.mode === "off").length, 0);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, 900);
+  assert.deepEqual(await env.retirements(), []);
+  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.retirement_dropped" && line.fields.cause === "bound"));
+  assert.ok(b.workspaceId);
+});
+
+test("a replica that lost its lease records neither a failure nor a release", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'enforce', 3) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'enforce', generation = 3",
+    [a.workspaceId]);
+  env.engine.state.delayMs = 300;
+  env.engine.state.failStatus = 503;
+  const slow = syncWorkspaceMessagingPolicy(env.deps, a.workspaceId);
+  await waitFor(async () => (await env.syncRow(a.workspaceId))?.lease_id != null);
+  const other = randomUUID();
+  await env.database.query(
+    "UPDATE workspace_messaging_policy_sync SET lease_id = $2, lease_until = now() + interval '1 minute' WHERE workspace_id = $1",
+    [a.workspaceId, other]);
+  assert.equal(await slow, "failed");
+  assert.ok(env.engine.calls.some((c) => c.method === "GET" && c.path === path(a.relaycastId)), "it did reach the engine");
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.lease_id, other);
+  assert.equal(row.failures, 0);
+  assert.equal(row.last_error, null);
+  assert.equal(row.next_attempt_at, null);
+});
+
+test("a snapshot over an engine cap is not sent and nothing is truncated", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  const puts = env.engine.puts().length;
+  // One more attested agent than the engine takes.
+  await env.database.query(
+    `INSERT INTO hosted_relay_participants (id, workspace_id, user_id, relaycast_workspace_id, agent_name, agent_remote_id, token_ciphertext)
+     SELECT gen_random_uuid(), $1, $2, $3, 'bulk-' || n, 'agt_bulk_' || n, 'sealed' FROM generate_series(1, $4::int) AS n`,
+    [a.workspaceId, env.memberId, a.relaycastId, ENGINE_POLICY_LIMITS.agents + 1]);
+  await env.pass();
+  assert.equal(env.engine.puts().length, puts);
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.last_error, "over_limit:agents");
+  assert.ok(new Date(row.next_attempt_at).getTime() - Date.now() > MESSAGING_POLICY_RETRY_MAX_MS - 60_000);
+});
+
+test("engine caps: each one is checked before a PUT", () => {
+  const person = (id: string, extra: { allow?: string[]; teams?: string[] } = {}) =>
+    ({ personId: id, scope: "everyone" as const, allow: extra.allow ?? [], teams: extra.teams ?? [], admin: false, guest: false });
+  const base: MessagingPolicyPushBody = {
+    relaycastWorkspaceId: "rw", generation: 1, mode: "audit", defaultScope: "everyone", people: [person("p1")], guestGrants: [], agents: [],
+  };
+  const ids = (n: number, prefix: string) => Array.from({ length: n }, (_, i) => `${prefix}${i}`);
+  assert.equal(engineLimitBreach(base), null);
+  assert.equal(engineLimitBreach({ ...base, people: ids(ENGINE_POLICY_LIMITS.people + 1, "p").map((id) => person(id)) }), "people");
+  assert.equal(engineLimitBreach({ ...base, people: [person("p1", { allow: ids(51, "a") })] }), "allow");
+  assert.equal(engineLimitBreach({ ...base, people: [person("p1", { teams: ids(101, "t") })] }), "teams");
+  assert.equal(engineLimitBreach({ ...base, people: ids(501, "p").map((id) => person(id, { allow: ids(50, "a") })) }), "allow_total");
+  assert.equal(engineLimitBreach({ ...base, people: ids(251, "p").map((id) => person(id, { teams: ids(100, "t") })) }), "teams_total");
+  assert.equal(engineLimitBreach({ ...base, guestGrants: ids(ENGINE_POLICY_LIMITS.guestGrants + 1, "g").map((g) => ({ guestId: g, personId: "p1" })) }), "guest_grants");
+  assert.equal(engineLimitBreach({ ...base, agents: ids(ENGINE_POLICY_LIMITS.agents + 1, "x").map((x) => ({ agentId: x, personId: "p1" })) }), "agents");
+  assert.equal(engineLimitBreach({ ...base, people: [person("p 1")] }), "id");
+  assert.equal(engineLimitBreach({ ...base, people: [person("p1", { teams: ['t"1'] })] }), "id");
+  assert.equal(engineLimitBreach({ ...base, people: [person("p1", { allow: ["a\\1"] })] }), "id");
+  assert.equal(engineLimitBreach({ ...base, guestGrants: [{ guestId: "g".repeat(65), personId: "p1" }] }), "id");
+  assert.equal(engineLimitBreach({ ...base, agents: [{ agentId: "x", personId: "p1" }, { agentId: "é", personId: "p1" }] }), "id");
+  assert.equal(engineLimitBreach({ ...base, relaycastWorkspaceId: "rw 1" }), "relaycast_workspace_id");
+  assert.equal(engineLimitBreach({ ...base, relaycastWorkspaceId: "r".repeat(65) }), "relaycast_workspace_id");
+  assert.equal(engineLimitBreach({ ...base, relaycastWorkspaceId: "r".repeat(64) }), null);
+  assert.equal(engineLimitBreach({ ...base, generation: 0 }), "generation");
+  assert.equal(engineLimitBreach({ ...base, generation: Number.MAX_SAFE_INTEGER }), null);
+  assert.equal(engineLimitBreach({ ...base, generation: Number.MAX_SAFE_INTEGER + 1 }), "generation");
+  // At the caps exactly is fine; the totals bind before every per-person cap is reached.
+  assert.equal(engineLimitBreach({ ...base, people: ids(500, "p").map((id) => person(id, { allow: ids(50, "a") })) }), null);
+  assert.equal(engineLimitBreach({ ...base, people: ids(250, "p").map((id) => person(id, { teams: ids(100, "t") })) }), null);
+  assert.deepEqual(ENGINE_POLICY_LIMITS, { people: 10_000, allowPerPerson: 50, allowTotal: 25_000, teamsPerPerson: 100, teamsTotal: 25_000,
+    guestGrants: 10_000, agents: 50_000, idLength: 64, generationMax: Number.MAX_SAFE_INTEGER, bodyBytes: 16 * 1024 * 1024 });
+  // The body cap (the counts above keep a valid body near 13.6 MiB, so a smaller cap shows the check).
+  assert.equal(engineLimitBreach(base, { ...ENGINE_POLICY_LIMITS, bodyBytes: 100 }), "body_bytes");
+  assert.equal(engineLimitBreach(base, { ...ENGINE_POLICY_LIMITS, bodyBytes: Buffer.byteLength(JSON.stringify(base)) }), null);
+  // Every agent with an owner in `people` is kept: the body is never cut down to fit.
+  const many = ids(ENGINE_POLICY_LIMITS.agents + 1, "x").map((x) => ({ agentId: x, personId: "p1" }));
+  const snapshot = { workspaceId: "w", relaycastWorkspaceId: "rw", generation: 1, mode: "audit" as const, defaultScope: "everyone" as const,
+    people: [person("p1")], guestGrants: [] };
+  assert.equal(messagingPolicyPushBody(snapshot, many).agents.length, many.length);
+});
+
+test("the engine client never follows a redirect, so no bearer goes elsewhere", async (t) => {
+  const elsewhere: { authorization?: string }[] = [];
+  const target = createServer((req, res) => { elsewhere.push({ authorization: req.headers.authorization }); res.end("{}"); });
+  const targetOrigin = await listen(target);
+  t.after(() => close(target));
+  const redirector = createServer((req, res) => {
+    req.resume();
+    res.writeHead(307, { location: `${targetOrigin}${req.url}` }).end();
+  });
+  const origin = await listen(redirector);
+  t.after(() => close(redirector));
+  const seen: RequestInit[] = [];
+  const spy: typeof fetch = (input, init) => { seen.push(init ?? {}); return fetch(input, init); };
+  const engine = relaycastMessagingPolicyEngine({ relaycastUrl: origin, internalSecret: SECRET, fetchImpl: spy });
+  const body: MessagingPolicyPushBody = {
+    relaycastWorkspaceId: "rw", generation: 1, mode: "off", defaultScope: "everyone", people: [], guestGrants: [], agents: [],
+  };
+  assert.deepEqual(await engine.put("rw", body), { kind: "error", error: "rejected", status: 307 });
+  assert.deepEqual(await engine.get("rw"), { kind: "error", error: "rejected", status: 307 });
+  assert.deepEqual(await engine.workspaceForKey("rk_secret"), { kind: "error", error: "rejected", status: 307 });
+  assert.equal(elsewhere.length, 0, "the redirect target was never called");
+  assert.deepEqual(seen.map((init) => init.redirect), ["manual", "manual", "manual"]);
+});
+
+test("a workspace another replica holds is left alone until its lease runs out", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  const member = await env.tokenFor(env.memberId, a.id, a.workspaceId);
+  await env.database.query("UPDATE workspace_messaging_policy_sync SET lease_until = now() + interval '1 minute' WHERE workspace_id = $1", [a.workspaceId]);
+  assert.equal((await env.call(member, "PUT", env.ws(a.workspaceId, "/messaging-scope/me"), { scope: "teams" })).status, 200);
+  await env.sync!.idle();
+  assert.equal(env.engine.puts().length, 1);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "busy");
+  await env.database.query("UPDATE workspace_messaging_policy_sync SET lease_until = now() - interval '1 second' WHERE workspace_id = $1", [a.workspaceId]);
+  await env.pass();
+  assert.equal(env.engine.puts().length, 2);
+});
+
+test("stop() releases a lease still held after its short wait", async (t) => {
+  const env = await setup(t, { stopWaitMs: 50 });
+  const { a } = env;
+  env.engine.state.delayMs = 400;
+  await env.setMode(a.workspaceId, "audit");
+  await waitFor(async () => (await env.syncRow(a.workspaceId))?.lease_id != null);
+  await env.sync!.stop();
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.lease_id, null);
+  assert.equal(row.lease_until, null);
+  // A kick after stop does nothing.
+  env.sync!.kick(a.workspaceId);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal((await env.syncRow(a.workspaceId)).acked_generation, null, "the late answer is not recorded by the stopped run");
+});
+
+test("workspace isolation: each workspace's snapshot goes only to its own Relaycast workspace", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  const b = await env.organization("globex");
+  const outsider = await env.addMember(b.id, "member@globex.test");
+  const add = owners(env.database);
+  await add.person(a.workspaceId, env.memberId, "agt_acme", a.relaycastId);
+  await add.person(b.workspaceId, outsider, "agt_globex", b.relaycastId);
+  await env.setMode(a.workspaceId, "audit");
+  await env.setMode(b.workspaceId, "enforce");
+  await env.sync!.idle();
+  const acme = env.engine.stored.get(a.relaycastId)!.body;
+  const globex = env.engine.stored.get(b.relaycastId)!.body;
+  assert.deepEqual(acme.people.map((p) => p.personId).sort(), [a.ownerId, env.memberId].sort());
+  assert.deepEqual(globex.people.map((p) => p.personId).sort(), [b.ownerId, outsider].sort());
+  assert.deepEqual(acme.agents, [{ agentId: "agt_acme", personId: env.memberId }]);
+  assert.deepEqual(globex.agents, [{ agentId: "agt_globex", personId: outsider }]);
+  assert.equal(acme.mode, "audit");
+  assert.equal(globex.mode, "enforce");
+
+  // A change in one workspace pushes only that one.
+  const pushes = env.engine.puts().length;
+  const member = await env.tokenFor(env.memberId, a.id, a.workspaceId);
+  assert.equal((await env.call(member, "PUT", env.ws(a.workspaceId, "/messaging-scope/me"), { scope: "teams" })).status, 200);
+  await env.sync!.idle();
+  await env.pass();
+  const after = env.engine.puts().slice(pushes);
+  assert.equal(after.length, 1);
+  assert.equal(after[0]!.path, path(a.relaycastId));
+  // A failure in one workspace does not hold the other back.
+  assert.equal((await env.syncRow(b.workspaceId)).last_error, null);
+});
+
+function engineKeyMoves(env: { engine: { keys: Map<string, string> } }, key: string, relaycastId: string) {
+  env.engine.keys.set(key, relaycastId);
+}
+
+async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() > deadline) throw new Error("timed out waiting");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
