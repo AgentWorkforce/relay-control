@@ -115,7 +115,7 @@ async function currentPrincipal(tx: SqlExecutor, principal: Principal): Promise<
     `SELECT s.access_token_expires_at AS expires_at
        FROM token_sessions s
        JOIN workspaces w ON w.id = s.workspace_id AND w.organization_id = s.organization_id
-       JOIN organization_memberships m ON m.organization_id = s.organization_id AND m.user_id = s.user_id
+       JOIN organization_memberships m ON m.organization_id = s.organization_id AND m.user_id = s.user_id AND m.role <> 'guest'
        WHERE s.id = $1 AND s.token_family_id = $2 AND s.user_id = $3
          AND s.organization_id = $4 AND s.workspace_id = $5
          AND s.revoked_at IS NULL AND s.access_token_expires_at > now()

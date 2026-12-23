@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   accessHistory,
   getAccess,
+  getAccessCard,
   resetAccess,
   sessionAccessConfigured,
   setAccess,
@@ -79,6 +80,32 @@ test("get: maps user ids to current members and shows a former member as member:
   assert.deepEqual(calls.map((call) => [call.method, call.path]), [["GET", `/v1/sessions/${SESSION}/access`]]);
 });
 
+test("card: viewer is relaygate's actor when it names a known power, and null otherwise", async () => {
+  for (const actor of ["admin", "owner", "narrower"]) {
+    const { deps } = stub(() => ok({ ...policyBody(3), actor }));
+    const card = await getAccessCard(deps, SESSION);
+    assert.ok(card.outcome === "ok");
+    assert.equal(card.value.viewer, actor);
+    assert.equal(card.value.access.version, 3);
+    assert.ok(!("viewer" in card.value.access));
+  }
+  // An older relaygate says nothing; anything else is not a power either.
+  for (const extra of [{}, { actor: null }, { actor: "deny" }, { actor: "ADMIN" }, { actor: 1 }, { actor: { role: "admin" } }]) {
+    const { deps } = stub(() => ok({ ...policyBody(3), ...extra }));
+    const card = await getAccessCard(deps, SESSION);
+    assert.ok(card.outcome === "ok");
+    assert.equal(card.value.viewer, null, JSON.stringify(extra));
+  }
+  // getAccess keeps the policy alone.
+  const plain = await getAccess(stub(() => ok({ ...policyBody(3), actor: "admin" })).deps, SESSION);
+  assert.ok(plain.outcome === "ok");
+  assert.ok(!("viewer" in plain.value));
+  // Refusals are the same as getAccess's.
+  assert.equal((await getAccessCard(stub(() => ({ kind: "response", status: 403, body: {} })).deps, SESSION)).outcome, "not_access_admin");
+  assert.equal((await getAccessCard(stub(() => ok({ actor: "admin" })).deps, SESSION)).outcome, "unavailable");
+  assert.equal((await getAccessCard(stub(() => ok(policyBody(3))).deps, "bad/session")).outcome, "invalid_request");
+});
+
 test("set: without a version reads first, then PATCHes with that version and only user ids", async () => {
   const { deps, calls } = stub((request) => request.method === "GET"
     ? ok(policyBody(4))
@@ -124,6 +151,75 @@ test("set: 409 is a conflict with the current version and is never retried", asy
   assert.equal(result.outcome, "conflict");
   assert.ok(result.outcome === "conflict");
   assert.equal(result.currentVersion, 12);
+  assert.equal(calls.length, 1);
+});
+
+test("set: a group share sends the workspace and the directory version", async () => {
+  const { deps, calls } = stub(() => ok(policyBody(2)));
+  const result = await setAccess(deps, SESSION, {
+    groups: [{ gid: 1_000_000, perm: "r" }],
+    reason: "share session with workspace group",
+    expectedVersion: 1,
+    workspaceId: "ws-1",
+    expectedDirectoryVersion: 4,
+  });
+  assert.equal(result.outcome, "ok");
+  assert.deepEqual(calls[0]!.body, {
+    acl: [{ gid: 1_000_000, perm: "r" }],
+    expectedVersion: 1,
+    reason: "share session with workspace group",
+    workspaceId: "ws-1",
+    expectedDirectoryVersion: 4,
+  });
+});
+
+test("set: directory workspace and version are required together", async () => {
+  const { deps, calls } = stub(() => ok(policyBody(1)));
+  const result = await setAccess(deps, SESSION, {
+    groups: [{ gid: 1_000_000, perm: "r" }],
+    reason: "share session with workspace group",
+    workspaceId: "ws-1",
+  });
+  assert.equal(result.outcome, "invalid_request");
+  assert.equal(calls.length, 0);
+});
+
+test("set: a stale directory version is directory_stale and is not a session conflict", async () => {
+  const { deps, calls } = stub(() => ({
+    kind: "response" as const,
+    status: 409,
+    body: { ok: false, error: { code: "relaygate_conflict" }, detail: "directory_stale", directoryVersion: 8 },
+  }));
+  const result = await setAccess(deps, SESSION, {
+    groups: [{ gid: 1_000_000, perm: "r" }],
+    reason: "share session with workspace group",
+    expectedVersion: 1,
+    workspaceId: "ws-1",
+    expectedDirectoryVersion: 4,
+  });
+  assert.equal(result.outcome, "directory_stale");
+  assert.ok(result.outcome === "directory_stale");
+  assert.equal(result.directoryVersion, 8);
+  assert.equal(calls.length, 1);
+});
+
+test("set: an expired directory lease is directory_expired and is not a session conflict", async () => {
+  const { deps, calls } = stub(() => ({
+    kind: "response" as const,
+    status: 409,
+    body: { ok: false, error: { code: "relaygate_conflict" }, detail: "directory_expired", directoryVersion: 4 },
+  }));
+  const result = await setAccess(deps, SESSION, {
+    groups: [{ gid: 1_000_000, perm: "r" }],
+    reason: "share session with workspace group",
+    expectedVersion: 1,
+    workspaceId: "ws-1",
+    expectedDirectoryVersion: 4,
+  });
+  assert.equal(result.outcome, "directory_expired");
+  assert.ok(result.outcome === "directory_expired");
+  assert.equal(result.directoryVersion, 4);
+  assert.match(result.message, /Publish the directory and retry/);
   assert.equal(calls.length, 1);
 });
 

@@ -27,8 +27,9 @@ before authentication, and the worker does not start.
 - Teardown: unbind, disconnect, member removal and workspace cleanup, with a
   retrying remote release.
 - MCP tools `list_factory_sessions`, `bind_factory_session` and
-  `unbind_factory_session` on the shared-sessions MCP endpoint, registered
-  only when the feature is on. They act as the connection's person, re-read
+  `unbind_factory_session` on the shared-sessions MCP endpoint when Factory is
+  enabled. Append `?tool_profile=provider-management` to the MCP URL and
+  reconnect. The tools act as the connection's person, re-read
   the owner/admin role on every call, and leave browsing and binding to the
   person who connected Factory. OAuth connections never get them.
 - MCP resolver hook: on a native (non-OAuth) connection, `send_relay_message` and

@@ -1,0 +1,169 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import pg from "pg";
+import { approveDeviceForWebSession, PERSON_APPROVALS_PER_WINDOW } from "../src/auth/web-session-approval.js";
+import { PostgresDatabase } from "../src/database.js";
+import { migrate } from "../src/migrations.js";
+import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
+import { McpOAuthStore } from "../src/mcp/oauth/store.js";
+import { ControlPlaneStore, REFRESH_TOKEN_TTL_MS } from "../src/store.js";
+import { isolatedPostgresPool } from "./support/postgres.js";
+
+// approve_relay_device against real, concurrent PostgreSQL connections (port
+// of cloud lib/auth/device-web-session-approval.postgres.test.ts). PGlite is
+// single-connection, so it cannot show that a racing poll or approval waits on
+// connector revocation (or the revocation on it), nor that two starts or two
+// approvals serialize. A test-only trigger pauses one side on an advisory lock
+// at a chosen statement, so each interleaving is deterministic.
+
+const postgresUrl = process.env.TEST_DATABASE_URL;
+const options = { skip: postgresUrl ? false : "TEST_DATABASE_URL is not set (device approval race proof)", timeout: 90_000 };
+const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
+const ORIGIN = "https://control.test";
+const SHARED = "/api/v1/mcp/shared-sessions";
+
+async function fixture(t: test.TestContext) {
+  const admin = new pg.Pool({ connectionString: postgresUrl, max: 4 });
+  const schema = `device_race_${randomUUID().replaceAll("-", "")}`;
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  const pool = await isolatedPostgresPool(postgresUrl!, schema, 8);
+  const database = new PostgresDatabase(pool);
+  const barriers: pg.PoolClient[] = [];
+  t.after(async () => {
+    for (const barrier of barriers) { await barrier.query("SELECT pg_advisory_unlock_all()").catch(() => {}); barrier.release(); }
+    try { await database.close(); } finally {
+      try { await admin.query(`DROP SCHEMA "${schema}" CASCADE`); } finally { await admin.end(); }
+    }
+  });
+  await migrate(database);
+  const store = new ControlPlaneStore(database, KEYRING, 0);
+  const oauth = new McpOAuthStore(database, { protocol: createMcpOAuthProtocol({ publicOrigin: ORIGIN, enabledResources: [SHARED] }),
+    tenancyMode: "multi", isGrokRoutine: () => false });
+  const person = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID() };
+  await database.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Person')", [person.userId, `p-${person.userId}@example.test`]);
+  await database.query("INSERT INTO organizations(id,name) VALUES ($1,'Org')", [person.organizationId]);
+  await database.query("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES ($1,$2,'owner')", [person.organizationId, person.userId]);
+  await database.query(`INSERT INTO workspaces(id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext)
+    VALUES ($1,$2,'Workspace',$3,'x')`, [person.workspaceId, person.organizationId, `rc-${person.workspaceId}`]);
+  const clientId = `mcpc_${randomUUID()}`;
+  await database.query("INSERT INTO mcp_oauth_clients(client_id,redirect_uris) VALUES ($1,$2)", [clientId, ["https://claude.ai/api/mcp/auth_callback"]]);
+  const grantId = randomUUID();
+  await database.query(`INSERT INTO mcp_oauth_grants(id,client_id,user_id,organization_id,workspace_id,agent_name,scopes,resource,token_family_id)
+    VALUES ($1,$2,$3,$4,$5,'claude-web-01d7pth7qd',$6,$7,$8)`,
+  [grantId, clientId, person.userId, person.organizationId, person.workspaceId, ["relay:mcp"], `${ORIGIN}${SHARED}`, randomUUID()]);
+
+  /** Pauses whichever transaction fires `event` on `table` (matching `when`) until release(). */
+  async function pauseAt(table: string, event: string, when: string) {
+    const key = Math.floor(Math.random() * 1_000_000_000);
+    const name = `pause_${randomUUID().replaceAll("-", "")}`;
+    const barrier = await admin.connect();
+    barriers.push(barrier);
+    await barrier.query("SELECT pg_advisory_lock($1)", [key]);
+    await database.exec(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN PERFORM pg_advisory_xact_lock(${key}); RETURN NEW; END $$;
+      CREATE TRIGGER ${name} BEFORE ${event} ON ${table} FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION ${name}();`);
+    return { release: async () => { await barrier.query("SELECT pg_advisory_unlock($1)", [key]); } };
+  }
+  const approve = (userCode: string, webSessionId: string) => approveDeviceForWebSession(database,
+    { userCode, webSessionId, ...person, oauthGrantId: grantId, signedInWindowMs: REFRESH_TOKEN_TTL_MS });
+  const start = (webSessionId: string) => store.startDeviceAuthorization("agent-relay-probe", null, { webSessionId });
+  const status = async (userCode: string) =>
+    (await database.query<{ status: string }>("SELECT status FROM device_authorizations WHERE user_code = $1", [userCode])).rows[0]?.status;
+  const liveSessions = async () => Number((await database.query<{ count: string }>(
+    "SELECT count(*)::text AS count FROM token_sessions WHERE revoked_at IS NULL")).rows[0]!.count);
+  const revoke = () => oauth.revokeMcpOAuthGrant(grantId, "user_revoked");
+  const pauseRevoker = () => pauseAt("mcp_oauth_grants", "UPDATE OF revoked_at", `OLD.id = '${grantId}'::uuid`);
+  return { store, approve, start, status, liveSessions, revoke, pauseAt, pauseRevoker };
+}
+
+/** Whether a promise settles within the window; a statement waiting on a lock does not. */
+const settlesWithin = (promise: Promise<unknown>, ms = 400) =>
+  Promise.race([promise.then(() => true, () => true), delay(ms).then(() => false)]);
+
+test("two starts racing for one web session leave both contested", options, async (t) => {
+  const e = await fixture(t);
+  const [a, b] = await Promise.all([e.start("cse_01RACESTARTSESSION"), e.start("cse_01RACESTARTSESSION")]);
+  assert.deepEqual(await e.approve(a.userCode, "cse_01RACESTARTSESSION"), { kind: "refused", reason: "web_session_contested" });
+  assert.deepEqual(await e.approve(b.userCode, "cse_01RACESTARTSESSION"), { kind: "refused", reason: "web_session_contested" });
+});
+
+test("two approvals racing past the per-person cap: the second waits and is refused", options, async (t) => {
+  const e = await fixture(t);
+  for (let i = 0; i < PERSON_APPROVALS_PER_WINDOW - 1; i += 1) {
+    const started = await e.start(`cse_01PERSONFILL${i}`);
+    assert.equal((await e.approve(started.userCode, `cse_01PERSONFILL${i}`)).kind, "approved");
+  }
+  const first = await e.start("cse_01PERSONRACEA");
+  const second = await e.start("cse_01PERSONRACEB");
+  const pause = await e.pauseAt("device_authorizations", "UPDATE OF status", `NEW.approved_via IS NOT NULL AND NEW.user_code = '${first.userCode}'`);
+  const firstApproval = e.approve(first.userCode, "cse_01PERSONRACEA");
+  await delay(200);
+  const secondApproval = e.approve(second.userCode, "cse_01PERSONRACEB");
+  assert.equal(await settlesWithin(secondApproval), false);
+  await pause.release();
+  assert.equal((await firstApproval).kind, "approved");
+  assert.deepEqual(await secondApproval, { kind: "refused", reason: "person_limit" });
+});
+
+test("an approval arriving while connector revocation runs waits for it and is refused", options, async (t) => {
+  const e = await fixture(t);
+  const started = await e.start("cse_01REVOKEFIRSTA");
+  const pause = await e.pauseRevoker();
+  const revoking = e.revoke();
+  await delay(200);
+  const approving = e.approve(started.userCode, "cse_01REVOKEFIRSTA");
+  assert.equal(await settlesWithin(approving), false);
+  await pause.release();
+  await revoking;
+  assert.deepEqual(await approving, { kind: "refused", reason: "connector_revoked" });
+  assert.equal(await e.status(started.userCode), "pending");
+});
+
+test("an approval in flight when revocation starts finishes first, and the revocation then voids it", options, async (t) => {
+  const e = await fixture(t);
+  const started = await e.start("cse_01APPROVEFIRST");
+  const pause = await e.pauseAt("device_authorizations", "UPDATE OF status", `NEW.approved_via IS NOT NULL AND NEW.user_code = '${started.userCode}'`);
+  const approving = e.approve(started.userCode, "cse_01APPROVEFIRST");
+  await delay(200);
+  const revoking = e.revoke();
+  assert.equal(await settlesWithin(revoking), false);
+  await pause.release();
+  assert.equal((await approving).kind, "approved");
+  await revoking;
+  assert.equal(await e.status(started.userCode), "denied");
+  const polled = await e.store.pollDeviceAuthorization(started.deviceCode);
+  assert.equal(polled.kind === "error" && polled.error, "access_denied");
+});
+
+test("a poll arriving while revocation runs waits for it and mints nothing", options, async (t) => {
+  const e = await fixture(t);
+  const started = await e.start("cse_01POLLAFTERREVOKE");
+  assert.equal((await e.approve(started.userCode, "cse_01POLLAFTERREVOKE")).kind, "approved");
+  const pause = await e.pauseRevoker();
+  const revoking = e.revoke();
+  await delay(200);
+  const polling = e.store.pollDeviceAuthorization(started.deviceCode);
+  assert.equal(await settlesWithin(polling), false);
+  await pause.release();
+  await revoking;
+  const polled = await polling;
+  assert.equal(polled.kind === "error" && polled.error, "access_denied");
+  assert.equal(await e.liveSessions(), 0);
+});
+
+test("a poll in flight when revocation starts mints first, and the revocation then revokes it", options, async (t) => {
+  const e = await fixture(t);
+  const started = await e.start("cse_01POLLBEFOREREVOKE");
+  assert.equal((await e.approve(started.userCode, "cse_01POLLBEFOREREVOKE")).kind, "approved");
+  const pause = await e.pauseAt("token_sessions", "INSERT", "true");
+  const polling = e.store.pollDeviceAuthorization(started.deviceCode);
+  await delay(200);
+  const revoking = e.revoke();
+  assert.equal(await settlesWithin(revoking), false);
+  await pause.release();
+  assert.equal((await polling).kind, "issued");
+  await revoking;
+  assert.equal(await e.liveSessions(), 0);
+});
