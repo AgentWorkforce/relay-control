@@ -975,6 +975,69 @@ async function followUpFixture(t: test.TestContext) {
   return { ...f, run, replies, parent };
 }
 
+test("fenced lead blocks generic messaging and wake writes, preserving sibling and read access", async t => {
+  const f = await rotatingWakeFixture(t);
+  f.binding.mode = "lead";
+  f.binding.writerEpoch = "1";
+  const {alias,canonical,reply} = await f.deliver("Check reception");
+  const before = f.world.messages.size;
+  const wake = await f.get(alias,"writer-wake");
+  assert.equal(wake.trustedSender,false);
+  assert.equal(wake.replyMode,"notes-only");
+  assert.equal((await f.get(canonical,"work")).replyMode,"notes-only");
+  const status = await f.tool("relay_events_status",{},"work");
+  assert.equal(status.replyMode,"notes-only");
+  assert.equal(status.replyConsent,"yes");
+  const send = {to:"test-peer",text:"must not escape"};
+  for (const session of ["work","writer-wake","unnamed"]) {
+    await f.deny(session,"send_relay_message",send);
+    await f.deny(session,"send_relay_message",{...reply,automatic_event_id:wake.eventId});
+    await f.deny(session,"post_relay_channel",{channel:"public",text:"forbidden"});
+    await f.deny(session,"use_relay_identity",{name:"somebody-else"});
+    await f.deny(session,"ask_owner_question",{question:"forbidden"});
+    await f.deny(session,"join_relay",{});
+    await f.deny(session,"shepherd_worker",{action:"status",taskId:randomUUID(),revision:0});
+  }
+  await f.deny("peer","send_relay_message",{...send,as:f.agent});
+  assert.equal(f.world.messages.size,before);
+  assert.equal((await f.database.query("SELECT replied_at FROM shepherd_wake_claims WHERE event_id=$1",[canonical])).rows[0]!.replied_at,null);
+  assert.equal((await f.tool("shepherd_status",{},"work")).agent,f.agent);
+  f.binding.writerEpoch = "2";
+  await f.deny("writer-wake","get_event",{eventId:alias});
+  await f.noNewIdentity();
+});
+
+test("fenced lead recovers a previously accepted reply by reference without another send during freeze", async t => {
+  const f = await followUpFixture(t);
+  f.binding.writerEpoch = "1";
+  const writer = {binding:f.binding,epoch:"1"};
+  await installWriter(f.database,f.binding);
+  f.world.failNext("POST", "/v1/messages/"+f.parent+"/replies", 503, {after:true});
+  f.advance(15*60_000);
+  await f.run();
+  const pending = (await f.read()).details.pendingFollowUp;
+  assert.ok(pending);
+  assert.equal(f.replies().length,1);
+  const reply = f.replies()[0]!;
+  assert.match(reply.text,/Reminder reference [a-f0-9]{32}\.$/);
+  await freezeWriter(f.database,writer);
+  await assert.rejects(advanceWriter(f.database,writer,f.binding),/unresolved_effect/);
+  // Sender metadata alone cannot substitute for the exact thread.
+  reply.thread_id = "42";
+  f.advance(15*60_000);
+  await f.run();
+  assert.equal((await f.read()).details.pendingFollowUp,pending);
+  reply.thread_id = f.parent;
+  f.advance(65*60_000);
+  await Promise.all([f.run(),f.run()]);
+  assert.equal(f.replies().length,1);
+  assert.equal((await f.read()).details.pendingFollowUp,undefined);
+  assert.equal((await f.read()).details.followUps,1);
+  assert.deepEqual((await f.database.query("SELECT state,effect_id,evidence_id FROM shepherd_effects")).rows,
+    [{state:"sent",effect_id:pending,evidence_id:"relay-reply:"+reply.id}]);
+  assert.equal(await advanceWriter(f.database,writer,f.binding),"2");
+});
+
 test("fenced lead sends a verified follow-up only under the installed writer epoch", async t => {
   const f = await followUpFixture(t);
   f.binding.writerEpoch = "1";
@@ -1006,7 +1069,7 @@ test("fenced lead sends a verified follow-up only under the installed writer epo
   assert.equal((await f.read()).details.followUps,1);
 });
 
-test("fenced lead leaves a lost send unresolved across reports, retries and handoff", async t => {
+test("fenced lead holds an ambiguous send without unique evidence across reports, retries and handoff", async t => {
   const f = await followUpFixture(t);
   f.binding.writerEpoch = "1";
   await installWriter(f.database,f.binding);
@@ -1016,6 +1079,7 @@ test("fenced lead leaves a lost send unresolved across reports, retries and hand
   const pending = (await f.read()).details.pendingFollowUp;
   assert.ok(pending);
   assert.equal(f.replies().length,1);
+  f.replies()[0]!.text = "no independently verifiable receipt";
   await f.tool("send_relay_message",{to:f.agent,text:f.progress(1),reply_to:f.parent},"peer");
   await f.worker.runOnce();
   f.advance(70*60_000);

@@ -34,6 +34,7 @@ export function wakeAudience(b: ShepherdBinding, relay: string, destination: str
       relay,
       destination,
       // Opt-in changes the audience. Never broaden previously issued proofs.
+      ...(b.writerEpoch !== undefined ? ["writer:v1", b.writerEpoch] : []),
       ...(b.wakeOnlyIdentityId ? ["wake-only:v1", b.wakeOnlyIdentityId] : []),
     ]),
   );
@@ -222,7 +223,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
           row.participant_id,
           { ...principal, relaycastWorkspaceId: relay },
           payload.data,
-          true,
+          binding.writerEpoch === undefined,
           binding.mode === "lead" || !!binding.workerPilot?.workers.some(w=>w.id===payload.data.senderAgentId),
         )
       : { trustedSender: false, replyMode: "never", nextSteps: "Observation only. Do not reply or take actions." };
@@ -331,7 +332,7 @@ export async function wakeTool(
       const found = await lookup(tx, service, context, session, op, named);
       const data = found?.event.data;
       if (
-        !found?.event.trustedSender ||
+        !found?.event.trustedSender || found.binding.writerEpoch !== undefined ||
         found.event.replyMode !== "answer" ||
         data?.agent !== input.as ||
         data.from !== input.to ||

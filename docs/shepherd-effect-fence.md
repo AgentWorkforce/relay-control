@@ -28,14 +28,59 @@ or removal of the flag. Drain every previous writer before changing it.
   match the message ID, sender, parent, conversation and exact text. Ledger
   and effect settlement then commit together, even during a freeze.
 - A timeout, unconfirmed commit, receipt mismatch or failed settlement
-  leaves any committed `sending` row unresolved. No automatic retry or
-  caller-supplied receipt may clear this. Preserve the operation ID and
-  reconcile manually with independently verified evidence before transfer.
+  leaves any committed `sending` row unresolved. No automatic resend or
+  caller-supplied receipt may clear it. Fenced reminders include a 128-bit
+  reference derived from the operation UUID. The reference grants no rights.
+  A due sweep can search the latest 50 messages of the same verified DM for
+  one matching sender and exact request including the reference. It checks
+  the immutable sender ID, parent, text and conversation independently,
+  rechecks authorization and pending task revision, then settles only the
+  original matching intent and epoch. This works during freeze. Missing,
+  ambiguous, older or conflicting evidence stays on hold. Reconcile manually
+  with independent evidence before transfer. Never create a replacement ID.
 - The opt-in path refuses client-side manual dispatch, manual settlement
-  and native spawn, status and release. A client could send a DM after the
-  precheck, and the native spawn journal can outlive a request. Both need
-  independent transport integration. Generic messaging and ordinary launch
-  tools are outside this fence. Do not rely on it for a live cutover.
+  and native spawn, status and release. The Events endpoint does not install
+  the generic worker launch or task tools. Fenced primary chats have an
+  explicit tool allowlist at call time. Generic sends, channel posts, identity
+  changes, owner actions and automatic wake replies are disabled. Pooled
+  wakes retain event reads only. The epoch changes the wake audience. Drain
+  prior claims before activation, rotation or rollback.
+- Enroll named peers before opting in. A missing or unknown session on the
+  same grant cannot use generic writes or create a new identity. Existing
+  named siblings retain their own rights. Prefer an isolated grant if this
+  restriction would disrupt other chats. The shared tool catalog alone
+  does not indicate call permission.
+
+## Public staging runtime permission plan
+
+1. Keep both tables in `OWNER_ONLY_TABLES`. Never add them to the ordinary
+   runtime CRUD list. Do not start a service with migration-owner credentials.
+   Verify the actual runtime role and role inheritance in a disposable clone.
+2. In a separate reviewed migration, expose only three fixed functions for
+   checking the current writer and unresolved task, admitting a follow-up
+   and settling a verified sent follow-up. Replace the runtime's direct SQL
+   with calls in the same grant and ledger transactions. Use a dedicated
+   non-login function owner with the minimum column privileges, schema-qualified
+   objects and a fixed trusted search path. Revoke default PUBLIC execution
+   before commit. Grant only these function signatures to the staging runtime
+   after explicit authorization. Restrict admitted lanes to the two approved
+   workspace and repository pairs in owner-managed state.
+3. The functions must enforce the exact lane, actor hash, epoch, task,
+   generation, effect ID and intent. Lock the writer row before checking
+   unresolved operations. Reject admission during freeze. Settlement can only
+   move a matching sending row to sent with unique namespaced evidence.
+   Keep installation, epoch updates, freeze, cancellation, `not_sent`,
+   unresolved recovery overrides and all deletion outside runtime authority.
+4. Prove with the actual restricted role that direct table reads and writes,
+   operator operations, other lanes, stale identities, wrong generations,
+   duplicate effects and mismatched receipts fail. Verify concurrent admission
+   and freeze in disposable PostgreSQL. Review and authorize runtime privileges
+   separately before any staging rollout. No grants are applied here.
+5. Drain all old replicas and callbacks. Verify zero pending sends and stop
+   incumbent paths before explicit activation. Rehearse only synthetic
+   reminders first. On failure freeze admission, reconcile pending sends,
+   advance the epoch under operator control and verify the old writer is
+   fenced. Removing the configuration alone is unsafe.
 
 ## Transfer protocol
 
@@ -75,10 +120,8 @@ or removal of the flag. Drain every previous writer before changing it.
 
 ## Remaining integration work
 
-Design least-privilege runtime access separately. Keep installation, freeze
-and activation operator-only. Implement native launches, server-owned
-assignment DMs and verified recovery before enabling any lead. Prevent ordinary message
-routes or launch tools from issuing assignments outside that path. A marker
+Implement the permission plan, native launches and server-owned assignment
+DMs before cutover. Independently fence non-Events credentials and clients. A marker
 checked after a DM has been sent cannot prevent a duplicate send. Enforce the
 same boundary on incumbent Relay and local worker paths. Review observer-only
 App wake enrollment and CI intake separately. This integration does not

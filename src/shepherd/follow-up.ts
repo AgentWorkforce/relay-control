@@ -96,23 +96,30 @@ export async function deliverFollowUp(db: Database, transport: FollowUpTransport
   signal: AbortSignal, now?: Date) {
   // Keep the authorized target, epoch and request immutable across awaits.
   b = { ...b, wakeSubscriptionIds: b.wakeSubscriptionIds?.slice() };
-  item = { ...item };
+  item = { ...item, recovery: item.recovery && {...item.recovery} };
   const root=await dispatchRoot(db,transport,b,item,signal,"follow-up",now);
   if (!root) return;
   const {row,via,token,conversation}=root;
+  const authorized = async (tx: SqlExecutor, at: Date) => {
+    if (!await pinnedSubscription(tx, b, at)) return false;
+    const current = await authorize(tx, b, item, at, "follow-up");
+    return current?.token_ciphertext === row.token_ciphertext &&
+      current.relaygate_agent_id === row.relaygate_agent_id && current.relaycast_workspace_id === row.relaycast_workspace_id;
+  };
   const prepared = await db.transaction(async tx => {
     const at = now ?? new Date();
-    if (!await pinnedSubscription(tx, b, at)) return;
-    const current = await authorize(tx, b, item, at, "follow-up");
-    if (!current || current.token_ciphertext !== row.token_ciphertext || current.relaygate_agent_id !== row.relaygate_agent_id ||
-        current.relaycast_workspace_id !== row.relaycast_workspace_id) return;
-    const attempt = await reserveFollowUp(tx, b, item, at);
+    if (!await authorized(tx, at)) return;
+    if (item.recovery && b.writerEpoch === undefined) return;
+    const attempt = item.recovery ?? await reserveFollowUp(tx, b, item, at);
     if (!attempt) return;
     const request = {
       parentId: item.parent, idempotencyKey: "shepherd-follow-up:" + attempt.id,
       text: `Please report progress or blockers on task ${item.taskId}, generation ${attempt.generation}. Reply with the next status report (sequence ${attempt.sequence} or later). Omit private details.`,
     };
     if (b.writerEpoch === undefined) return {attempt, request};
+    // A per-operation reference distinguishes otherwise identical reminders
+    // across the same assignment. It grants no authority or access.
+    request.text += " Reminder reference " + hashSecret("reminder-v1:" + attempt.id).slice(0,32) + ".";
     const writer = {binding:b, epoch:b.writerEpoch};
     const effect: Effect = {
       id: attempt.id, taskId: item.taskId, generation: attempt.generation, kind: "follow_up",
@@ -120,7 +127,7 @@ export async function deliverFollowUp(db: Database, transport: FollowUpTransport
       payloadHash: hashSecret(JSON.stringify(["follow-up-v1", row.relaycast_workspace_id, row.relaygate_agent_id,
         conversation.id, item.name, item.revision, request])),
     };
-    await admitFollowUp(tx, writer, effect);
+    if (!item.recovery) await admitFollowUp(tx, writer, effect);
     return {attempt, request, fence:{writer, effect}};
   }, signal);
   if (!prepared) return;
@@ -130,10 +137,21 @@ export async function deliverFollowUp(db: Database, transport: FollowUpTransport
     signal=AbortSignal.any([signal,AbortSignal.timeout(Math.max(0,Date.parse(b.workerPilot.expiresAt)-Date.now()))]);
   }
   signal.throwIfAborted();
-  const sent = await via.replyToMessage({token, signal, ...request});
-  const id = sent.message.id;
-  if (sent.conversationId !== conversation.id || !/^[1-9]\d{0,19}$/.test(id))
-    throw new Error("Unverified follow-up receipt");
+  let id: string;
+  if (item.recovery) {
+    // Never replay a write, infer failure from absence, or accept an ID from
+    // an agent. Search one bounded page. Ambiguity keeps the original hold.
+    if (!fence) return;
+    const page = await via.listMessages(token, conversation.id, {signal, limit:50});
+    const matches = page.messages.filter(m => m.sender === b.agentName && m.text === request.text);
+    if (matches.length !== 1) return;
+    id = matches[0]!.id;
+  } else {
+    const sent = await via.replyToMessage({token, signal, ...request});
+    if (sent.conversationId !== conversation.id) throw new Error("Unverified follow-up conversation");
+    id = sent.message.id;
+  }
+  if (!/^[1-9]\d{0,19}$/.test(id)) throw new Error("Unverified follow-up receipt");
   if (fence) {
     // An HTTP response alone never clears the writer hold. Independently
     // prove this exact reply in the already verified DM thread.
@@ -145,7 +163,9 @@ export async function deliverFollowUp(db: Database, transport: FollowUpTransport
       throw new Error("Unverified follow-up content");
   }
   await db.transaction(async tx => {
-    await completeFollowUp(tx, b, item.taskId, attempt, id, now ?? new Date());
+    const at = now ?? new Date();
+    if (item.recovery && !await authorized(tx, at)) return;
+    await completeFollowUp(tx, b, item.taskId, attempt, id, at, item.revision + 1);
     if (fence) await settleEffect(tx, fence.writer, fence.effect, "sent", "relay-reply:" + id);
   });
 }

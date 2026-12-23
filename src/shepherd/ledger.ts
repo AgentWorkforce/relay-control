@@ -1033,6 +1033,7 @@ function reason(r: Row, now: Date): string {
 export type FollowUp = {
   taskId: string; revision: number; recipient: string; name: string; parent: string; pilotRoot?: string;
   manualRoot?: string; manualProof?: string;
+  recovery?: {id:string; generation:number; sequence:number};
 };
 
 function manualRoot(r: Row) {
@@ -1108,6 +1109,7 @@ function candidate(r: Row, now: Date): FollowUp | undefined {
 // Commit this reservation BEFORE the network write. A crash at any later
 // point leaves a visible reconciliation item, never a retryable send.
 export async function reserveFollowUp(tx: SqlExecutor, s: LedgerScope, item: FollowUp, now: Date) {
+  if (item.recovery) throw Error("recovery_cannot_send");
   await lockLedger(tx, s);
   const r = await load(tx, s, item.taskId, true);
   if (r.details.pilotStamp) await requirePilotTask(tx,s,r,now);
@@ -1128,9 +1130,12 @@ export async function reserveFollowUp(tx: SqlExecutor, s: LedgerScope, item: Fol
 }
 
 export async function completeFollowUp(tx: SqlExecutor, s: LedgerScope, taskId: string,
-  attempt: {id: string; generation: number}, receipt: string, now: Date) {
+  attempt: {id: string; generation: number}, receipt: string, now: Date, expectedRevision?: number) {
   await lockLedger(tx, s);
   const r = await load(tx, s, taskId, true);
+  if (s.writerEpoch !== undefined && (r.revision !== expectedRevision || closed(r) ||
+      r.details.pendingFollowUp !== attempt.id || r.details.generation !== attempt.generation))
+    throw Error("follow_up_changed");
   // Never overwrite a concurrent report, change of assignment or manual receipt.
   if (r.details.pendingFollowUp === attempt.id && !closed(r)) {
     delete r.details.pendingFollowUp;
@@ -1175,6 +1180,15 @@ export async function sweepLedger(
     const eligible=r.details.pilotStamp ? pilotTask(s,r,now) : !s.workerPilot;
     const target = eligible && followUps && action === "follow_up" ? candidate(r, now) : undefined;
     if (target) followUps?.push(target);
+    // Recovery is read-only at Relay. Reconstruct the exact pre-reservation
+    // revision and request. Any drift will fail the stored effect hash check.
+    if (eligible && followUps && s.writerEpoch !== undefined && action === "reconcile_follow_up" &&
+        r.details.pendingFollowUp && !r.details.pilotStamp) {
+      const root = confirmedManual(r);
+      if (root) followUps.push({...root, revision:r.revision - 1, recovery:{
+        id:r.details.pendingFollowUp, generation:r.details.generation, sequence:r.details.sequence + 1,
+      }});
+    }
     const item = { taskId: r.id, reason: target ? "check_follow_up" : action, revision: r.revision };
     items.push(item);
     const contact = nextContact(r);
