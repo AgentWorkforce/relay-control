@@ -359,7 +359,14 @@ watched head and PR body. Missing or truncated evidence keeps delivery on.
 
 New comments, changed content, review activity, pushes, closure, merge,
 focused subscriptions and Relay messages keep their normal callbacks.
-A journal entry without a callback does not issue a wake proof or grant
-triage access. A previous delivery alone does not prove a model read.
+A suppressed edit retains a terminal delivery row with status `failed`,
+disposition `coalesced_pr_edit` and zero attempts. Exclude these markers
+from transport failure counts. They keep retries tied to the original
+inbox and issue no wake proof or triage access. An authorized cursor replay
+can still queue the event in that same inbox. For all PR subscriptions,
+including those moved back to the default inbox, a retained delivery row
+prevents a retry from addressing the old event to a new participant.
+
+A previous delivery alone does not prove a model read.
 Check read progress separately and compare callback counts with retained
 journal entries before attributing any reduction to the filter.

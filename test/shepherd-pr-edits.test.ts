@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseShepherds } from "../src/shepherd/bindings.js";
 import { saveBatch } from "../src/shepherd/watch-state.js";
-import { eventEnvelope, rotatingWakeFixture } from "./chatgpt-events.fixture.js";
+import { eventEnvelope, rotatingWakeFixture, WEBHOOK_SECRET, DEFAULT_AGENT } from "./chatgpt-events.fixture.js";
 
 async function setup(t: test.TestContext) {
   const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
@@ -27,7 +27,7 @@ async function setup(t: test.TestContext) {
         ...(fields.event === "pull_request" ? {} : {comment:{id:commentId,body,updatedAt}}) },
     })), [202,{queued:expected}],id);
   }
-  return { f, b, send };
+  return { f, b, send, sub };
 }
 
 test("observed redundant edits stay in the bound journal without another wake", async t => {
@@ -98,4 +98,42 @@ test("a failed callback, a different repo watch or an expired duplicate window c
   b.repoId = "42";
   await f.database.query(`UPDATE shepherd_observations SET evidence=evidence || '{"terminal":{}}'::jsonb`);
   await send(1);
+});
+
+for (const move of [null, "renamed", DEFAULT_AGENT])
+test("a suppressed undated edit survives " + (move ? "a move to " + move : "late retries before explicit replay"), async t => {
+  const { f, b, sub } = await setup(t);
+  b.coalescePrEdits = true;
+  const edit = (sourceId: string) => eventEnvelope(b.workspaceId, {
+    sourceId, occurredAt: null, summary: "Updated",
+    fields: { repo: b.repo, pullNumber: 7, actor: "reviewer", event: "issue_comment", action: "edited" },
+    detail: { deliveryId: sourceId, text: "same", comment: { id: 1, body: "same" } },
+  });
+  f.advance();
+  assert.deepEqual(await f.post(edit("first")), [202, {queued: 1}]);
+  f.advance();
+  const suppressed = edit("suppressed");
+  assert.deepEqual(await f.post(suppressed), [202, {queued: 0}]);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1);
+  const marker = await f.database.query(`SELECT d.status,d.disposition,d.attempts,d.send_started_at
+    FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id=d.event_id
+    WHERE d.subscription_id=$1 AND e.payload#>>'{detail,deliveryId}'='suppressed'`, [sub.id]);
+  assert.deepEqual(marker.rows, [{status:"failed",disposition:"coalesced_pr_edit",attempts:0,send_started_at:null}]);
+  f.advance(121_000);
+  if (move) {
+    // Only after unenrollment can the same named chat change participants.
+    f.shepherds.length = 0;
+    await f.name("work", move);
+    assert.equal((await f.status(sub.id)).agent_name, move);
+  }
+  assert.deepEqual(await f.post(suppressed), [202, {queued: 0}]);
+  assert.deepEqual((await f.database.query(`SELECT participant_id FROM mcp_chat_events
+    WHERE payload#>>'{detail,deliveryId}'='suppressed'`)).rows,[{participant_id: b.participantId}]);
+  const replay = await f.rpc("events/subscribe", { name: "github.pull_request", arguments: { repo: b.repo },
+    cursor: "0", delivery: { url: "https://connectors.api.openai.com/all", secret: WEBHOOK_SECRET } }, "work");
+  assert.equal(replay.id, sub.id);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, move ? 1 : 2);
+  assert.deepEqual(await f.post(edit("new")), [202, {queued: 1}]);
 });

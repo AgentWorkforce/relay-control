@@ -27,6 +27,7 @@ export async function redundantPrEdit(tx: SqlExecutor, b: ShepherdBinding, subsc
       JOIN mcp_chat_event_deliveries d ON d.event_id=prev.id AND d.subscription_id=$4
       JOIN mcp_chat_event_subscriptions s ON s.id=d.subscription_id
       WHERE prev.grant_id=e.grant_id AND prev.participant_id=e.participant_id AND p.seq<pos.seq
+        AND d.disposition IS DISTINCT FROM 'coalesced_pr_edit'
         AND prev.provider_relay_workspace_id=e.provider_relay_workspace_id AND prev.withheld_after_move_at IS NULL
         AND prev.created_at>=s.created_at AND prev.created_at BETWEEN $6::timestamptz - interval '2 minutes' AND $6
         AND prev.payload->>'name'='github.pull_request'
