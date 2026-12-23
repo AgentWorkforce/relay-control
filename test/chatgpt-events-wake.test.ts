@@ -627,6 +627,39 @@ test("wake History stays off without a pin and a failed enqueue cannot undo a ve
   assert.equal((await f.database.query("SELECT 1 FROM shepherd_history_outbox")).rows.length, 0);
 });
 
+test("secondary lookup independently enforces the named pin and fenced lead epoch", async t => {
+  const f = await secondaryFixture(t);
+  const { wakeTool } = await import("../src/mcp/chatgpt-events/shepherd-wake.js");
+  const service = new ChatEvents(f.database, KEYRING, f.clock, true, undefined, f.shepherds);
+  const { alias } = await f.deliver("secondary proof");
+
+  // Exercise lookup directly. The RPC router and configuration parser
+  // normally reject these cases before the grant-locked lookup sees them.
+  const read = async (name: string, id: string) => {
+    const context = { oauth: await f.connection(), workspace: { relaycastWorkspaceId: f.messaging.relayWorkspaceId } };
+    const session = secondaryHash(name);
+    assert.ok(session);
+    return wakeTool(service, context as Parameters<typeof wakeTool>[1], session,
+      "get_event", { eventId: alias }, false, { kind: "secondary", id });
+  };
+  // An unfenced lead and observer share the unversioned audience. The
+  // exact pin and proof alone must not suffice for an unfenced lead.
+  f.binding.mode = "lead";
+  assert.equal((await read("secondary", f.pin)).isError, true);
+
+  // A different live named session for the same participant also has a
+  // valid grant, but it is not the configured automation transport.
+  f.binding.mode = "observe";
+  const other = randomUUID();
+  await f.database.query(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
+    SELECT $1, grant_id, $2, participant_id, now(), now() FROM mcp_chat_identities WHERE id=$3`,
+    [other, secondaryHash("another-secondary"), f.binding.identityId]);
+  assert.equal((await read("another-secondary", other)).isError, true);
+  const allowed = await read("secondary", f.pin);
+  assert.ok(allowed.structuredContent && "data" in allowed.structuredContent);
+  assert.equal(allowed.structuredContent.data.text, "secondary proof");
+});
+
 test("fenced lead secondary can only read its exact current wake, even with prior reply consent", async t => {
   const f = await secondaryFixture(t);
   const old = await f.deliver("observer callback");
