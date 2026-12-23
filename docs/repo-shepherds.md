@@ -151,6 +151,8 @@ not poll GitHub, contact agents or update tasks.
   recovery. Each stage has its own sample count and discrete p50 and p95
   in milliseconds. Null percentiles mean no eligible observations.
   `journalToSend` measures journal creation to callback send start.
+  After a subscription handoff, a queued message retains its original
+  creation time. This interval includes time waiting under the earlier pin.
   `sendToRead` measures send start to the first recorded proof read.
   `readToReservation` measures that read to the claim's reply reservation,
   including reservations with an uncertain transport outcome. This ends

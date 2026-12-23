@@ -189,3 +189,24 @@ test("clock skew and retried deliveries do not generate misleading timing sample
   assert.equal(retried.firstReads, 1);
   assert.deepEqual(retried.timingMs, empty);
 });
+
+test("a shared DM read cannot anchor a pin's reply reservation latency", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, reply, canonical } = await f.deliver("shared DM");
+  reply.automatic_event_id = (await f.get(alias, "timed")).eventId;
+  f.advance(300);
+  await f.tool("send_relay_message", reply, "timed");
+  const current = async () => (await f.tool("shepherd_status", {}, "work")).wakeHealth.subscriptions[0];
+  assert.deepEqual((await current()).timingMs.readToReservation, one(300));
+
+  // Simulate a historical subscription with a claim on the same journal event.
+  const other = await f.subscribe("prior", {}, "peer");
+  await f.database.query(`INSERT INTO mcp_chat_event_deliveries (event_id,subscription_id,status,next_attempt_at)
+    VALUES ($1,$2,'delivered',now())`, [canonical, other.id]);
+  await f.database.query(`INSERT INTO shepherd_wake_claims
+    (token_hash,event_id,subscription_id,attempt,audience_hash,expires_at,session_hash)
+    VALUES ('prior',$1,$2,1,'historical',now(),'sibling')`, [canonical, other.id]);
+  const pin = await current();
+  assert.equal(pin.sharedReadTimes, 1);
+  assert.deepEqual(pin.timingMs.readToReservation, none);
+});
