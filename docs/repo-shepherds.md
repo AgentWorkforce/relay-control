@@ -364,6 +364,16 @@ A busy repository may remain partial. GitHub pagination is not a snapshot.
 A PR closed and reopened between reads can disappear from the closed feed.
 
 Use `shepherd_changes` and follow `nextOffset` to read persisted observations.
+Start with `shepherd_status.github.generation` and pass that decimal string as
+`expectedGeneration` on every page. Keep the same account, workspace, repo,
+workflow and `since` filter. Discard all pages and restart from status on
+`watch_generation_changed`, a missing generation or a different returned value.
+Each committed batch advances the generation, including partial or failed scans.
+It identifies a revision within this scope and says nothing about completeness,
+freshness or authority. Check coverage separately. For complete PR scans,
+`verified.stalePRs` counts dirty or behind PRs and `unknownStaleness` counts
+those whose staleness could not be determined.
+
 The closures section reports the time window and partial coverage.
 An observation with `evidence.terminal` includes the state, close time and
 merge commit (null for an unmerged close). Check the current PR independently.

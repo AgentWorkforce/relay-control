@@ -31,7 +31,7 @@ async function githubCounts(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
   const complete = state?.completed_at ?? null;
   const first = state?.firstVerifiedAt;
   const metadata = {
-    workflow: b.workflow ?? null, lastAttempt: attempt, lastComplete: complete,
+    workflow: b.workflow ?? null, generation: state?.generation ?? null, lastAttempt: attempt, lastComplete: complete,
     ageSeconds: complete && +complete <= +now ? Math.floor((+now - +complete) / 1000) : null,
     historicalRefs: null, verified: null,
   };
@@ -81,7 +81,7 @@ async function githubCounts(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
       readyCandidates: candidates,
       ...(b.workflow === "branches"
         ? { staleBranches: stale, unknownStaleness: refs - stale - fresh, landedBranches: landed, unknownLanding: refs - landed - unlanded }
-        : { unresolvedPRs: unresolved, unknownResolution: refs - unresolved - resolved }),
+        : { stalePRs: stale, unknownStaleness: refs - stale - fresh, unresolvedPRs: unresolved, unknownResolution: refs - unresolved - resolved }),
     },
   };
 }

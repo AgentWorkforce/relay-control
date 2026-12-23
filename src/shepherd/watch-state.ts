@@ -9,6 +9,7 @@ import { invalidateWatchedHeads, lockLedger, watchReasons } from "./ledger.js";
 import type { WatchCursor, WatchScan } from "./watch.js";
 
 export const watchInput = z.strictObject({
+  expectedGeneration: z.string().regex(/^(0|[1-9][0-9]{0,18})$/).optional(),
   offset: z.number().int().min(0).max(1000000).optional(),
   since: z.string().datetime({offset:true}).optional(),
 });
@@ -29,13 +30,18 @@ export async function checkpoint(tx:SqlExecutor,b:ShepherdBinding) {
 
 export async function observations(tx:SqlExecutor,b:ShepherdBinding,input:unknown) {
   if (!b.workflow) return {error:"watch_disabled"};
-  const {since,offset=0}=watchInput.parse(input);
+  const {since,offset=0,expectedGeneration}=watchInput.parse(input);
+  // Bound reads and reconciliation commits hold the grant lock. A later
+  // page must start over if an intervening batch changed the order.
   const state=await checkpoint(tx,b);
+  const generation=state?.generation??null;
+  if (expectedGeneration !== undefined && expectedGeneration !== generation)
+    return {error:"watch_generation_changed",guidance:"Discard earlier pages and restart from shepherd_status."};
   const rows=(await tx.query(`SELECT ref_key,verified_at,changed_at,evidence
     FROM shepherd_observations WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4
       AND ($5::timestamptz IS NULL OR changed_at >= $5)
     ORDER BY changed_at DESC,ref_key LIMIT 21 OFFSET $6`,[...scope(b),since??null,offset])).rows;
-  return { workflow:b.workflow,lastAttempt:state?.checked_at??null,lastComplete:state?.completed_at??null,
+  return { workflow:b.workflow,generation,lastAttempt:state?.checked_at??null,lastComplete:state?.completed_at??null,
     fault:state?.fault??null,items:rows.slice(0,20),nextOffset:rows.length>20?offset+20:null,
     closures:b.workflow==="pulls" && state?.closures ? {
       checkedFrom:new Date(state.closures.from), checkedBefore:new Date(state.closures.since),
