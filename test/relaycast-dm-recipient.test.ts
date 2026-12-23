@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { z } from "zod";
-import { addressNamesAgent, createRelaycastClient, PERSON_AGENT_KIND, RelaycastCallError } from "../src/messaging/relaycast.js";
+import { addressAgentNames, addressNamesAgent, createRelaycastClient, PERSON_AGENT_KIND, RelaycastCallError } from "../src/messaging/relaycast.js";
 
 // Relaycast's direct-message endpoint selects exactly one recipient. An address
 // binds the machine too; it must never be downgraded to a same-name agent.
@@ -72,4 +72,14 @@ test("an address names a person agent on any machine and any other agent only at
   for (const target of ["builder@machine-b", "builder@direct", "builder@dev_7f3a91c2"]) {
     assert.equal(addressNamesAgent(agent, target), false, target);
   }
+});
+
+test("every agent@machine reading of an address is a candidate, as the engine splits it", () => {
+  assert.deepEqual(addressAgentNames("pat@dev_1"), ["pat"]);
+  assert.deepEqual(addressAgentNames("pat@home@direct"), ["pat", "pat@home"]);
+  assert.deepEqual(addressAgentNames("@pat@"), []);
+  assert.deepEqual(addressAgentNames("pat"), []);
+  // A person named by an earlier reading matches through the rest as its machine.
+  assert.equal(addressNamesAgent({ name: "pat", kind: PERSON_AGENT_KIND, address: "pat@node-1" }, "pat@home@direct"), true);
+  assert.equal(addressNamesAgent({ name: "pat@home", kind: PERSON_AGENT_KIND, address: "pat@home@node-1" }, "pat@home@direct"), true);
 });
