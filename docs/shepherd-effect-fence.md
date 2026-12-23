@@ -16,7 +16,8 @@ mismatched writer pins reject new mutations. Ledger reads remain available.
 This flag is configuration, not persistent protection against older binaries
 or removal of the flag. Drain every previous writer before changing it.
 
-- Ledger edits and worker reports require the active writer under lock.
+- Ledger edits, memory changes and worker reports require the active writer
+  under lock. Memory reads remain available.
   An unresolved effect blocks changes to that task, including reassignment
   and reports that would clear its pending reminder. The original report
   remains in the event journal for later reconciliation.

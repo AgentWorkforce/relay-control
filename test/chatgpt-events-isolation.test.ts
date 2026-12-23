@@ -1016,6 +1016,41 @@ async function followUpFixture(t: test.TestContext) {
   return { ...f, run, replies, parent };
 }
 
+test("fenced lead enforces mixed-case UUID pins for generic sends and memory mutations", async t => {
+  const f = await rotatingWakeFixture(t);
+  const b = f.binding;
+  const [parsed] = parseShepherds(JSON.stringify([{
+    ...b, mode:"lead", writerEpoch:"1", workspaceId:b.workspaceId.toUpperCase(),
+    participantId:b.participantId.toUpperCase(), grantId:b.grantId.toUpperCase(),
+    identityId:b.identityId.toUpperCase(), userId:b.userId.toUpperCase(),
+  }]));
+  assert.deepEqual(parsed, {...b, mode:"lead", writerEpoch:"1"});
+  Object.assign(b, parsed);
+  const before = f.world.messages.size;
+  const send = {to:"test-peer",text:"must not escape"};
+  for (const session of ["work","unnamed"]) await f.deny(session,"send_relay_message",send);
+  assert.equal(f.world.messages.size,before);
+  const remember = {action:"remember",key:"rehearsal",category:"fact",summary:"Synthetic check",sourceRef:"test"};
+  const memory = (args:Record<string,unknown>) => f.tool("shepherd_memory",args,"work");
+  const deny = (args:Record<string,unknown>) => f.deny("work","shepherd_memory",args);
+  await deny(remember);
+  assert.deepEqual((await memory({action:"recall"})).memories,[]);
+  await installWriter(f.database,b);
+  const {revision} = (await memory(remember)).remembered;
+  const forget = {action:"forget",key:remember.key,revision};
+  b.writerEpoch = "2";
+  await deny(forget);
+  b.writerEpoch = "1";
+  await freezeWriter(f.database,{binding:b,epoch:"1"});
+  await deny({...remember,revision,summary:"Replacement"});
+  await deny(forget);
+  for (const action of ["brief","recall"])
+    assert.equal((await memory({action})).memories[0].revision,revision);
+  b.writerEpoch = await advanceWriter(f.database,{binding:b,epoch:"1"},b);
+  assert.equal((await memory(forget)).forgotten,remember.key);
+  assert.deepEqual((await memory({action:"recall"})).memories,[]);
+});
+
 test("fenced lead blocks generic messaging and wake writes, preserving sibling and read access", async t => {
   const f = await rotatingWakeFixture(t);
   f.binding.mode = "lead";

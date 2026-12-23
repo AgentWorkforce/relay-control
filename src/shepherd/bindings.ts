@@ -2,7 +2,9 @@ import { z } from "zod";
 import type { ChatIdentity } from "../mcp/chatgpt-events/identities.js";
 import type { McpOAuthConnection } from "../mcp/oauth/admission.js";
 
-const id = z.string().uuid();
+// PostgreSQL returns canonical UUIDs. All routing and writer checks use
+// exact string equality. Preserve opaque Relay identifiers separately.
+const id = z.string().uuid().toLowerCase();
 const label = z.string().trim().min(1).max(128);
 const instant = z.string().datetime({precision:3}).refine(t=>t.endsWith(".000Z") && new Date(t).toISOString()===t);
 const workerId = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
@@ -19,7 +21,7 @@ const binding = z.strictObject({
   // Pinned by the operator after verifying an automation probe in the intended thread.
   wakeSubscriptionIds: z.array(z.string().regex(/^sub_[a-f0-9]{32}$/)).min(1).max(50).optional(),
   // A second named transport for callback proofs only. Never grant assigned() rights.
-  wakeOnlyIdentityId: id.toLowerCase().optional(),
+  wakeOnlyIdentityId: id.optional(),
   automationIdentityIds: z.array(id).max(8).default([]),
   agentName: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
   agentId: label, repoId: z.string().regex(/^[1-9]\d{0,19}$/),
