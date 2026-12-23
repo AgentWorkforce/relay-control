@@ -94,8 +94,9 @@ test("real MCP calls, private history exclusion and Desktop reply wakes work wit
   const ownerHash = createHash("sha256").update(env.ownerId).digest("hex");
   const chat = env.world.addAgent("support-desktop", { source: "relay-desktop", owner_hash: ownerHash });
   const desktopAddress = `${chat.name}@cloud-${chat.id}`;
+  const sourceId = randomUUID();
   const sync = await request(env.origin, identitiesPath(env.workspaceId), { method: "PUT", token: parent.accessToken,
-    body: { source_id: randomUUID(), identities: [{ name: chat.name, address: desktopAddress, agent_id: chat.id, token: chat.token }] } });
+    body: { source_id: sourceId, identities: [{ name: chat.name, address: desktopAddress, agent_id: chat.id, token: chat.token }] } });
   assert.equal(sync.status, 200, sync.raw);
   assert.notEqual((await client.callTool({ name: "join_relay", arguments: { desktop_address: desktopAddress } })).isError, true);
   await client.callTool({ name: "ask_customer_support", arguments: input });
@@ -120,6 +121,32 @@ test("real MCP calls, private history exclusion and Desktop reply wakes work wit
   const person = await env.database.query<{ agent_name: string }>("SELECT agent_name FROM person_identities WHERE user_id = $1", [env.ownerId]);
   assert.equal(person.rows.some(row => noticeMessages.some(m => m.agent_name === row.agent_name)), false,
     "the notice is never sent as the member");
+
+  // A source can retain the linked actor while changing it to the DM-only
+  // sender role. Support must neither authenticate it nor notify that alias.
+  const canonical = env.world.addAgent("support-original", { source: "relay-desktop", owner_hash: ownerHash, renamed_to: chat.name });
+  chat.metadata.alias_of = canonical.name;
+  const sid = randomUUID();
+  const changed = await request(env.origin, identitiesPath(env.workspaceId), { method: "PUT", token: parent.accessToken,
+    body: { source_id: sourceId, identities: [
+      { name: canonical.name, address: `${canonical.name}@cloud-${canonical.id}`, agent_id: canonical.id, token: canonical.token,
+        native_session: { kind: "codex", id: sid } },
+      { name: chat.name, address: desktopAddress, agent_id: chat.id, token: chat.token, native_session: { kind: "codex_sender", id: sid } },
+    ] } });
+  assert.equal(changed.status, 200, changed.raw);
+  const handle = env.world.handle;
+  let senderProofs = 0;
+  env.world.handle = async (...args) => {
+    if (args[0] === "GET" && args[1] === "/v1/agent" && args[3] === chat.token) senderProofs++;
+    return handle(...args);
+  };
+  const beforeStale = env.world.messages.size;
+  await client.callTool({ name: "ask_customer_support", arguments: { ...input, request_id: "stale-sender-support" } });
+  assert.equal(calls.at(-1)!.notify, undefined);
+  const staleNotice = await request(env.origin, noticePath, { method: "POST", token: TOKEN, body: { ...notice, revision: 2 } });
+  assert.equal(staleNotice.body.status, "no_desktop");
+  assert.equal(senderProofs, 0);
+  assert.equal(env.world.messages.size, beforeStale);
 
   beforeReply = async () => { await env.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [env.ownerId]); };
   const revoked = await client.callTool({ name: "ask_customer_support", arguments: { ...input, request_id: "revoke-during-call" } });

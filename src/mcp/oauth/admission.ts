@@ -1,3 +1,4 @@
+import { chatIdentityStillBound, type ChatIdentity } from "../chatgpt-events/identities.js";
 import { hashSecret } from "../../crypto.js";
 import type { SqlExecutor } from "../../database.js";
 import { lockOrganization, lockUser, type TenancyMode } from "../../tenancy.js";
@@ -10,7 +11,12 @@ export class McpOAuthAccessRefused extends Error {
   constructor() { super("This connection no longer has access to this workspace. Reconnect the app."); }
 }
 export class McpOAuthActorRefused extends Error {
-  constructor() { super("This connection can only act as the agent approved when it was connected."); }
+  /** Names the approved agent when known, so a caller holding a stale name (an old reminder) can correct `as`. */
+  constructor(agentName?: string) {
+    super(agentName
+      ? `This connection can only act as ${agentName}, the agent approved when it was connected. Pass as=${agentName}, or omit as.`
+      : "This connection can only act as the agent approved when it was connected.");
+  }
 }
 
 export type McpOAuthAgent = { agentName: string; agentRemoteId: string };
@@ -24,6 +30,9 @@ export type McpOAuthAgent = { agentName: string; agentRemoteId: string };
 export class McpOAuthConnection {
   readonly access: McpOAuthAccess;
   private readonly tokenHash: string;
+  chatIdentity?: ChatIdentity;
+  requireRelayScope = false;
+  ordinaryChatSession?: string;
   private readonly locked = new WeakSet<SqlExecutor>();
 
   constructor(access: McpOAuthAccess, token: string, readonly options: {
@@ -41,13 +50,13 @@ export class McpOAuthConnection {
     await lockUser(tx, principal.userId);
     await lockOrganization(tx, principal.organizationId);
     const row = (await tx.query<{
-      agent_name: string; agent_remote_id: string | null;
+      agent_name: string; agent_remote_id: string | null; owner_inbox_read: boolean;
       scopes: string[]; grant_scopes: string[]; role: typeof principal.role;
-    }>(`SELECT g.agent_name,g.agent_remote_id,s.scopes,g.scopes AS grant_scopes,m.role
+    }>(`SELECT g.agent_name,g.agent_remote_id,g.owner_inbox_read,s.scopes,g.scopes AS grant_scopes,m.role
       FROM mcp_oauth_grants g
       JOIN mcp_oauth_sessions s ON s.grant_id=g.id AND s.token_family_id=g.token_family_id
         AND s.user_id=g.user_id AND s.organization_id=g.organization_id AND s.workspace_id=g.workspace_id
-      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id
+      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.role <> 'guest'
       JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
       WHERE g.id=$1 AND g.client_id=$2 AND g.resource=$3 AND g.revoked_at IS NULL
         AND s.id=$4 AND s.access_token_hash=$5 AND s.revoked_at IS NULL AND s.access_token_expires_at>$6
@@ -57,20 +66,27 @@ export class McpOAuthConnection {
     [grantId,clientId,resource,principal.sessionId,this.tokenHash,this.options.now?.() ?? new Date(),
       principal.userId,principal.organizationId,principal.workspaceId,this.options.tenancyMode])).rows[0];
     if (!row) throw new McpOAuthAccessRefused();
+    // Fence a racing redemption under the same grant lock as actor selection.
+    if (this.ordinaryChatSession && (await tx.query(
+      "SELECT 1 FROM shepherd_wake_sessions WHERE grant_id=$1 AND session_hash=$2",
+      [grantId, this.ordinaryChatSession])).rows.length) throw new McpOAuthActorRefused();
     const scopes = principal.scopes.filter(scope => row.scopes.includes(scope) && row.grant_scopes.includes(scope));
-    if (!scopes.includes(this.options.requiredScope) || principal.pendingHandoff || principal.handoff) {
+    if (!scopes.includes(this.options.requiredScope) || (this.requireRelayScope && !scopes.includes(MCP_RELAY_SCOPE)) || principal.pendingHandoff || principal.handoff) {
       throw new McpOAuthAccessRefused();
     }
     principal.scopes = scopes;
     principal.role = row.role;
-    this.access.agentName = row.agent_name;
-    this.access.agentRemoteId = row.agent_remote_id;
+    const chat = this.chatIdentity;
+    if (chat && !await chatIdentityStillBound(tx, grantId, chat)) throw new McpOAuthActorRefused();
+    this.access.agentName = chat?.agent_name ?? row.agent_name;
+    this.access.agentRemoteId = chat?.agent_remote_id ?? row.agent_remote_id;
+    this.access.ownerInboxRead = row.owner_inbox_read;
     this.locked.add(tx);
   }
 
   assertActor(requested: string | undefined, currentName?: string): void {
     if (requested && requested !== this.access.agentName && requested !== currentName) {
-      throw new McpOAuthActorRefused();
+      throw new McpOAuthActorRefused(currentName ?? this.access.agentName);
     }
   }
 
@@ -81,18 +97,27 @@ export class McpOAuthConnection {
         participant.userId !== principal.userId || (agentRemoteId && agentRemoteId !== participant.agentRemoteId)) {
       throw new McpOAuthAccessRefused();
     }
+    if (this.chatIdentity) {
+      this.chatIdentity = { ...this.chatIdentity, agent_name: participant.agentName };
+      this.access.agentName = participant.agentName;
+      return;
+    }
     // The retirement fence: never pin, or let the same-name branch below
     // adopt, an identity whose remote release may be in flight.
     if (await retiringIdentity(tx, { organizationId: principal.organizationId, workspaceId: principal.workspaceId,
       userId: principal.userId, agentRemoteId: participant.agentRemoteId, agentName: participant.agentName })) {
       throw new McpOAuthAgentRetiring();
     }
-    // Grants that approved this name before first use share its established
-    // immutable identity. Already-pinned grants may learn only their own rename.
+    // Sync names for already-pinned siblings, without renewing their legacy
+    // pin-time evidence. Only this authenticated connection establishes a pin.
+    await tx.query(`UPDATE mcp_oauth_grants SET agent_name=$5
+      WHERE organization_id=$1 AND workspace_id=$2 AND user_id=$3 AND revoked_at IS NULL AND agent_remote_id=$4`,
+    [principal.organizationId,principal.workspaceId,principal.userId,participant.agentRemoteId,participant.agentName]);
     const updated = await tx.query<{ id: string }>(`UPDATE mcp_oauth_grants
-      SET agent_remote_id=$5,agent_name=$6
+      SET agent_remote_id=$5,agent_name=$6,
+        agent_remote_id_pinned_at=COALESCE(agent_remote_id_pinned_at,clock_timestamp())
       WHERE organization_id=$1 AND workspace_id=$2 AND user_id=$3 AND revoked_at IS NULL
-        AND (id=$4 OR agent_remote_id=$5 OR (agent_remote_id IS NULL AND agent_name=$6))
+        AND id=$4
         AND (agent_remote_id IS NULL OR agent_remote_id=$5)
       RETURNING id`,
     [principal.organizationId,principal.workspaceId,principal.userId,grantId,participant.agentRemoteId,participant.agentName]);

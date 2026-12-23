@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { request } from "./support/harness.js";
 import {
   copilotDesktopSetup, desktopSecret, identitiesPath, installationId, MCP_PATH, tokensPath, type DesktopGate,
 } from "./support/copilot-desktop.js";
-import { claudeSigner } from "./support/claude-signer.js";
+import { claudeSigner, toolUseId } from "./support/claude-signer.js";
 
 // Gate-only installs (relaygatePublicUrl set): Agent Relay Desktop enrols each
 // chat at relaygate and holds an rg_ token that only relaygate accepts, and
@@ -28,6 +28,7 @@ function relaygate() {
   const state = {
     tokens: new Map<string, GateAgent>(),
     mode: "ok" as "ok" | "unavailable" | "throw",
+    unavailableTokens: new Set<string>(),
     /** `METHOD path` of every request relaygate received. */
     seen: [] as string[],
     /** rg_ bearers sent straight to Relaycast (always a bug). */
@@ -50,6 +51,7 @@ function relaygate() {
       state.seen.push(`${method} ${url.pathname}`);
       if (state.mode === "throw") throw new TypeError("fetch failed");
       if (state.mode === "unavailable") return json(503, { error: "relaygate_unavailable" });
+      if (state.unavailableTokens.has(bearer)) return json(503, { error: "relaygate_unavailable" });
       const agent = state.tokens.get(bearer);
       if (!agent) return json(401, { error: "relaygate_unauthorized" });
       if (method === "GET" && url.pathname === "/v1/whoami") return json(200, agent);
@@ -105,6 +107,129 @@ async function gateDesktop(t: TestContext) {
   const keys = async () => (await env.database.query<{ kid: string }>("SELECT kid FROM desktop_attestation_keys")).rows;
   return { env, parent, signer, sourceId, state, enrol, sync, stored, keys };
 }
+
+test("gate-only legacy Codex compatibility ends at sender adoption even with a missing card", async t => {
+  const f = await gateDesktop(t);
+  const sid = randomUUID();
+  const original = f.enrol("legacy-codex-original");
+  const current = f.enrol("legacy-codex-current");
+  f.env.world.agents.get(original.name)!.metadata.renamed_to = current.name;
+  f.env.world.agents.get(current.name)!.metadata.alias_of = original.name;
+  const registration = { ...original, native_session: { kind: "codex", id: sid } };
+  const sync = (includeSender: boolean) => request(f.env.origin, identitiesPath(f.env.workspaceId), {
+    method: "PUT", token: f.parent.accessToken, body: { source_id: f.sourceId, identities: [registration,
+      ...(includeSender ? [{ ...current, native_session: { kind: "codex_sender", id: sid } }] : [])] },
+  });
+  const call = async () => {
+    f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
+    const response = await fetch(`${f.env.origin}${MCP_PATH}`, {
+      method: "POST", headers: { authorization: `Bearer ${f.parent.accessToken}`, "X-Agent-Relay-Desktop": "1",
+        accept: "application/json, text/event-stream", "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send_relay_message",
+        arguments: { to: "peer", text: "compatibility check" }, _meta: { threadId: sid } } }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json() as Record<string, any>).result;
+  };
+  assert.equal((await sync(false)).status, 200);
+  const legacy = await call();
+  assert.notEqual(legacy.isError, true, JSON.stringify(legacy));
+  assert.equal(legacy.structuredContent.from, original.name);
+  assert.equal((await sync(true)).status, 200);
+  assert.equal((await sync(false)).status, 200);
+  const writes = f.env.world.messages.size;
+  assert.equal((await call()).isError, true);
+  assert.equal(f.env.world.messages.size, writes);
+  assert.deepEqual(f.state.leaked, []);
+});
+
+test("gate-only native Codex uses each verified DM sender's rg_ token and refuses unrelated parents", async t => {
+  const f = await gateDesktop(t);
+  const sid = randomUUID();
+  const original = f.enrol("codex-original");
+  const current = f.enrol("codex-current");
+  f.env.world.agents.get(original.name)!.metadata.renamed_to = current.name;
+  f.env.world.agents.get(current.name)!.metadata.alias_of = original.name;
+  const synced = await request(f.env.origin, identitiesPath(f.env.workspaceId), {
+    method: "PUT", token: f.parent.accessToken, body: { source_id: f.sourceId, identities: [
+      { ...original, native_session: { kind: "codex", id: sid } },
+      { ...current, native_session: { kind: "codex_sender", id: sid } },
+    ] },
+  });
+  assert.equal(synced.status, 200, synced.raw);
+  assert.equal(synced.body.synced, 2);
+  f.env.world.addAgent("other-peer");
+  const oldParent = f.env.world.sendAs("peer", original.name, "original request");
+  const currentParent = f.env.world.sendAs("peer", current.name, "current request");
+  const call = async (args: Record<string, unknown>) => {
+    const response = await fetch(`${f.env.origin}${MCP_PATH}`, {
+      method: "POST", headers: { authorization: `Bearer ${f.parent.accessToken}`, "X-Agent-Relay-Desktop": "1",
+        accept: "application/json, text/event-stream", "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "send_relay_message", arguments: args, _meta: { threadId: sid } } }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json() as Record<string, any>).result;
+  };
+  const answer = async (parentId: string, sender: string) => {
+    const result = await call({ to: "peer", text: "answer", reply_to: parentId });
+    assert.notEqual(result.isError, true, JSON.stringify(result));
+    const sent = result.structuredContent;
+    assert.equal(sent.from, sender);
+    assert.equal(f.env.world.messages.get(sent.message_id)!.thread_id, parentId);
+    assert.equal(f.env.world.pending("peer").filter(row => row.message.id === sent.message_id).length, 1);
+  };
+  await answer(currentParent.message.id, current.name);
+  await answer(oldParent.message.id, original.name);
+  const before = f.env.world.messages.size;
+  const refused = await call({ to: "other-peer", text: "wrong peer", reply_to: oldParent.message.id });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /must belong to your DM/);
+  assert.equal(f.env.world.messages.size, before);
+
+  const currentProof = f.state.tokens.get(current.token)!;
+  for (const failure of ["refused", "unavailable"] as const) {
+    if (failure === "refused") f.state.tokens.delete(current.token);
+    else f.state.unavailableTokens.add(current.token);
+    const writes = f.env.world.messages.size;
+    const newDm = await call({ to: "peer", text: "no unverified sender" });
+    assert.equal(newDm.isError, true);
+    assert.match(newDm.content[0].text, failure === "refused" ? /could not verify/ : /Retry shortly/);
+    const aliasReply = await call({ to: "peer", text: "no alias history", reply_to: currentParent.message.id });
+    assert.equal(aliasReply.isError, true);
+    assert.match(aliasReply.content[0].text, /must belong/);
+    assert.equal(f.env.world.messages.size, writes);
+    await answer(oldParent.message.id, original.name);
+    f.state.tokens.set(current.token, currentProof);
+    f.state.unavailableTokens.delete(current.token);
+  }
+
+  // A missing advisory card still verifies the registration at relaygate,
+  // but cannot authorize a current-sender pair through missing markers.
+  f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
+  const missingCard = await call({ to: "peer", text: "no unverifiable pair" });
+  assert.equal(missingCard.isError, true);
+  assert.match(missingCard.content[0].text, /disagree about the rename/);
+  f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
+  await answer(oldParent.message.id, original.name);
+
+  const originalOnly = await request(f.env.origin, identitiesPath(f.env.workspaceId), {
+    method: "PUT", token: f.parent.accessToken, body: { source_id: f.sourceId,
+      identities: [{ ...original, native_session: { kind: "codex", id: sid } }] },
+  });
+  assert.equal(originalOnly.status, 200, originalOnly.raw);
+  const writesBeforeMissingBoth = f.env.world.messages.size;
+  f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
+  const missingBoth = await call({ to: "peer", text: "no sender or authoritative forwarding state" });
+  assert.equal(missingBoth.isError, true, JSON.stringify(missingBoth));
+  assert.match(missingBoth.content[0].text, /not synced/);
+  assert.equal(f.env.world.messages.size, writesBeforeMissingBoth, "missing card plus sender row must not write");
+  f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
+  await answer(oldParent.message.id, original.name);
+  assert.deepEqual(f.state.leaked, [], "neither rg_ sender credential reached Relaycast");
+  assert(f.state.seen.includes(`POST /v1/messages/${currentParent.message.id}/replies`));
+  assert(f.state.seen.includes(`POST /v1/messages/${oldParent.message.id}/replies`));
+});
 
 test("gate-only sync verifies rg_ identities through relaygate whoami and the upstream card, storing relaygate's agent id and the attestation key", async (t) => {
   const { state, enrol, sync, stored, keys, signer } = await gateDesktop(t);
@@ -170,6 +295,64 @@ test("gate-only sync answers 503 upstream_unavailable when relaygate fails or is
     assert.equal((await stored()).length, 1, mode);
     assert.equal((await keys()).length, 1, mode);
   }
+});
+
+test("Claude v2 requires token-bound gate markers on both sides and an unreleased sender", async t => {
+  const { env, parent, signer, sourceId, state, enrol } = await gateDesktop(t);
+  const original = enrol("claude-original");
+  const sender = enrol("claude-current");
+  const first = env.world.agents.get(original.name)!;
+  const active = env.world.agents.get(sender.name)!;
+  first.metadata.renamed_to = sender.name;
+  active.metadata.alias_of = original.name;
+  const sid = randomUUID();
+  const synced = await request(env.origin, identitiesPath(env.workspaceId), {
+    method: "PUT", token: parent.accessToken, body: {
+      source_id: sourceId, claude_attestation_version: 2,
+      attestation_key: { kid: signer.kid, alg: "Ed25519", public_key: signer.publicKey },
+      identities: [{ ...original, native_session: undefined }, { ...sender, native_session: { kind: "claude", id: sid } }],
+    },
+  });
+  assert.equal(synced.body.synced, 2, synced.raw);
+  assert.equal(synced.body.claude_attestation_version, 2);
+  const credential = desktopSecret();
+  const registered = await request(env.origin, tokensPath(env.workspaceId), {
+    method: "POST", token: parent.accessToken, body: { provider: "claude", installationId: installationId(), accessToken: credential },
+  });
+  assert.equal(registered.status, 201, registered.raw);
+  const send = async () => {
+    const tuid = toolUseId();
+    const tool = "send_relay_message";
+    const proof = await signer.sign({ tool, src: sourceId, sid, tuid, extra: {
+      v: 2, workspace_id: env.workspaceId, user_id: env.ownerId, agent_id: sender.agent_id, link_address: original.address,
+      credential_sha256: createHash("sha256").update(tuid).update(Buffer.from([0])).update(sender.token).digest("base64url"),
+    } });
+    return rpc(env.origin, credential, { jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: tool, arguments: { to: "peer", text: "bound", [PROOF]: proof }, _meta: { "claudecode/toolUseId": tuid } } });
+  };
+  assert.equal((await send()).body.result?.structuredContent?.from, sender.name);
+  const writes = env.world.messages.size;
+  const refused = async () => {
+    const result = await send();
+    assert.equal(result.body.result?.isError, true);
+    assert.equal(env.world.messages.size, writes);
+    for (const value of [original.token, sender.token, credential]) assert.ok(!JSON.stringify(result.body).includes(value));
+  };
+  for (const actor of [active, first]) {
+    const stamp = actor.metadata.relaygate;
+    delete actor.metadata.relaygate;
+    await refused();
+    actor.metadata.relaygate = { agent_id: "another-agent" };
+    await refused();
+    actor.metadata.relaygate = stamp;
+  }
+  active.status = "released";
+  await refused();
+  active.status = "online";
+  env.world.failNext("GET", "/v1/agent", 503);
+  await refused();
+  assert.equal((await send()).body.result?.structuredContent?.from, sender.name);
+  assert.deepEqual(state.leaked, []);
 });
 
 test("a signed Cursor call on a gate-only install sends, reads and reports status as the chat's own identity through relaygate", async (t) => {

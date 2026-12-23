@@ -12,6 +12,7 @@ import {
   loadRuntimeDatabaseRole,
   loadSharingModeOverrideRoles,
 } from "../src/config.js";
+import { issuingApprovalEnvironment } from "../src/delegation/scope.js";
 
 const completeEnv = {
   DATABASE_URL: "postgres://control:secret@postgres/control",
@@ -27,6 +28,38 @@ const completeEnv = {
   SELFHOST_ENCRYPTION_KEY: "00".repeat(32),
 };
 
+test("disabled OAuth or Events leaves dormant shepherd signing inputs untouched", () => {
+  const env = {
+    ...completeEnv, SELFHOST_MCP_EVENTS: "on",
+    SELFHOST_SHEPHERD_GITHUB_APP_PRIVATE_KEY_FILE: "/missing-key",
+    SELFHOST_SHEPHERD_GITHUB_APP_ALLOWLIST: "invalid",
+  };
+  assert.equal(loadConfig({ ...env, SELFHOST_MCP_EVENTS: "off" }).shepherdReadApp, null);
+  assert.equal(loadConfig({ ...env, SELFHOST_MCP_OAUTH: "off" }).shepherdReadApp, null);
+  assert.throws(() => loadConfig(env), /SELFHOST_SHEPHERD_GITHUB_APP/);
+});
+
+test("approval environment defaults to production and validates stage names", () => {
+  assert.equal(issuingApprovalEnvironment(completeEnv), "production");
+  assert.equal(issuingApprovalEnvironment({ ...completeEnv, SELFHOST_ENVIRONMENT: "staging" }), "staging");
+  assert.equal(issuingApprovalEnvironment({ ...completeEnv, SELFHOST_ENVIRONMENT: "preview" }), "preview");
+  assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_ENVIRONMENT: "Preview !" }));
+});
+
+test("Cloud's dashboard workspace selector leaves both Control MCP reader modes unchanged", () => {
+  for (const mode of ["true", "false"]) {
+    const env = { ...completeEnv, SESSION_READ_API_MCP_READS: mode };
+    const baseline = loadConfig(env);
+    const selected = loadConfig({
+      ...env,
+      SESSIONS_READ_96BULLS_DASHBOARD_RECORDED_WORKSPACE: "11111111-2222-4333-8444-555555555555",
+    });
+    assert.equal(selected.sessionReadMcpReads, mode === "true");
+    assert.deepEqual(selected.sessionReadApi, baseline.sessionReadApi);
+    assert.equal(selected.relayhistoryUrl, baseline.relayhistoryUrl);
+  }
+});
+
 test("customer support uses an optional complete dedicated service connection, never a customer allowlist", () => {
   assert.equal(loadConfig(completeEnv).customerSupport, null);
   const support = { SELFHOST_CUSTOMER_SUPPORT_URL: "https://support.example.test/", SELFHOST_CUSTOMER_SUPPORT_TOKEN: "s".repeat(32) };
@@ -37,6 +70,13 @@ test("customer support uses an optional complete dedicated service connection, n
   assert.throws(() => loadConfig({ ...completeEnv, ...support, SELFHOST_CUSTOMER_SUPPORT_URL: "https://user:secret@support.test/path" }), /origin/);
   assert.throws(() => loadConfig({ ...completeEnv, ...support, SELFHOST_CUSTOMER_SUPPORT_URL: "http://support.remote.test" }), /HTTPS/);
   assert.equal(loadConfig({ ...completeEnv, ...support, SELFHOST_CUSTOMER_SUPPORT_URL: "http://127.0.0.1:3000" }).customerSupport?.url, "http://127.0.0.1:3000");
+});
+
+test("direct work groups require an explicit opt-in and leave reader_kind off", () => {
+  assert.equal(loadConfig(completeEnv).directReaderWorkGroups, false);
+  const config = loadConfig({ ...completeEnv, SESSION_READ_DIRECT_WORK_GROUPS: "true" });
+  assert.equal(config.directReaderWorkGroups, true);
+  assert.equal(config.sessionReadApi.mintReaderKind, false);
 });
 
 test("SELFHOST_RELAYGATE_PUBLIC_URL is optional and must be a public https origin", () => {
@@ -156,6 +196,32 @@ test("SELFHOST_RELAY_NODE_SELF_MINT defaults on and is strictly boolean", () => 
   }
   for (const bad of ["yes", "no", "disabled", "2"]) {
     assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_RELAY_NODE_SELF_MINT: bad }), /SELFHOST_RELAY_NODE_SELF_MINT/, bad);
+  }
+});
+
+test("SELFHOST_TEAM_SYNC_BACKFILL defaults off and is strictly boolean", () => {
+  assert.equal(loadConfig(completeEnv).teamSyncBackfill, false);
+  for (const off of ["", "  ", "false"]) {
+    assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: off }).teamSyncBackfill, false, off);
+  }
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: "true" }).teamSyncBackfill, true);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: " true " }).teamSyncBackfill, true);
+  for (const bad of ["1", "on", "yes", "TRUE"]) {
+    assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: bad }), /SELFHOST_TEAM_SYNC_BACKFILL/, bad);
+  }
+});
+
+test("SELFHOST_MESSAGING_POLICY_SYNC defaults off, is strictly boolean and needs the internal secret", () => {
+  const { RELAYCAST_INTERNAL_SECRET: _secret, ...withoutSecret } = completeEnv as Record<string, string | undefined>;
+  assert.equal(loadConfig(withoutSecret).messagingPolicySync, false);
+  for (const off of ["", "  ", "false"]) {
+    assert.equal(loadConfig({ ...withoutSecret, SELFHOST_MESSAGING_POLICY_SYNC: off }).messagingPolicySync, false, off);
+  }
+  assert.throws(() => loadConfig({ ...withoutSecret, SELFHOST_MESSAGING_POLICY_SYNC: "true" }), /RELAYCAST_INTERNAL_SECRET/);
+  const withSecret = { ...withoutSecret, RELAYCAST_INTERNAL_SECRET: "i".repeat(32) };
+  assert.equal(loadConfig({ ...withSecret, SELFHOST_MESSAGING_POLICY_SYNC: "true" }).messagingPolicySync, true);
+  for (const bad of ["1", "on", "yes", "TRUE"]) {
+    assert.throws(() => loadConfig({ ...withSecret, SELFHOST_MESSAGING_POLICY_SYNC: bad }), /SELFHOST_MESSAGING_POLICY_SYNC/, bad);
   }
 });
 
@@ -535,7 +601,7 @@ test("the Flows broker secret is optional and must be long enough", () => {
 });
 
 test("the approvals page is off unless SELFHOST_APPROVALS_PAGE opts in", () => {
-  // relay-web has no /dashboard/approvals page yet (relay-web#182), so request_owner_approval refuses by default.
+  // An older relay-web has no /dashboard/approvals page (it ships in relay-web#205), so request_owner_approval refuses by default.
   assert.equal(loadConfig(completeEnv).approvalsPageEnabled, false);
   for (const value of ["true", "1", " TRUE "]) {
     assert.equal(loadConfig({ ...completeEnv, SELFHOST_APPROVALS_PAGE: value }).approvalsPageEnabled, true, value);

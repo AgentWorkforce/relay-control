@@ -173,7 +173,7 @@ async function admissionChecks(tx: SqlExecutor, claims: ReplicaIdentityClaims): 
        JOIN workspaces w ON w.id = p.workspace_id
        LEFT JOIN remote_agent_connections c ON c.workspace_id = p.workspace_id AND c.provider = 'replicas'
        LEFT JOIN replica_environment_settings s ON s.workspace_id = p.workspace_id
-       LEFT JOIN organization_memberships pm ON pm.user_id = s.principal_user_id AND pm.organization_id = w.organization_id
+       LEFT JOIN organization_memberships pm ON pm.user_id = s.principal_user_id AND pm.organization_id = w.organization_id AND pm.role <> 'guest'
       WHERE p.enabled AND p.discovery_missing_since IS NULL AND p.issuer = $1 AND p.provider_organization_id = $2 AND p.environment_id = $3`,
     [claims.issuer, claims.organizationId, claims.environmentId],
   );
@@ -209,7 +209,7 @@ async function admissionChecks(tx: SqlExecutor, claims: ReplicaIdentityClaims): 
   if (claims.creatorId !== null) {
     const mapping = await tx.query<{ user_id: string; member: string | null }>(
       `SELECT c.user_id, m.user_id AS member FROM replica_environment_creators c
-         LEFT JOIN organization_memberships m ON m.user_id = c.user_id AND m.organization_id = $3
+         LEFT JOIN organization_memberships m ON m.user_id = c.user_id AND m.organization_id = $3 AND m.role <> 'guest'
         WHERE c.policy_id = $1 AND c.creator_id = $2`,
       [policy.id, claims.creatorId, organizationId],
     );
@@ -249,7 +249,7 @@ async function liveBinding(tx: SqlExecutor, claims: ReplicaIdentityClaims, admis
   // member) while the owner is a member.
   // A rejected launch binds nothing by itself, so it stays a conflict until recovered or released.
   if (row.source !== ENVIRONMENT_IDENTITY && row.workspace_id === admission.policy.workspace_id && row.state !== "rejected") {
-    const owner = await tx.query("SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
+    const owner = await tx.query("SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2 AND role <> 'guest'",
       [admission.organizationId, row.user_id]);
     if (!owner.rows.length) throw new IdentityRefusal("replica_creator_not_allowed", 403, scopeOf(admission));
     // The first verified admission pins the reused row to this tenant. Written under the admission
@@ -506,7 +506,7 @@ async function enrolStep(deps: ReplicasDeps, tx: SqlExecutor, claims: ReplicaIde
     const workspace = await tx.query<{ relaycast_workspace_id: string | null; relaycast_api_key_ciphertext: string | null }>(
       `SELECT w.relaycast_workspace_id, w.relaycast_api_key_ciphertext
          FROM workspaces w
-         JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2
+         JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2 AND m.role <> 'guest'
         WHERE w.id = $1
         FOR SHARE OF m`,
       [admission.policy.workspace_id, userId],
@@ -635,7 +635,7 @@ async function setAllEnvironments(tx: SqlExecutor, workspaceId: string, value: b
 async function setPrincipal(tx: SqlExecutor, actor: ReplicasActor, userId: string | null, released: string[]): Promise<void> {
   const next = userId?.toLowerCase() ?? null;
   if (next) {
-    const member = await tx.query("SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
+    const member = await tx.query("SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2 AND role <> 'guest'",
       [actor.organizationId, next]);
     if (!member.rows.length) throw new ReplicasError("The principal must be a current member of this organization.");
   }
@@ -771,7 +771,7 @@ export async function listEnvironmentPolicies(deps: ReplicasDeps, actor: Replica
       [actor.workspaceId])).rows;
     const principal = (await tx.query<{ principal_user_id: string | null; member: string | null }>(
       `SELECT s.principal_user_id, m.user_id AS member FROM replica_environment_settings s
-         LEFT JOIN organization_memberships m ON m.user_id = s.principal_user_id AND m.organization_id = $2
+         LEFT JOIN organization_memberships m ON m.user_id = s.principal_user_id AND m.organization_id = $2 AND m.role <> 'guest'
         WHERE s.workspace_id = $1`,
       [actor.workspaceId, actor.organizationId])).rows[0];
     const bindings = (await tx.query<{ environment_id: string; count: number }>(
@@ -937,7 +937,7 @@ export async function updateEnvironmentPolicy(deps: ReplicasDeps, actor: Replica
     }
     if (creators) {
       for (const { userId } of creators) {
-        const member = await tx.query("SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
+        const member = await tx.query("SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2 AND role <> 'guest'",
           [actor.organizationId, userId.toLowerCase()]);
         if (!member.rows.length) throw new ReplicasError("Every creator must map to a current member of this workspace.");
       }

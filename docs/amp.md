@@ -17,7 +17,7 @@ plane's Postgres, Relaycast client and encryption keyring. The code is in `src/a
 | Postgres outbox, in-process worker, internal job route | Ships |
 | Reply capability `POST /api/v1/amp/agents/{bindingId}/messages` | Ships |
 | `check_delivery` route = Cloud `reconcileDelivery` (read-only marker reconciliation) | Ships |
-| MCP tools `list_amp_threads`, `bind_amp_thread`, `unbind_amp_thread` | Ships, only when the feature is on |
+| MCP tools `list_amp_threads`, `bind_amp_thread`, `unbind_amp_thread` | Available with Amp enabled and the provider-management profile |
 | Member-removal purge and `cleanupWorkspaceAmp` | Ships; no route calls `cleanupWorkspaceAmp` yet because self-host has no workspace deletion |
 | Thread history upload to RelayHistory | Implemented up to the upload; inactive until a push-only History session can be issued (below) |
 | Automatic Relaycast subscriptions at bind, deleted at unbind | Ships |
@@ -418,7 +418,9 @@ any of these values. The summary shows only `sgamp_…<last 4>`.
 
 ## MCP tools
 
-These tools are registered only when the feature is on:
+With Amp enabled, append `?tool_profile=provider-management` to your
+shared-sessions MCP URL and reconnect with your own Agent Relay sign-in to use
+these tools. MCP OAuth connections do not receive them.
 
 - `list_amp_threads`
 - `bind_amp_thread {thread_id}`

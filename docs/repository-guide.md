@@ -32,6 +32,8 @@ Included:
 - workspace leaders: owners and admins set the agent-name patterns the
   Relaycast engine treats as workspace leaders, proxied with the workspace key
   and stored nothing here ([docs/workspace-leaders.md](workspace-leaders.md))
+- native owner-input provenance with exact message/session binding and dated
+  sender ownership evidence ([contract](owner-input-attestation.md))
 - liveness/readiness and an OpenAPI contract
 - opt-in, aggregate-only telemetry with a "what we send" preview, an
   air-gapped export, and a customer "report an issue" API
@@ -61,6 +63,33 @@ Included:
   `join_relay name` or `leave_relay` removes the link, and a Desktop re-sync
   that drops the identity removes it too. Launches and person-identity sends
   (`as_person`) are not yet available.
+- Renamed native Codex chats use the separately synced `codex_sender` role
+  for DMs. That role cannot be linked as an ordinary MCP transport identity;
+  cards, channels and native authority stay on the original registration.
+  New DMs require the current sender once the same registered actor has
+  attempted sender-role adoption. A new canonical actor starts its own
+  adoption state. Before adoption, a missing sender permits the verified
+  original registration to send with `legacy_original` guidance.
+  The latch belongs to the persisted canonical row. Transient sync outages
+  preserve it. A definite identity refusal deletes that registration and its
+  links; even the same actor/source/thread must prove its credential again
+  to create a fresh row. An original-only re-admission starts unadopted and
+  can use legacy fallback. A valid rotation on a retained row keeps adoption.
+  That fallback rechecks the same canonical binding and credential, adoption
+  and sender absence in one database snapshot before it authorizes the send.
+  Invalid sender bindings, disagreeing rename markers and unavailable sender
+  verification refuse new DMs, including before adoption. After the original
+  registration verifies, its own history, receipts and replies under an exact
+  parent in its DM with that peer remain available during those failures.
+  Canonical verification failures or a positively contradicted canonical
+  binding require fresh proof for the whole operation. Native status
+  and join explain the unavailable sender and report `dm_sender_ready: false`.
+  After a Desktop downgrade, restore a compatible Desktop on the same
+  installation and workspace, then re-sync the valid original/sender pair.
+  Confirm `relay_status` reports the intended current address and
+  `dm_sender_ready: true` before resuming new DMs.
+  Relaycast deduplicates within the acting identity: after a sender transition,
+  inspect receipts and both histories before retrying an unconfirmed new DM.
 - provider catalog at `GET /api/v1/workspaces/:id/providers` (and in
   `describe_capabilities`): Amp, Factory, Copilot, Capy, Replicas, Dot and Grok
   Bot descriptors with separate `implemented`/`configured`/`enabled` runtime
@@ -78,6 +107,11 @@ Included:
   helper signs each call (`cursor_session_attestation`, kind `cursor` on the
   Claude proof path, arguments signed and bound), so a Cursor chat sends as its own
   Desktop identity; see [docs/integrations/cursor.md](integrations/cursor.md)
+- Antigravity chat identity through Agent Relay Desktop: its managed stdio MCP
+  bridge checks the calling runtime and forwards the current conversation ID
+  in reserved MCP metadata with an `antigravity`-bound provider credential.
+  Control accepts only a synced Antigravity chat for actor tools; see
+  [docs/integrations/antigravity.md](integrations/antigravity.md)
 - events shim (`SELFHOST_FEATURES=events_shim`, off by default): a webhook
   inbox that wakes an agent. A signed-in person creates one and gets an MCP
   URL (`claude mcp add --transport http webhooks <mcp_url>`) and a webhook
@@ -85,12 +119,61 @@ Included:
   session webhook, so Agent Relay Desktop injects it and wakes an idle
   session (without Desktop the agent long-polls `wait_for_webhook`). Served by
   `@agent-relay/events-shim`; see [docs/events-shim.md](events-shim.md).
-  Not the separate `SELFHOST_MCP_EVENTS` module
+- ChatGPT Relay message wake-ups on the hosted OAuth Events resource
+  (`SELFHOST_MCP_EVENTS` and `SELFHOST_MCP_EVENTS_PUMP`, both off by default).
+  Named Work chats share their identity with their automation runs. See
+  [docs/mcp-oauth.md](mcp-oauth.md#chatgpt-relay-message-wake-ups).
 - Grok Bot webhook wake-ups: an existing Grok OAuth MCP connection can return
   a browser setup link for its routine URL and key. Control delivers inbox
   wake-ups with retries, without Cloud or Desktop. See [docs/grok-bot.md](grok-bot.md).
 
 Explicitly absent: billing, fleet, and Relayfile.
+
+### Renamed Codex DM senders
+
+Identity sync advertises `codex_active_sender: 1`. A supported Desktop sends
+the original `codex` registration and one `codex_sender` for the same native
+thread in the same source snapshot. Control verifies both credentials against
+their immutable agent IDs, owner, workspace and exact native thread/source.
+The authenticated alias markers can veto this pair; they never select an
+identity by name. The sender role is not accepted as MCP native call context.
+Orphaned senders and all senders for an ambiguous registration/sender pair are
+omitted from the snapshot with `skipped: [{ agent_id, reason: "invalid_codex_sender" }]`.
+Each omission logs the failed check without credentials. Other identities and
+their token rotations continue to sync; an omitted role cannot authorize a DM.
+
+Native Codex DM tools use the verified current sender. A reply to an original
+registration's DM uses the original credential only after the exact parent is
+found in its authorized conversation with that peer. Unknown parents, other
+peers and sibling chats are refused before a write. When both identities have
+a DM history with the peer, `read_relay_conversation` returns
+`other_conversation_id`; pass that as `conversation_id` and keep it with the
+`before` cursor when paging. Receipt lookup can check the original sender when
+the current sender has no receipt.
+
+The registration row and existing session links stay stable through sender
+rotation. Launch authority, channel membership/posts, cards and inbox reporting
+continue to use that registration. `relay_status` reports the current DM
+address, the separate `registration_address` and `dm_sender_ready`. Before a
+canonical registration's source attempts the sender role for that native
+thread, new DMs retain the verified original sender with `legacy_original`
+telemetry and update guidance. After adoption, missing or inconsistent senders
+refuse new DMs; authorized original-parent replies remain possible. Adoption
+survives omitted/rejected senders and token rotation, and resets when the
+registration's native thread or kind changes. Migration `0104` adds this state
+with a false default for existing registrations. The request wire format and
+capability stay unchanged. Older binaries ignore the extra column on rollback;
+kind-exact native lookups ignore sender rows until the next source sync removes
+them. A rollback does not itself remove persisted adoption state.
+
+Gate-only installs keep each `rg_` credential on relaygate. A registration's
+missing advisory card retains its identity verification behavior and the
+pre-adoption legacy-original path. After sender adoption it cannot establish
+the current Codex sender, even when its sender row is also absent. Fresh
+Codex DMs then refuse until that state is known; a verified original-parent
+reply remains available. Other providers keep their existing
+registration path. This change neither provisions nor deploys a Desktop or
+Control update.
 
 ### Relay Chief integration
 
@@ -118,6 +201,7 @@ is explicit. History is served only by the sessions pipeline: see
 | `DATABASE_MIGRATIONS_URL` | Migration-owner Postgres connection; migrate CLI only |
 | `SELFHOST_RUNTIME_DATABASE_ROLE` | Runtime Postgres role granted CRUD on application tables, but not migration metadata or schema creation |
 | `SELFHOST_PUBLIC_URL` | Public origin of this API |
+| `SELFHOST_ENVIRONMENT` | Owner approval environment name (lowercase letters, digits and hyphens; default `production`). Set `staging` on staging control planes so new approval requests default to staging. |
 | `SELFHOST_CUSTOMER_SUPPORT_URL` | Optional support service origin. Configure with the dedicated token below; all current members can use the tool without staff enrollment. |
 | `SELFHOST_CUSTOMER_SUPPORT_TOKEN` | Dedicated support service credential, at least 32 bytes (`_FILE` supported). Paired with relay-agent's `SUPPORT_CONTROL_TOKEN` and exact `SUPPORT_CONTROL_ORIGIN`; never returned to clients. |
 | `RELAYCAST_URL` | Internal Relaycast origin for server-to-server traffic |
@@ -125,6 +209,7 @@ is explicit. History is served only by the sessions pipeline: see
 | `SESSION_READ_API_URL` | Internal HTTP(S) origin of the sessions pipeline read API; the credential handoff and every History read go here ([docs/sessions-read-api.md](sessions-read-api.md)) |
 | `SESSION_READ_API_PUBLIC_URL` | Public origin of the read API and ingest edge: read token audience, default introspection audience and the `baseUrl` returned to clients; bare HTTPS public DNS origin |
 | `SESSION_READ_API_SECRET` | At least 32 bytes (`_FILE` supported). Dedicated Control-to-reader handoff secret; never sent to clients |
+| `SESSION_READ_API_POINT_SUMMARY_WORKSPACE` | Optional, default unset. One complete workspace UUID whose native MCP point-summary reads (`GET /v1/sessions/{id}/summary`) take the per-user read pair even with `SESSION_READ_API_MCP_READS` off; every other route and workspace is unchanged. Any value that is not exactly one UUID selects nobody ([docs/session-summaries.md](session-summaries.md#authority-and-failures)) |
 | `RELAYHISTORY_URL`, `RELAYHISTORY_PUBLIC_URL` | Optional aliases; if set they must equal `SESSION_READ_API_URL` and `SESSION_READ_API_PUBLIC_URL` |
 | `RELAYHISTORY_BACKEND` | Optional; unset or `native` (the only backend). Any other value refuses startup |
 | `RELAYCONTROL_INTROSPECT_SECRET` | At least 32 bytes (`_FILE` supported). Bearer for `POST /internal/v1/auth/introspect`, shared only with the sessions pipeline ingest edge (and relayfile) |
@@ -157,7 +242,7 @@ is explicit. History is served only by the sessions pipeline: see
 | `SELFHOST_FLOWS_RUNTIME_ENV_URL` | Origin serving that internal route, default `http://127.0.0.1:$PORT` (this process) |
 | `SELFHOST_OAUTH_REDIRECT_URL` | Optional. OAuth redirect URI registered in each provider OAuth app. Default `$SELFHOST_PUBLIC_URL/api/v1/integrations/oauth/callback` |
 | `SELFHOST_DASHBOARD_URL` | Optional dashboard origin. Link shown on the OAuth result page (default `$SELFHOST_PUBLIC_URL/`) and, when https, `runUrl` on mirrored flow runs |
-| `SELFHOST_APPROVALS_PAGE` | Optional, `true` or `1`. Set it only when this install's dashboard serves `/dashboard/approvals/<request_id>`. Absent, `request_owner_approval` refuses with `approvals_unavailable` and requests nothing, because relay-web has no approvals page yet (relay-web#182) and an owner could not decide the request |
+| `SELFHOST_APPROVALS_PAGE` | Optional, `true` or `1`. Off by default. Enable only after the deployed relay-webapp image includes AgentWorkforce/relay-web#205, which serves `/dashboard/approvals/<request_id>` and the **Needs your input** inbox (`#/approvals`) where owners decide requests and answer questions; enabling it earlier hands owners dead approval links. When unset, `request_owner_approval` returns `approvals_unavailable` and `ask_owner_question` returns `owner_inbox_unavailable` |
 | `SELFHOST_ROUTED_SITE_URL` | Optional https origin of a third site whose edge router forwards `<site>/cloud/...` here and overwrites `x-original-host` with that site's host. When one such header names this origin's host, the Desktop/CLI sign-in answers (`api_url`, `apiUrl`, `verification_uri`) name it instead of the Host-selected origin. Unset: unchanged. See [Desktop sign-in through an edge router](#desktop-sign-in-through-an-edge-router) |
 | `SELFHOST_EXTRA_SITES` | Optional comma-separated list (at most 8) of more public host sets in front of this same deployment, each `<dashboard origin>\|<API origin>` (https origins, may be equal). Browser origin checks accept them, and Host-selected answers name the site a request arrived on. Unset: one site only. See [Several public host sets](#several-public-host-sets) |
 | `SELFHOST_BOOTSTRAP_ORG_NAME` / `SELFHOST_BOOTSTRAP_ADMIN_EMAIL` | Optional, set together (or the org name with `SELFHOST_ADMIN_EMAILS`). First-boot bootstrap: creates the organization with this admin as owner and a default workspace bound to a new Relaycast workspace. Idempotent. See [docs/identity.md](identity.md) |
@@ -200,12 +285,15 @@ is explicit. History is served only by the sessions pipeline: see
 | `SELFHOST_ENROLLMENT_MULTI_USE_MAX_DAYS` | Longest `expiryDays` of a multi-use desktop enrollment key (`maxUses` above 1): positive integer, default `90` (at most 365) |
 | `SELFHOST_ENROLLMENT_SELF_MINT_MAX_DAYS` | Default and longest `expiryDays` of a member self-minted enrollment key (`POST /api/v1/me/enrollment-keys`): positive integer, default `7`, never above `SELFHOST_ENROLLMENT_MAX_DAYS` |
 | `SELFHOST_ENROLLMENT_SELF_RENEWAL` | Optional `true`/`false` (also `1`/`0`, `on`/`off`), default `true`: a signed-in member may mint a single-use enrollment key for their own next machine at `POST /api/v1/me/enrollment-keys`. Off: that route answers 403 `self_mint_disabled` and capabilities and login-config answer `enrollment_self_mint: false`; admin mints are unchanged. Any other value refuses startup. See [docs/identity.md](identity.md), "Member self-mint" |
+| `SELFHOST_MESSAGING_POLICY_SYNC` | Optional `true`/`false`, default `false`: push each workspace's messaging policy (who may message whose agents) and the agents Control can attest a person owns to the Relaycast engine with `RELAYCAST_INTERNAL_SECRET`, every 10 s and after each settings write. Off: nothing is pushed. `true` without `RELAYCAST_INTERNAL_SECRET`, or any other value, refuses startup. See [docs/messaging-scope.md](messaging-scope.md), "Sync to the engine" |
+| `SELFHOST_TEAM_SYNC_BACKFILL` | Optional `true`/`false`, default `false`: at startup and every 10 minutes, turn team sync on (`single_team`, recorded in history at that instant, directory synced) for each workspace that has no session-audience setting row, as an owner's `PATCH .../session-audience {"teamSync": true}` would. A workspace with a row, explicit `false` included, is never changed. Batched, one replica at a time, deleted or deleting workspaces skipped; logged as `[session-audience] team-sync backfill`. Runs only where per-session access is configured. Any other value refuses startup. See [docs/team-scoped-sessions.md](team-scoped-sessions.md), "Backfilling existing workspaces" |
 | `SESSION_ERASE_API_URL`, `SESSION_ERASE_API_SECRET` (or `_FILE`) | Internal origin and dedicated secret (at least 32 bytes) of the session pipeline's per-session erase. Unset, the session hard-delete routes answer 501. See [docs/session-erasure.md](session-erasure.md) |
 | `SELFHOST_DESKTOP_FEED_SIGNER` / `SELFHOST_DESKTOP_FEED_STORAGE` | Optional, set together: turn on the signed Desktop release feed (`/api/v1/desktop/feed/*`). Signer `awskms` (or `memory`, tests and development only), storage `s3`, `gcs` (or `memory`). Unset: the feed routes answer 404. See [docs/desktop-feed.md](desktop-feed.md) |
 | `SELFHOST_DESKTOP_FEED_KMS_REGION` / `SELFHOST_DESKTOP_FEED_KMS_KEY_ALIASES` | `awskms`: region (default `AWS_REGION`) and a JSON object of profile id to KMS alias, one Ed25519 key per profile. Credentials: the standard AWS chain: static `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`, container credentials (EKS Pod Identity, ECS task role), web identity (EKS IRSA), then the EC2 instance role via IMDSv2 |
 | `SELFHOST_DESKTOP_FEED_KEY_LABEL` | The `key_id` label, default `k1` for `awskms` |
 | `SELFHOST_DESKTOP_FEED_S3_BUCKET` / `_S3_REGION` / `_S3_PREFIX` | `s3`: private bucket without dots, its region (default `AWS_REGION`, then the KMS region) and key prefix (default `desktop-feed`) |
 | `SELFHOST_DESKTOP_FEED_GCS_BUCKET` / `_GCS_PREFIX` | `gcs`: private bucket and object prefix (default `desktop-feed`). Credentials: the metadata server only (GKE Workload Identity, or the attached service account); signed download URLs need `roles/iam.serviceAccountTokenCreator` on the service account itself |
+| `SELFHOST_DESKTOP_FEED_SITE_PROFILES` | Optional comma list of `<profileId>:<ownerOrgId>` entries: profile ids, pinned to the only organization that may register them, offered to every workspace on the deployment and downloadable without signing in through `/api/v1/desktop/site-downloads`; publishing and administration stay with the owning organization. Ids must match `^[a-z0-9]{1,32}$`, owners must be UUIDs. See [docs/desktop-feed.md](desktop-feed.md#site-wide-profiles) |
 | `SELFHOST_DESKTOP_FEED_PUBLISHER_TOKEN_HASHES` | Optional JSON object of profile id to token sha256 hex digests, for publisher tokens (`sh_dfp_...`) provisioned through env; tokens can also be minted through the admin routes |
 | `SELFHOST_HISTORY_UPLOAD_DIRECT` | Direct-to-S3 session upload credentials (`POST .../relayhistory/upload-credentials`): `off` (default), `allowlist` or `on`. Off: the route answers 404 `history_upload_direct_off`. See [docs/sessions-read-api.md](sessions-read-api.md) |
 | `SELFHOST_CAPTURE_POLICY_UPLOADS` | Capture policy revision check on `POST .../relayhistory/upload-credentials`: `report` (default) logs a request naming no or an older policy revision (`X-Agent-Relay-Capture-Policy-Revision`) and answers it; `enforce` refuses it 409 `capture_policy_stale`. Only when the organization's policy sets a key. See [docs/capture-policy.md](capture-policy.md) |
@@ -225,8 +313,9 @@ is explicit. History is served only by the sessions pipeline: see
 | `SELFHOST_REPLICAS_IDENTITY_ISSUER` | Optional https issuer for Replicas `workspace_identity` tokens accepted by `POST /api/v1/replicas/mcp` (default `https://api.replicas.dev`, no trailing slash, query or credentials). Keys come from its discovery document on the same origin. See [docs/replicas.md](replicas.md) |
 | `SELFHOST_REPLICAS_SYNC_INTERVAL_SECONDS` | Optional seconds between periodic Replicas environment syncs (default `60`, minimum `30`, lower values are raised to 30, `0` turns it off). Runs at startup and then on the interval for every Replicas connection whose all-environments default is on. See [docs/replicas.md](replicas.md) |
 | `SELFHOST_MCP_OAUTH` | Optional, default on. Hosted MCP OAuth connectors; `off`, `false` or `0` disables them (`on`/`true`/`1` enables; other spellings fail start-up). A missing or partial signing-key set, invalid key material or an unreadable MCP OIDC `_FILE` leaves the server running (routes answer 501 `mcp_oauth_unavailable`); a value supplied both directly and via `_FILE` still fails start-up. See [docs/mcp-oauth.md](mcp-oauth.md) |
-| `SELFHOST_MCP_EVENTS` | Optional, default off (`on`/`true`/`1` or `off`/`false`/`0`). Setting for the separate MCP Events module, which this server does not mount. See [docs/mcp-oauth.md](mcp-oauth.md) |
-| `SELFHOST_MCP_EVENTS_PUMP` | Optional, default off, same spellings. Events pump setting; `on` requires `SELFHOST_MCP_EVENTS=on` or start-up fails |
+| `SELFHOST_MCP_EVENTS` | Optional, default off (`on`/`true`/`1` or `off`/`false`/`0`). Mounts the ChatGPT Relay Events OAuth resource. See [docs/mcp-oauth.md](mcp-oauth.md) |
+| `SELFHOST_MCP_EVENTS_PUMP` | Optional, default off, same spellings. Starts the ChatGPT Relay wake worker. `on` requires `SELFHOST_MCP_EVENTS=on` |
+| `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` | Optional dedicated internal publisher credential for GitHub and Slack events. Requires working hosted OAuth and `SELFHOST_MCP_EVENTS=on`. Supports `_FILE`. With OAuth and Events on, a configured token shorter than 32 bytes or reused from another service fails startup. |
 | `SELFHOST_GROK_ROUTINES_CLOUD_COPY` | Optional, default off, same spellings. Grok Bot routines use Agent Relay Cloud's copied prompt, polling mode, encrypted event log and per-message wakes (migration `0093`). See [docs/grok-bot.md](grok-bot.md#cloud-copy-mode-selfhost_grok_routines_cloud_copy) |
 | `SELFHOST_GROK_DYNAMIC_PROMPT` | Optional, default off, same spellings; `on` requires `SELFHOST_GROK_ROUTINES_CLOUD_COPY=on` or start-up fails. The pasted Grok routine prompt becomes a bootstrap that calls `get_agent_rules` on every run. See [docs/agent-rules.md](agent-rules.md) |
 | `AMP_TRANSPORT_ORIGIN` / `AMP_TRANSPORT_TOKEN[_FILE]` | Optional, set together. Bare https origin of the persistent Amp process service and its bearer (at least 32 bytes); calls go to `POST /v1/internal/amp/operation`. Unset: every Amp operation answers 503 `amp_transport_not_configured` |
@@ -320,9 +409,9 @@ The internal reader contract is `POST /internal/v1/session-read/sessions` or
 secret. Control supplies `{ userId, orgId, workspaceId, audience, scopes:
 ["rth:read"], label? }`, with `refreshToken` instead of `label` on refresh.
 With `SESSION_READ_MINT_INCLUDE_ROLE=true` (default false) the body also
-carries `role: "owner" | "admin" | "member"`, the caller's live organization
+carries `role: "owner" | "admin" | "member" | "guest"`, the caller's live organization
 role ([docs/sessions-read-api.md](sessions-read-api.md#read-credentials)).
-`reader_kind: "browser" | "device" | "mcp"` is added when
+`reader_kind: "browser" | "device" | "mcp"` is added for ordinary reads when
 `SESSION_READ_MINT_INCLUDE_READER_KIND=true`; unset, it is sent exactly when
 `SELFHOST_RELAYGATE_PUBLIC_URL` is set, and `false` omits it. A site that
 routes only the internal session read API through relaygate, without a public
@@ -330,6 +419,10 @@ relaygate URL, sets it to `true` so that relaygate policy rules using
 `readerKinds` can match; with `false` (or unset without a relaygate URL) such
 rules match nothing
 ([docs/sessions-read-api.md](sessions-read-api.md#read-credentials)).
+Relay Share's owner-scoped read uses the fixed server-side kind `share` when
+this field is enabled; it is not selectable by a caller. Set up the gate route,
+then its `share` read policy, then enable Share in Control. Without a gate
+policy or proof route, explicit permanent refusals report `share_unsupported`.
 The reader returns the bearer response above without `baseUrl`; Control sets
 that from configuration. Keep these internal routes off public ingress.
 
@@ -444,6 +537,64 @@ The image runs as an unprivileged user. In production, run
 `DATABASE_URL_FILE`.
 
 ## Bootstrap
+
+### Isolated real-Engine development
+
+On POSIX hosts, the local `scripts/dev-server.ts` harness can exercise the real device-auth and
+node-claim handlers against a separately owned loopback Engine. Set
+`DEV_CONTROL_CONFIG_FILE` to an owner-only regular JSON file (for example, mode 0600) with
+`relaycastOrigin` (a bare loopback HTTP origin), `bootstrapToken` (32-64 random
+bytes encoded as hex), and `encryptionKeyHex` (32 random bytes encoded as hex).
+Generate these credentials separately with a secure random generator; repeated-byte
+placeholders are refused, but format checks do not prove randomness. Keep the file
+outside Git. Start with a fresh private `DEV_PGLITE_DIR` and an unused `PORT`:
+
+```sh
+DEV_CONTROL_CONFIG_FILE=/absolute/private/control.json \
+DEV_PGLITE_DIR=/absolute/private/control-db PORT=3101 \
+npx tsx scripts/dev-server.ts
+```
+
+This mode refuses unmarked nonempty databases, including fixture databases. A
+private sibling marker binds a new database to its Engine origin and credential
+configuration; matching normal HTTP-created tenants survive restarts. A different
+configuration requires a fresh database, and fixture mode cannot open a marked one.
+Windows is refused because this harness does not implement its ACL/reparse-point
+protections. This mode creates no fixture organization, owner or workspace. Use the normal
+HTTP bootstrap endpoints below with the private bootstrap bearer and the real
+Engine-issued workspace credential, then the normal device start/approve/token
+flow. Claims still verify the actual node token against that Engine and check
+workspace membership. Claim response logs contain only status and UTC time,
+without headers, bodies, credentials or tenant/node identifiers. The harness
+binds only to loopback and refuses
+`NODE_ENV=production`. Hosted configuration validation and claim handlers are
+unchanged. History remains unconfigured in this harness; this composition does
+not qualify session-history ingestion or reads. Without the explicit file, the
+existing fixture-backed development mode is retained.
+
+Before the native consume check tracked in [Relay #2344](https://github.com/AgentWorkforce/relay/issues/2344),
+verify the separately supplied Engine fixture and Control workspace through their
+normal read-only HTTP seams:
+
+```sh
+DEV_WORKSPACE_PROOF_FILE=/absolute/private/workspace-proof.json \
+npx tsx scripts/verify-dev-workspace.ts
+```
+
+The proof file must be an owned regular file with no group/other permissions
+(for example, mode 0600), containing exactly these seven fields and no extra fields:
+`controlOrigin`, `engineOrigin`, `engineWorkspaceId`,
+`engineWorkspaceKey`, `controlBootstrapToken`, `organizationId`, and
+`controlWorkspaceId`. Use the isolated Engine owner's issued workspace ID/key
+and the IDs returned by normal Control bootstrap; keep this file outside Git.
+Private files keep credentials out of command arguments and environment dumps.
+Both origins must be bare loopback HTTP origins; never point this command at
+shared Cloud. The command authenticates `GET /v1/workspace` with the supplied
+Engine key, requires its issued ID to match, then authenticates Control's normal
+workspace-list endpoint and requires the same binding. It follows no redirects,
+creates no tenants or agents, changes no configuration, and prints only the
+binding outcome. This is a configuration seam check, not node acceptance,
+native consumption, sender reconnect, or live device proof.
 
 Set `SELFHOST_BOOTSTRAP_ORG_NAME`, `SELFHOST_BOOTSTRAP_ADMIN_EMAIL` and
 `RELAYCAST_INTERNAL_SECRET`, and configure a sign-in method (OIDC or email
@@ -793,13 +944,24 @@ JavaScript and returns no access or refresh token to the browser.
 
 The dashboard session endpoints are deliberately not a general proxy:
 
-- `GET /cloud/api/v1/workspaces/:id/sessions` forwards only `q` and `cursor`
-  to RelayHistory's fixed `/v1/sessions` path.
+- `GET /cloud/api/v1/workspaces/:id/sessions` reads RelayHistory's fixed
+  `/v1/sessions` path. Dashboard `since` and `until` filter last activity:
+  Control maps them to the directory's `lastTsAfter` and `lastTsBefore`,
+  preserving the dashboard's inclusive upper bound. A `project` pick narrows
+  with `projectContains`, then retains exact recorded project IDs; continue
+  `nextCursor` even if a page contains no exact matches. Project IDs over
+  the reader's 200-character bound remain explicitly unsupported.
 - `GET /api/v1/workspaces/:id/sessions/members` returns `{ members: [{ id, name }] }`
   (organization members, display names only, no email) and never reads History;
   it is meant for a dashboard that reads sessions directly from the read API.
 - `GET /cloud/api/v1/workspaces/:id/sessions/:sessionId/events` forwards only
   `source` to the fixed session-events path and requests ascending order.
+- `GET /cloud/api/v1/workspaces/:id/sessions/:sessionId/live?source=` (and
+  `GET /api/v1/workspaces/:id/reflex/sessions/:sessionId/live` for Desktop and
+  iPad) relays the read API's live stream as server-sent events. A connection
+  lasts about 30 seconds and the client reconnects with the last `cursor`, so
+  workspace access is checked again each time. A refusal keeps its status and
+  code (404, 409, 429, 501, 503), and the client reads `/events` pages instead.
 - `GET /cloud/api/v1/workspaces/:id/sessions/:sessionId/summary` accepts the
   required `source` and optional `kind=short`. It returns the backend's recorded
   description, model and generation time; missing provenance is an upstream
@@ -837,6 +999,127 @@ agent-relay cloud worker register --token "$ENROLLMENT_TOKEN" \
   --name relayflows-worker --base-url "$SELFHOST_PUBLIC_URL"
 agent-relay cloud worker start --name relayflows-worker --base-url "$SELFHOST_PUBLIC_URL"
 ```
+
+### Worker enrollment tokens from the command line
+
+An operator without a workspace owner or admin session (for example someone
+running a customer's install) mints, lists and revokes enrollment tokens with
+`agent-relay-selfhost-worker-enrollment` inside the API pod. The image puts it
+on `PATH` (`node node_modules/relay-control/dist/worker-enrollment-cli.js` is
+the same thing; from a source checkout, `npm run worker-enrollment --`). It
+reads `DATABASE_URL` (or `DATABASE_URL_FILE`) and, for `create --output json`,
+`SELFHOST_PUBLIC_URL`; the API pod already has both.
+
+```sh
+# Find the workspace id:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment workspaces
+# Mint a token straight into a Secret (no -t: stdout must stay clean):
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment \
+    create --workspace <workspace> --name relayflows-worker \
+  | kubectl create secret generic relayflows-enrollment \
+      --from-file=AGENT_RELAY_WORKER_ENROLLMENT_TOKEN=/dev/stdin
+# Inspect and revoke:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment list --workspace <workspace>
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment revoke --workspace <workspace> --id <token id>
+```
+
+Use the API Deployment's name in your install (for the agent-relay suite,
+`<release>-relay-control`) and `-n <namespace>`.
+
+| Command | Prints on stdout |
+| --- | --- |
+| `workspaces` | `{"workspaces":[{id, name, slug, organizationId, organizationName}]}` |
+| `create --workspace <ws> [--name <worker>] [--tag <tag>]... [--expires-in-minutes <1..10080>] [--output token\|json]` | `token` (default): the raw token only, with no trailing newline unless stdout is a terminal. `json`: the `POST /api/v1/workers/enrollment-tokens` body (`id`, `token`, `expiresAt`, `createdAt`, `cloudUrl`, `registerCommand`, `startCommand`) |
+| `list --workspace <ws>` | `{"tokens":[...]}` as `GET /api/v1/workers/enrollment-tokens`, with no token material |
+| `revoke --workspace <ws> --id <token id>` | `{"id", "status":"revoked"}`; only an unused, unrevoked token of that workspace |
+
+`<ws>` is a workspace id, or a slug or name that matches exactly one workspace
+(case-insensitive); an ambiguous one lists the matching ids and mints nothing.
+Tokens are minted by the same code as the dashboard route (prefix, hash,
+last-4 hint, single use, and the `SELFHOST_FLOWS_ENROLLMENT_TTL_MS` default
+lifetime clamped to one minute to seven days) and record no creating user
+(`createdBy` is null in listings, and the worker it registers has no
+`registeredBy`). Logs go to stderr as JSON lines with ids and names, never a
+token; no secret is accepted on the command line. `create` warns on stderr when
+`SELFHOST_FEATURES` leaves out `flows`, since registration then answers
+`feature_not_enabled`. Exit 0 on success, 1 when the workspace or token is not
+found, 2 for a usage, configuration or unexpected error (database errors report
+their code only).
+
+### Relayflows runs from the command line
+
+The run routes (`POST /api/v1/workflows/run`, `/api/v1/flows*`,
+`GET /api/v1/workflows/runs`) need a signed-in workspace member. An operator
+without one starts and inspects runs with `agent-relay-selfhost-flows` inside
+the API pod, for example to run a first test flow on a worker that is already
+registered and online. The image puts it on `PATH`
+(`node node_modules/relay-control/dist/flows-operator-cli.js` is the same thing;
+from a source checkout, `npm run flows-operator --`). It loads the API's own
+configuration (`DATABASE_URL`, the encryption keyring and the other variables
+the API requires) and the `SELFHOST_FLOWS_*` variables, which the API pod
+already has, and refuses to start where the API would.
+
+```sh
+# Find the workspace and check its worker is online:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows workspaces
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows workers --workspace <workspace>
+# Run a local workflow file and wait for it (-i streams stdin; never pass -t):
+kubectl exec -i deploy/relay-control -- agent-relay-selfhost-flows \
+  run --workspace <workspace> --file - --wait < hello.yaml
+# Inspect, with the run's log, and cancel:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows status --workspace <workspace> --run <run id>
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows status --workspace <workspace> --run <run id> --logs
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows runs --workspace <workspace> --limit 10
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows cancel --workspace <workspace> --run <run id>
+```
+
+`--file -` reads the workflow from stdin, so `kubectl exec` needs `-i`. Do not
+add `-t`: a pseudo-terminal mixes carriage returns and prompts into stdin and
+stdout, and the command refuses to read a workflow from a terminal. Use the API
+Deployment's name in your install (for the agent-relay suite,
+`<release>-relay-control`) and `-n <namespace>`.
+
+| Command | Prints on stdout |
+| --- | --- |
+| `workspaces` | `{"workspaces":[{id, name, slug, organizationId, organizationName}]}` |
+| `run --workspace <ws> (--file <path>\|- [--file-type yaml\|ts] [--name <name>] \| --flow <flow id or name>) [--input <key>=<value>]... [--worker <id or name>] [--tag <tag>]... [--wait [--timeout-seconds <1..86400>]]` | `{runId, workspaceId, status, assignmentId, assignmentStatus, dispatchedTo, workerId, requestedWorkerId}`. Without `--wait` the run is just queued: `dispatchedTo` and `workerId` stay null until a worker claims it, even for a run pinned with `--worker` (that is `requestedWorkerId`). With `--wait`, the final state plus `exitCode`, `durationMs`, `summary`, `error` and `completedAt`, or `timedOut: true` |
+| `runs --workspace <ws> [--limit <1..100>] [--status <status>]` | `{"runs":[...], totalRuns, activeRuns, failedRuns}`, newest first (default 20) |
+| `status --workspace <ws> --run <run id> [--logs [--log-file <key>]]` | `{run, worker, steps, events}`: the run (status, assignment status, worker, inputs, result, error), its worker's status and last heartbeat, a step summary, and the last 20 run events. `--logs` adds `logs` with the tail (256 KiB) of `runner.log`, or of `--log-file` such as `<step>/agent.log`, and the run's other log keys |
+| `cancel --workspace <ws> --run <run id>` | `{runId, status: "cancelled"}`, as the dashboard's cancel |
+| `workers --workspace <ws>` | `{"workers":[...]}` as `GET /api/v1/workers` (status `online`, `offline`, `pending` or `revoked`) |
+| `flows --workspace <ws>` | The workspace's saved flows, for `run --flow` |
+
+A run is created by the same `FlowsStore.createRun` as
+`POST /api/v1/workflows/run`, with trigger `operator` and no creating user
+(`createdBy` is null; `workflow_runs.created_by` is nullable, so no
+`--as-email` is needed). The command only queues the run; the API process
+builds the assignment payload when a worker claims it, so workspace env vars,
+integration tokens (through `SELFHOST_INTERNAL_TOKEN`, which only the API
+needs), subscription logins and the run's Relayfile credential are delivered
+exactly as for a dashboard run. A file's extension picks the file type (stdin
+defaults to yaml). `--worker` takes an active worker's id, else its exact name.
+`--input` values are strings recorded on the run as the API records `inputs`;
+the assignment payload does not carry run inputs today (for dashboard runs
+either), so a workflow cannot read them yet, and the command logs
+`flows_operator.inputs_recorded_only` when they are given. They are stored and
+shown in plain text: never pass a secret, and the command accepts no env
+secrets. `run` warns on stderr when no online worker can claim the run (it then
+waits in the queue until `SELFHOST_FLOWS_QUEUE_WAIT_MS` passes) and refuses
+when `SELFHOST_FEATURES` leaves out `flows`. `run --wait` polls every two
+seconds and, like the dashboard's run list, expires queue entries past their
+deadline and fails work whose worker disappeared; a timeout leaves the run
+going. `runs`, `workers` and `status` do the same before reading. That upkeep
+is installation-wide, as the API's is; while `flows` is not selected the
+commands skip it and only read. Every command is scoped
+to the resolved workspace: another workspace's run is not found.
+
+Logs go to stderr as JSON lines with ids, names and statuses, never a secret,
+and stdout carries one JSON document. Run records show `hasEnvSecrets`, never
+env values; `status --logs` prints what the run itself logged, as the dashboard
+does. Exit 0 on success (for `run --wait`, the run completed), 1 when the
+workspace, run, flow or worker is not found or a waited run failed or was
+cancelled, 2 for a usage, configuration or unexpected error (database errors
+report their code only), 3 when `run --wait` timed out.
 
 `--base-url` may be the bare origin or `<origin>/cloud`; both route to the same
 handlers. Protocol summary:
@@ -1127,3 +1410,12 @@ unsupported providers and outages remain unknown rather than appearing revoked.
 The provider checks and bounded scheduler come from `@relayfile/connection-health`.
 
 Authorization checks cache completed proofs for 30 seconds, keyed by workspace and credential revision. Explicit Refresh (`refreshAuthorization=true` on management GETs) bypasses completed proofs; concurrent reads still share in-flight work. Up to eight checks run at once, with at most five seconds queued and five seconds active (ten seconds total for authorization checks). Overflow returns unknown/checks_busy. Unknown results are not cached and emit a sanitized, per-provider/reason warning at most once a minute. Runtime/environment listings keep their existing readiness contract.
+
+## MCP provider management
+
+The standard connection includes shared-session reads, Relay messaging and
+owner inbox requests. To manage Amp, Factory, Replicas, or Capy, append
+`?tool_profile=provider-management` to the MCP URL in the client and reconnect
+with the same sign-in. Availability follows the installation's enabled
+providers and the caller's existing permissions. Capy binding requires an
+OAuth connection. Use `describe_capabilities` to see what the connection can use.

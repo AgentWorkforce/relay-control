@@ -70,7 +70,8 @@ export class ClaudeAttestationError extends Error {
 }
 
 export type AttestedKind = "claude" | "cursor";
-export type ClaudeAttestation = { nativeSession: { kind: AttestedKind; id: string }; sourceId: string };
+export type ClaudeSenderBinding = { agentId: string; linkAddress: string; credentialDigest: string; toolUseId: string };
+export type ClaudeAttestation = { nativeSession: { kind: AttestedKind; id: string }; sourceId: string; claudeSender?: ClaudeSenderBinding };
 
 const UUID_LOWER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const KID = /^[A-Za-z0-9_-]{22}$/;
@@ -113,6 +114,8 @@ type SignedProof = {
   iat: number;
   exp: number;
   kid: string;
+  account?: { workspaceId: string; userId: string };
+  claudeSender?: ClaudeSenderBinding;
   signingInput: string;
   signature: string;
 };
@@ -141,7 +144,9 @@ function parseProof(proof: unknown, provider: string | undefined): SignedProof {
   // A Cursor proof always signs the forwarded arguments: its ticket binds to nothing Cursor sends.
   const signsArgs = kind === "cursor";
   const claims = signsArgs ? [...CLAUDE_CLAIMS.slice(0, 6), "args", ...CLAUDE_CLAIMS.slice(6)] : CLAUDE_CLAIMS;
-  if (!hasExactKeys(payload, claims) || payload.v !== 1 ||
+  const bound = kind === "claude" && payload.v === 2;
+  const fields = bound ? [...claims, "agent_id", "link_address", "workspace_id", "user_id", "credential_sha256"] : claims;
+  if (!hasExactKeys(payload, fields) || (!bound && payload.v !== 1) ||
       typeof payload.sid !== "string" || !UUID_LOWER.test(payload.sid) ||
       typeof payload.src !== "string" || payload.src.length < 1 || payload.src.length > 200 ||
       typeof payload.tuid !== "string" || !(kind === "claude" ? TOOL_USE_ID : CURSOR_TICKET).test(payload.tuid) ||
@@ -150,8 +155,20 @@ function parseProof(proof: unknown, provider: string | undefined): SignedProof {
       !Number.isSafeInteger(payload.iat) || !Number.isSafeInteger(payload.exp)) {
     return fail("unexpected payload");
   }
+  let binding: Pick<SignedProof, "account" | "claudeSender"> = {};
+  if (bound) {
+    if (typeof payload.agent_id !== "string" || !payload.agent_id ||
+        typeof payload.link_address !== "string" || !payload.link_address ||
+        typeof payload.workspace_id !== "string" || typeof payload.user_id !== "string" ||
+        typeof payload.credential_sha256 !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(payload.credential_sha256)) {
+      return fail("unexpected sender binding");
+    }
+    binding = { account: { workspaceId: payload.workspace_id, userId: payload.user_id },
+      claudeSender: { agentId: payload.agent_id, linkAddress: payload.link_address,
+        credentialDigest: payload.credential_sha256, toolUseId: payload.tuid } };
+  }
   return {
-    kind, sid: payload.sid, src: normalizeDesktopSourceId(payload.src), tuid: payload.tuid, tool: payload.tool,
+    ...binding, kind, sid: payload.sid, src: normalizeDesktopSourceId(payload.src), tuid: payload.tuid, tool: payload.tool,
     ...(signsArgs ? { args: payload.args } : {}),
     iat: payload.iat as number, exp: payload.exp as number, kid: header.kid,
     signingInput: `${headerSegment}.${payloadSegment}`, signature: signatureSegment,
@@ -161,6 +178,7 @@ function parseProof(proof: unknown, provider: string | undefined): SignedProof {
 /** Lifetime, expiry and the Ed25519 signature under the owner's registered key for the proof's source. */
 async function checkSignature(proof: SignedProof, input: { workspaceId: string; userId: string; nowMs?: number },
   store: AttestationStore): Promise<void> {
+  if (proof.account && (proof.account.workspaceId !== input.workspaceId || proof.account.userId !== input.userId)) return fail("account mismatch");
   const now = Math.floor((input.nowMs ?? Date.now()) / 1000);
   if (proof.exp < proof.iat || proof.exp - proof.iat > CLAUDE_ATTESTATION_MAX_LIFETIME_SECONDS) return fail("lifetime out of range");
   if (now > proof.exp) return fail("expired");
@@ -218,7 +236,7 @@ export async function verifyClaudeAttestation(input: {
     expiresAt: new Date((proof.exp + CLAUDE_ATTESTATION_SPENT_RETENTION_SECONDS) * 1000),
   });
   if (!spent) return fail("replayed tool use");
-  return { nativeSession: { kind, id: proof.sid }, sourceId: src };
+  return { nativeSession: { kind, id: proof.sid }, sourceId: src, ...(proof.claudeSender ? { claudeSender: proof.claudeSender } : {}) };
 }
 
 /**
@@ -491,8 +509,10 @@ export type ClaudeHandoffOptions = {
  * CLAUDE_ASYNC_HANDOFF_BACKOFF_MS between takes, for up to
  * CLAUDE_ASYNC_HANDOFF_WAIT_MS since the first miss, store reads included
  * (a read still pending at the deadline is abandoned); still nothing is no
- * attestation (`miss_after_wait`). Other misses never wait. `onWait` tells
- * the caller the call waited, so it re-checks its credential.
+ * attestation (`miss_after_wait`). An actor call without a declaration
+ * takes once more without sleeping to catch a deposit during the declaration
+ * read. `onWait` requests credential revalidation after waiting or recovering
+ * a handoff on the recheck.
  */
 export async function claudeAttestationFor(body: unknown, headers: Headers, auth: {
   workspaceId: string;
@@ -529,6 +549,7 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
       return undefined;
     }
     const key = { workspaceId: auth.workspaceId, userId: auth.userId, tokenFamilyId };
+    const take = () => handoff.store.take({ ...key, toolUseId });
     let proof: string | null;
     let waited = false;
     const startWaiting = () => {
@@ -537,7 +558,7 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
       handoff.onWait?.();
     };
     try {
-      proof = await handoff.store.take({ ...key, toolUseId });
+      proof = await take();
       // Wait only for a tool Desktop signs or marks, and only for a family
       // that declared it deposits in the background (old Desktops never do).
       if (proof === null && toolName !== null && !CLAUDE_IDENTITY_FREE_TOOLS.has(toolName)) {
@@ -567,10 +588,15 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
             if (remaining <= 0) break;
             const delay = CLAUDE_ASYNC_HANDOFF_BACKOFF_MS[Math.min(attempt, CLAUDE_ASYNC_HANDOFF_BACKOFF_MS.length - 1)]!;
             await sleep(Math.min(delay, remaining));
-            const taken = await bounded(handoff.store.take({ ...key, toolUseId }));
+            const taken = await bounded(take());
             if (taken === TIMED_OUT) break;
             proof = taken;
           }
+        } else if (now() < deadline) {
+          // A deposit can commit during the declaration read. Await the atomic
+          // take so the call sees any proof that the recheck consumes.
+          proof = await take();
+          if (proof !== null) startWaiting();
         }
       }
     } catch (error) {
