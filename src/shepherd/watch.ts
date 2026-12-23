@@ -20,6 +20,8 @@ export type WatchItem = {
   verdicts?: string[];
   /** Only the merge-train:hold label. Unknown for incomplete or historical observations. */
   mergeHold?: boolean | null;
+  /** Absent on branches, legacy observations and unverified snapshots. */
+  isDraft?: boolean;
   unresolved: number | null;
   stale: boolean | null;
   /** This exact branch tip is already contained in main. */
@@ -141,7 +143,7 @@ function pullItem(raw: unknown, errors: string[]): WatchItem {
   const stale = p.mergeStateStatus === "UNKNOWN" ? null : ["BEHIND", "DIRTY"].includes(p.mergeStateStatus);
   return {
     key: "pull:" + p.number, number: p.number, branch: p.headRefName, head, base: p.baseRefOid, ...result,
-    mergeHold, reviewDecision: p.reviewDecision,
+    mergeHold, isDraft: p.isDraft, reviewDecision: p.reviewDecision,
     // Keep repeated verdicts (two approvals on one head) but ignore API ordering.
     verdicts: reviews.map(r => r.state + "@" + (r.commit?.oid ?? "unknown")).sort(),
     requested, unresolved, stale, errors: unique(errors),

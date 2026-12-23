@@ -288,7 +288,7 @@ test("readiness distinguishes incomplete scans, prior observations, empty scans 
   const now = Date.now();
   const read = async (scope = b) => (await readinessBrief(db, scope, new Date(now + 90_000))).github;
   const item = (number: number) => ({
-    key: "pull:" + number, number, mergeHold: false, branch: "private-branch", head: "1".repeat(40), base: "2".repeat(40),
+    key: "pull:" + number, number, mergeHold: false, isDraft: false, branch: "private-branch", head: "1".repeat(40), base: "2".repeat(40),
     ci: "passing" as const, failedChecks: [], requested: [], unresolved: 0, stale: false, ready: true, errors: [],
   });
   const batch = (n: number, items: WatchScan["items"], wrapped = true, errors: string[] = []) =>
@@ -303,16 +303,22 @@ test("readiness distinguishes incomplete scans, prior observations, empty scans 
   assert.equal(partial.coverage, "partial");
   assert.equal(partial.verified, null);
   assert.deepEqual(partial.lastComplete, new Date(now));
-  await batch(2, [{ ...item(3), ci: "failing", ready: false, unresolved: 5 },
+  await batch(2, [{ ...item(3), isDraft: true, mergeHold: true, ci: "failing", ready: false, unresolved: 5 },
     { ...item(4), ci: "pending", ready: false, unresolved: null }, { ...item(5), ci: "unknown", ready: false }]);
   const result = await read();
   assert.equal(result.coverage, "complete");
   assert.equal(result.historicalRefs, 1);
   assert.equal(result.ageSeconds, 89);
   assert.deepEqual(result.verified, { refs: 4, ci: { passing: 1, failing: 1, pending: 1, unknown: 1 },
-    readyCandidates: 1, stalePRs: 0, unknownStaleness: 0, unresolvedPRs: 1, unknownResolution: 1 });
+    readyCandidates: 1, draftPRs: 1, unknownDraft: 0, heldPRs: 1, unknownHold: 0, stalePRs: 0, unknownStaleness: 0, unresolvedPRs: 1, unknownResolution: 1 });
   assert.doesNotMatch(JSON.stringify(result), /private-branch/);
-  await db.query("UPDATE shepherd_observations SET evidence=evidence-'mergeHold' WHERE ref_key='pull:1'");
+  await db.query("UPDATE shepherd_observations SET evidence=evidence-'isDraft' WHERE ref_key='pull:1'");
+  const prior = (await read()).verified;
+  assert.equal(prior && 'unknownDraft' in prior && prior.unknownDraft, 1);
+  assert.equal(prior?.readyCandidates, 0);
+  await db.query("UPDATE shepherd_observations SET evidence=(evidence-'mergeHold') || '{\"isDraft\":false}'::jsonb WHERE ref_key='pull:1'");
+  const unlabelled = (await read()).verified;
+  assert.equal(unlabelled && 'unknownHold' in unlabelled && unlabelled.unknownHold, 1);
   assert.equal((await read()).verified?.readyCandidates, 0);
   const legacy = (await observations(db,b,{})).items?.find(r => r.ref_key === "pull:1");
   assert.equal((legacy?.evidence as WatchItem).ready, false);
