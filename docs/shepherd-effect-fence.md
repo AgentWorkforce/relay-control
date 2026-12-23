@@ -174,6 +174,19 @@ as the test invoker, without retaining any cluster role.
    operation history through recovery. A database restore requires an external
    write freeze and reconciliation before reactivation.
 
+## Recovery and handoff
+
+New reminders and receipt lookups each have a separate ten-second delivery
+budget per sweep. Lookup order rotates by task ID within each running
+reconciler, including past unverifiable receipts. Restarting resets that
+cursor. The lookup never advances a frozen wake or resends the reminder.
+
+Before changing the grant, participant, identity or agent, inventory every
+active manual assignment. Its verified DM root is tied to the original
+sender and conversation. Drain those assignments under the old identity or
+explicitly reverify and bind a new assignment before activation. A change
+of writer epoch alone cannot transfer report or reminder authority.
+
 ## Remaining integration work
 
 Verify and authorize runtime access. Implement native launches and server-owned assignment

@@ -1,3 +1,4 @@
+import { sweepLedger, type FollowUp } from "../src/shepherd/ledger.js";
 import { installTestWriter } from "./support/shepherd-writer-functions.js";
 import { advanceWriter, freezeWriter } from "../src/shepherd/effect-fence.js";
 import { parseShepherds } from "../src/shepherd/bindings.js";
@@ -1106,6 +1107,35 @@ test("fenced lead interactive report retries require a verified assignment threa
   const applied = await f.tool("shepherd_report",{eventId:original.canonical},"work");
   assert.equal(applied.state,"active");
   assert.equal((await f.read()).details.sequence,1);
+});
+
+test("frozen recovery rotates past a full page of unverified roots without writing wakes", async t => {
+  const f = await followUpFixture(t);
+  f.binding.writerEpoch = "1";
+  await installTestWriter(f.database,f.binding);
+  f.world.failNext("POST", "/v1/messages/"+f.parent+"/replies", 503, {after:true});
+  f.advance(15*60_000);
+  await f.run();
+  await freezeWriter(f.database,{binding:f.binding,epoch:"1"});
+  f.advance(15*60_000);
+  await f.database.transaction(async tx => {
+    await tx.query(`WITH copies AS (
+      INSERT INTO relay_tasks(id,workspace_id,created_by_user_id,title,owner_kind,owner_agent_id,owner_agent_name,
+        orchestrator_agent_id,orchestrator_agent_name,expected_state,next_step,created_at,updated_at,last_update_at)
+      SELECT ('00000000-0000-4000-8000-' || lpad(n::text,12,'0'))::uuid,workspace_id,created_by_user_id,title,
+        owner_kind,owner_agent_id,owner_agent_name,orchestrator_agent_id,orchestrator_agent_name,expected_state,
+        next_step,created_at,updated_at,last_update_at FROM relay_tasks,generate_series(1,50) n WHERE id=$1 RETURNING id
+    ) INSERT INTO shepherd_tasks(task_id,repo_id,work_key,state,next_check_at,next_wake_at,details)
+      SELECT copies.id,repo_id,copies.id::text,state,next_check_at,next_wake_at,details || '{"resources":[]}'::jsonb
+      FROM copies,shepherd_tasks WHERE task_id=$1`,[f.taskId]);
+    const cursor: {after?:string} = {};
+    const targets: FollowUp[] = [];
+    await sweepLedger(tx,f.binding,f.clock(),targets,cursor);
+    assert.equal(targets.length,0);
+    assert.equal(cursor.after,"00000000-0000-4000-8000-000000000050");
+    await sweepLedger(tx,f.binding,f.clock(),targets,cursor);
+    assert.deepEqual(targets.map(item=>item.taskId),[f.taskId]);
+  });
 });
 
 test("fenced lead recovers a previously accepted reply by reference without another send during freeze", async t => {

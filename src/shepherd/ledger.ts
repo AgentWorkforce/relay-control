@@ -1173,6 +1173,7 @@ export async function sweepLedger(
   s: LedgerScope,
   now: Date,
   followUps?: FollowUp[],
+  recoveryCursor?: { after?: string },
 ): Promise<{ items: Reminder[]; more: boolean; fenced?: true }> {
   await lockLedger(tx, s);
   const broken = `(t.status='done' OR s.next_wake_at IS NULL OR EXISTS (
@@ -1188,7 +1189,9 @@ export async function sweepLedger(
       const pending = (await tx.query<Row>(`${select} AND s.next_check_at IS NOT NULL
         AND s.next_wake_at <= $5 AND s.details ? 'pendingFollowUp'
         AND NOT (s.details ? 'pilotStamp') AND NOT ${broken}
-        ORDER BY s.next_wake_at,t.id LIMIT 50`, [...params(s), now])).rows;
+        ORDER BY (t.id::text <= $6::text),t.id LIMIT 50`, [...params(s), now, recoveryCursor?.after ?? ""])).rows;
+      // Advance past ineligible rows too, without mutating frozen tasks.
+      if (pending.length && recoveryCursor) recoveryCursor.after = pending.at(-1)!.id;
       const evidence = await ownerEvidence(tx, s, pending, now);
       for (const r of pending) {
         if (!r.details.pendingFollowUp || reason(r, now) !== "reconcile_follow_up" || evidence(r).pending) continue;
