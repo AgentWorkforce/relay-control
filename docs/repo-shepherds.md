@@ -25,7 +25,8 @@ automation has been verified independently.
    or the exact primary chat pinned to that subscription. An observer or a fenced
    lead can also use one explicitly pinned secondary. Other named chats cannot
    redeem it. Only unbound sessions become permanently wake-only.
-   Fenced leads have read-only wakes and no generic messaging.
+   Fenced leads have no generic messaging. Wakes default to read-only
+   except for [scoped staging replies](shepherd-effect-fence.md#optional-staging-dm-replies).
    In observe mode the primary retains manual messaging. Its automatic
    replies always require a redeemed wake. Only a verified DM with
    replyMode answer allows one threaded send_relay_message attempt. Use
@@ -95,7 +96,8 @@ second existing named chat. Confirm its UUID independently against the
 same grant, participant and workspace as the primary. A matching name
 or a `read_named_session` diagnostic alone is insufficient. With `wakeSubscriptionIds`, set this single UUID only for an observer
 or a lead with an explicit `writerEpoch`. A lead's secondary can read
-its own callback only. It cannot reply, triage or act as a writer.
+its own callback. Only the optional staging reply path permits one verified
+response. It cannot triage or act as a writer.
 It must be distinct from every primary, automation, participant and
 other secondary ID. Keep subscriptions pinned to the primary. Do not
 rename, remove or create identities to make a callback work.

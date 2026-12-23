@@ -10,7 +10,7 @@ import { completeFollowUp, manualStamp, reserveFollowUp, type FollowUp } from ".
 
 export type FollowUpTransport = Pick<ChatEventsWorker["options"], "client" | "gate" | "keyring">;
 
-type Purpose = "assignment" | "manual-receipt" | "follow-up" | "pilot-receipt";
+type Purpose = "assignment-recovery" | "assignment" | "manual-receipt" | "follow-up" | "pilot-receipt";
 
 export async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp, at:Date, purpose: Purpose) {
   if (b.agentId === item.recipient || b.agentName === item.name) return;
@@ -19,12 +19,17 @@ export async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: Follo
     // observation. Never use this path for a pilot or outbound reminder.
     if (item.pilotRoot || !item.manualRoot || b.workerPilot) return;
   } else {
-    if (purpose === "assignment" || item.assignmentReceipt) {
+    if (purpose === "assignment" || purpose === "assignment-recovery" || item.assignmentReceipt) {
       if (!b.writerEpoch || b.mode !== "lead" || item.pilotRoot || b.workerPilot ||
           !b.assignmentWorkers?.some(w => w.id === item.recipient && w.name === item.name)) return;
     } else if (item.pilotRoot) await requirePilotWorker(tx,b,at,item.recipient,item.name);
     else if (b.mode!=="lead" || !item.manualProof) return;
-    if (!b.wakeSubscriptionIds?.length || await replyPreference(tx, b.grantId, b.participantId) !== "workspace") return;
+    // Only a prior fenced reminder or assignment can be verified after send consent
+    // is withdrawn. Recovery never reserves or sends another message.
+    const recovering = (purpose === "assignment-recovery" || (purpose === "follow-up" && item.recovery)) &&
+      b.writerEpoch && b.stagingWriterReplies &&
+      b.mode === "lead" && !b.workerPilot && !item.pilotRoot;
+    if (!b.wakeSubscriptionIds?.length || (!recovering && await replyPreference(tx, b.grantId, b.participantId) !== "workspace")) return;
   }
   const row = (await tx.query<{token_ciphertext:string; relaygate_agent_id:string|null; relaycast_workspace_id:string}>(
     `SELECT p.token_ciphertext,p.relaygate_agent_id,p.relaycast_workspace_id
@@ -60,7 +65,7 @@ export async function dispatchRoot(db: Database, transport: FollowUpTransport, b
   // DMs have backing channels. Verify the exact conversation and its
   // immutable participants, then prove the receipt is a root inside it.
   const parent = await via.getMessage(token, item.parent, signal);
-  const workerRoot = purpose === "assignment" || !!item.assignmentReceipt;
+  const workerRoot = purpose === "assignment" || purpose === "assignment-recovery" || !!item.assignmentReceipt;
   if (!parent || parent.id !== item.parent || parent.agentId !== (workerRoot ? item.recipient : b.agentId) || parent.threadId) return;
   const conversations = await via.listConversations(token, [
     {id:b.agentId, name:b.agentName}, {id:item.recipient, name:item.name},

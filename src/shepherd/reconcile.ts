@@ -64,7 +64,11 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
   }
   const canContact = targets && (b.mode === "lead" || pilotOpen(b,now)) && b.wakeSubscriptionIds?.includes(subscriptionId)
     && await replyPreference(tx, b.grantId, b.participantId) === "workspace";
-  const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined, recoveryCursor);
+  // Revocation stops new reminders. Only the fenced staging lead can
+  // still gather prior, committed reminder attempts for receipt checks.
+  const outbound = canContact ? targets : undefined;
+  const sweep = await sweepLedger(tx, b, now, outbound, recoveryCursor,
+    b.stagingWriterReplies && b.writerEpoch && b.mode === "lead" ? targets : outbound);
   if (sweep.fenced) return {health:"writer_fenced",queued:0};
   if (sweep.items.length) {
     await enqueue([Math.floor(now.getTime()/PERIOD),sweep.items], sweep.items.length, sweep);

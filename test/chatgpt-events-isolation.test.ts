@@ -776,11 +776,12 @@ async function reportFixture(t: test.TestContext, watch = {}) {
   return { ...f, ledger, taskId, peer, read, progress, reserve, sent, threaded };
 }
 
-async function assignmentFixture(t: test.TestContext, watch = {}) {
+async function assignmentFixture(t: test.TestContext, watch = {}, replies = false) {
   const f = await reportFixture(t,watch);
   const worker = { id: f.peer.id, name: "test-peer" };
   f.binding.writerEpoch = "1";
   f.binding.assignmentWorkers = [worker];
+  if (replies) f.binding.stagingWriterReplies = true;
   await installTestWriter(f.database, f.binding);
   const { reply, alias } = await f.deliver("Worker available. Do not quote this private request.");
   const parentId = reply.reply_to;
@@ -974,6 +975,20 @@ test("writer assignment sweep settles a lost reply during freeze and sends nothi
   assert.deepEqual(await f.effects(),[{kind:"assignment",state:"sent",evidence_id:"relay-reply:"+receipt}]);
   await run();
   assert.equal(f.posts().length,1);
+});
+
+test("a frozen staging writer can verify a lost assignment after revocation without sending", async t => {
+  const f = await assignmentFixture(t,{},true);
+  f.world.failNext("POST", "/v1/messages/" + f.parentId + "/replies", 503, { after:true });
+  assert.equal((await f.request(f.send)).result.structuredContent.error,"assignment_uncertain");
+  const writer = {binding:f.binding,epoch:"1"};
+  await freezeWriter(f.database,writer);
+  await f.consent(false);
+  const recover = {...f.send,action:"recover",revision:(await f.read()).revision};
+  const receipt = await f.tool("shepherd_assign",recover,"work");
+  assert.equal(receipt.messageId,f.responses()[0]!.id);
+  assert.equal(f.posts().length,1);
+  assert.equal(await advanceWriter(f.database,writer,f.binding),"2");
 });
 
 test("writer assignment reconciles a lost response even during freeze without repeating the send", async t => {
@@ -1412,6 +1427,35 @@ test("fenced lead recovers a previously accepted reply by reference without anot
   assert.deepEqual((await f.database.query("SELECT state,effect_id,evidence_id FROM shepherd_effects")).rows,
     [{state:"sent",effect_id:pending,evidence_id:"relay-reply:"+reply.id}]);
   assert.equal(await advanceWriter(f.database,writer,f.binding),"2");
+});
+
+test("revoking consent prevents new reminders but preserves frozen receipt recovery", async t => {
+  const f = await followUpFixture(t);
+  f.binding.writerEpoch = "1";
+  f.binding.stagingWriterReplies = true;
+  const writer = {binding:f.binding,epoch:"1"};
+  await installTestWriter(f.database,f.binding);
+  f.world.failNext("POST", "/v1/messages/"+f.parent+"/replies", 503, {after:true});
+  f.advance(15*60_000);
+  await f.run();
+  const pending = (await f.read()).details.pendingFollowUp;
+  assert.ok(pending);
+  assert.equal(f.replies().length,1);
+  await freezeWriter(f.database,writer);
+  await f.consent(false);
+  f.advance(15*60_000);
+  await f.run();
+  assert.equal((await f.read()).details.pendingFollowUp,undefined);
+  assert.deepEqual((await f.database.query("SELECT state,effect_id,evidence_id FROM shepherd_effects")).rows,
+    [{state:"sent",effect_id:pending,evidence_id:"relay-reply:"+f.replies()[0]!.id}]);
+  f.binding.writerEpoch = await advanceWriter(f.database,writer,f.binding);
+  f.advance(60*60_000);
+  await f.run();
+  const latest = await f.database.query("SELECT details->>'reason' AS reason FROM shepherd_history WHERE task_id=$1 AND action='wake' ORDER BY recorded_at DESC LIMIT 1", [f.taskId]);
+  assert.equal(latest.rows[0]!.reason,"follow_up");
+  assert.equal(f.replies().length,1);
+  assert.equal((await f.read()).details.followUps,1);
+  assert.equal((await f.database.query("SELECT count(*)::int AS n FROM shepherd_effects")).rows[0]!.n,1);
 });
 
 test("fenced lead sends a verified follow-up only under the installed writer epoch", async t => {

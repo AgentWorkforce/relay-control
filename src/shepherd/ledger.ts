@@ -16,6 +16,7 @@ export type LedgerScope = PilotScope & {
   writerEpoch?: string;
   assignmentWorkers?: readonly {id:string;name:string}[];
   wakeOnlyIdentityId?: string;
+  stagingWriterReplies?: true;
   workspaceId: string;
   userId: string;
   repo: string;
@@ -1006,6 +1007,11 @@ export async function assignmentTarget(tx:SqlExecutor, s:LedgerScope, input:Assi
   if (!s.writerEpoch || s.mode !== "lead" || s.workerPilot || r.details.pilotStamp ||
       closed(r) || !r.owner_agent_id || !r.owner_agent_name || r.revision !== input.revision)
     throw new RelayTaskError(409,"assignment_changed");
+  // Reject unrelated read-back before looking up any worker DM.
+  const prior = r.details.dispatch;
+  if (input.action === "recover" && (prior?.kind !== "manual" || prior.state !== "sending" ||
+      prior.assignmentThread !== input.parentId || prior.receipt || prior.manualProof))
+    throw new RelayTaskError(409,"assignment_changed");
   return {taskId:r.id,revision:r.revision,parent:input.parentId,recipient:r.owner_agent_id,name:r.owner_agent_name};
 }
 
@@ -1264,6 +1270,7 @@ export async function sweepLedger(
   now: Date,
   followUps?: FollowUp[],
   recoveryCursor?: { after?: string },
+  recoveryTargets: FollowUp[] | undefined = followUps,
 ): Promise<{ items: Reminder[]; more: boolean; fenced?: true }> {
   await lockLedger(tx, s);
   const broken = `(t.status='done' OR s.next_wake_at IS NULL OR EXISTS (
@@ -1275,7 +1282,7 @@ export async function sweepLedger(
     // A freeze stops every new wake. Reconstruct committed reminders in a
     // separate bounded read, without modifying their revision or wake time.
     // Settlement still requires the original writer, intent and verified DM.
-    if (followUps) {
+    if (recoveryTargets) {
       const pending = (await tx.query<Row>(`${select} AND s.next_check_at IS NOT NULL
         AND s.next_wake_at <= $5 AND s.details ? 'pendingFollowUp'
         AND NOT (s.details ? 'pilotStamp') AND NOT ${broken}
@@ -1286,7 +1293,7 @@ export async function sweepLedger(
       for (const r of pending) {
         if (!r.details.pendingFollowUp || reason(r, now) !== "reconcile_follow_up" || evidence(r).pending) continue;
         const root = confirmedManual(r);
-        if (root) followUps.push({...root, revision:r.revision - 1, recovery:{
+        if (root) recoveryTargets.push({...root, revision:r.revision - 1, recovery:{
           id:r.details.pendingFollowUp, generation:r.details.generation, sequence:r.details.sequence + 1,
         }});
       }
