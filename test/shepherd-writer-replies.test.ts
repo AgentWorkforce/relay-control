@@ -100,6 +100,16 @@ for (const expired of [false,true]) test("operator recovers an independently ver
   sent.text="different text";
   await assert.rejects(recover,/writer_fenced/);
   sent.text=input.text;
+  // Keep the displayed sender and exact text intact. Neither proves the
+  // remote sender identity or that this receipt belongs to the original DM.
+  const {agent_id,thread_id}=sent;
+  assert.equal(thread_id,proof.parent);
+  sent.agent_id=proof.peerId;
+  await assert.rejects(recover,/wake_receipt_unverified/);
+  sent.agent_id=agent_id;
+  sent.thread_id=null;
+  await assert.rejects(recover,/wake_receipt_unverified/);
+  sent.thread_id=thread_id;
   assert.deepEqual(await f.receipts(),[{event_id:canonical,receipt_id:null}]);
   assert.deepEqual(await recover(),{journal:expired?"expired":"recorded"});
   assert.deepEqual(await f.receipts(),[{event_id:canonical,receipt_id:"relay-reply:"+sent.id}]);
