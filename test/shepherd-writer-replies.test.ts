@@ -1,3 +1,4 @@
+import { recoverWakeReceipt } from "../src/shepherd/wake-receipt.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
@@ -72,7 +73,7 @@ test("freeze after a read prevents both the reservation and the external send",a
   assert.deepEqual(await f.receipts(),[]);
 });
 
-test("uncertain writer reply blocks resend and transfer even after the callback expires",async t=>{
+for (const expired of [false,true]) test("operator recovers an independently verified reply without resend, expired journal="+expired,async t=>{
   const f=await setup(t);
   const {alias,reply,canonical}=await f.deliver("status?");
   const event=await f.get(alias,"work");
@@ -87,8 +88,26 @@ test("uncertain writer reply blocks resend and transfer even after the callback 
   assert.equal(f.world.messages.size,before+1);
   assert.deepEqual(await f.receipts(),[{event_id:canonical,receipt_id:null}]);
   f.advance(3600000);
+  await f.database.exec("DROP TRIGGER fail_record ON mcp_chat_events");
+  const sent=[...f.world.messages.values()].find(m=>m.agent_name===f.agent)!;
+  const proof={event:canonical,subscription:f.subscription.id,conversation:event.data.conversationId,
+    peerId:event.data.senderAgentId,peerName:event.data.from,parent:event.data.messageId,receipt:sent.id};
+  const recover=()=>recoverWakeReceipt(f.database,f.worker.options,f.binding,proof);
+  await assert.rejects(recover,/wake_receipt_unverified/);
   await freezeWriter(f.database,f.writer);
   await assert.rejects(advanceWriter(f.database,f.writer,f.binding),/unresolved_effect/);
+  if(expired) await f.database.query("DELETE FROM mcp_chat_events WHERE id=$1",[canonical]);
+  sent.text="different text";
+  await assert.rejects(recover,/writer_fenced/);
+  sent.text=input.text;
+  assert.deepEqual(await f.receipts(),[{event_id:canonical,receipt_id:null}]);
+  assert.deepEqual(await recover(),{journal:expired?"expired":"recorded"});
+  assert.deepEqual(await f.receipts(),[{event_id:canonical,receipt_id:"relay-reply:"+sent.id}]);
+  const journal=await f.database.query("SELECT wake_reply_message_id FROM mcp_chat_events WHERE id=$1",[canonical]);
+  assert.deepEqual(journal.rows,expired?[]:[{wake_reply_message_id:sent.id}]);
+  await assert.rejects(recover);
+  assert.equal(f.world.messages.size,before+1);
+  assert.equal(await advanceWriter(f.database,f.writer,f.binding),"2");
 });
 
 test("writer never replies to worker reports, reply chains, private drafts or unverified senders",async t=>{

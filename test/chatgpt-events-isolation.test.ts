@@ -1414,6 +1414,35 @@ test("fenced lead recovers a previously accepted reply by reference without anot
   assert.equal(await advanceWriter(f.database,writer,f.binding),"2");
 });
 
+test("revoking consent prevents new reminders but preserves frozen receipt recovery", async t => {
+  const f = await followUpFixture(t);
+  f.binding.writerEpoch = "1";
+  f.binding.stagingWriterReplies = true;
+  const writer = {binding:f.binding,epoch:"1"};
+  await installTestWriter(f.database,f.binding);
+  f.world.failNext("POST", "/v1/messages/"+f.parent+"/replies", 503, {after:true});
+  f.advance(15*60_000);
+  await f.run();
+  const pending = (await f.read()).details.pendingFollowUp;
+  assert.ok(pending);
+  assert.equal(f.replies().length,1);
+  await freezeWriter(f.database,writer);
+  await f.consent(false);
+  f.advance(15*60_000);
+  await f.run();
+  assert.equal((await f.read()).details.pendingFollowUp,undefined);
+  assert.deepEqual((await f.database.query("SELECT state,effect_id,evidence_id FROM shepherd_effects")).rows,
+    [{state:"sent",effect_id:pending,evidence_id:"relay-reply:"+f.replies()[0]!.id}]);
+  f.binding.writerEpoch = await advanceWriter(f.database,writer,f.binding);
+  f.advance(60*60_000);
+  await f.run();
+  const latest = await f.database.query("SELECT details->>'reason' AS reason FROM shepherd_history WHERE task_id=$1 AND action='wake' ORDER BY recorded_at DESC LIMIT 1", [f.taskId]);
+  assert.equal(latest.rows[0]!.reason,"follow_up");
+  assert.equal(f.replies().length,1);
+  assert.equal((await f.read()).details.followUps,1);
+  assert.equal((await f.database.query("SELECT count(*)::int AS n FROM shepherd_effects")).rows[0]!.n,1);
+});
+
 test("fenced lead sends a verified follow-up only under the installed writer epoch", async t => {
   const f = await followUpFixture(t);
   f.binding.writerEpoch = "1";

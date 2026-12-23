@@ -172,6 +172,41 @@ strict migration manifest intentionally rejects the extra trigger after
 installation. Never disable the guard to pass a check. Keep imports on
 a separate clean target unless the manifest policy is reviewed separately.
 
+### Accepted DM without a local receipt
+
+1. Stop senders and freeze the original epoch. Keep that lane and its
+   resolved configuration. Do not replay, resubscribe or rotate any pin.
+2. Obtain the original canonical event ID and subscription ID from the
+   delivery records and an independent Relay receipt linked to this send
+   by transport evidence. Confirm the receipt belongs to this event.
+   A similar reply, elapsed time or a matching message body alone does
+   not establish that relationship. Without this evidence keep the hold.
+3. In a separately authorized operator process, use the original binding
+   and the same trusted transport as the reminder reconciler. Call
+   [recoverWakeReceipt](../src/shepherd/wake-receipt.ts) with the operator
+   database, transport, resolved binding and the evidence shown below.
+   No callback credential, user-provided text, runtime grants or new
+   message are involved. Never expose this operation through MCP.
+
+   ```ts
+   const result = await recoverWakeReceipt(operatorDb, transport, binding, {
+     event, subscription, conversation, peerId, peerName, parent, receipt,
+   });
+   ```
+
+4. The helper authenticates the original sender and independently reads
+   the exact pair, root and reply. It recomputes the original intent
+   from the read-back text. The frozen writer, pin, reservation and
+   retained journal must all match. One transaction updates the journal
+   and records the single positive receipt. An expired journal returns
+   `journal: "expired"` and is never recreated. Retain the evidence and
+   verify the exact receipt in the private journal before any transfer.
+   A mismatch or error leaves the hold. The tests simulate lost receipt
+   commits both with and without the event row.
+5. Revoking reply consent stops new reminders. Pending reminders still
+   use read-only receipt reconciliation for this staging setting, even
+   while frozen. They never use the operator wake reply helper.
+
 Grant the two wake functions separately from worker
 assignment functions. Never grant runtime table access or trigger ownership.
 Older installations need a reviewed upgrade before using this path.

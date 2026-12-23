@@ -1,3 +1,4 @@
+import { wakeReplyDigest } from "../../shepherd/wake-receipt.js";
 import { fenceWakeReply } from "../../shepherd/effect-fence.js";
 import { TRIAGE_TOOL, triageEnabled, triageSubject, triageEvent } from "../../shepherd/event-triage.js";
 import { EVENT_WORKSPACE, READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "./workspace.js";
@@ -436,9 +437,9 @@ export async function wakeTool(
     const proof = binding.writerEpoch === undefined ? undefined : {
       senderId: binding.agentId, conversationId: z.string().min(1).parse(event.data.conversationId),
     };
-    const digest = hashSecret(JSON.stringify(["wake-reply:v1", row.event_id, row.subscription_id,
+    const digest = wakeReplyDigest(row.event_id, row.subscription_id,
       row.relaycast_workspace_id, binding.agentId, event.data.conversationId, event.data.senderAgentId,
-      input.reply_to, input.text]));
+      input.reply_to, input.text);
     const sent = await relayService(context).send(
       { as: input.as, to: input.to, text: input.text, reply_to: input.reply_to, idempotency_key: row.event_id },
       row.event_id,

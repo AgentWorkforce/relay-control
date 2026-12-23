@@ -24,7 +24,11 @@ export async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: Follo
           !b.assignmentWorkers?.some(w => w.id === item.recipient && w.name === item.name)) return;
     } else if (item.pilotRoot) await requirePilotWorker(tx,b,at,item.recipient,item.name);
     else if (b.mode!=="lead" || !item.manualProof) return;
-    if (!b.wakeSubscriptionIds?.length || await replyPreference(tx, b.grantId, b.participantId) !== "workspace") return;
+    // Only a prior fenced reminder can be verified after send consent
+    // is withdrawn. Recovery never reserves or sends another message.
+    const recovering = purpose === "follow-up" && item.recovery && b.writerEpoch && b.stagingWriterReplies &&
+      b.mode === "lead" && !b.workerPilot && !item.pilotRoot;
+    if (!b.wakeSubscriptionIds?.length || (!recovering && await replyPreference(tx, b.grantId, b.participantId) !== "workspace")) return;
   }
   const row = (await tx.query<{token_ciphertext:string; relaygate_agent_id:string|null; relaycast_workspace_id:string}>(
     `SELECT p.token_ciphertext,p.relaygate_agent_id,p.relaycast_workspace_id
