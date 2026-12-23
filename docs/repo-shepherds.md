@@ -131,6 +131,24 @@ not poll GitHub, contact agents or update tasks.
   due now. `withoutVisibleAssignee` includes hidden assignments, so verify
   ownership before assigning work. A due checkpoint says nothing about
   whether a worker has replied.
+- `wakeHealth.subscriptions` follows the configured pin order, starting at 1.
+  No pins returns `wakeHealth: null`. A missing pin is absent or outside
+  this chat's current scope. An inactive pin is visible but ineligible.
+  Active pins show callbacks whose first send started in the last hour
+  (exclusive `from`, inclusive `through`, UTC). `accepted` counts delivered
+  callbacks once across retries. `firstReads` counts callbacks claimed via
+  the wake proof. `stalledUnread` counts accepted callbacks still unread
+  at proof expiry. `lastStartedAt` and `lastReadAt` cover that cohort only.
+  When several subscriptions read one event, its single read timestamp
+  cannot be attributed to one subscription. Each gets a read count and
+  a `sharedReadTimes` count, and that timestamp is excluded from `lastReadAt`.
+  Relay message totals cover DMs. A sender-filtered pin remains active
+  for matching DMs. General reconciliation requires an unfiltered pin.
+  Channel messages and reconciliation reminders appear separately under
+  `channel` and `reconciliation` when present.
+  If a PR pin has stalled callbacks while workflow reads continue, check
+  the PR automation and reconcile open PRs against GitHub. An accepted
+  callback alone gives no evidence of triage or a reply.
 - `github.lastAttempt` and `lastComplete` distinguish a recent attempt
   from a completed rotation. `ageSeconds` measures time since completion.
   Only `coverage=complete` supplies `verified` counts. Disabled, denied,
