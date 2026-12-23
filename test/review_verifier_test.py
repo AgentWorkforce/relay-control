@@ -89,7 +89,17 @@ class ReviewTest(unittest.TestCase):
     def test_both_synthetic_checks_are_mandatory(self):
         shell = review.command("test", IMAGE, 3, "control")[-4]
         for suite in ("response-policy-synthetic", "core-observation-enrollment"):
+            self.assertTrue((ROOT / "test" / (suite + ".test.mjs")).is_file())
             self.assertIn("node --test --test-concurrency=1 test/" + suite + ".test.mjs", shell.splitlines())
+
+    def test_control_does_not_delegate_checks_to_package_scripts(self):
+        shell = review.command("test", IMAGE, 3, "control")[-4]
+        control = shell.split("[[ $lane = control", 1)[1]
+        self.assertIn("./node_modules/.bin/tsc -p tsconfig.json --noEmit", control.splitlines())
+        self.assertIn("POSTGRES_ADMIN_URL=postgres://postgres@127.0.0.1:5432/postgres "
+                      "bash scripts/test-postgres-suites.sh", control.splitlines())
+        self.assertEqual([line for line in control.splitlines() if "npm " in line],
+                         ["npm ci --offline --ignore-scripts --no-audit --no-fund"])
 
     def test_native_cluster_stops_on_api_failure(self):
         native = runpy.run_path(str(ROOT / "scripts/review-native.py"))

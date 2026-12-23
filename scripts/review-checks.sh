@@ -18,7 +18,8 @@ if [[ $lane = cloud ]]; then
 fi
 [[ $lane = control && $(postgres --version) = 'postgres (PostgreSQL) 15.'* ]]
 npm ci --offline --ignore-scripts --no-audit --no-fund
-npm run typecheck
+# Keep the Control commands independent of candidate package scripts.
+./node_modules/.bin/tsc -p tsconfig.json --noEmit
 python3 -m unittest discover -s agent/test -v
 node --test --test-concurrency=1 test/response-policy-synthetic.test.mjs
 node --test --test-concurrency=1 test/core-observation-enrollment.test.mjs
@@ -33,4 +34,4 @@ export PGDATA=/work/postgres
 initdb --username=postgres --auth=trust --no-locale --encoding=UTF8
 pg_ctl -l /work/postgres.log -o '-h 127.0.0.1 -k /tmp -c max_locks_per_transaction=256' -w start
 trap 'pg_ctl -m immediate -w stop' EXIT
-POSTGRES_ADMIN_URL=postgres://postgres@127.0.0.1:5432/postgres npm run test:postgres
+POSTGRES_ADMIN_URL=postgres://postgres@127.0.0.1:5432/postgres bash scripts/test-postgres-suites.sh
