@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { decryptSecret, encryptSecret, secureEqual, type EncryptionKeyring } from "../crypto.js";
+import { lockUser } from "../tenancy.js";
+import { decryptSecret, encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { normalizeDesktopSourceId } from "../desktop-source-id.js";
 import {
-  CLAUDE_ATTESTATION_MAX_PROOF_BYTES, ClaudeAttestationError, isClaudeToolUseId, postgresClaudeHandoffStore,
+  type ClaudeSenderBinding, CLAUDE_ATTESTATION_MAX_PROOF_BYTES, ClaudeAttestationError, isClaudeToolUseId, postgresClaudeHandoffStore,
   verifyClaudeHandoff,
 } from "../mcp/claude-attestation.js";
 import { nativeContextRefusalReason } from "../mcp/native-context-refusal.js";
@@ -14,6 +15,7 @@ import {
 } from "../mcp/copilot-attestation.js";
 import { MessagingHttpError } from "./http.js";
 import { createRelaycastClient, RelaycastCallError, type RelaycastClient } from "./relaycast.js";
+import { workerTable, launchReceipts, currentSpawnedNodeClaim, verifySpawnedDesktopActor } from "./spawned-desktop-actors.js";
 
 /**
  * Desktop identity sync, ported from Cloud's
@@ -69,6 +71,9 @@ export const CLAUDE_ATTESTATION_ASYNC_HANDOFF_CAPABILITY_VERSION = 1;
 export const DESKTOP_IDENTITY_CAPABILITIES = {
   native_session_identity: NATIVE_SESSION_IDENTITY_CAPABILITY_VERSION,
   codex_active_sender: 1,
+  spawned_native_session_identity: 1,
+  provider_native_session_identity: 1,
+  claude_active_alias: 1,
   claude_session_attestation: CLAUDE_SESSION_ATTESTATION_CAPABILITY_VERSION,
   copilot_session_attestation: COPILOT_SESSION_ATTESTATION_CAPABILITY_VERSION,
   cursor_session_attestation: CURSOR_SESSION_ATTESTATION_CAPABILITY_VERSION,
@@ -99,7 +104,13 @@ const identity = z.object({
   // Accepted for Cloud wire compatibility; self-host has no Claude web-session binding.
   web_session_id: z.string().max(200).optional(),
   native_session: nativeSession.optional(),
-}).strict().refine(value => value.address.startsWith(`${value.name}@`), { message: "address must belong to name" });
+  spawn_invocation_id: z.string().min(1).max(256).optional(),
+  spawn_node_id: z.string().regex(/^[A-Za-z0-9._:-]{1,200}$/).optional(),
+}).strict().refine(value => value.address.startsWith(`${value.name}@`), { message: "address must belong to name" })
+  .refine(value => !value.spawn_invocation_id || !!value.spawn_node_id)
+  .refine(value => !value.spawn_node_id || (!value.web_session_id &&
+    (value.native_session?.kind === "codex" || (value.native_session?.kind === "claude" && !!value.spawn_invocation_id))),
+    { message: "a spawned identity requires a native Codex thread or a receipted Claude session" });
 
 const attestationKey = z.object({
   kid: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
@@ -115,6 +126,7 @@ const syncBody = z.object({
   identities: z.array(identity).max(200),
   // Omitted: the registered key is unchanged. null: removed. A key: replaced.
   attestation_key: attestationKey.nullable().optional(),
+  claude_attestation_version: z.literal(2).optional(),
 }).strict();
 
 /** Exactly one of: a proof, an async declare, or a marker for a call no proof is coming for. */
@@ -139,7 +151,8 @@ type Identity = z.infer<typeof identity>;
 type AttestationKey = z.infer<typeof attestationKey>;
 
 type Access = {
-  principal: { userId: string; scopes: string[]; pendingHandoff?: boolean; handoff?: boolean; tokenFamilyId?: string };
+  token?: string;
+  principal: { sessionId?: string; userId: string; scopes: string[]; pendingHandoff?: boolean; handoff?: boolean; tokenFamilyId?: string };
   workspace: { id: string; organizationId: string; relaycastWorkspaceId: string; relaycastApiKey: string };
 };
 
@@ -156,7 +169,7 @@ class SyncError extends Error {
   }
 }
 
-type Verified = Identity & { remoteId: string };
+type Verified = Identity & { remoteId: string; nodeClaimId?: string; spawnId?: string };
 type Skipped = { agent_id: string; reason: "unverified" | "not_owned" | "invalid_codex_sender" };
 /** Why one identity was skipped: the public reason plus the failed check (logged only, never returned). */
 type SkipCause = { reason: Skipped["reason"]; check: string; status?: number };
@@ -226,7 +239,7 @@ async function verifyGated(
 }
 
 async function verify(
-  client: RelaycastClient, access: Access, items: Identity[], gate: RelaycastClient | undefined,
+  database: SqlExecutor, client: RelaycastClient, access: Access, items: Identity[], gate: RelaycastClient | undefined,
   log: DesktopIdentityLog | undefined, sourceId: string,
 ): Promise<{ verified: Verified[]; skipped: Skipped[] }> {
   const owner = ownerHash(access.principal.userId);
@@ -235,6 +248,8 @@ async function verify(
   // A full-source snapshot can briefly retain an orphaned or duplicate sender.
   // Omit those roles without preventing unrelated identities/token rotations.
   // Never choose an arbitrary winner from ambiguous registrations or senders.
+  const receiptsByNode = new Map<string, Awaited<ReturnType<typeof launchReceipts>>>();
+  const workerSessions = new Map<string, number>();
   const registrations = new Map<string, number>();
   const senders = new Map<string, number>();
   const senderAddresses = new Map<string, number>();
@@ -255,6 +270,7 @@ async function verify(
       addresses.add(item.address);
       agents.add(item.agent_id);
       if (native?.kind === "codex") count(registrations, native.id);
+      if (native?.kind === "codex" || native?.kind === "claude") count(workerSessions, `${native.kind}:${native.id}`);
     }
   }
   const skip = (item: Identity, cause: SkipCause) => {
@@ -267,6 +283,50 @@ async function verify(
   };
   for (const item of items) {
     const native = item.native_session;
+    if (item.spawn_node_id) {
+      if (gate || (native?.kind !== "codex" && native?.kind !== "claude") ||
+          workerSessions.get(`${native.kind}:${native.id}`) !== 1 || (native.kind === "codex" && senders.has(native.id))) {
+        skip(item, { reason: "unverified", check: "spawn_scope" });
+        continue;
+      }
+      const scope = { workspaceId: access.workspace.id, userId: access.principal.userId,
+        relayWorkspaceId: access.workspace.relaycastWorkspaceId };
+      const nodeClaimId = await currentSpawnedNodeClaim(database, scope, item.spawn_node_id);
+      if (!nodeClaimId) {
+        skip(item, { reason: "not_owned", check: "spawn_node_claim" });
+        continue;
+      }
+      let spawnId: string | undefined;
+      if (item.spawn_invocation_id) {
+        const receipts = receiptsByNode.get(item.spawn_node_id) ?? await launchReceipts(
+          database, scope, item.spawn_node_id,
+          items.flatMap(i => i.spawn_node_id === item.spawn_node_id && i.spawn_invocation_id ? [i.spawn_invocation_id] : []),
+        );
+        receiptsByNode.set(item.spawn_node_id, receipts);
+        const matches = receipts
+          .filter(r => r.invocation_id === item.spawn_invocation_id);
+        const receipt = matches[0];
+        if (matches.length !== 1 || !receipt || receipt.kind !== native.kind || receipt.agent_id !== item.agent_id ||
+            receipt.name !== item.name || receipt.address !== item.address) {
+          skip(item, { reason: "not_owned", check: "spawn_receipt" });
+          continue;
+        }
+        spawnId = receipt.spawn_id;
+      } else if ((await database.query(
+        "SELECT 1 FROM relay_spawns WHERE relaycast_workspace_id=$1 AND worker_id=$2 LIMIT 1",
+        [scope.relayWorkspaceId, item.agent_id])).rows.length) {
+        // A journaled launch cannot opt down to the legacy Codex path.
+        skip(item, { reason: "not_owned", check: "spawn_receipt_missing" });
+        continue;
+      }
+      if (!await verifySpawnedDesktopActor(client, access.workspace.relaycastApiKey, scope.relayWorkspaceId, item.spawn_node_id,
+        { agentId: item.agent_id, name: item.name, address: item.address, token: item.token })) {
+        skip(item, { reason: "unverified", check: "spawn_agent" });
+        continue;
+      }
+      verified.push({ ...item, remoteId: item.agent_id, nodeClaimId, spawnId });
+      continue;
+    }
     if (native?.kind === "codex_sender") {
       const check = senders.get(native.id) !== 1 ? "codex_sender_ambiguous"
         : registrations.get(native.id) !== 1 ? "codex_sender_registration"
@@ -314,7 +374,7 @@ async function verify(
   }
   // The registration can fail credential verification even for a structurally
   // valid pair. Never store a sender with no admitted canonical registration.
-  const admitted = new Set(verified.flatMap(item => item.native_session?.kind === "codex" ? [item.native_session.id] : []));
+  const admitted = new Set(verified.flatMap(item => !item.nodeClaimId && item.native_session?.kind === "codex" ? [item.native_session.id] : []));
   for (let index = verified.length - 1; index >= 0; index--) {
     const item = verified[index]!;
     if (item.native_session?.kind === "codex_sender" && !admitted.has(item.native_session.id)) {
@@ -333,18 +393,59 @@ async function replace(
   rows: Verified[],
   key: AttestationKey | null | undefined,
   codexSenderThreads: string[] = [],
+  claudeVersion?: 2,
 ): Promise<void> {
   const { workspace, principal } = access;
   await database.transaction(async (tx: SqlExecutor) => {
+    // Credential changes lock the user before revoking sessions and
+    // clearing bindings. Never restore a worker with a pre-revocation PUT.
+    const hasWorker = rows.some(row => row.nodeClaimId);
+    if (hasWorker) await lockUser(tx, principal.userId);
     // Serialize syncs for one owner+source.
     await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`desktop-identities:${workspace.id}:${principal.userId}:${sourceId}`]);
-    if (rows.length > 0) {
+    if (hasWorker) {
+      const live = access.token && principal.sessionId && principal.tokenFamilyId &&
+        (await tx.query(`SELECT id FROM token_sessions
+          WHERE id=$1 AND user_id=$2 AND organization_id=$3 AND workspace_id=$4
+            AND token_family_id=$5 AND access_token_hash=$6 AND revoked_at IS NULL
+            AND access_token_expires_at > clock_timestamp() AND 'cli:auth'=ANY(scopes)
+          FOR SHARE`, [principal.sessionId, principal.userId, workspace.organizationId,
+          workspace.id, principal.tokenFamilyId, hashSecret(access.token)])).rows[0];
+      if (!live) throw new SyncError(401, "unauthorized", "Desktop session is no longer current.");
+    }
+    const ordinary = rows.filter(row => !row.nodeClaimId);
+    await tx.query("DELETE FROM spawned_claude_actors WHERE workspace_id=$1 AND user_id=$2 AND source_id=$3",
+      [workspace.id, principal.userId, sourceId]);
+    await tx.query("DELETE FROM spawned_desktop_actors WHERE workspace_id=$1 AND user_id=$2 AND source_id=$3",
+      [workspace.id, principal.userId, sourceId]);
+    for (const row of rows) {
+      if (!row.nodeClaimId) continue;
+      if (row.spawnId) {
+        // A launch may have been released during remote token verification.
+        // Do not acknowledge a stale row in the accepted snapshot.
+        const current = await tx.query(`SELECT l.id FROM relay_spawns l
+          JOIN fleet_node_owners n ON n.id=$2 AND n.node_id=l.node_id AND n.created_at<=l.created_at
+          WHERE l.id=$1 AND l.state='ready' AND l.worker_id=$3 AND l.invocation_id=$4
+            AND l.workspace_id=$5 AND l.user_id=$6 AND l.relaycast_workspace_id=$7
+            AND l.cli=$8 AND l.worker_address=$9 AND l.agent_name=$10
+            AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id=l.id)
+          FOR SHARE OF n,l`, [row.spawnId, row.nodeClaimId, row.remoteId, row.spawn_invocation_id,
+          workspace.id, principal.userId, workspace.relaycastWorkspaceId, row.native_session!.kind, row.address, row.name]);
+        if (!current.rows.length) throw new SyncError(409, "identity_conflict", "Launch changed during sync.");
+      }
+      await tx.query(`INSERT INTO ${workerTable(row.native_session!.kind)}
+        (node_claim_id, workspace_id, user_id, relaycast_workspace_id, source_id, thread_id, agent_id, name, address, token_ciphertext, spawn_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [row.nodeClaimId, workspace.id, principal.userId, workspace.relaycastWorkspaceId, sourceId,
+        row.native_session!.id, row.remoteId, row.name, row.address, encryptSecret(row.token, keyring.active), row.spawnId ?? null]);
+    }
+    if (ordinary.length > 0) {
       const conflict = await tx.query<{ id: string }>(
         `SELECT id FROM desktop_relay_identities
           WHERE relaycast_workspace_id = $1 AND agent_remote_id = ANY($2::text[])
             AND NOT (workspace_id = $3 AND user_id = $4 AND source_id = $5)
           LIMIT 1`,
-        [workspace.relaycastWorkspaceId, rows.map(row => row.remoteId), workspace.id, principal.userId, sourceId],
+        [workspace.relaycastWorkspaceId, ordinary.map(row => row.remoteId), workspace.id, principal.userId, sourceId],
       );
       if (conflict.rows.length > 0) {
         throw new SyncError(409, "identity_conflict", "That relay identity is already synced by another owner or desktop.");
@@ -354,9 +455,9 @@ async function replace(
       `DELETE FROM desktop_relay_identities
         WHERE workspace_id = $1 AND user_id = $2 AND source_id = $3
           AND NOT (agent_remote_id = ANY($4::text[]) AND relaycast_workspace_id = $5)`,
-      [workspace.id, principal.userId, sourceId, rows.map(row => row.remoteId), workspace.relaycastWorkspaceId],
+      [workspace.id, principal.userId, sourceId, ordinary.map(row => row.remoteId), workspace.relaycastWorkspaceId],
     );
-    for (const row of rows) {
+    for (const row of ordinary) {
       await tx.query(
         `INSERT INTO desktop_relay_identities
            (id, workspace_id, organization_id, user_id, relaycast_workspace_id, source_id, agent_name,
@@ -379,7 +480,9 @@ async function replace(
         [
           workspace.id, workspace.organizationId, principal.userId, workspace.relaycastWorkspaceId, sourceId,
           row.name, row.remoteId, row.address, encryptSecret(row.token, keyring.active),
-          row.native_session?.kind ?? null, row.native_session?.id ?? null, randomUUID(),
+          // Keep the negotiated proof mode on the same row as its SID and credential.
+          row.native_session?.kind === "claude" && claudeVersion === 2 ? "claude_bound" : row.native_session?.kind ?? null,
+          row.native_session?.id ?? null, randomUUID(),
         ],
       );
     }
@@ -424,9 +527,10 @@ export async function syncDesktopIdentities(input: {
   identities: Identity[];
   /** Omitted: the registered key stays. null: it is removed. A key: it is replaced. Ignored with no identities (cleared). */
   attestationKey?: AttestationKey | null;
+  claudeVersion?: 2;
   /** Logs each skipped identity ("desktop identity skipped"); never given the token. */
   log?: DesktopIdentityLog;
-}): Promise<{ synced: number; skipped?: Skipped[]; identities: DesktopIdentityLink[] }> {
+}): Promise<{ synced: number; claude_attestation_version?: 2; skipped?: Skipped[]; identities: DesktopIdentityLink[] }> {
   const { access } = input;
   const source = normalizeDesktopSourceId(input.sourceId);
   if (input.identities.length === 0) {
@@ -437,15 +541,16 @@ export async function syncDesktopIdentities(input: {
   if (!access.workspace.relaycastWorkspaceId || !access.workspace.relaycastApiKey) {
     throw new SyncError(409, "relay_not_connected", "This workspace is not connected to Agent Relay.");
   }
-  const { verified, skipped } = await verify(input.client, access, input.identities, input.gate, input.log, source);
+  const { verified, skipped } = await verify(input.database, input.client, access, input.identities, input.gate, input.log, source);
   const senderThreads = [...new Set(input.identities.flatMap(item =>
     item.native_session?.kind === "codex_sender" ? [item.native_session.id] : []))];
-  await replace(input.database, input.keyring, access, source, verified, input.attestationKey, senderThreads);
+  await replace(input.database, input.keyring, access, source, verified, input.attestationKey, senderThreads, input.claudeVersion);
   const syncedIds = new Set(verified.map(item => item.remoteId));
   const skippedById = new Map(skipped.filter(item => !syncedIds.has(item.agent_id)).map(item => [item.agent_id, item]));
   const links = await desktopIdentityLinks(input.database, access.workspace.id, access.principal.userId, source);
   return {
     synced: verified.length,
+    ...(input.claudeVersion && verified.some(row => !row.nodeClaimId && row.native_session?.kind === "claude") ? { claude_attestation_version: input.claudeVersion } : {}),
     ...(skippedById.size > 0 ? { skipped: [...skippedById.values()] } : {}),
     identities: reportLinks(verified.map(row => row.remoteId), links),
   };
@@ -536,15 +641,33 @@ export async function handleDesktopIdentityRoutes(
     const source = parsedSourceId.data;
     try {
       const rows = await deps.database.query<{ agent_remote_id: string }>(
-        `SELECT agent_remote_id FROM desktop_relay_identities
-          WHERE workspace_id = $1 AND user_id = $2 AND source_id = $3 AND relaycast_workspace_id = $4
-          ORDER BY created_at, agent_remote_id`,
+        `SELECT agent_remote_id FROM (
+           SELECT agent_remote_id, created_at FROM desktop_relay_identities
+            WHERE workspace_id=$1 AND user_id=$2 AND source_id=$3 AND relaycast_workspace_id=$4
+           UNION ALL
+           SELECT agent_id, NULL FROM spawned_claude_actors
+            WHERE workspace_id=$1 AND user_id=$2 AND source_id=$3 AND relaycast_workspace_id=$4
+           UNION ALL
+           SELECT agent_id, NULL FROM spawned_desktop_actors
+            WHERE workspace_id=$1 AND user_id=$2 AND source_id=$3 AND relaycast_workspace_id=$4
+         ) actors ORDER BY created_at, agent_remote_id`,
         [access.workspace.id, access.principal.userId, source, access.workspace.relaycastWorkspaceId],
       );
       const links = await desktopIdentityLinks(deps.database, access.workspace.id, access.principal.userId, source);
+      const params = new URL(request.url ?? "/", "http://local").searchParams;
+      const node = params.get("spawn_node_id");
+      const requested = params.getAll("spawn_invocation_id");
+      const valid = requested.length <= 200 && requested.every(id => id.length > 0 && id.length <= 256);
+      const receipts = valid && !deps.relaygatePublicUrl && node && /^[A-Za-z0-9._:-]{1,200}$/.test(node)
+        ? await launchReceipts(deps.database, { workspaceId: access.workspace.id, userId: access.principal.userId,
+          relayWorkspaceId: access.workspace.relaycastWorkspaceId }, node, requested.length ? requested : undefined) : undefined;
       deps.json(response, 200, {
+        ...(receipts && { spawn_receipts: receipts.map(({ spawn_id: _id, ...row }) => row) }),
         identities: reportLinks(rows.rows.map(row => row.agent_remote_id), links),
-        capabilities: DESKTOP_IDENTITY_CAPABILITIES,
+        capabilities: {
+          ...DESKTOP_IDENTITY_CAPABILITIES,
+          spawned_native_session_identity: deps.relaygatePublicUrl ? undefined : 1,
+        },
       }, true);
     } catch {
       throw new MessagingHttpError(502, "upstream_unavailable", "Desktop identity links are unavailable");
@@ -571,6 +694,7 @@ export async function handleDesktopIdentityRoutes(
       sourceId: parsed.data.source_id,
       identities: parsed.data.identities,
       attestationKey: parsed.data.attestation_key,
+      claudeVersion: parsed.data.claude_attestation_version,
       log: deps.log ?? defaultLog,
     });
     deps.json(response, 200, result, true);
@@ -909,6 +1033,8 @@ export async function verifyDesktopIdentity(input: {
   userId: string;
   relaycastWorkspaceId: string;
   row: DesktopIdentityRow;
+  /** Claude v2 needs authenticated rename markers on both the sender and its original link. */
+  requireClaudeBinding?: boolean;
   /** Only the internal native Codex DM selector may authenticate this role. */
   allowCodexSender?: boolean;
   /** Self-host workspace id, logged with a rejected gate identity when known. */
@@ -942,7 +1068,10 @@ export async function verifyDesktopIdentity(input: {
     }
     const [whoami, remote] = await Promise.allSettled([
       input.gate.whoami(token),
-      input.client.getAgent(input.relaycastApiKey, row.agentName),
+      // A name lookup can refer to a replacement. For Claude v2, read
+      // markers through the same credential as the gate identity proof.
+      input.requireClaudeBinding ? input.gate.authenticatedAgent(token)
+        : input.client.getAgent(input.relaycastApiKey, row.agentName),
     ]);
     if (whoami.status === "rejected") {
       if (refused(whoami.reason)) {
@@ -961,12 +1090,19 @@ export async function verifyDesktopIdentity(input: {
       [who.agentId !== row.agentRemoteId, "whoami_agent_id"],
       [who.name !== row.agentName, "whoami_name"],
       [who.userId !== null && who.userId !== input.userId, "whoami_user_id"],
-      [carded !== null && carded !== row.agentRemoteId, "card_relaygate_agent_id"],
+      [(input.requireClaudeBinding || carded !== null) && carded !== row.agentRemoteId, "card_relaygate_agent_id"],
+      [!!input.requireClaudeBinding && remote.value?.name !== row.agentName, "authenticated_name"],
+      [!!input.requireClaudeBinding && !!remote.value && "workspaceId" in remote.value &&
+        remote.value.workspaceId !== null && remote.value.workspaceId !== input.relaycastWorkspaceId, "authenticated_workspace"],
     ]);
     if (failed) {
       return reject(DESKTOP_IDENTITY_MESSAGES.gone, { reason: failed === "whoami_user_id" ? "not_owned" : "unverified", check: failed });
     }
-    return verifiedLink(row, token, remote.value?.metadata);
+    const verified = verifiedLink(row, token, remote.value?.metadata);
+    if (input.requireClaudeBinding && remote.value && "status" in remote.value && remote.value.status === "released") {
+      return { ...verified, released: true };
+    }
+    return verified;
   }
   let agent;
   try {
@@ -1003,14 +1139,22 @@ export async function linkedDesktopIdentity(input: {
   sourceId?: string;
   /** Opt in only at the internal native Codex DM sender lookup. */
   allowCodexSender?: boolean;
+  claudeSender?: ClaudeSenderBinding;
   /** Logs each rejected gate identity; passed to verifyDesktopIdentity. */
   log?: DesktopIdentityLog;
 }): Promise<LinkedDesktopIdentity> {
-  const result = await input.database.query(
+  // Only ordinary Claude sessions have two on-disk proof modes. Keep the
+  // single-kind lookup for other providers, including the Codex sender.
+  const nativeRows = () => input.nativeSession.kind === "claude" ? input.database.query(
+    `SELECT ${IDENTITY_COLUMNS} FROM desktop_relay_identities i
+      WHERE i.workspace_id = $1 AND i.user_id = $2 AND i.native_session_kind IN ('claude', 'claude_bound') AND i.native_session_id = $3`,
+    [input.workspaceId, input.userId, input.nativeSession.id],
+  ) : input.database.query(
     `SELECT ${IDENTITY_COLUMNS} FROM desktop_relay_identities i
       WHERE i.workspace_id = $1 AND i.user_id = $2 AND i.native_session_kind = $3 AND i.native_session_id = $4`,
     [input.workspaceId, input.userId, input.nativeSession.kind, input.nativeSession.id],
   );
+  const result = await nativeRows();
   if (result.rows.length > 1) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.duplicate);
   const row = result.rows[0] ? identityRow(result.rows[0]) : null;
   if (!row) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.notSynced);
@@ -1018,12 +1162,44 @@ export async function linkedDesktopIdentity(input: {
       normalizeDesktopSourceId(row.sourceId) !== normalizeDesktopSourceId(input.sourceId)) {
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.sourceMismatch);
   }
-  return verifyDesktopIdentity({ keyring: input.keyring, client: input.client,
-    allowCodexSender: input.nativeSession.kind === "codex_sender" && input.allowCodexSender === true,
+  const binding = input.claudeSender;
+  const refuse = () => new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.unverified);
+  if ((result.rows[0]?.native_session_kind === "claude_bound") !== Boolean(binding)) throw refuse();
+  const actor = await verifyDesktopIdentity({ keyring: input.keyring, client: input.client,
+    requireClaudeBinding: Boolean(binding), allowCodexSender: input.nativeSession.kind === "codex_sender" && input.allowCodexSender === true,
     ...(input.gate ? { gate: input.gate } : {}),
     ...(input.relaycastApiKey !== undefined ? { relaycastApiKey: input.relaycastApiKey } : {}),
     ...(input.log ? { log: input.log } : {}),
     userId: input.userId, workspaceId: input.workspaceId, relaycastWorkspaceId: input.relaycastWorkspaceId, row });
+  if (!binding) {
+    if (input.nativeSession.kind === "claude") {
+      const latest = await nativeRows();
+      if (latest.rows.length !== 1 || latest.rows[0]?.id !== row.id || latest.rows[0]?.native_session_kind !== "claude" ||
+          latest.rows[0]?.token_ciphertext !== row.tokenCiphertext) throw refuse();
+    }
+    return actor;
+  }
+  const digest = createHash("sha256").update(binding.toolUseId).update(Buffer.from([0])).update(actor.token).digest("base64url");
+  if (actor.released || binding.agentId !== actor.agentId || !secureEqual(digest, binding.credentialDigest) ||
+      !actor.markersKnown || actor.forwardingTo) throw refuse();
+  if (binding.linkAddress === actor.address) {
+    if (actor.aliasOf) throw refuse();
+  } else {
+    // Only markers from the authenticated pair can confirm a link. An agent
+    // card looked up separately by name could now describe another token.
+    const original = await findDesktopIdentityByAddress(input.database, input.workspaceId, input.userId, binding.linkAddress);
+    if (!original || original.sourceId !== row.sourceId || original.relaycastWorkspaceId !== row.relaycastWorkspaceId ||
+        actor.aliasOf !== original.agentName) throw refuse();
+    const stable = await verifyDesktopIdentity({ ...input, row: original, allowCodexSender: false, requireClaudeBinding: true });
+    if (!stable.markersKnown || stable.forwardingTo !== actor.name) throw refuse();
+  }
+  // A snapshot may change while the external identity checks are in flight.
+  const latest = await nativeRows();
+  if (latest.rows.length !== 1 || latest.rows[0]?.id !== row.id || latest.rows[0]?.native_session_kind !== "claude_bound" ||
+      latest.rows[0]?.token_ciphertext !== row.tokenCiphertext) {
+    throw refuse();
+  }
+  return actor;
 }
 
 export { COPILOT_ATTESTATION_CAPABILITY };

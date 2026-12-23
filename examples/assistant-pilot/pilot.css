@@ -1,0 +1,18 @@
+*{box-sizing:border-box}body{margin:0;background:#f4f7fa;color:#142d42;font:16px/1.5 system-ui}
+header{background:#10273b;color:white}header div,main{max-width:990px;margin:auto;padding:24px}
+header div,.row{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+header span{color:#b9d6e9;font-size:14px}i{display:inline-block;width:15px;height:15px;background:#7ec9ef;transform:rotate(45deg);border-radius:4px;margin-right:10px}
+main{padding-top:50px}h1,h2,p{margin:0}h1{font-size:clamp(28px,5vw,40px);letter-spacing:-1.4px}small{color:#3a6884;font-weight:600}h2{font-size:19px;letter-spacing:-.4px}
+section{border-radius:16px;background:white;border:1px solid #dce5ed;padding:24px;margin:18px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:16px}.grid section{margin-bottom:0}
+button,input,textarea{font:inherit;border-radius:9px;border:1px solid #cad9e3;padding:10px 14px;color:inherit;background:white}
+button{cursor:pointer;font-weight:600;font-size:14px}button:hover{border-color:#1475ab;background:#edf6fd}.primary{background:#126798;color:white;border-color:#126798}.primary:hover{background:#0b4c74}
+button:disabled{opacity:.55;cursor:wait}p{margin:12px 0;color:#466076;white-space:pre-wrap;overflow-wrap:anywhere}
+textarea{display:block;width:100%;min-height:82px;margin:14px 0;resize:vertical}input{max-width:100%;width:100%;margin:8px 0}
+article{border-top:1px solid #e3ebf0;margin-top:18px;padding-top:18px}
+mark{color:#14604b;background:#e8f7f1;border-radius:18px;font-size:13px;padding:5px 12px;font-weight:600}
+mark.quiet{color:#56677a;background:#edf1f6}.draft{padding:16px;background:#fff6e2;border-left:4px solid #eba540;color:#553c10}
+#notice{color:#9a4217}#notice:empty{display:none}article p{color:#10273b}
+@media(max-width:550px){main,header div,section{padding:17px}.row{gap:9px}}
+a{display:inline-block;color:#12577e;padding:10px 14px;border-radius:9px;font-weight:600}
+a.primary{text-decoration:none}pre{background:#10273b;color:#e2f6ff;border-radius:10px;padding:20px;overflow:auto;font-size:14px}code{overflow-wrap:anywhere}

@@ -258,6 +258,37 @@ async function fixture(t:test.TestContext) {
   return {database,owner,clientId,sessions,pair,connection:admitted.connection,issue};
 }
 
+test("OAuth Share tools need relay:history for discovery and direct calls", async t => {
+  const f = await fixture(t);
+  const store = new ControlPlaneStore(f.database, KEYRING, 0, { tenancy: "multi" });
+  const server = createServer(createApp({ config: appConfig(), store, sessionSharesEnabled: true,
+    shareCheck: { async verify() { return { outcome: "unavailable" as const }; },
+      async events() { throw Error("not used"); } } }));
+  const base = await listen(server); t.after(() => close(server));
+  const connect = async (token: string) => {
+    const client = new Client({ name: "share-scope", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(base + SHARED), {
+      requestInit: { headers: { authorization: `Bearer ${token}` } },
+    }));
+    t.after(() => client.close());
+    return client;
+  };
+  const limited = await connect(f.pair.accessToken);
+  for (const name of ["create_share", "list_shares", "revoke_share", "open_share"]) {
+    assert.ok(!(await limited.listTools()).tools.some(tool => tool.name === name));
+  }
+  assert.equal((await limited.callTool({ name: "list_shares", arguments: {} })).isError, true);
+  await f.database.query("UPDATE mcp_oauth_grants SET scopes=$2 WHERE id=$1",
+    [f.owner.grantId, ["relay:mcp", "relay:history", "openid"]]);
+  const history = await f.issue(["relay:mcp", "relay:history"]);
+  const readable = await connect(history.accessToken);
+  for (const name of ["create_share", "list_shares", "revoke_share", "open_share"]) {
+    assert.ok((await readable.listTools()).tools.some(tool => tool.name === name));
+  }
+  const listed = await readable.callTool({ name: "list_shares", arguments: {} });
+  assert.notEqual(listed.isError, true);
+});
+
 async function relayFixture(t:test.TestContext) {
   const f=await fixture(t),world=createRelaycastWorld([]);
   const keyring=KEYRING;
@@ -371,8 +402,10 @@ test("owner inbox review is read-only and needs live, explicitly granted scope",
   assert.equal(capability(Boolean(admitted.connection.access.ownerInboxRead))?.status, "available");
   const inbox = await ownerInboxReview(context, 100);
   assert.deepEqual(inbox.items.map(item => item.request_id), [question.request_id]);
+  // Membership is checked before the reviewer callback; a foreign workspace
+  // stays a private not_found rather than exposing OAuth consent state.
   await assert.rejects(ownerInboxReview({ ...context, workspace: { ...context.workspace, id: randomUUID() } }, 100),
-    /read-only inbox consent/);
+    { code: "not_found", status: 404 });
   await f.database.query("UPDATE mcp_oauth_grants SET owner_inbox_read = false WHERE id = $1", [f.owner.grantId]);
   await assert.rejects(ownerInboxReview(context, 100), /read-only inbox consent/);
 });
@@ -1617,4 +1650,31 @@ test("an approval request poll never reads as a retiring identity through a name
   assert.equal(later.connection.access.agentRemoteId??null,null,"the poll pinned nothing");
   assert.deepEqual((await f.database.query("SELECT * FROM hosted_relay_participants ORDER BY id")).rows,before);
   assert.equal((await f.database.query("SELECT agent_remote_id FROM mcp_oauth_grants WHERE id=$1",[later.grantId])).rows[0]?.agent_remote_id,null);
+});
+
+test("owner request cancellation rechecks the OAuth actor after taking the live grant lock",async t=>{
+  const f=await relayFixture(t);await f.service.join({});
+  const origin=f.connection.access.agentRemoteId!;
+  await f.database.query("INSERT INTO delegation_policies (workspace_id,delegation_enabled) VALUES ($1,true)",[f.owner.workspaceId]);
+  const service=relayService({...f.context,approvalsPageEnabled:true});
+  const question=await service.askOwnerQuestion({question:"Continue?",severity:"urgent",idempotency_key:"cancel-origin"});
+  const approval=await service.requestOwnerApproval({actions:[{class:"merge",target:"acme/web#7"}],severity:"urgent"});
+  const lock=f.connection.lock.bind(f.connection);
+  t.after(()=>{f.connection.lock=lock;});
+  for(const request of [question,approval]) {
+    let locks=0;
+    f.connection.lock=async tx=>{
+      // Entry authenticates A; the grant changes before cancellation's fence.
+      if(++locks===2) await tx.query("UPDATE mcp_oauth_grants SET agent_remote_id='replacement-origin' WHERE id=$1",[f.owner.grantId]);
+      await lock(tx);
+    };
+    await assert.rejects(service.cancelOwnerRequest(request.request_id),/not_found/);
+    const source=request.request_id.startsWith("apq_")?"delegation_approval_requests":"human_inbox_questions";
+    assert.equal((await f.database.query(`SELECT cancelled_at FROM ${source} WHERE id=$1`,[request.request_id])).rows[0]!.cancelled_at,null);
+    assert.equal((await f.database.query("SELECT id FROM delegation_audit_events WHERE event='human_inbox.cancelled' AND data->>'request_id'=$1",[request.request_id])).rows.length,0);
+    assert.equal((await f.database.query("SELECT id FROM human_inbox_outbox WHERE request_id=$1 AND settled_at IS NOT NULL",[request.request_id])).rows.length,0);
+    f.connection.lock=lock;
+    await f.database.query("UPDATE mcp_oauth_grants SET agent_remote_id=$2 WHERE id=$1",[f.owner.grantId,origin]);
+    assert.equal((await service.cancelOwnerRequest(request.request_id)).status,"cancelled");
+  }
 });

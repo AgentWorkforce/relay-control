@@ -13,6 +13,9 @@ not in the default set. `GET /api/v1/capabilities` reports `teams`.
   is deleted.
 - The tables are `organization_teams` and `organization_team_assignments`
   (migration 0096).
+- A workspace can scope session reads by team, with extra access members
+  beside the one primary team: see
+  [team-scoped-sessions.md](team-scoped-sessions.md).
 
 ## API
 
@@ -51,6 +54,9 @@ While the feature is selected and the caller is an owner or admin of the
 organization or the bootstrap bearer, each item of `GET /memberships` also
 carries `teamId`, the member's current team or null. A member, or any caller
 while the feature is off, gets that response unchanged, with no `teamId`.
+
+Usage per team (sessions and searches, owner-only, with `usage_people` also
+selected) is in [usage.md](usage.md), "Teams".
 
 ## Member removal
 

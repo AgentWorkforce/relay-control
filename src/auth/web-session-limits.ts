@@ -3,5 +3,8 @@
  * them without importing the database layer (as Cloud's
  * lib/auth/device-approval-limits.ts).
  */
-export const WEB_SESSION_APPROVALS_PER_WINDOW = 3;
+// Per web session the tool approves once per person (the signed-in check);
+// there is deliberately no count of all approvals per session, since session
+// ids are public and other people's approvals would let an outsider exhaust it
+// (Cloud #6902, third review).
 export const PERSON_APPROVALS_PER_WINDOW = 5;
