@@ -105,11 +105,14 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   await db.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'owner')", [organization, owner]);
   await db.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
     VALUES ($1, $2, 'Fixture workspace', 'relay-workspace', 'fixture-binding')`, [workspace, organization]);
+  const supervisor = randomUUID();
+  await db.query("INSERT INTO users (id, email, name) VALUES ($1, 'supervisor@example.test', 'Node supervisor')", [supervisor]);
+  await db.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'owner')", [organization, supervisor]);
   const nodeName = "fixture-node-name";
   const nodeTokens = new ApiTokenStore(db);
   const createNodeToken = () => nodeTokens.create({
     workspaceId: workspace, organizationId: organization, label: nodeName,
-    purpose: "relay-node", nodeName, expiryDays: 1, neverExpires: false, actor: { kind: "user", userId: owner },
+    purpose: "relay-node", nodeName, expiryDays: 1, neverExpires: false, actor: { kind: "user", userId: supervisor },
   });
   const node = await createNodeToken();
   const unboundNode = await createNodeToken();
@@ -287,6 +290,19 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   assert.equal(active.body.relaycast_agent, "verified-agent");
   assert.equal(active.body.owner_id, owner);
   assert.deepEqual(active.body.scopes, live);
+
+  // A live spawn and a valid supervisor do not confer membership on the owner.
+  const pendingGrant = await issue();
+  assert(pendingGrant);
+  await db.query("UPDATE organization_memberships SET role = 'guest' WHERE organization_id = $1 AND user_id = $2", [organization, owner]);
+  assert.equal((await introspect()).body.active, false);
+  assert.equal((await obtainGrant(mint)).status, 403);
+  assert.equal((await exchange(changed({ assertion: pendingGrant }))).body.error, "invalid_grant");
+  assert.equal(await store.admitReadySpawn(admit), null);
+  assert.equal(await issue(), null);
+  await db.query("UPDATE organization_memberships SET role = 'owner' WHERE organization_id = $1 AND user_id = $2", [organization, owner]);
+
+
   live = ["relay:agent:read"];
   assert.deepEqual((await introspect()).body.scopes, live);
   const accessRows = await db.query<{ jti: string; expires_at: Date }>("SELECT jti, expires_at FROM relay_workload_access");
