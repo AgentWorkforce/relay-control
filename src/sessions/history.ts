@@ -207,17 +207,29 @@ export async function upstreamReadFailure(response: Response, signal?: AbortSign
   );
 }
 
-export async function unsupportedReason(response: Response, signal?: AbortSignal): Promise<string> {
+export async function unsupportedReason(response: Response, signal?: AbortSignal, requireNestedContractReason = false): Promise<string> {
   const body: unknown = await response.json().catch((error: unknown) => {
     if (signal && readTimedOut(error, signal)) throw new UpstreamError("read", undefined, undefined, true);
     return null;
   });
+  const reason = readErrorReason(body, response.status);
+  if (!requireNestedContractReason || response.status !== 501) return reason;
+  if (isRecord(body) && isRecord(body.error) &&
+    body.error.code === UNSUPPORTED_BY_BACKEND && body.error.reason === "param_contract") {
+    return "param_contract";
+  }
+  // Generic reason extraction also accepts top-level strings and codes.
+  // Those shapes cannot signal a contract downgrade.
+  return reason === "param_contract" ? UNSUPPORTED_BY_BACKEND : reason;
+}
+
+function readErrorReason(body: unknown, status: number): string {
   if (isRecord(body)) {
     if (nonEmptyString(body.reason)) return body.reason;
     // The native read API uses { error: { code, reason, message } }.
     if (isRecord(body.error)) {
       // Agent-filter 400s are classified by code, not by explanatory reason.
-      if (response.status === 400 && nonEmptyString(body.error.code)) return body.error.code;
+      if (status === 400 && nonEmptyString(body.error.code)) return body.error.code;
       if (nonEmptyString(body.error.reason)) return body.error.reason;
       if (nonEmptyString(body.error.code)) return body.error.code;
     }
@@ -243,7 +255,7 @@ export async function readWorkspaceHistory(
   identity: HistoryIdentity,
   path: string,
   params: URLSearchParams,
-  options: { allowNotFound?: boolean; agentFilter?: boolean } = {},
+  options: { allowNotFound?: boolean; agentFilter?: boolean; requireNestedContractReason?: boolean } = {},
 ): Promise<HistoryRead> {
   const query = new URLSearchParams(params);
   query.delete("workspace");
@@ -286,7 +298,7 @@ export async function readWorkspaceHistory(
     }
     if (response.status === 501) {
       // json() consumes the body (or fails, which releases it).
-      return { status: "unsupported", reason: await unsupportedReason(response, signal) };
+      return { status: "unsupported", reason: await unsupportedReason(response, signal, options.requireNestedContractReason) };
     }
     if (response.status === 400 && options.agentFilter) {
       const code = await unsupportedReason(response, signal);
