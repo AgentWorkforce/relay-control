@@ -262,6 +262,14 @@ export type SelfhostConfig = {
    */
   messagingPolicySync?: boolean;
   /**
+   * SELFHOST_TEAM_SYNC_BACKFILL (docs/team-scoped-sessions.md, "Backfilling
+   * existing workspaces"): turn team sync on, at startup and every 10 minutes,
+   * for each workspace that never chose a session-audience setting (no row).
+   * A workspace with a row, explicit off included, is never changed. Runs only
+   * where per-session access is configured. Default false. Absent means false.
+   */
+  teamSyncBackfill?: boolean;
+  /**
    * SELFHOST_IMAGE_VERSION: the image tag, set by the image (Dockerfile).
    * Null when run from source. Shown by GET /cloud/api/health and telemetry.
    */
@@ -703,6 +711,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     spawnMemoryPolicy: loadSpawnMemoryPolicy(env),
     enrollmentSelfRenewal: loadEnrollmentSelfRenewal(env),
     messagingPolicySync: loadMessagingPolicySync(env),
+    teamSyncBackfill: loadTeamSyncBackfill(env),
     imageVersion: env.SELFHOST_IMAGE_VERSION?.trim() || null,
     port: boundedPort(env.PORT),
     host: env.HOST?.trim() || "0.0.0.0",
@@ -1646,6 +1655,17 @@ export function loadMessagingPolicySync(env: Env = process.env): boolean {
   if (!readSecret(env, "RELAYCAST_INTERNAL_SECRET")) {
     throw new Error("SELFHOST_MESSAGING_POLICY_SYNC=true needs RELAYCAST_INTERNAL_SECRET");
   }
+  return true;
+}
+
+/**
+ * SELFHOST_TEAM_SYNC_BACKFILL: unset, blank or `false`: false (nothing is
+ * backfilled); `true`: the backfill runs. Anything else refuses startup.
+ */
+export function loadTeamSyncBackfill(env: Env = process.env): boolean {
+  const value = env.SELFHOST_TEAM_SYNC_BACKFILL?.trim();
+  if (!value || value === "false") return false;
+  if (value !== "true") throw new Error("SELFHOST_TEAM_SYNC_BACKFILL must be true or false");
   return true;
 }
 
