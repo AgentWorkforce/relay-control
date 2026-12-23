@@ -274,3 +274,39 @@ test("only the App primary may finish a secondary's triaged DM, once",async t=>{
   await f.deny("work","send_relay_message",{...late.reply,automatic_event_id:lateEvent.eventId});
   await f.deny("secondary","send_relay_message",{...late.reply,automatic_event_id:lateEvent.eventId});
 });
+
+for (const scenario of ["relinked","deleted","control","expires during reservation"]) {
+  test("paired DM refuses " + scenario, async t => {
+    const f = await pilot(t, scenario !== "control");
+    Object.assign(f.b, f.config("on"));
+    const pin = f.b.wakeOnlyIdentityId = randomUUID();
+    const hash = (session:string) => chatSessionHash({_meta:{"openai/session":session}},new Headers());
+    await f.database.query(`INSERT INTO mcp_chat_identities (id,grant_id,session_hash,participant_id,created_at,last_seen_at)
+      SELECT $1,grant_id,$2,participant_id,now(),now() FROM mcp_chat_identities WHERE id=$3`,
+      [pin,hash("secondary"),f.b.identityId]);
+    const {alias,canonical,reply} = await f.deliver("check the outstanding issue");
+    const {eventId} = await f.get(alias,"secondary");
+    await f.triage("secondary",eventId);
+    if (scenario === "deleted") await f.database.query("DELETE FROM mcp_chat_identities WHERE id=$1",[pin]);
+    if (scenario === "relinked") await f.database.query("UPDATE mcp_chat_identities SET session_hash=$2 WHERE id=$1",[pin,hash("different")]);
+    let crossed = false;
+    if (scenario === "expires during reservation") {
+      const transaction = f.database.transaction.bind(f.database);
+      f.database.transaction = (run,signal) => transaction(tx => run({
+        exec: tx.exec.bind(tx),
+        async query(sql,params) {
+          if (sql.includes("SET wake_reply_reserved_at=")) {
+            crossed = true;
+            f.advance(10 * 60_000);
+          }
+          return tx.query(sql,params);
+        },
+      }),signal);
+    }
+    await f.deny("work","send_relay_message",{...reply,automatic_event_id:eventId});
+    assert.equal(crossed,scenario==="expires during reservation");
+    const saved=await f.database.query(`SELECT c.replied_at,e.wake_reply_reserved_at FROM mcp_chat_events e
+      JOIN shepherd_wake_claims c ON c.event_id=e.id WHERE e.id=$1`,[canonical]);
+    assert.deepEqual(saved.rows,[{replied_at:null,wake_reply_reserved_at:null}]);
+  });
+}
