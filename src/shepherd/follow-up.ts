@@ -42,7 +42,8 @@ async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp, at
 // approval, and has no workspace credential or fallback sender.
 async function dispatchRoot(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp,
   signal: AbortSignal, purpose: Purpose, now?: Date) {
-  const row = await authorize(db, b, item, now ?? new Date(), purpose);
+  const check = (tx: SqlExecutor) => authorize(tx, b, item, now ?? new Date(), purpose);
+  const row = b.writerEpoch === undefined ? await check(db) : await db.transaction(check, signal);
   if (!row) return;
   const via = row.relaygate_agent_id ? transport.gate : transport.client;
   if (!via) return;
@@ -167,5 +168,5 @@ export async function deliverFollowUp(db: Database, transport: FollowUpTransport
     if (item.recovery && !await authorized(tx, at)) return;
     await completeFollowUp(tx, b, item.taskId, attempt, id, at, item.revision + 1);
     if (fence) await recordVerifiedFollowUp(tx, fence.writer, fence.effect, id);
-  });
+  }, fence ? signal : undefined);
 }
