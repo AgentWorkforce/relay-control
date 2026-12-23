@@ -908,31 +908,26 @@ test("a lost answer: the retry of the same body with the same expectedGeneration
   assert.equal(env.engine.puts().at(-1)!.body!.expectedGeneration, 5);
 });
 
-test("a lost answer, then a change: the worker replays the push it remembers, then pushes the change", async (t) => {
+test("a lost answer, then a change: a restore between GET and PUT cannot resurrect the old body", async (t) => {
   const env = await setup(t, { timeoutMs: 200 });
   const { a } = env;
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  const confirmed = env.engine.stored.get(a.relaycastId)!.generation;
   env.engine.state.answerLateMs = 600;
   await env.setMode(a.workspaceId, "audit");
   await env.sync!.idle();
-  const lostAt = (await env.syncRow(a.workspaceId)).sent_generation as number;
   assert.equal((await env.syncRow(a.workspaceId)).last_error, "timeout");
-  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, lostAt);
-  // The workspace changes before the retry: its snapshot is no longer the body the engine holds.
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "audit");
+  env.engine.state.raceGeneration = confirmed;
   await env.setMode(a.workspaceId, "enforce");
   await env.due(a.workspaceId);
   await env.pass();
-  const replay = env.engine.puts().at(-1)!.body!;
-  assert.deepEqual(replay, env.engine.puts()[0]!.body, "the remembered push, byte for byte");
-  assert.equal((await env.syncRow(a.workspaceId)).acked_generation, lostAt);
-  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.pushed" && line.fields.pending_replay === true && line.fields.replayed === true));
-  // The next pass pushes the change, expecting the replayed push.
-  await env.pass();
-  const change = env.engine.puts().at(-1)!.body!;
-  assert.equal(change.mode, "enforce");
-  assert.equal(change.expectedGeneration, lostAt);
-  const row = await env.syncRow(a.workspaceId);
-  assert.equal(row.acked_generation, change.generation);
-  assert.equal(row.last_error, null);
+  const retry = env.engine.puts()[2]!.body!;
+  assert.equal(retry.expectedGeneration, confirmed);
+  assert.equal(retry.mode, "enforce");
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "enforce");
+  assert.equal((await env.syncRow(a.workspaceId)).acked_generation, retry.generation);
 });
 
 test("a lost answer, a restart and a change: unproven, so it stops on foreign_policy rather than overwrite", async (t) => {
@@ -1008,6 +1003,52 @@ test("the engine client re-probes compare-and-set after its interval and picks u
   assert.equal(fake.puts().length, 8);
 });
 
+test("a retirement needs no manual cleanup on a confirmed empty engine", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  env.engine.stored.delete(a.relaycastId);
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rw_elsewhere' WHERE id = $1", [a.workspaceId]);
+  await env.pass();
+  assert.equal(env.engine.stored.has(a.relaycastId), false);
+  assert.deepEqual(await env.retirements(), []);
+  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.retirement_dropped" && line.fields.cause === "empty"));
+});
+
+test("a retirement after a restore survives deletion and waits for operator reconciliation", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  const older = env.engine.stored.get(a.relaycastId)!;
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  const latest = env.engine.stored.get(a.relaycastId)!;
+  assert.ok(older.generation < latest.generation);
+  env.engine.stored.set(a.relaycastId, older);
+  const deleted = await env.call(BOOTSTRAP, "DELETE", `/api/v1/organizations/${a.id}/workspaces/${a.workspaceId}`);
+  assert.equal(deleted.status, 204, deleted.raw);
+  await env.pass();
+  const held = await env.database.query(
+    `SELECT generation::int, reason, last_error, next_attempt_at = 'infinity' AS held,
+            lease_id IS NULL AND lease_until IS NULL AS released FROM messaging_policy_retirements`);
+  assert.deepEqual(held.rows, [{
+    generation: latest.generation + 1, reason: "deleted", last_error: "generation_mismatch", held: true, released: true,
+  }]);
+  assert.equal(env.engine.stored.get(a.relaycastId), older);
+  const count = env.engine.putsTo(a.relaycastId).length;
+  await env.pass();
+  assert.equal(env.engine.putsTo(a.relaycastId).length, count);
+  // An operator restored the known snapshot and explicitly released the hold.
+  env.engine.stored.set(a.relaycastId, latest);
+  await env.database.query("UPDATE messaging_policy_retirements SET next_attempt_at = NULL WHERE relaycast_workspace_id = $1", [a.relaycastId]);
+  await env.pass();
+  assert.equal(env.engine.putsTo(a.relaycastId).at(-1)!.body!.expectedGeneration, latest.generation);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "off");
+  assert.deepEqual(await env.retirements(), []);
+});
+
 test("a retirement expects this Control's last push: a policy written there since, at any generation, is not turned off", async (t) => {
   const env = await setup(t);
   const { a } = env;
@@ -1019,8 +1060,8 @@ test("a retirement expects this Control's last push: a policy written there sinc
   await env.pass();
   assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "enforce");
   assert.equal(env.engine.stored.get(a.relaycastId)!.generation, 1);
-  assert.deepEqual(await env.retirements(), []);
-  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.retirement_dropped" && line.fields.cause === "generation_mismatch"));
+  assert.equal((await env.retirements()).length, 1);
+  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.retirement_held" && line.fields.engine_generation === 1));
 });
 
 test("a 409 that keeps coming is retried once, then left to the backoff", async (t) => {
@@ -1618,6 +1659,38 @@ async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 5_00
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
+
+test("a CAS hold protects the raced binding but permits a fresh verified workspace", async t => {
+  const env = await setup(t);
+  const { workspaceId, relaycastId } = env.a;
+  await env.setMode(workspaceId, "audit");
+  await env.sync!.idle();
+  const acked = (await env.syncRow(workspaceId)).acked_generation as number;
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 10 WHERE workspace_id = $1", [workspaceId]);
+  // A competing replica records a reset race after this worker's read-only look.
+  const outcome = await syncWorkspaceMessagingPolicy(env.deps, workspaceId, {
+    afterLook: async () => {
+      env.engine.stored.delete(relaycastId);
+      env.engine.state.raceGeneration = acked - 1;
+      assert.equal(await syncWorkspaceMessagingPolicy(env.deps, workspaceId), "failed");
+      assert.equal((await env.syncRow(workspaceId)).last_error, "foreign_policy:cas_race");
+      await env.due(workspaceId);
+    },
+  });
+  assert.equal(outcome, "backing_off");
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, workspaceId), "backing_off");
+  assert.equal(env.engine.stored.get(relaycastId)!.fingerprint, "racer");
+
+  const target = "rw_acme_fresh";
+  engineKeyMoves(env, "rk_acme", target);
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [workspaceId, target]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, workspaceId), "pushed");
+  const row = await env.syncRow(workspaceId);
+  assert.equal(row.verified_relaycast_workspace_id, target);
+  assert.equal(row.last_error, null);
+  assert.equal(env.engine.putsTo(target).at(-1)!.body!.expectedGeneration, 0);
+  assert.equal(env.engine.stored.get(relaycastId)!.fingerprint, "racer");
+});
 
 test("a dirty push respects a different engine mode at the acknowledged generation", async t => {
   const env = await setup(t);

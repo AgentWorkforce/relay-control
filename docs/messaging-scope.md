@@ -284,12 +284,15 @@ refuses with `400 workspace_mismatch` when they differ.
   The worker pushes `{ mode: "off" }`, with no people, to that engine workspace at the acknowledged generation plus
   one, expecting the acknowledged generation (`expectedGeneration`). Then it forgets the retirement
   (`messaging_policy.sync.retired`). The change itself never waits on the engine: the route only asks the worker to
-  push the retirement soon. A `409` means someone pushed there since, at any generation where the engine has
-  compare-and-set (`cause` `generation_mismatch` when below the retirement's), and a `404` means the engine
-  workspace is gone. A Control workspace bound to that Relaycast id again owns whatever policy it
-  holds now, so the retirement is not pushed. In all three cases the retirement is dropped
-  (`messaging_policy.sync.retirement_dropped`, `cause` `newer_generation`, `generation_mismatch`, `not_found` or
-  `bound`).
+  push the retirement soon.
+  A lower or unknown generation on conflict can mean a restore or a different writer. The worker keeps
+  the retirement with `last_error = 'generation_mismatch'` and `next_attempt_at = 'infinity'`, and logs
+  `messaging_policy.sync.retirement_held`. Inspect ownership, the live generation and any new binding.
+  Only after confirming the original policy has been restored at the expected generation and remains
+  unbound, clear that row's `next_attempt_at` to retry the original conditional retirement.
+  An empty engine (generation zero, mode off), a newer generation, a missing engine workspace, or a new
+  binding drops the retirement (`messaging_policy.sync.retirement_dropped`, cause `empty`,
+  `newer_generation`, `not_found` or `bound`).
   Other failures back off as below, and a retirement is given up after 50 attempts
   (`messaging_policy.sync.retirement_given_up`). A rebound workspace starts again from "never pushed" on its new
   Relaycast id, and is verified there first.
@@ -343,11 +346,10 @@ refuses with `400 workspace_mismatch` when they differ.
     perhaps another writer that happened to land there. Only the engine can tell. The push expects the acknowledged
     generation, which the engine no longer holds. The engine answers an identical replay (same generation, same
     body) with `200 replayed: true` before it checks `expectedGeneration`, so a retry of the lost push converges,
-    and anything else is a mismatch. The retry is the same body only if the workspace did not change since. So each
-    replica also keeps in memory the last push it got no answer for, and replays it byte for byte, with its own
-    `expectedGeneration`, when the engine holds its generation. Once that replay is acknowledged, the next pass
-    pushes the change, expecting it. After a restart that memory is gone: a lost push followed by a change is a
-    mismatch, so the worker stops on `foreign_policy` rather than guess.
+    and a different body fails with `foreign_policy` if the engine still holds the generation read.
+    Every retry rebuilds the current policy and owners. A restore to the acknowledged generation between
+    the read and the PUT can turn the retry into a new write, so replaying a cached body could reinstate
+    obsolete grants. The same rule applies across restarts.
   - **Adopted** (below): expect exactly what was read, a deliberate overwrite of that write and of nothing written
     since.
 
@@ -359,12 +361,13 @@ refuses with `400 workspace_mismatch` when they differ.
   `foreign_policy:cas_race` in the sync status. The winner may still be below the last acknowledgement.
   A generation mismatch reporting a lower or missing generation after an ordinary read also pauses retries.
   Inspect the live policy and binding, then adopt again only if that policy may be replaced. Automatic
-  retries stay paused across restarts until a fresh adoption.
+  retries for that Relaycast ID stay paused across restarts until a fresh adoption. A different
+  binding must pass key verification and its own policy checks before a push.
 
   **On other `409 generation_mismatch` responses** the engine wrote nothing, and the sent record is put back. The worker logs
   `messaging_policy.sync.generation_mismatch` with the engine's generation and mode. If the push expected what the
   read found, someone wrote in between: the worker reads the engine again, once, and decides as above (a
-  generation above "ours" is `foreign_policy`; its own lost push, if remembered, is replayed). A second mismatch,
+  generation above "ours" is `foreign_policy`; an unchanged lost push can be replayed). A second mismatch,
   or a mismatch of a push that expected less than the read found, fails with `foreign_policy:generation_mismatch`
   and waits the longest backoff. Nothing is overwritten: that is the operator's call.
 

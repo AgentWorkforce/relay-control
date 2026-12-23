@@ -474,7 +474,9 @@ export function relaycastMessagingPolicyEngine(input: {
 // Bookkeeping (workspace_messaging_policy_sync, migration 0166).
 
 // A witnessed write during reset or adoption cannot safely be classified by
-// generation alone on another replica. Only a fresh operator adoption clears it.
+// generation alone on another replica. A race is recorded only after key
+// verification under the lease, even if the PUT never got an acknowledgement.
+// The verified ID therefore scopes the hold, independently of sent/acked IDs.
 const CAS_RACE = "foreign_policy:cas_race";
 
 type SyncRow = {
@@ -492,6 +494,11 @@ type SyncRow = {
   due: boolean;
   leased: boolean;
 };
+
+function casHeldHere(row: SyncRow | undefined, relaycastWorkspaceId: string): boolean {
+  return row?.last_error === CAS_RACE &&
+    (row.verified_relaycast_workspace_id === null || row.verified_relaycast_workspace_id === relaycastWorkspaceId);
+}
 
 const SYNC_COLUMNS = `relaycast_workspace_id, acked_generation::text AS acked_generation, acked_mode, acked_agents_digest,
   sent_generation::text AS sent_generation, sent_relaycast_workspace_id,
@@ -639,26 +646,8 @@ export type MessagingPolicySyncDeps = {
 export type MessagingPolicySyncOutcome =
   | "pushed" | "replayed" | "current" | "checked" | "skipped_off" | "unbound" | "busy" | "backing_off" | "failed";
 
-/**
- * A push whose answer never came (a timeout, a dropped connection, a 5xx): the engine may or may not
- * hold it. Kept in memory only, so that the next attempt can replay it byte for byte, with the same
- * `expectedGeneration`, and let the engine say whether it applied (200 replayed) even after the
- * workspace changed since.
- */
-export type PendingMessagingPolicyPush = {
-  relaycastWorkspaceId: string;
-  expectedGeneration: number;
-  body: MessagingPolicyPushBody;
-  digest: string;
-  ambiguous: number;
-  invalid: number;
-};
-
-/**
- * Per-replica memory, per workspace: when this replica last rebuilt the owners and read back the
- * engine, and the push whose answer it never got. Lost on a restart.
- */
-export type MessagingPolicySyncMemo = Map<string, { ownersAt?: number; reconciledAt?: number; pending?: PendingMessagingPolicyPush }>;
+/** Per-replica timestamps only. Retry bodies must always reflect the current workspace. */
+export type MessagingPolicySyncMemo = Map<string, { ownersAt?: number; reconciledAt?: number }>;
 
 export type MessagingPolicySyncOptions = {
   memo?: MessagingPolicySyncMemo;
@@ -728,11 +717,12 @@ export async function syncWorkspaceMessagingPolicy(
   const acked = pushedHere ? Number(sync!.acked_generation) : null;
   let firstTarget: Extract<EngineStatusResult, { kind: "ok" }> | undefined;
   let task: "push" | "off_check" | "shared" | "foreign" | "clear" | null = null;
-  if (sync?.last_error === CAS_RACE && !sync.adopt_engine_policy) return "backing_off";
+  const heldHere = casHeldHere(sync, relaycastWorkspaceId);
+  if (heldHere && !sync?.adopt_engine_policy) return "backing_off";
   if (look.bound > 1) {
     // Two Control workspaces would overwrite each other's policy on one engine workspace.
     task = "shared";
-  } else if (sync?.last_error === CAS_RACE && pushedHere) {
+  } else if (heldHere && pushedHere) {
     task = "push";
   } else if (!pushedHere && look.policy.mode === "off") {
     // Mode off stays off, but a policy the engine already holds there is turned off (checked once per binding).
@@ -803,7 +793,7 @@ export async function syncWorkspaceMessagingPolicy(
   const errorOf = (result: EngineError) => fail(result.error, { status: result.status, ...(result.code ? { code: result.code } : {}) });
   try {
     // The previous lease may have ended after the read-only look.
-    if (state.last_error === CAS_RACE && !state.adopt_engine_policy) {
+    if (casHeldHere(state, relaycastWorkspaceId) && !state.adopt_engine_policy) {
       await release();
       return "backing_off";
     }
@@ -842,9 +832,13 @@ export async function syncWorkspaceMessagingPolicy(
       const owner = await engine.workspaceForKey(binding.relaycastApiKey);
       if (owner.kind === "error") return await errorOf(owner);
       if (owner.relaycastWorkspaceId !== relaycastWorkspaceId) return await fail("key_mismatch");
+      // Move the verified ID and discard the old binding's hold atomically.
+      // A crash between verification and PUT must not transfer it to the new ID.
       await guarded(
-        `UPDATE workspace_messaging_policy_sync SET verified_relaycast_workspace_id = $3, verified_at = now(), updated_at = now()
-          WHERE workspace_id = $1 AND lease_id = $2`, [relaycastWorkspaceId]);
+        `UPDATE workspace_messaging_policy_sync
+            SET verified_relaycast_workspace_id = $3, verified_at = now(), updated_at = now(),
+                last_error = CASE WHEN last_error = $4 THEN NULL ELSE last_error END
+          WHERE workspace_id = $1 AND lease_id = $2`, [relaycastWorkspaceId, CAS_RACE]);
     }
 
     /** The operator allowed this push to move past whatever generation the engine holds. */
@@ -898,7 +892,6 @@ export async function syncWorkspaceMessagingPolicy(
               last_error = CASE WHEN $5 THEN $6 ELSE last_error END, updated_at = now()
         WHERE workspace_id = $1 AND lease_id = $2`,
       [sentHere > 0 ? sentHere : null, sentHere > 0 ? relaycastWorkspaceId : null, hold, CAS_RACE]);
-    const forgetPending = () => memo.set(workspaceId, { ...memo.get(workspaceId), pending: undefined });
     const takeSnapshot = () => messagingPolicySnapshot(database, workspaceId,
       { queryTimeoutMs: MESSAGING_POLICY_QUERY_TIMEOUT_MS, signal: AbortSignal.timeout(MESSAGING_POLICY_HUNG_MS) });
 
@@ -917,21 +910,18 @@ export async function syncWorkspaceMessagingPolicy(
             WHERE workspace_id = $1 AND lease_id = $2`, [CAS_RACE]);
         return await fail("foreign_policy", { status: null, code: "cas_race" });
       }
-      const remembered = memo.get(workspaceId)?.pending;
-      const pending = remembered?.relaycastWorkspaceId === relaycastWorkspaceId ? remembered : undefined;
       /**
        * `expectedGeneration`: the generation the engine must hold for this push to apply.
        * - At or below `confirmed`: the engine holds this Control's acknowledged write (or is behind
        *   it: a reset or restore). Expect exactly what it holds.
        * - Above `confirmed`, up to `sentHere`: maybe this Control's push whose answer was lost.
-       *   Expect `confirmed`, which the engine no longer holds: only an identical replay (200
-       *   replayed, checked before the precondition) applies, anything else is a mismatch. The push
-       *   it remembers is replayed as it was, if it is the one the engine holds.
+       *   Expect `confirmed`. If the engine still holds the read generation, only an identical
+       *   replay can succeed. If restored to `confirmed` before PUT, it can apply a fresh write,
+       *   so never send a cached body that might restore superseded grants.
        * - Above `ours`: another writer. Pushed only after the operator adopted it, expecting exactly
        *   what was read (a deliberate overwrite of that write, and of nothing written since).
        */
       let expected: number;
-      let replay: PendingMessagingPolicyPush | undefined;
       // The clean reconciliation path also treats a changed mode at the
       // acknowledged generation as foreign. A local edit cannot bypass it.
       if (held === confirmed && confirmed > 0 && engineNow.mode !== state.acked_mode && !adopted) {
@@ -948,12 +938,11 @@ export async function syncWorkspaceMessagingPolicy(
         expected = held;
       } else {
         expected = confirmed;
-        if (pending?.body.generation === held) replay = pending;
       }
       let snapshot: MessagingPolicySnapshot | null;
       try {
         snapshot = await takeSnapshot();
-        if (snapshot && !replay && snapshot.generation <= expected) {
+        if (snapshot && snapshot.generation <= expected) {
           // The push must be newer than what it expects (and than what the engine holds).
           await bounded(database, (tx) => bumpPast(tx, workspaceId, expected));
           snapshot = await takeSnapshot();
@@ -965,9 +954,7 @@ export async function syncWorkspaceMessagingPolicy(
         await release();
         return "unbound";
       }
-      if (replay) expected = replay.expectedGeneration;
-      const sending = replay ?? {
-        relaycastWorkspaceId, expectedGeneration: expected,
+      const sending = {
         body: messagingPolicyPushBody({ ...snapshot, relaycastWorkspaceId }, mapping.owners),
         digest, ambiguous: mapping.ambiguous, invalid: mapping.invalid,
       };
@@ -1003,8 +990,6 @@ export async function syncWorkspaceMessagingPolicy(
           [relaycastWorkspaceId, body.generation, body.mode, sending.digest, body.agents.length, sending.ambiguous],
         );
         if (ackedRows.length === 0) {
-          // Answered, so nothing is pending, but not acknowledged here.
-          forgetPending();
           const bound = await bounded(database, (tx) => messagingWorkspace(tx, workspaceId));
           if (bound?.relaycastWorkspaceId !== relaycastWorkspaceId && body.mode !== "off") {
             // Rebound or deleted during the PUT: that engine workspace now holds a policy nobody here
@@ -1024,19 +1009,17 @@ export async function syncWorkspaceMessagingPolicy(
         memo.set(workspaceId, { ownersAt: Date.now(), reconciledAt: Date.now() });
         deps.log?.("messaging_policy.sync.pushed", {
           workspace_id: workspaceId, generation: body.generation, mode: body.mode, replayed: result.replayed,
-          expected_generation: expected, compare_and_set: result.compareAndSet ?? false, pending_replay: replay !== undefined,
+          expected_generation: expected, compare_and_set: result.compareAndSet ?? false,
           owned_agents: body.agents.length, ambiguous_agents: sending.ambiguous, invalid_agent_ids: sending.invalid,
         });
         return result.replayed ? "replayed" : "pushed";
       }
       if (result.kind === "error") {
         if (result.status === null || result.status >= 500 || result.status < 300) {
-          // No answer, or one after which the engine may hold the push: keep the record, and remember
-          // the push so the next attempt can replay it as it was.
+          // Keep the sent generation, but rebuild the policy on retry.
           // A missing answer might hide the same conflict as a 409. Do not
           // reclassify a winning write below the acknowledgement as a reset.
           if (oneShot) return await fail("foreign_policy", { status: result.status, code: "cas_race" });
-          memo.set(workspaceId, { ...memo.get(workspaceId), pending: sending });
         } else {
           // A definite refusal (3xx, 4xx): the engine wrote nothing.
           await restoreSent();
@@ -1051,7 +1034,6 @@ export async function syncWorkspaceMessagingPolicy(
       if (oneShot || regressed) {
         // The winner may still be below the old acknowledgement. A fresh
         // read must not treat it as a reset or extend a spent adoption.
-        forgetPending();
         return await fail("foreign_policy", { status: 409, code: "cas_race" });
       }
       if (result.kind === "mismatch") {
@@ -1059,7 +1041,6 @@ export async function syncWorkspaceMessagingPolicy(
         // that expected what it read lost a race with a write since: read the engine again (the next
         // attempt), which finds whose write it is. One that expected less (a replay, or a push that only
         // an identical replay could pass) was answered: the engine's policy is not this Control's.
-        if (replay) forgetPending();
         deps.log?.("messaging_policy.sync.generation_mismatch", {
           workspace_id: workspaceId, generation: body.generation, expected_generation: expected,
           engine_generation: result.generation, engine_mode: result.mode, ours,
@@ -1068,8 +1049,6 @@ export async function syncWorkspaceMessagingPolicy(
         continue;
       }
       // 409 stale_generation (an engine without compare-and-set, or a push not newer than it holds).
-      // A replay refused this way is not what the engine holds: do not replay it again.
-      if (replay) forgetPending();
       if (attempt > 0) return await fail("stale_generation", { status: 409 });
       const staleAt = result.generation ?? held;
       // At or below `ours` it is this Control's own earlier push (a lost acknowledgement, the same
@@ -1150,9 +1129,24 @@ export async function retireMessagingPolicy(
       return "retired";
     }
     if (result.kind === "stale" || result.kind === "mismatch" || result.error === "engine_not_found") {
+      const empty = result.kind === "mismatch" && result.generation === 0 && result.mode === "off";
+      if (result.kind !== "error" && !empty && (result.generation === null || result.generation < generation)) {
+        // A restored snapshot and another writer can both present a lower generation.
+        // Preserve the original CAS for an operator to reconcile. Repeated writes could
+        // otherwise turn off a foreign policy as soon as it reaches the expected number.
+        await bounded(database, (tx) => tx.query(
+          `UPDATE messaging_policy_retirements
+              SET last_error = 'generation_mismatch', next_attempt_at = 'infinity',
+                  lease_id = NULL, lease_until = NULL
+            WHERE relaycast_workspace_id = $1 AND lease_id = $2 AND generation = $3 AND workspace_id = $4`,
+          [relaycastWorkspaceId, leaseId, claimed.generation, claimed.workspace_id]));
+        deps.log?.("messaging_policy.sync.retirement_held", {
+          ...fields, expected_generation: generation - 1, engine_generation: result.generation,
+        });
+        return "failed";
+      }
       await forget();
-      const cause = result.kind === "stale" || (result.kind === "mismatch" && (result.generation ?? 0) >= generation)
-        ? "newer_generation" : result.kind === "mismatch" ? "generation_mismatch" : "not_found";
+      const cause = result.kind === "error" ? "not_found" : empty ? "empty" : "newer_generation";
       deps.log?.("messaging_policy.sync.retirement_dropped", { ...fields, cause });
       return result.kind === "error" ? "gone" : "superseded";
     }
