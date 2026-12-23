@@ -130,7 +130,9 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
         verified_at=EXCLUDED.verified_at, changed_at=CASE WHEN o.fingerprint<>EXCLUDED.fingerprint
           OR EXCLUDED.evidence ? 'reopenedAfter'
         THEN EXCLUDED.verified_at ELSE o.changed_at END, fingerprint=EXCLUDED.fingerprint,
-        evidence=(CASE WHEN EXCLUDED.evidence ? 'ciPending' AND NOT (o.evidence ? 'terminal')
+        evidence=(CASE WHEN (EXCLUDED.evidence ? 'ciPending' OR o.evidence ? 'ciPending')
+          AND EXCLUDED.evidence->>'ci'='failing' AND NOT (EXCLUDED.evidence ? 'terminal')
+          AND EXCLUDED.evidence->>'landed' IS DISTINCT FROM 'true' AND NOT (o.evidence ? 'terminal')
           AND NOT (EXCLUDED.evidence ? 'reopenedAfter') AND o.evidence->>'ci'='failing'
           AND o.evidence->>'head'=EXCLUDED.evidence->>'head' AND o.evidence->>'landed' IS DISTINCT FROM 'true'
         THEN (EXCLUDED.evidence-'ciPending') || CASE WHEN o.evidence ? 'ciPending'

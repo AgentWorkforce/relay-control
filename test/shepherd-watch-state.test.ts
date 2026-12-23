@@ -779,6 +779,9 @@ test("failed CI intake preserves pending overflow and never advances a task afte
   assert.equal(await count(),8);
   const pending=(await db.query("SELECT ref_key FROM shepherd_observations WHERE evidence ? 'ciPending'")).rows;
   assert.equal(pending.length,2);
+  const paused=await checkpoint(db,pin);
+  await db.transaction(tx=>saveBatch(tx,pin,new Date(++time),{prior:paused,scan:{items,errors:[],wrapped:true,next:{}}}));
+  assert.equal((await db.query("SELECT ref_key FROM shepherd_observations WHERE evidence ? 'ciPending'")).rows.length,2);
   await save(items.map(i=>i.key===pending[0]?.ref_key?{...i,ci:"passing"}:i));
   await drain();
   await drain();
