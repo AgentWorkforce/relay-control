@@ -34,7 +34,13 @@ this feature. The task ledger and memory remain authoritative.
    rotating session. The record excludes the callback proof and event data.
    This is best effort after the read commits. A History outage does not
    prevent a read, and a repeated read does not retry capture.
-5. Confirm relay_events_status.session_history in the interactive chat.
+5. Refresh the connector catalog after enabling History. ChatGPT may request
+   tools/list before selecting a chat. The static save_shepherd_history schema
+   appears only with relay:mcp and a History-enabled binding matching the
+   workspace, user and OAuth grant. Other chats on that grant can see the same
+   schema. It contains no repository, session or identity data. Sessionless,
+   unassigned, wake-only and pooled sessions cannot save notes.
+   Confirm relay_events_status.session_history in the assigned interactive chat.
    Verify unattended reads separately through History and wake progress.
    Check mode, session_id, delivery.pending, delivery.failed
    and delivery.last_admitted_at. A configured mode only confirms capture.
