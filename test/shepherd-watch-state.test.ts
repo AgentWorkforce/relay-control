@@ -628,3 +628,41 @@ test("a same-sweep reopen changes the alert once even with an unchanged green he
   assert.equal(row.evidence.reopenedAfter,closure.terminal.closedAt);
   assert.equal(row.evidence.lastBlockedAt,now+1);
 });
+
+test("a later same-head close invalidates a prior closed review even if the reopen was missed",async t=>{
+  const {apply,run,get,proof,review,refresh,close,now}=await readinessFixture(t,"pulls");
+  await apply();
+  const started=now();
+  const closed={...proof,prState:"closed" as const};
+  await run({...refresh,revision:0,review:{...review,prState:"closed"},approvalRef:"old"},closed);
+  const terminal={state:"closed" as const,closedAt:now().toISOString(),mergeCommit:null};
+  await apply({terminal,ci:"unknown",ready:false,stale:null,unresolved:null},started);
+  assert.equal((await get()).revision,1);
+  await assert.rejects(run({...close,revision:1}),/verification_blocked/);
+  await run({...refresh,revision:1,review:{...review,prState:"closed"}},closed);
+  assert.equal((await get()).details.approvalRef,undefined);
+});
+
+test("fresh same-head reopen evidence supersedes a terminal receipt without a complete open scan",async t=>{
+  const {apply,run,get,proof,refresh,close,now}=await readinessFixture(t,"pulls");
+  await run({...refresh,revision:0,approvalRef:"old"},proof);
+  const started=now();
+  await apply({terminal:{state:"closed",closedAt:now().toISOString(),mergeCommit:null},
+    ci:"unknown",ready:false,stale:null,unresolved:null});
+  await apply({errors:["checks_truncated"]});
+  await assert.rejects(run({...refresh,revision:2},proof,started),/verification_blocked/);
+  await run({...refresh,revision:2},proof);
+  assert.equal((await get()).details.approvalRef,undefined);
+  await run({...close,revision:3});
+});
+
+test("discovering an independently verified final push later does not invalidate it",async t=>{
+  const {apply,run,get,proof,review,refresh,close,now}=await readinessFixture(t,"pulls");
+  await apply();
+  const head="9".repeat(40);
+  const terminal={state:"merged" as const,closedAt:now().toISOString(),mergeCommit:"8".repeat(40)};
+  await run({...refresh,head,revision:0,review:{...review,head,prState:"merged"}},{...proof,head,prState:"merged"});
+  await apply({terminal,head,ci:"unknown",ready:false,stale:null,unresolved:null});
+  assert.equal((await get()).revision,1);
+  await run({...close,head,revision:1});
+});

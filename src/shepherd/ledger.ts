@@ -350,7 +350,7 @@ async function resetHead(tx: SqlExecutor, r: Row, head: string) {
 // a missing item, and a later green scan never accept work on their own.
 type StoredWatchItem = WatchItem & { lastBlockedAt?: number; requiresPassingCi?: boolean };
 export function watchReasons(item: StoredWatchItem, workflow: "pulls" | "branches") {
-  if (workflow==="pulls" && item.terminal) return ["pull_"+item.terminal.state];
+  if (workflow==="pulls" && item.terminal) return [];
   const reasons: string[] = [];
   if (item.ci === "failing" || item.ci === "pending" || (item.ci === "unknown" && item.requiresPassingCi))
     reasons.push("ci_" + item.ci);
@@ -457,10 +457,11 @@ export async function invalidateWatchedHeads(
     // Never overwrite a PR snapshot from an independent branch ref, even
     // on a legacy task or after an operator changes the workflow.
     if (workflow === "branches" && (r.pr_url || d.branch !== item.branch)) continue;
-    if (item.terminal && r.pr_state===item.terminal.state && d.head===item.head) continue;
+    if (item.terminal && r.pr_state===item.terminal.state && d.head===item.head &&
+        r.pr_checked_at && +r.pr_checked_at>Date.parse(item.terminal.closedAt)) continue;
     const previous = d.head ?? null;
     const changedHead = previous !== item.head;
-    const reasons = watchReasons(item, workflow);
+    const reasons = item.terminal ? ["pull_"+item.terminal.state] : watchReasons(item, workflow);
     if (!changedHead && workflow === "branches" && d.reviewedBase && d.reviewedBase !== item.base)
       reasons.push("base_changed");
     const base = workflow === "branches" ? item.base : undefined;
@@ -862,7 +863,11 @@ export async function runLedger(
         if (item && stalePull(item, review.prState, review.head, proof.startedAt)) fail("verification_blocked");
         if (item && stalePull(item, r.pr_state, d.head, r.pr_checked_at)) delete d.approvalRef;
         if (cleanReview && review.prState !== "merged" && review.prState !== "closed") {
-          if (d.watchBlock && (!item || item.head !== review.head || item.ci !== "passing" || item.unresolved !== 0))
+          // A newer exact live proof may show a reopened PR before open
+          // discovery catches up. Only supersede a pure closure fence here.
+          const closureOnly = item?.terminal && d.watchBlock?.reasons.length===1 &&
+            d.watchBlock.reasons[0]==="pull_"+item.terminal.state;
+          if (d.watchBlock && !closureOnly && (!item || item.head !== review.head || item.ci !== "passing" || item.unresolved !== 0))
             fail("verification_blocked");
           if (item && item.head === review.head && watchReasons(item, "pulls").length) fail("verification_blocked");
         }

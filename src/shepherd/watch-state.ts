@@ -98,7 +98,9 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
       const blocked=!item.terminal && b.workflow && watchReasons(item,b.workflow).length;
       const reopenedAfter=reopened.get(item.key);
       return {ref_key:facts.key, fingerprint:hashSecret(JSON.stringify(facts)),
-        evidence:{...item,reopenedAfter,...(blocked || reopenedAfter ? {lastBlockedAt:+now} : {})}};
+        evidence:{...item,reopenedAfter,...(item.terminal
+          ? {lastBlockedAt:Date.parse(item.terminal.closedAt)}
+          : blocked || reopenedAfter ? {lastBlockedAt:+now} : {})}};
     });
     const rows=await tx.query<{ref_key:string;changed:boolean}>(`INSERT INTO shepherd_observations AS o
       (workspace_id,user_id,repo_id,workflow,ref_key,verified_at,changed_at,fingerprint,evidence)
@@ -116,7 +118,9 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
             OR (o.evidence ? 'terminal' AND o.evidence->'terminal' IS DISTINCT FROM EXCLUDED.evidence->'terminal')
             OR o.evidence->>'head' IS DISTINCT FROM EXCLUDED.evidence->>'head'
             OR ($4='branches' AND o.evidence->>'base' IS DISTINCT FROM EXCLUDED.evidence->>'base')
-            THEN jsonb_build_object('lastBlockedAt', GREATEST($7::bigint,(o.evidence->>'lastBlockedAt')::bigint))
+            THEN jsonb_build_object('lastBlockedAt', GREATEST(
+              COALESCE((EXCLUDED.evidence->>'lastBlockedAt')::bigint,$7::bigint),
+              (o.evidence->>'lastBlockedAt')::bigint))
           WHEN o.evidence ? 'lastBlockedAt' THEN jsonb_build_object('lastBlockedAt',o.evidence->'lastBlockedAt')
           ELSE '{}'::jsonb END || CASE
           WHEN EXCLUDED.evidence->>'ci'='unknown' AND o.evidence->>'head'=EXCLUDED.evidence->>'head'
