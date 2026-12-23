@@ -146,12 +146,12 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   const member = randomUUID();
   await db.query("INSERT INTO users (id, email, name) VALUES ($1, 'member@example.test', 'Fixture member')", [member]);
   await db.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'member')", [organization, member]);
-  const session = async (userId: string, scopes: string[]) => {
+  const session = async (userId: string, scopes: string[], nonPersonalSignIn = false) => {
     const token = opaqueToken("sh_at_");
     await db.query(`INSERT INTO token_sessions (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
-      access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at)
-      VALUES ($1, $1, $2, $3, $4, 'Fixture session', $5, $6, $7, now() + interval '1 hour', now() + interval '1 day')`,
-    [randomUUID(), userId, organization, workspace, scopes, hashSecret(token), hashSecret(opaqueToken("sh_rt_"))]);
+      access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at, non_personal_sign_in)
+      VALUES ($1, $1, $2, $3, $4, 'Fixture session', $5, $6, $7, now() + interval '1 hour', now() + interval '1 day', $8)`,
+    [randomUUID(), userId, organization, workspace, scopes, hashSecret(token), hashSecret(opaqueToken("sh_rt_")), nonPersonalSignIn]);
     return token;
   };
   const store = new PostgresWagStore(db);
@@ -338,6 +338,19 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   assert.equal((await revokeSpawn(spawnId, success.body.access_token)).status, 401);
   assert.equal((await revokeSpawn(spawnId, await session(member, ["account"]))).status, 403);
   assert.equal((await revokeSpawn(spawnId, await session(owner, ["rth:read"]))).status, 403);
+  // Enrollment-derived sign-ins have no provisioning-token ID, but still
+  // cannot perform a human account action with an owner's account scope.
+  const derivedToken = await session(owner, ["account"], true);
+  const derivedBearer = await revokeSpawn(spawnId, derivedToken);
+  assert.equal(derivedBearer.status, 403);
+  assert.equal(derivedBearer.body.error, "insufficient_scope");
+  const derivedCookie = await request(local, "/cloud" + revokePath, {
+    method: "DELETE", cookie: "agent_relay_session=" + derivedToken, headers: { origin },
+  });
+  assert.equal(derivedCookie.status, 403);
+  assert.equal(derivedCookie.body.error, "insufficient_scope");
+  assert(await store.loadActive(issuerUrl, subject));
+  assert.equal((await db.query("SELECT 1 FROM admin_audit_events WHERE action = 'workload.revoke'")).rows.length, 0);
   assert.equal((await revokeSpawn(spawnId, ownerToken, randomUUID())).status, 404);
   assert.equal((await revokeSpawn(randomUUID(), ownerToken)).status, 404);
 
@@ -363,10 +376,19 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   assert.equal(await store.admitReadySpawn(admit), null);
   assert.equal((await obtainGrant(mint)).status, 403);
 
+  const changedIssuer = "https://new-control.example.test/workload-issuers/" + workspace;
+  assert.equal(await store.admitReadySpawn({ ...admit, issuer: changedIssuer }), null,
+    "a revoked workload cannot be admitted under a new issuer");
+
   const neverMinted = randomUUID();
   await createReadySpawn(neverMinted, "unminted-agent", "invocation-unminted");
   assert.equal((await revokeSpawn(neverMinted, ownerToken)).status, 204);
   assert.equal((await obtainGrant({ ...mint, spawn_id: neverMinted, worker_id: "unminted-agent" })).status, 403);
+  assert.equal(await store.admitReadySpawn({ ...admit, issuer: changedIssuer, spawnId: neverMinted, workerId: "unminted-agent" }), null,
+    "a pre-issuance tombstone survives an issuer change");
+  assert.equal((await db.query("SELECT 1 FROM relay_workloads WHERE issuer = $1", [changedIssuer])).rows.length, 0);
+  assert(await store.admitReadySpawn({ ...admit, issuer: changedIssuer, spawnId: untouchedSpawn, workerId: "other-verified-agent" }),
+    "another live spawn can be admitted under the new issuer");
 
   // Even when the node name and Relaycast ID survive, the next enrollment
   // must neither inherit a workload nor admit an old spawn for the first time.

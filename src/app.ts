@@ -1068,6 +1068,7 @@ export function createApp(input: {
     },
   }) : null;
   const DESKTOP_MCP_RATE = { limit: 30, windowMs: 60_000 };
+  const WORKLOAD_REVOKE_RATE = { limit: 60, windowMs: 60_000 };
   const AGENT_NAMES_RATE = { limit: 60, windowMs: 60_000 };
   function rateLimit(
     response: ServerResponse,
@@ -2627,7 +2628,11 @@ export function createApp(input: {
 
     const workloadSpawn = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/workloads\/by-spawn\/([^/]+)$/);
     if (workloadSpawn && method === "DELETE" && input.revokeWorkloadSpawn) {
-      if (!bearer(request) && !cookieDeleteAllowed(request, browserOrigins)) {
+      const header = bearer(request);
+      if (!header && !(publicPath.startsWith("/cloud/") && controlSessionToken(request.headers.cookie))) {
+        throw new HttpError(401, "unauthorized", "Authentication required");
+      }
+      if (!header && !cookieDeleteAllowed(request, browserOrigins)) {
         throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
       }
       // Session authentication supplies the current workspace and role. The
@@ -2641,10 +2646,10 @@ export function createApp(input: {
       if (principal.role !== "owner" && principal.role !== "admin") {
         throw new HttpError(403, "forbidden", "Workspace admin role required");
       }
-      if (!principal.scopes.includes(ACCOUNT_SCOPE) || principal.pendingHandoff || principal.handoff || principal.provisionedByTokenId) {
+      if (!principal.scopes.includes(ACCOUNT_SCOPE) || principal.pendingHandoff || principal.handoff || principal.provisionedByTokenId || principal.nonPersonalSignIn) {
         throw new HttpError(403, "insufficient_scope", "A human account session is required to revoke workload authorization");
       }
-      rateLimit(response, `workload-revoke:${principal.workspaceId}:${principal.userId}`, AGENT_NAMES_RATE, "rate_limited", "Workload revocation rate limited");
+      rateLimit(response, `workload-revoke:${principal.workspaceId}:${principal.userId}`, WORKLOAD_REVOKE_RATE, "rate_limited", "Workload revocation rate limited");
       const spawnId = workloadSpawn[1]!;
       if (!isUuid(spawnId) || !await input.revokeWorkloadSpawn({
         workspaceId: principal.workspaceId, organizationId: principal.organizationId, actorUserId: principal.userId, spawnId,

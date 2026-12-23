@@ -10004,7 +10004,9 @@ paths:
         The operation is idempotent. A bound spawn can be revoked before
         its first grant. The issuer's signing keys and other workloads
         stay usable. The spawn itself keeps its existing lifecycle.
-        Audited as workload.revoke.
+        The first transition is audited as workload.revoke. Repeated
+        revocations return success without another audit event. Revocation
+        is permanent for this spawn. Relaunch to get a new workload.
       responses:
         "204": { description: The spawn's workload authorization is revoked. }
         "401": { description: A user session is required. }
