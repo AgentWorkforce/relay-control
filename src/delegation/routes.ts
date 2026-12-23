@@ -112,6 +112,7 @@ import {
   type GroupRecord, type TrustRuleRow as BindingRow,
 } from "./service.js";
 import { trustPathFingerprint } from "./trust.js";
+import { requesterGrantRefusal } from "./service.js";
 import { ApprovalRequestRefused, openApprovalRequest, readApprovalRequest, approveUrl } from "./approval-requests.js";
 import {
   LEASE_ID, LEASE_POLICY_ID, LeaseError, createLeasePolicy, leasePolicyCreateSchema, leaseRequestSchema, listAgentLeases,
@@ -184,6 +185,10 @@ export type DelegationRoutesInput = {
   internalServiceToken?: string | null;
   /** The credential lease broker (docs/credential-leases.md); null or absent: its routes answer 404 not_enabled. */
   credentialLeases?: Omit<LeaseDeps, "database" | "now"> | null;
+  /** Whether the deployed dashboard serves /dashboard/approvals/<id> (SELFHOST_APPROVALS_PAGE); a lease never opens a request it cannot. */
+  approvalsPageEnabled?: boolean;
+  /** The dashboard origin for the site a request arrived on, for approve links (default: the first browser origin). */
+  dashboardOrigin?: (request: IncomingMessage) => string;
 };
 
 type AuthMethod = "session" | "desktop_bearer" | "ios_native_bearer";
@@ -1071,13 +1076,27 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const machineId = (token && (await sessionFacts(token))?.desktop_host_name) || null;
       if (!machineId) return fail("forbidden", "Forbidden", 403);
       const leaseDeps: LeaseDeps = { ...leases, database: input.database, now };
-      const origin = input.browserOrigins[0];
-      const custody = (tx: SqlExecutor) => caller.stillAuthorized(tx);
+      const origin = input.dashboardOrigin?.(request) ?? input.browserOrigins[0];
+      const bound = agent;
+      // The Desktop session and the agent's binding to this owner, both re-read on the deciding transaction.
+      const custody = async (tx?: SqlExecutor) => {
+        if (!await caller.stillAuthorized(tx)) return false;
+        const binding = await resolveBinding(tx ?? input.database, caller.workspace.id, caller.workspace.relaycastWorkspaceId,
+          bound.agentId, false);
+        return binding?.userId === caller.principal.userId && binding.agentId === bound.agentId;
+      };
       const leaseCaller: LeaseCaller = {
         kind: "desktop_agent", authMethod: "desktop_agent", workspace: caller.workspace, ownerUserId: caller.principal.userId,
-        agentId: agent.agentId, agentName: agent.name, machineId, stillAuthorized: caller.stillAuthorized,
+        agentId: agent.agentId, agentName: agent.name, machineId, stillAuthorized: custody,
         approvals: {
+          precheck: target => requesterGrantRefusal(deps, caller.workspace, caller.principal.userId, bound.agentId,
+            { class: "credential_lease", target }),
           open: async ({ target, note, idempotencyKey }) => {
+            // As request_owner_approval: never open a request whose approve link leads nowhere.
+            if (!input.approvalsPageEnabled) {
+              throw new LeaseError(403, "approvals_unavailable", "Owner approval requests aren't available on this install, so a "
+                + "lease that needs one cannot be requested. Nothing was requested.");
+            }
             if (!origin) throw new LeaseError(503, "unavailable", "The owner inbox is unavailable");
             try {
               const opened = await openApprovalRequest(input.database, { workspaceId, ownerUserId: caller.principal.userId,

@@ -791,7 +791,9 @@ export function createApp(input: {
     now: input.now,
     // The trust rule's existing-connections backfill (POST /internal/v1/delegation/trust-backfill).
     internalServiceToken: config.internalServiceToken,
-    credentialLeases: input.credentialLeases ?? null,
+    credentialLeases: input.credentialLeases ? { ...input.credentialLeases, multiTenant: store.tenancy === "multi" } : null,
+    approvalsPageEnabled: Boolean(config.approvalsPageEnabled),
+    dashboardOrigin: request => new URL(dashboardUrlFor(request)).origin,
   });
   const factory = input.factory ?? createFactoryModule({
     config,

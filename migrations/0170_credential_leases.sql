@@ -42,13 +42,40 @@ CREATE TABLE credential_leases (
   upstream_revocable boolean NOT NULL DEFAULT false,
   revoked_at timestamptz,
   revoke_reason text CHECK (revoke_reason IN ('agent', 'owner', 'admin', 'expired')),
-  upstream_revoked_at timestamptz,
   CHECK (expires_at > issued_at),
   CHECK (decision <> 'policy' OR approval_id IS NULL),
   CHECK (decision <> 'owner_approval' OR approval_id IS NOT NULL),
   CHECK ((revoked_at IS NULL) = (revoke_reason IS NULL))
 );
 CREATE INDEX credential_leases_agent ON credential_leases (workspace_id, agent_id, issued_at DESC);
--- The expiry sweep: leases whose upstream credential must be revoked by the broker.
-CREATE INDEX credential_leases_upstream_pending ON credential_leases (expires_at)
-  WHERE upstream_revocable AND upstream_revoked_at IS NULL;
+
+-- What an owner was asked to approve: the broker honors an owner approval only through
+-- the lease request it opened, and only for the same agent, machine and target, for at
+-- most the lifetime shown to the owner.
+CREATE TABLE credential_lease_requests (
+  request_id text PRIMARY KEY CHECK (request_id ~ '^apq_[A-Za-z0-9]{8,64}$'),
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  owner_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  agent_id text NOT NULL CHECK (length(agent_id) BETWEEN 1 AND 200),
+  machine_id text NOT NULL CHECK (length(machine_id) BETWEEN 1 AND 200),
+  target text NOT NULL CHECK (length(target) BETWEEN 5 AND 200),
+  ttl_seconds integer NOT NULL CHECK (ttl_seconds BETWEEN 60 AND 43200),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+-- Upstream revocations the broker still owes: a revocable credential (Cloudflare token,
+-- PostHog key) is queued at issue, due at its expiry or at an explicit revoke. No foreign
+-- key on purpose: the queue outlives a deleted workspace or a removed target, and holds
+-- what the revoke needs (the provider's non-secret id and locator), never a secret.
+CREATE TABLE credential_lease_revocations (
+  lease_id text PRIMARY KEY CHECK (lease_id ~ '^cls_[A-Za-z0-9]{8,64}$'),
+  workspace_id uuid NOT NULL,
+  provider text NOT NULL CHECK (provider IN ('gcp', 'cloudflare', 'azure', 'posthog')),
+  upstream_ref text NOT NULL CHECK (length(upstream_ref) BETWEEN 1 AND 512),
+  locator jsonb NOT NULL DEFAULT '{}'::jsonb,
+  attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  next_attempt_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX credential_lease_revocations_due ON credential_lease_revocations (next_attempt_at) WHERE revoked_at IS NULL;

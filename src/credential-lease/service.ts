@@ -64,6 +64,11 @@ export type LeaseCaller = {
 export type LeaseApprovalRequest = { request_id: string; status: "pending" | "approved" | "denied" | "expired" | "cancelled";
   approval_id: string | null; expires_at: string; approve_url?: string };
 export type LeaseApprovals = {
+  /**
+   * Why the owner should not be asked at all (the agent's own grant could never redeem the approval), or null.
+   * Read before a request is opened; the redeem re-checks under locks.
+   */
+  precheck(target: string): Promise<ReasonCode | null>;
   /** Opens (or, with the same key, returns) a Tier O approval request for exactly this action. */
   open(input: { target: string; note: string; idempotencyKey?: string }): Promise<LeaseApprovalRequest>;
   /** The caller's own request, or null for anything else. */
@@ -76,6 +81,8 @@ export type LeaseDeps = {
   database: Database;
   config: LeaseConfig;
   minters: MinterRegistry;
+  /** A multi-tenant install: a target needs an organizations or workspaces allow-list to be leased at all. */
+  multiTenant?: boolean;
   now?: () => Date;
 };
 
@@ -93,17 +100,27 @@ export const leasePolicyCreateSchema = z.object({
   target_pattern: z.string().min(5).max(200).refine(validCredentialLeasePattern,
     "a <provider>:<env>:<scope> pattern; each segment a literal or *"),
   agent: z.string().min(1).max(200).regex(/^[^\s]+$/u).default("*"),
-  machine: z.string().min(1).max(200).regex(/^[^\s]+$/u).default("*"),
+  // A Desktop host name may contain spaces; never control characters.
+  machine: z.string().trim().min(1).max(200).regex(/^[^\p{Cc}]+$/u).default("*"),
   max_ttl_seconds: z.number().int().min(LEASE_TTL_MIN_SECONDS).max(LEASE_TTL_MAX_SECONDS).default(LEASE_TTL_DEFAULT_SECONDS),
   note: z.string().trim().min(1).max(280).optional(),
-}).strict();
+}).strict().refine(body => body.machine === "*" || body.agent !== "*", {
+  path: ["agent"],
+  // The machine is the Desktop sign-in's host name, which the signing-in member declares: it narrows a rule, but it is
+  // no boundary between members, so a rule never pre-approves on a machine name alone.
+  message: "a rule that names a machine must also name an agent id",
+});
 
 type LeaseRow = {
   id: string; workspace_id: string; owner_user_id: string | null; agent_id: string; machine_id: string; provider: string;
   env: string; scope: string; decision: "policy" | "owner_approval"; policy_id: string | null; approval_id: string | null;
   auth_method: string; ttl_seconds: number; issued_at: Date | string; expires_at: Date | string; upstream_ref: string | null;
-  upstream_revocable: boolean; revoked_at: Date | string | null; revoke_reason: string | null; upstream_revoked_at: Date | string | null;
+  upstream_revocable: boolean; revoked_at: Date | string | null; revoke_reason: string | null;
 };
+type LeaseRequestRow = { request_id: string; workspace_id: string; owner_user_id: string; agent_id: string; machine_id: string;
+  target: string; ttl_seconds: number };
+type RevocationRow = { lease_id: string; workspace_id: string; provider: string; upstream_ref: string; locator: Record<string, string>;
+  attempts: number };
 type PolicyRow = {
   id: string; workspace_id: string; target_pattern: string; agent_pattern: string; machine_pattern: string; max_ttl_seconds: number;
   note: string | null; created_by_user_id: string | null; created_at: Date | string; revoked_at: Date | string | null;
@@ -128,11 +145,23 @@ export function leasePolicyView(row: PolicyRow) {
     revoked_at: iso(row.revoked_at) };
 }
 
-function scopeConfigFor(config: LeaseConfig, target: string): LeaseScopeConfig {
-  const entry = Object.hasOwn(config.scopes, target) ? config.scopes[target] : undefined;
-  if (!entry) throw new LeaseError(404, "unknown_scope", "This broker has no credential configured for that target");
+/**
+ * The target's configuration, if this workspace may lease it: a target with an organizations or workspaces
+ * allow-list is only for those; on a multi-tenant install a target without one is for nobody. Either way an
+ * unknown target and a foreign one answer the same.
+ */
+function scopeConfigFor(deps: LeaseDeps, workspace: DelegationWorkspace, target: string): LeaseScopeConfig {
+  const entry = Object.hasOwn(deps.config.scopes, target) ? deps.config.scopes[target] : undefined;
+  const limited = entry && (entry.organizations || entry.workspaces);
+  const allowed = entry && (limited
+    ? (entry.organizations?.includes(workspace.organizationId) ?? false) || (entry.workspaces?.includes(workspace.id) ?? false)
+    : !deps.multiTenant);
+  if (!entry || !allowed) throw new LeaseError(404, "unknown_scope", "This broker has no credential configured for that target");
   return entry;
 }
+
+/** Retry delay after `attempts` failed upstream revokes: 1, 2, 4, ... minutes, at most 6 hours. */
+const revokeBackoffMs = (attempts: number) => Math.min(2 ** Math.min(attempts, 20), 360) * 60_000;
 
 /** Whether a live policy row pre-approves this target for this agent on this machine. */
 export function policyMatches(row: Pick<PolicyRow, "target_pattern" | "agent_pattern" | "machine_pattern">,
@@ -190,7 +219,7 @@ export async function requestLease(deps: LeaseDeps, caller: LeaseCaller, body: L
     throw new LeaseError(403, "machine_mismatch", "machine_id does not match the machine this credential was issued to");
   }
   const enabled = await enabledFor(deps.database, workspaceId);
-  const scopeConfig = scopeConfigFor(deps.config, body.target);
+  const scopeConfig = scopeConfigFor(deps, caller.workspace, body.target);
   const minter = deps.minters[parsed.provider];
   if (!minter) throw new LeaseError(503, "provider_unconfigured", `No ${parsed.provider} minter is configured`);
   const requested = body.ttl_seconds ?? LEASE_TTL_DEFAULT_SECONDS;
@@ -204,32 +233,58 @@ export async function requestLease(deps: LeaseDeps, caller: LeaseCaller, body: L
   if (rule) {
     decision = { kind: "policy", policyId: rule.id, ttl: Math.min(requested, rule.max_ttl_seconds, scopeConfig.max_ttl_seconds) };
   } else {
-    let approvalId: string;
-    if (!body.approval_ref || body.approval_ref.startsWith("apq_")) {
-      const request = body.approval_ref
-        ? await caller.approvals.read(body.approval_ref)
-        : await caller.approvals.open({ target: body.target, idempotencyKey: body.idempotency_key,
-          note: [`Lease ${body.target} for up to ${Math.min(requested, scopeConfig.max_ttl_seconds)}s on ${caller.machineId}`,
-            body.reason ? `: ${body.reason}` : ""].join("").slice(0, 500) });
-      if (!request) throw new LeaseError(404, "not_found", "Approval request not found");
-      if (request.status === "denied") throw new LeaseError(403, "approval_denied", "The owner denied this lease");
-      if (request.status === "expired" || request.status === "cancelled") {
-        throw new LeaseError(410, "approval_expired", "The approval request expired or was cancelled; request the lease again");
+    // Only an approval of a lease request this broker opened counts: it is an owner (Tier O) approval by construction,
+    // and the request row pins the agent, machine, target and the longest lifetime the owner was shown. A delegate's
+    // approval, or an owner approval minted elsewhere, never issues a lease.
+    let leaseRequest: LeaseRequestRow;
+    if (!body.approval_ref) {
+      const refused = await caller.approvals.precheck(body.target);
+      if (refused) {
+        logRefused("credential_lease", { workspaceId, reason: refused, agent_id: caller.agentId, step: "precheck" });
+        throw new LeaseError(403, refused, "This agent's delegation grant does not cover credential_lease, so an owner approval "
+          + "could not be redeemed. Add credential_lease to the agent's role or grant first.");
       }
-      if (request.status !== "approved" || !request.approval_id) {
-        return { status: 202, data: { status: "approval_required", target: body.target, request_id: request.request_id,
-          approve_url: request.approve_url ?? null, expires_at: request.expires_at } };
-      }
-      approvalId = request.approval_id;
+      const ttl = Math.min(requested, scopeConfig.max_ttl_seconds);
+      const opened = await caller.approvals.open({ target: body.target, idempotencyKey: body.idempotency_key,
+        note: [`Lease ${body.target} for up to ${ttl}s on ${caller.machineId}`, body.reason ? `: ${body.reason}` : ""].join("").slice(0, 500) });
+      await deps.database.query(
+        `INSERT INTO credential_lease_requests (request_id, workspace_id, owner_user_id, agent_id, machine_id, target, ttl_seconds)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (request_id) DO NOTHING`,
+        [opened.request_id, workspaceId, caller.ownerUserId, caller.agentId, caller.machineId, body.target, ttl]);
+      leaseRequest = (await leaseRequestFor(deps.database, workspaceId, opened.request_id))!;
     } else {
-      approvalId = body.approval_ref;
+      const found = await leaseRequestFor(deps.database, workspaceId, body.approval_ref);
+      if (!found || found.agent_id !== caller.agentId || found.owner_user_id !== caller.ownerUserId) {
+        throw new LeaseError(404, "not_found", "No lease request of this agent matches approval_ref");
+      }
+      leaseRequest = found;
     }
+    if (leaseRequest.target !== body.target) throw new LeaseError(403, "out_of_scope", "The approval names another target");
+    if (leaseRequest.machine_id !== caller.machineId) {
+      throw new LeaseError(403, "machine_mismatch", "The approval was requested for another machine");
+    }
+    const request = await caller.approvals.read(leaseRequest.request_id);
+    if (!request) throw new LeaseError(404, "not_found", "Approval request not found");
+    if (request.status === "denied") throw new LeaseError(403, "approval_denied", "The owner denied this lease");
+    if (request.status === "expired" || request.status === "cancelled") {
+      throw new LeaseError(410, "approval_expired", "The approval request expired or was cancelled; request the lease again");
+    }
+    if (request.status !== "approved" || !request.approval_id) {
+      return { status: 202, data: { status: "approval_required", target: body.target, request_id: request.request_id,
+        approve_url: request.approve_url ?? null, expires_at: request.expires_at } };
+    }
+    if (body.approval_ref?.startsWith("apv_") && body.approval_ref !== request.approval_id) {
+      throw new LeaseError(404, "not_found", "No lease request of this agent matches approval_ref");
+    }
+    const approvalId = request.approval_id;
     const redeemed = await caller.approvals.redeem(approvalId, body.target);
     if (!redeemed.ok) {
       logRefused("credential_lease", { workspaceId, reason: redeemed.reason, agent_id: caller.agentId, approval_id: approvalId });
       throw new LeaseError(REDEEM_STATUS[redeemed.reason] ?? 403, redeemed.reason, `The approval does not cover this lease: ${redeemed.reason}`);
     }
-    decision = { kind: "owner_approval", approvalId, ttl: Math.min(requested, scopeConfig.max_ttl_seconds) };
+    // Never longer than the owner was shown, nor than the target allows now.
+    decision = { kind: "owner_approval", approvalId,
+      ttl: Math.min(body.ttl_seconds ?? leaseRequest.ttl_seconds, leaseRequest.ttl_seconds, scopeConfig.max_ttl_seconds) };
   }
 
   const leaseId = newId("cls");
@@ -268,6 +323,13 @@ export async function requestLease(deps: LeaseDeps, caller: LeaseCaller, body: L
           caller.authMethod, Math.max(LEASE_TTL_MIN_SECONDS, Math.round((expiresAt.getTime() - issuedAt.getTime()) / 1000)),
           issuedAt, expiresAt, minted.upstreamRef, minted.revocable],
       )).rows[0]!;
+      if (minted.revocable && minted.upstreamRef) {
+        // Queued with the lease, due at its expiry: the sweep revokes it even if the target or the workspace goes away.
+        await tx.query(
+          `INSERT INTO credential_lease_revocations (lease_id, workspace_id, provider, upstream_ref, locator, next_attempt_at)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
+          [leaseId, workspaceId, parsed.provider, minted.upstreamRef, JSON.stringify(minted.revokeLocator ?? {}), expiresAt]);
+      }
       await recordDelegationAudit(tx, { workspaceId, event: "credential_lease.issued", actorAgentId: caller.agentId,
         authMethod: caller.authMethod, ownerUserId: caller.ownerUserId,
         approvalId: decision.kind === "owner_approval" ? decision.approvalId : null, recipientAgentId: caller.agentId,
@@ -278,8 +340,20 @@ export async function requestLease(deps: LeaseDeps, caller: LeaseCaller, body: L
     });
   } catch (error) {
     if (minted.revocable && minted.upstreamRef && minter.revoke) {
-      await minter.revoke(minted.upstreamRef, scopeConfig).catch(revokeError =>
-        logUnavailable("credential_lease_rollback", revokeError, { workspaceId, leaseId, provider: parsed.provider }));
+      const ref = minted.upstreamRef;
+      const locator = minted.revokeLocator ?? {};
+      const revoked = await minter.revoke(ref, locator).then(() => true, revokeError => {
+        logUnavailable("credential_lease_rollback", revokeError, { workspaceId, leaseId, provider: parsed.provider });
+        return false;
+      });
+      // Not revoked now: queue it, due at once, so the sweep keeps trying (the queue has no foreign keys to fail on).
+      if (!revoked) {
+        await deps.database.query(
+          `INSERT INTO credential_lease_revocations (lease_id, workspace_id, provider, upstream_ref, locator, next_attempt_at)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6) ON CONFLICT (lease_id) DO NOTHING`,
+          [leaseId, workspaceId, parsed.provider, ref, JSON.stringify(locator), now()]).catch(queueError =>
+          logUnavailable("credential_lease_rollback", queueError, { workspaceId, leaseId, provider: parsed.provider }));
+      }
     }
     if (error instanceof LeaseError) throw error;
     logUnavailable("credential_lease", error, { workspaceId, leaseId });
@@ -344,6 +418,9 @@ export async function revokeLease(deps: LeaseDeps, input: { workspaceId: string;
     const updated = (await tx.query<LeaseRow>(
       "UPDATE credential_leases SET revoked_at = $3, revoke_reason = $4 WHERE id = $1 AND workspace_id = $2 RETURNING *",
       [input.leaseId, input.workspaceId, now, reason])).rows[0]!;
+    // Due now: revoked right after this commits, or by the sweep.
+    await tx.query("UPDATE credential_lease_revocations SET next_attempt_at = $2 WHERE lease_id = $1 AND revoked_at IS NULL",
+      [input.leaseId, now]);
     await recordDelegationAudit(tx, { workspaceId: input.workspaceId, event: "credential_lease.revoked",
       actorUserId: input.who.kind === "agent" ? null : input.who.userId,
       actorAgentId: input.who.kind === "agent" ? input.who.agentId : null, authMethod: input.authMethod,
@@ -351,39 +428,53 @@ export async function revokeLease(deps: LeaseDeps, input: { workspaceId: string;
       data: { lease_id: found.id, target: `${found.provider}:${found.env}:${found.scope}`, reason } });
     return updated;
   });
-  if (row.upstream_revocable && !row.upstream_revoked_at) await revokeUpstream(deps, row);
+  if (row.upstream_revocable) {
+    const pending = (await deps.database.query<RevocationRow>(
+      "SELECT * FROM credential_lease_revocations WHERE lease_id = $1 AND revoked_at IS NULL", [row.id])).rows[0];
+    if (pending) await revokeUpstream(deps, pending);
+  }
   return { lease: leaseView(row, { admin: input.who.kind === "admin" }) };
 }
 
-async function revokeUpstream(deps: LeaseDeps, row: LeaseRow): Promise<boolean> {
-  const target = `${row.provider}:${row.env}:${row.scope}`;
+async function leaseRequestFor(executor: SqlExecutor, workspaceId: string, ref: string): Promise<LeaseRequestRow | null> {
+  return (await executor.query<LeaseRequestRow>(ref.startsWith("apq_")
+    ? "SELECT * FROM credential_lease_requests WHERE workspace_id = $1 AND request_id = $2"
+    : `SELECT l.* FROM credential_lease_requests l
+         JOIN delegation_approval_requests r ON r.id = l.request_id AND r.workspace_id = l.workspace_id
+        WHERE l.workspace_id = $1 AND r.approval_id = $2`, [workspaceId, ref])).rows[0] ?? null;
+}
+
+async function revokeUpstream(deps: LeaseDeps, row: RevocationRow): Promise<boolean> {
+  const now = (deps.now ?? (() => new Date()))();
   const minter = deps.minters[row.provider as keyof MinterRegistry];
-  const config = Object.hasOwn(deps.config.scopes, target) ? deps.config.scopes[target] : undefined;
-  if (!row.upstream_ref || !minter?.revoke || !config) return false;
   try {
-    await minter.revoke(row.upstream_ref, config);
+    if (!minter?.revoke) throw new Error("no revocable minter for this provider");
+    await minter.revoke(row.upstream_ref, row.locator ?? {});
   } catch (error) {
-    logUnavailable("credential_lease_revoke", error, { workspaceId: row.workspace_id, leaseId: row.id, provider: row.provider });
+    logUnavailable("credential_lease_revoke", error, { workspaceId: row.workspace_id, leaseId: row.lease_id, provider: row.provider });
+    // Backed off per row, so a revoke that keeps failing never holds up the rest of the queue.
+    await deps.database.query(
+      "UPDATE credential_lease_revocations SET attempts = attempts + 1, next_attempt_at = $2 WHERE lease_id = $1 AND revoked_at IS NULL",
+      [row.lease_id, new Date(now.getTime() + revokeBackoffMs(row.attempts))]).catch(() => undefined);
     return false;
   }
-  await deps.database.query("UPDATE credential_leases SET upstream_revoked_at = $2 WHERE id = $1 AND upstream_revoked_at IS NULL",
-    [row.id, (deps.now ?? (() => new Date()))()]);
+  await deps.database.query("UPDATE credential_lease_revocations SET revoked_at = $2 WHERE lease_id = $1 AND revoked_at IS NULL",
+    [row.lease_id, now]);
   return true;
 }
 
 /**
- * The expiry sweep: revokes the upstream credential of every revocable lease
- * that has expired or was revoked but whose upstream revoke has not
- * succeeded yet (PostHog keys never expire by themselves). Safe to run on
- * every replica: each revoke is idempotent upstream and the stamp is
- * conditional.
+ * The revocation sweep: revokes every queued upstream credential that is due
+ * (its lease expired or was revoked), oldest due first. PostHog keys never
+ * expire by themselves, so this is what ends them. A failure backs that row
+ * off. Safe on every replica: each revoke is idempotent upstream and the
+ * stamps are conditional.
  */
 export async function sweepLeases(deps: LeaseDeps, limit = 100): Promise<{ revoked: number; failed: number }> {
   const now = (deps.now ?? (() => new Date()))();
-  const rows = (await deps.database.query<LeaseRow>(
-    `SELECT * FROM credential_leases WHERE upstream_revocable AND upstream_revoked_at IS NULL
-        AND (expires_at <= $1 OR revoked_at IS NOT NULL)
-      ORDER BY expires_at LIMIT $2`, [now, limit])).rows;
+  const rows = (await deps.database.query<RevocationRow>(
+    `SELECT * FROM credential_lease_revocations WHERE revoked_at IS NULL AND next_attempt_at <= $1
+      ORDER BY next_attempt_at, lease_id LIMIT $2`, [now, limit])).rows;
   let revoked = 0;
   for (const row of rows) if (await revokeUpstream(deps, row)) revoked += 1;
   return { revoked, failed: rows.length - revoked };

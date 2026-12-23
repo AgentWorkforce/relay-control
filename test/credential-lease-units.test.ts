@@ -124,10 +124,12 @@ test("Cloudflare: a scoped token with expires_on, deleted on revoke", async () =
   assert.equal(minted.upstreamRef, "tok-1");
   assert.equal(minted.revocable, true);
   assert.equal(minted.env.CLOUDFLARE_API_TOKEN, "cf-secret");
-  await minter.revoke("tok-1", config);
+  assert.deepEqual(minted.revokeLocator, { account_id: "0".repeat(32) });
+  await minter.revoke("tok-1", minted.revokeLocator!);
   assert.equal(seen[1]!.init.method, "DELETE");
   assert.equal(seen[1]!.url, `https://cf.test/client/v4/accounts/${"0".repeat(32)}/tokens/tok-1`);
-  await minter.revoke("tok-1", config);
+  await minter.revoke("tok-1", minted.revokeLocator!);
+  await assert.rejects(minter.revoke("tok-1", { account_id: "../../user" }), ProviderUnavailable);
   await assert.rejects(new CloudflareMinter({ parentToken: () => null }).mint(input("cloudflare:prod:deploy", config)), ProviderUnavailable);
 });
 
@@ -162,7 +164,9 @@ test("PostHog: a scoped personal API key, deleted on revoke and by the sweep", a
   assert.deepEqual(JSON.parse(seen[0]!.init.body as string), { label: "relay-lease cls_test0001", scopes: ["query:read"], scoped_teams: [2] });
   assert.equal(minted.revocable, true);
   assert.equal(minted.env.POSTHOG_PERSONAL_API_KEY, "phx_secret");
-  await minter.revoke("key-1", config);
+  assert.deepEqual(minted.revokeLocator, { host: "https://ph.test" });
+  await minter.revoke("key-1", minted.revokeLocator!);
   assert.equal(seen[1]!.url, "https://ph.test/api/personal_api_keys/key-1/");
+  await assert.rejects(minter.revoke("key-1", { host: "http://evil.test" }), ProviderUnavailable);
   assert.equal(seen[1]!.init.method, "DELETE");
 });

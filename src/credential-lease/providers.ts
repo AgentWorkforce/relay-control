@@ -72,6 +72,12 @@ const scopeConfig = z.object({
   /** `read` scopes may be pre-approved by a policy rule; `write` scopes always need a Tier O owner approval. */
   access: z.enum(["read", "write"]),
   max_ttl_seconds: ttl.default(LEASE_TTL_DEFAULT_SECONDS),
+  /**
+   * Who may lease this target: organization ids and/or workspace ids. Unset on a single-tenant install: every
+   * workspace. A multi-tenant install requires one of them, so a target is never shared across organizations by default.
+   */
+  organizations: z.array(z.string().uuid()).min(1).max(100).optional(),
+  workspaces: z.array(z.string().uuid()).min(1).max(500).optional(),
   gcp: gcpConfig.optional(),
   cloudflare: cloudflareConfig.optional(),
   azure: azureConfig.optional(),
@@ -142,13 +148,18 @@ export type MintedCredential = {
   upstreamRef: string | null;
   /** Whether revoke() can end the credential before it expires. */
   revocable: boolean;
+  /**
+   * Non-secret facts revoke() needs (a Cloudflare account id, a PostHog host), stored with the queued revocation so a
+   * credential can still be revoked after its target leaves the configuration.
+   */
+  revokeLocator?: Record<string, string>;
 };
 
 export interface ProviderMinter {
   readonly provider: CredentialLeaseProvider;
   mint(input: MintInput): Promise<MintedCredential>;
   /** Ends a revocable credential early; absent when the provider has no revocation. Idempotent: an unknown id is success. */
-  revoke?(upstreamRef: string, config: LeaseScopeConfig): Promise<void>;
+  revoke?(upstreamRef: string, locator: Record<string, string>): Promise<void>;
 }
 
 /** An upstream refusal or outage. `status` is the provider's HTTP status; the message never holds a body. */
@@ -226,9 +237,9 @@ export class CloudflareMinter implements ProviderMinter {
   readonly provider = "cloudflare" as const;
   constructor(private readonly options: { parentToken: () => string | null; fetchImpl?: FetchLike; apiOrigin?: string; now?: () => Date }) {}
 
-  private base(config: LeaseScopeConfig): string {
+  private base(account: string | undefined): string {
     const origin = (this.options.apiOrigin ?? "https://api.cloudflare.com").replace(/\/+$/u, "");
-    const account = config.cloudflare!.account_id;
+    if (account !== undefined && !/^[0-9a-f]{32}$/u.test(account)) throw new ProviderUnavailable("cloudflare", "invalid account locator");
     return account ? `${origin}/client/v4/accounts/${account}/tokens` : `${origin}/client/v4/user/tokens`;
   }
 
@@ -244,7 +255,8 @@ export class CloudflareMinter implements ProviderMinter {
     const now = this.options.now?.() ?? new Date();
     // Cloudflare takes whole seconds and rejects fractional timestamps.
     const expiresOn = new Date(Math.floor(now.getTime() / 1000) * 1000 + input.ttlSeconds * 1000);
-    const { status, body } = await call("cloudflare", fetchImpl, this.base(input.config), {
+    const account = input.config.cloudflare!.account_id;
+    const { status, body } = await call("cloudflare", fetchImpl, this.base(account), {
       method: "POST",
       headers: { authorization: `Bearer ${parent}`, "content-type": "application/json" },
       body: JSON.stringify({ name: `relay-lease ${input.leaseId}`, policies: input.config.cloudflare!.policies,
@@ -255,13 +267,13 @@ export class CloudflareMinter implements ProviderMinter {
       throw new ProviderUnavailable("cloudflare", `token create failed: ${status}`, status);
     }
     return { kind: "api_token", token: result.value, expiresAt: expiresOn, env: { CLOUDFLARE_API_TOKEN: result.value },
-      upstreamRef: result.id, revocable: true };
+      upstreamRef: result.id, revocable: true, revokeLocator: account ? { account_id: account } : {} };
   }
 
-  async revoke(upstreamRef: string, config: LeaseScopeConfig): Promise<void> {
+  async revoke(upstreamRef: string, locator: Record<string, string>): Promise<void> {
     const parent = this.parent();
     const fetchImpl = this.options.fetchImpl ?? ((target, init) => fetch(target, init));
-    const { status } = await call("cloudflare", fetchImpl, `${this.base(config)}/${encodeURIComponent(upstreamRef)}`, {
+    const { status } = await call("cloudflare", fetchImpl, `${this.base(locator.account_id)}/${encodeURIComponent(upstreamRef)}`, {
       method: "DELETE", headers: { authorization: `Bearer ${parent}` },
     }, "token delete");
     if (status !== 200 && status !== 404) throw new ProviderUnavailable("cloudflare", `token delete failed: ${status}`, status);
@@ -355,14 +367,18 @@ export class PosthogMinter implements ProviderMinter {
     }
     const now = this.options.now?.() ?? new Date();
     return { kind: "api_token", token: answer.value, expiresAt: new Date(now.getTime() + input.ttlSeconds * 1000),
-      env: { POSTHOG_PERSONAL_API_KEY: answer.value }, upstreamRef: String(answer.id), revocable: true };
+      env: { POSTHOG_PERSONAL_API_KEY: answer.value }, upstreamRef: String(answer.id), revocable: true,
+      revokeLocator: { host: config.host } };
   }
 
-  async revoke(upstreamRef: string, config: LeaseScopeConfig): Promise<void> {
+  async revoke(upstreamRef: string, locator: Record<string, string>): Promise<void> {
     const parent = this.parent();
     const fetchImpl = this.options.fetchImpl ?? ((target, init) => fetch(target, init));
+    // The host is stored from this broker's own configuration at issue; only an https (or loopback) origin is used.
+    const host = url.safeParse(locator.host);
+    if (!host.success) throw new ProviderUnavailable("posthog", "invalid host locator");
     const { status } = await call("posthog", fetchImpl,
-      `${config.posthog!.host.replace(/\/+$/u, "")}/api/personal_api_keys/${encodeURIComponent(upstreamRef)}/`,
+      `${host.data.replace(/\/+$/u, "")}/api/personal_api_keys/${encodeURIComponent(upstreamRef)}/`,
       { method: "DELETE", headers: { authorization: `Bearer ${parent}` } }, "personal API key delete");
     if (status !== 204 && status !== 200 && status !== 404) {
       throw new ProviderUnavailable("posthog", `personal API key delete failed: ${status}`, status);

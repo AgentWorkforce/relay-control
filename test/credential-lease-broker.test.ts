@@ -18,6 +18,8 @@ const SECRET_PREFIX = "leased-secret-";
 const CONFIG: LeaseConfig = leaseConfigSchema.parse({
   scopes: {
     "gcp:prod:readonly": { access: "read", max_ttl_seconds: 1800, gcp: { service_account: "ro@acme-prod.iam.gserviceaccount.com" } },
+    "gcp:prod:other-org": { access: "read", workspaces: ["00000000-0000-4000-8000-000000000000"],
+      gcp: { service_account: "ro@acme-prod.iam.gserviceaccount.com" } },
     "cloudflare:prod:deploy": { access: "write", max_ttl_seconds: 900,
       cloudflare: { policies: [{ effect: "allow", resources: { "com.cloudflare.api.account.*": "*" }, permission_groups: [{ id: "pg1" }] }] } },
   },
@@ -39,13 +41,13 @@ class FakeMinter implements ProviderMinter {
   }
 }
 
-async function setup(t: TestContext, options: { leases?: boolean } = {}) {
+async function setup(t: TestContext, options: { leases?: boolean; approvalsPage?: boolean } = {}) {
   const clock = { offsetMs: 0 };
   const gcp = new FakeMinter("gcp", false);
   const cloudflare = new FakeMinter("cloudflare", true);
   const credentialLeases = options.leases === false ? null : { config: CONFIG, minters: { gcp, cloudflare } };
   const env = await copilotDesktopSetup(t, { credentialLeases, now: () => new Date(Date.now() + clock.offsetMs) }, undefined,
-    { approvalsPageEnabled: true });
+    { approvalsPageEnabled: options.approvalsPage ?? true });
   const desktop = await env.desktopSignIn({ hostName: "build-01" });
   const base = `/api/v1/workspaces/${env.workspaceId}`;
   const browser = (path: string, method: string, body?: unknown) =>
@@ -80,6 +82,8 @@ async function assertNoSecretsStored(f: Awaited<ReturnType<typeof setup>>) {
     (await f.database.query("SELECT * FROM credential_lease_policies")).rows,
     (await f.database.query("SELECT * FROM delegation_audit_events")).rows,
     (await f.database.query("SELECT * FROM delegation_approval_requests")).rows,
+    (await f.database.query("SELECT * FROM credential_lease_requests")).rows,
+    (await f.database.query("SELECT * FROM credential_lease_revocations")).rows,
   ]);
   assert.equal(dump.includes(SECRET_PREFIX), false, "a leased secret reached the database");
 }
@@ -111,6 +115,9 @@ test("a policy rule pre-approves a read scope: issued, clamped, recorded without
 
   const badPattern = await f.browser("/delegates/credential-lease-policies", "POST", { target_pattern: "gcp:prod-*:readonly" });
   assert.equal(badPattern.status, 400, badPattern.raw);
+  // A machine name is self-declared at Desktop sign-in: a rule never pre-approves on it alone.
+  const machineOnly = await f.browser("/delegates/credential-lease-policies", "POST", { target_pattern: "gcp:prod:*", machine: "build-01" });
+  assert.equal(machineOnly.status, 400, machineOnly.raw);
   const rule = await f.browser("/delegates/credential-lease-policies", "POST",
     { target_pattern: "gcp:prod:*", agent: agent.id, machine: "build-01", max_ttl_seconds: 600, note: "prod reads" });
   assert.equal(rule.status, 201, rule.raw);
@@ -229,10 +236,60 @@ test("a write scope always needs the owner's Tier O approval, redeemed once; the
   const revoked = await f.lease("/revoke", { ...creds, lease_id: lease.lease_id });
   assert.equal(revoked.status, 200, revoked.raw);
   assert.deepEqual(f.cloudflare.revoked, ["upstream-1"]);
-  const row = (await f.database.query<{ upstream_revoked_at: Date | null }>(
-    "SELECT upstream_revoked_at FROM credential_leases WHERE id = $1", [lease.lease_id])).rows[0]!;
-  assert.notEqual(row.upstream_revoked_at, null);
+  const queued = (await f.database.query<{ revoked_at: Date | null; locator: unknown }>(
+    "SELECT revoked_at, locator FROM credential_lease_revocations WHERE lease_id = $1", [lease.lease_id])).rows[0]!;
+  assert.notEqual(queued.revoked_at, null);
   await assertNoSecretsStored(f);
+});
+
+test("an owner approval binds the lifetime and machine the owner saw, and only a broker-opened request counts", async t => {
+  const f = await setup(t);
+  await enableDelegation(f);
+  const agent = await f.desktopIdentity("deployer");
+  const creds = { agent_id: agent.id, agent_token: agent.token };
+  const asked = await f.lease("", { ...creds, target: "cloudflare:prod:deploy", ttl_seconds: 120, idempotency_key: "short-ttl-1" });
+  assert.equal(asked.status, 202, asked.raw);
+  assert.equal((await f.browser(`/delegates/approval-requests/${asked.body.data.request_id}`, "POST", { decision: "approve" })).status, 200);
+  // The same owner's other Desktop (another machine) cannot redeem it.
+  const laptop = await f.desktopSignIn({ hostName: "laptop" });
+  const elsewhere = await f.lease("", { ...creds, target: "cloudflare:prod:deploy", approval_ref: asked.body.data.request_id }, laptop.accessToken);
+  assert.equal(elsewhere.status, 403, elsewhere.raw);
+  assert.equal(elsewhere.body.error.code, "machine_mismatch");
+  // Asking for longer than the owner saw gets what the owner saw.
+  const issued = await f.lease("", { ...creds, target: "cloudflare:prod:deploy", ttl_seconds: 3600, approval_ref: asked.body.data.request_id });
+  assert.equal(issued.status, 200, issued.raw);
+  assert.equal(issued.body.data.lease.ttl_seconds, 120);
+  assert.equal(f.cloudflare.mints[0]!.ttlSeconds, 120);
+  // An approval id no lease request of this agent names issues nothing.
+  const stray = await f.lease("", { ...creds, target: "cloudflare:prod:deploy", approval_ref: "apv_notALeaseRequest01" });
+  assert.equal(stray.status, 404, stray.raw);
+  assert.equal(stray.body.error.code, "not_found");
+});
+
+test("an agent whose own grant leaves out credential_lease is refused before its owner is asked", async t => {
+  const f = await setup(t);
+  await enableDelegation(f);
+  const agent = await f.desktopIdentity("merger");
+  const granted = await f.browser("/delegates", "POST", { delegate_agent_id: agent.id, scopes: [{ class: "merge", targets: ["acme/*"] }] });
+  assert.equal(granted.status, 201, granted.raw);
+  const refused = await f.lease("", { agent_id: agent.id, agent_token: agent.token, target: "cloudflare:prod:deploy" });
+  assert.equal(refused.status, 403, refused.raw);
+  assert.equal(refused.body.error.code, "out_of_scope");
+  assert.equal((await f.database.query("SELECT 1 FROM delegation_approval_requests")).rows.length, 0);
+});
+
+test("without an approvals page no owner request is opened; a target limited to other workspaces is unknown here", async t => {
+  const f = await setup(t, { approvalsPage: false });
+  await enableDelegation(f);
+  const agent = await f.desktopIdentity("deployer");
+  const creds = { agent_id: agent.id, agent_token: agent.token };
+  const refused = await f.lease("", { ...creds, target: "cloudflare:prod:deploy" });
+  assert.equal(refused.status, 403, refused.raw);
+  assert.equal(refused.body.error.code, "approvals_unavailable");
+  assert.equal((await f.database.query("SELECT 1 FROM delegation_approval_requests")).rows.length, 0);
+  const foreign = await f.lease("", { ...creds, target: "gcp:prod:other-org" });
+  assert.equal(foreign.status, 404, foreign.raw);
+  assert.equal(foreign.body.error.code, "unknown_scope");
 });
 
 test("a denied request refuses the lease; the expiry sweep revokes expired revocable credentials", async t => {
@@ -250,7 +307,8 @@ test("a denied request refuses the lease; the expiry sweep revokes expired revoc
   assert.equal((await f.browser(`/delegates/approval-requests/${second.body.data.request_id}`, "POST", { decision: "approve" })).status, 200);
   const issued = await f.lease("", { ...creds, target: "cloudflare:prod:deploy", approval_ref: second.body.data.request_id });
   assert.equal(issued.status, 200, issued.raw);
-  const deps = { database: f.database, config: CONFIG, minters: { gcp: f.gcp, cloudflare: f.cloudflare } };
+  // The target leaving the configuration does not strand the credential: the queue holds what the revoke needs.
+  const deps = { database: f.database, config: leaseConfigSchema.parse({ scopes: {} }), minters: { gcp: f.gcp, cloudflare: f.cloudflare } };
   assert.deepEqual(await sweepLeases(deps), { revoked: 0, failed: 0 });
   assert.deepEqual(await sweepLeases({ ...deps, now: () => new Date(Date.now() + 901_000) }), { revoked: 1, failed: 0 });
   assert.deepEqual(f.cloudflare.revoked, ["upstream-1"]);

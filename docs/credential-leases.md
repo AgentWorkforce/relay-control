@@ -27,7 +27,10 @@ Rule and grant patterns use the same shape with whole-segment `*`:
 
 The machine and the lifetime are not part of the target. The machine is the
 one the caller's credential was issued to (today the Desktop sign-in's host
-name), never a body field. The lifetime is
+name), never a body field. That host name is declared by the member who signs
+the Desktop in, so it narrows a rule but is no boundary between members: a rule
+that names a machine must also name an agent id (agents are proven by their own
+token). The lifetime is
 `min(ttl_seconds, rule max_ttl_seconds, the target's configured max_ttl_seconds)`,
 60 s to 12 h, default 1 h.
 
@@ -48,9 +51,11 @@ name), never a body field. The lifetime is
 ## Decision
 
 1. A **policy rule** pre-approves a lease when its target pattern, agent
-   (`*` or an exact agent id) and machine (`*` or an exact name) all match.
-   Rules only ever pre-approve targets the broker configuration marks
-   `access: "read"`.
+   (`*` or an exact agent id) and machine (`*` or an exact name, only together
+   with an agent id) all match. Rules only ever pre-approve targets the broker
+   configuration marks `access: "read"`, and never when the workspace policy
+   lists `credential_lease` in `require_tier_o`. Rules are a workspace admin's
+   decision: per-owner ask-first lists and role bindings do not apply to them.
 2. Anything else, including every `access: "write"` target, needs a **Tier O
    owner approval**: the broker opens an ordinary delegation approval request
    to the agent's owner for `{class: "credential_lease", target}` and answers
@@ -58,6 +63,20 @@ name), never a body field. The lifetime is
    agent asks again with `approval_ref`; the broker redeems the approval
    through the standard redeem (requester-bound, single use) and only then
    mints.
+   - Only an approval of a request **this broker opened** counts. The broker
+     records each request's agent, machine, target and the lifetime shown to
+     the owner (`credential_lease_requests`); the lease is issued only to that
+     agent on that machine for that target, for at most that lifetime. A
+     delegate's (Tier D) approval, or an owner approval minted any other way,
+     never issues a lease.
+   - The agent's own delegation grant is a ceiling, as for every requester
+     redeem: if the agent has a live or rule-backed grant that does not cover
+     `credential_lease` (every preset and legacy rule leaves it out), the
+     broker answers `403 out_of_scope` before asking the owner. Add the class to
+     the agent's role or grant first.
+   - Without an approvals page on the install (`SELFHOST_APPROVALS_PAGE`), no
+     request is opened: `403 approvals_unavailable`. Rule-issued leases are
+     unaffected.
 
 ## Agent routes
 
@@ -75,9 +94,12 @@ always `Cache-Control: no-store`.
 ```
 
 Only `agent_id`, `agent_token` and `target` are required. `approval_ref` is the
-`request_id` (`apq_…`) of a 202 or an approval id (`apv_…`). Send an
-`idempotency_key` (8–128 of `[A-Za-z0-9._:-]`) so a retry returns the same
-approval request instead of opening another.
+`request_id` (`apq_…`) of a 202, or the approval id (`apv_…`) of such a
+request. Send an `idempotency_key` (8–128 of `[A-Za-z0-9._:-]`) so a retry
+returns the same approval request instead of opening another; a retry must
+repeat the same `target`, `ttl_seconds` and `reason` from the same machine,
+else `409 idempotency_conflict`. Use a new key for each new lease: a key whose
+approval was already used answers `consumed`.
 
 - `200` issued:
 
@@ -101,14 +123,20 @@ approval request instead of opening another.
   Ask again with `approval_ref: request_id`; while it is pending the answer is
   202 again.
 - Errors (`code`, status): `invalid_request` 400; `unauthorized` 401;
-  `forbidden` 403 (not a Desktop-verified sign-in); `invalid_agent` 403;
-  `not_enabled` 403 (delegation off for the workspace) or 404 (broker not
-  configured on this install); `machine_mismatch` 403; `unknown_scope` 404;
-  `approval_denied` 403; `approval_expired` 410; `not_found` 404 (an
-  approval request that is not this agent's); `idempotency_conflict` 409; any
-  redeem reason as 403 (`consumed`, `out_of_scope`, `revoked`, `expired`,
-  `wrong_environment`, …); `provider_unavailable` 502;
-  `provider_unconfigured` and `unavailable` 503.
+  `forbidden` 403 (not a Desktop-verified sign-in, or the caller's session or
+  agent binding ended mid-request); `invalid_agent` 403; `not_enabled` 403
+  (delegation off for the workspace) or 404 (broker not configured on this
+  install); `machine_mismatch` 403; `unknown_scope` 404 (not configured, or
+  not for this workspace); `approvals_unavailable` 403; `approval_denied`
+  403; `approval_expired` 410; `not_found` 404 (no lease request of this agent
+  matches `approval_ref`); `idempotency_conflict` 409; `revoked` or
+  `tier_o_required` 403 (the rule was revoked, or the workspace began
+  requiring owner approvals, while the lease was being issued); a redeem
+  reason as 403 (`consumed`, `out_of_scope`, `revoked`, `expired`,
+  `wrong_environment`, …) except `unavailable` and `condition_unavailable`,
+  which are 503; `rate_limited` 429; `provider_unavailable` 502;
+  `provider_unconfigured` and `unavailable` 503. An owner-inbox refusal
+  passes its own code and status through.
 
 ### `POST …/messaging/credential-leases/list`
 
@@ -120,7 +148,7 @@ this agent's own leases, newest first, live ones only unless
 
 `{agent_id, agent_token, lease_id}` → `{data: {lease}}`. Idempotent; another
 agent's lease is 404. A revocable credential (Cloudflare, PostHog) is revoked
-at the provider at once; if the provider is down the expiry sweep retries.
+at the provider at once; if the provider is down the revocation sweep retries.
 
 ## Owner and admin routes
 
@@ -152,6 +180,15 @@ Audit events (the delegation audit log): `credential_lease.issued`,
   `credential_leases.upstream_ref` holds the provider's own non-secret id (a
   token id, a key id, a service account email) for revocation and audit.
 - Provider errors never carry an upstream body.
+- Revocable credentials are queued in `credential_lease_revocations` when they
+  are issued, due at expiry or at an explicit revoke. The queue has no foreign
+  keys and stores the provider's non-secret id and locator (a Cloudflare
+  account id, a PostHog host), so a credential is still revoked after its
+  workspace is deleted or its target leaves the configuration. A failed revoke
+  backs off per row (1 minute doubling to 6 hours) and never blocks the rest.
+  One gap remains: if the process dies between minting and recording a lease,
+  nothing is queued. A Cloudflare token still expires on its own; a PostHog key
+  (labelled `relay-lease cls_…`) must then be deleted by hand.
 - The parent credentials the broker mints with are the control plane's own:
   - **GCP**: its workload identity (metadata server / Workload Identity)
     impersonating the configured service account with IAM Credentials
@@ -197,8 +234,12 @@ references only:
 }}
 ```
 
-A target that is not configured is `404 unknown_scope`. Each replica runs the
-expiry sweep every minute.
+A target may carry `organizations` and/or `workspaces` (id lists): only those
+may lease it. On a multi-tenant install (`SELFHOST_TENANCY=multi`) a target
+without either is leasable by nobody, so a provider identity is never shared
+across organizations by default. A target that is not configured, or not for
+this workspace, is `404 unknown_scope`. Each replica runs the revocation sweep
+every minute.
 
 ## Caller seam
 
