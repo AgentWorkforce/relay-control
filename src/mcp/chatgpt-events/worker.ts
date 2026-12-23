@@ -1,3 +1,4 @@
+import { redundantPrEdit } from "../../shepherd/pr-edits.js";
 import { ingestWorkerReport } from "../../shepherd/reports.js";
 import { existingWakeToken, issueWake, wakeAudiences, WAKE_RECOVERY_AFTER_MS } from "./shepherd-wake.js";
 import { EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorkspace, RELAY_WAKE_ALLOWED } from "./workspace.js";
@@ -252,6 +253,14 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
         await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, provider_relay_workspace_id, relay_workspace_id)
           VALUES ($1, $2, $3, $4, $5, $6, $7, $7)`, [id, sub.grant_id, sub.participant_id, sub.agent_name, now, payload, sub.relaycast_workspace_id]);
         copy.stored = true;
+      }
+      // Keep the inbox entry, cursor and explicit replay, even for redundant
+      // callbacks. The scope and subscription filters above still apply.
+      if (name === "github.pull_request" && copy.data.action === "edited") {
+        const b = shepherds.find(binding => binding.participantId === sub.participant_id);
+        if (b?.coalescePrEdits && b.wakeSubscriptionIds?.includes(sub.id)
+            && Object.keys(sub.arguments).every(key => key === "repo")
+            && await redundantPrEdit(tx, b, sub.id, id, copy.data, now)) continue;
       }
       const added = await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at)
         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING event_id`, [id, sub.id, now]);

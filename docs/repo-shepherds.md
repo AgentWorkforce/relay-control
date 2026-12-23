@@ -294,3 +294,26 @@ A reopen replaces the terminal observation. Terminal records count as historical
 and cannot be readiness candidates. An alert includes at most 20 closure
 receipts. No closure grants approval, completes a task or changes its assignee.
 Recheck the final head and post-merge checks before marking work done.
+
+## Optional duplicate PR edit filtering
+
+For a pinned observer using the pulls watch, an operator may set
+`coalescePrEdits` to `true` on that binding. Omit the field to disable it.
+Upgrade all readers before enabling this field and remove it before rolling
+back to older strict configuration parsers.
+
+Only the broad repository subscription is eligible. Control still records
+each distinct provider fact for the interactive inbox and explicit replay.
+It skips a new callback only when a complete healthy watch verified the
+open PR in the last 12 minutes and the same subscription already has an
+active or delivered callback for the same normalized edit within two
+minutes. Delivery IDs and update timestamps may differ. Comment edits
+require an identified issue comment and its text. PR edits require the
+watched head and PR body. Missing or truncated evidence keeps delivery on.
+
+New comments, changed content, review activity, pushes, closure, merge,
+focused subscriptions and Relay messages keep their normal callbacks.
+A journal entry without a callback does not issue a wake proof or grant
+triage access. A previous delivery alone does not prove a model read.
+Check read progress separately and compare callback counts with retained
+journal entries before attributing any reduction to the filter.
