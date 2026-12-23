@@ -26,6 +26,7 @@ export function ownerInbox(database: Database, origin: string, clock?: () => Dat
     approve: (tx, owner, row, actor, expiresAt) => {
       return insertOwnerApproval(tx as SqlExecutor, { ...owner, actions:row.actions as Action[], singleUse: true, expiresAt,
         actorUserId: owner.ownerUserId, authMethod: actor.authMethod, requestId: row.id,
+        delegateeAgentId: row.delegatee_agent_id,
         environment: approvalEnvironment(row.environment as string | null) });
     },
   });

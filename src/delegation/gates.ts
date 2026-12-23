@@ -300,7 +300,7 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
     const approval = (await deps.database.query<ApprovalRow>(
       "SELECT * FROM delegation_approvals WHERE id = $1 AND workspace_id = $2", [input.approvalId, workspace.id],
     )).rows[0];
-    if (!approval) return await refuse("no_approval");
+    if (!approval || approval.delegatee_agent_id) return await refuse("no_approval");
     ownerUserId = approval.owner_user_id;
     grantId = approval.grant_id;
     const action = approval.actions.find(item => item.class === input.action.class && item.target === input.action.target);

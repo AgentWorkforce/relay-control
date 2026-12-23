@@ -29,6 +29,7 @@ import { admissionConnectorKind, connectorKind, usedRedirectUrisSql } from "./oa
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import { RECEIPT_GUIDANCE, receiptSummary } from "../messaging/delivery-status.js";
 import * as approvalRequests from "../delegation/approval-requests.js";
+import { resolveBinding } from "../delegation/service.js";
 import type { z } from "zod";
 import { ownerApprovalSchema } from "../delegation/scope.js";
 import { MCP_OAUTH_RETIRING_MESSAGE, McpOAuthAgentRetiring, retiringIdentity } from "./oauth/retirement.js";
@@ -2426,9 +2427,21 @@ function createRelayService(context: McpContext) {
       if (task && !task.success) throw new RelayToolError(`invalid_request: task: ${task.error.issues[0]?.message ?? "invalid lineage"}. Nothing was requested.`);
       const identity = await requesterIdentity(as, true);
       try {
+        let delegatee: { agentId: string; address: string } | undefined;
+        if (parsed.data.for_agent) {
+          const target = await explicitAgent(parsed.data.for_agent,
+            identity.gated && gate ? { via: gate, credential: identity.gated.token } : directory());
+          const binding = target && target.status !== "released" && isListedRelayAgent(target) && target.id !== identity.agentId
+            ? await resolveBinding(database, workspaceId, relayWorkspaceId, target.id, false) : null;
+          if (!binding || binding.userId !== owner || binding.name !== target?.name ||
+              (binding.address && binding.address !== parsed.data.for_agent)) {
+            throw new requests.ApprovalRequestRefused("invalid_delegatee", "Use the exact address of another agent belonging to your owner in this workspace");
+          }
+          delegatee = { agentId: binding.agentId, address: parsed.data.for_agent };
+        }
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
           requester: { agentId: identity.agentId, name: identity.name },
-          verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined,
+          delegatee, verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined,
           request: parsed.data, origin: context.origin, task: task?.data });
       } catch (error) {
         if (error instanceof InboxError && error.code === "dedupe_kind_conflict") throw new RelayToolError(DEDUPE_KIND_CONFLICT);
@@ -2441,10 +2454,8 @@ function createRelayService(context: McpContext) {
     },
 
     /**
-     * Reads one approval request this identity made to the caller's own
-     * owner: its status, and the approval_id once approved. A request another
-     * of the owner's agents made is not visible (an OAuth grant acts only as
-     * its approved agent). A read: it joins, renews or pins nothing.
+     * Reads a request this identity filed or is named to act on. An OAuth
+     * grant acts only as its approved agent. This joins, renews or pins nothing.
      */
     async ownerApprovalRequest(requestId: string, as?: string) {
       const ownerUserId = approvalRequestOwner();
