@@ -1,7 +1,9 @@
 -- Messaging policy sync (docs/messaging-scope.md, "Sync to the engine"). Expand
--- only: two new tables, two trigger functions with their AFTER triggers, and
--- one index on an existing table. Nothing existing is dropped, tightened or
--- rewritten, and no existing row changes. Rows are written only while
+-- only: two new tables, and two trigger functions with their AFTER triggers.
+-- No index is built on an existing table: the agent-owner query is served by
+-- the sources' existing workspace-leading indexes (relay_spawns_workspace
+-- included). Nothing existing is dropped, tightened or rewritten, and no
+-- existing row changes. Rows are written only while
 -- SELFHOST_MESSAGING_POLICY_SYNC=true (the triggers queue a retirement only for
 -- a workspace the worker already pushed). They hold identifiers, timestamps,
 -- counts and short error codes, never a token or message content.
@@ -102,8 +104,3 @@ END
 $$;
 CREATE TRIGGER messaging_policy_sync_rebound AFTER UPDATE OF relaycast_workspace_id ON workspaces
   FOR EACH ROW EXECUTE FUNCTION messaging_policy_sync_rebound();
-
--- The attested agent-owner query reads ready launches by workspace; its other
--- sources already have a workspace-leading index.
-CREATE INDEX IF NOT EXISTS relay_spawns_workspace_ready
-  ON relay_spawns (workspace_id) WHERE state = 'ready';

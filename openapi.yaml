@@ -15616,7 +15616,7 @@ components:
             acknowledged for this workspace (docs/messaging-scope.md, "Sync to the engine").
           type: object
           additionalProperties: false
-          required: [enabled, relaycastWorkspaceId, verifiedRelaycastWorkspaceId, ackedGeneration, ackedMode, lastPushAt, lastAttemptAt, lastError, failures, nextAttemptAt, ownedAgents, ambiguousAgents, adoptPending]
+          required: [enabled, relaycastWorkspaceId, verifiedRelaycastWorkspaceId, ackedGeneration, ackedMode, lastPushAt, lastAttemptAt, lastError, failures, nextAttemptAt, ownedAgents, ambiguousAgents, adoptPending, sharedBinding]
           properties:
             enabled: { type: boolean, description: SELFHOST_MESSAGING_POLICY_SYNC }
             relaycastWorkspaceId: { type: [string, "null"], description: The Relaycast workspace the acknowledged push went to }
@@ -15635,14 +15635,16 @@ components:
                 an unknown Relaycast workspace), `unauthorized`, `rejected`, `unavailable`, `timeout`,
                 `unreachable`, `stale_generation`, `foreign_policy` (the engine holds a policy this Control
                 did not write; see .../sync/adopt), `key_mismatch` or `key_rejected` (the stored key does
-                not belong to the bound Relaycast workspace), `over_limit` (`:people`, `:allow`,
-                `:allow_total`, `:teams`, `:teams_total`, `:guest_grants`, `:agents`, `:id`,
+                not belong to the bound Relaycast workspace, or is an observer token:
+                `:observer_token`, `:not_workspace_key`), `shared_binding`, `over_limit` (`:people`, `:allow`,
+                `:allow_total`, `:teams`, `:teams_total`, `:guest_grants`, `:agents`, `:generation`, `:relaycast_workspace_id`, `:id`,
                 `:body_bytes`) or `snapshot_failed`.
             failures: { type: integer, minimum: 0, description: Consecutive failed attempts }
             nextAttemptAt: { type: [string, "null"], format: date-time, description: "Backing off until then; null: due" }
             ownedAgents: { type: [integer, "null"], minimum: 0, description: "Agents with one attested owner in the last push; null: never pushed" }
             ambiguousAgents: { type: [integer, "null"], minimum: 0, description: "Agent ids sources gave to different people, left unowned, in the last push" }
             adoptPending: { type: boolean, description: "The operator allowed the next push to move past the engine's policy" }
+            sharedBinding: { type: boolean, description: "Another Control workspace is bound to the same Relaycast workspace, so neither is synced (shared_binding)" }
     MessagingGuestGrant:
       type: object
       required: [guestId, personId, grantedBy, createdAt]

@@ -88,13 +88,14 @@ export type MessagingPolicySyncError =
   | "stale_generation" // 409 that one forced re-push did not resolve
   | "foreign_policy" // 409 on a Relaycast workspace never pushed from here, holding a policy: left to the operator
   | "key_mismatch" // the workspace's stored key belongs to another Relaycast workspace
-  | "key_rejected" // the engine refused the workspace's stored key
+  | "key_rejected" // the engine refused the workspace's stored key, or it is not a full workspace key (an observer token)
+  | "shared_binding" // more than one Control workspace is bound to the Relaycast workspace
   | "over_limit" // the snapshot is over one of the engine's caps
   | "snapshot_failed"; // Control could not read its own state
 
 /** Failures that wait the longest at once: they need an upgrade or an operator. */
 const OPERATOR_ERRORS: ReadonlySet<MessagingPolicySyncError> = new Set([
-  "engine_not_found", "foreign_policy", "key_mismatch", "key_rejected", "over_limit",
+  "engine_not_found", "foreign_policy", "key_mismatch", "key_rejected", "shared_binding", "over_limit",
 ]);
 
 export type AttestedAgentOwner = { agentId: string; personId: string };
@@ -226,8 +227,7 @@ export function messagingPolicyPushBody(
 }
 
 /** The first engine cap the body breaks, or null. Checked before every PUT; nothing is ever truncated. */
-export function engineLimitBreach(body: MessagingPolicyPushBody): string | null {
-  const limits = ENGINE_POLICY_LIMITS;
+export function engineLimitBreach(body: MessagingPolicyPushBody, limits: typeof ENGINE_POLICY_LIMITS = ENGINE_POLICY_LIMITS): string | null {
   if (!ENGINE_ID.test(body.relaycastWorkspaceId)) return "relaycast_workspace_id";
   if (!Number.isSafeInteger(body.generation) || body.generation < 1 || body.generation > limits.generationMax) return "generation";
   if (body.people.length > limits.people) return "people";
@@ -268,9 +268,16 @@ export type EngineWorkspaceResult = { kind: "ok"; relaycastWorkspaceId: string }
 export type MessagingPolicyEngine = {
   put(relaycastWorkspaceId: string, body: MessagingPolicyPushBody): Promise<EnginePushResult>;
   get(relaycastWorkspaceId: string): Promise<EngineStatusResult>;
-  /** The Relaycast workspace a workspace key belongs to (`GET /v1/workspace` with that key). */
+  /**
+   * The Relaycast workspace a full workspace key belongs to: `GET /v1/workspace` with that key
+   * names it, and must not describe an observer token; `GET /v1/observer-tokens/{unknown}`, a route
+   * only a full workspace key passes, must answer 404 observer_token_not_found (or 200).
+   */
   workspaceForKey(workspaceKey: string): Promise<EngineWorkspaceResult>;
 };
+
+/** An observer token id no workspace has: the full-key probe only needs its auth to pass. */
+const OBSERVER_PROBE_ID = "control_messaging_policy_key_check";
 
 function statusError(status: number): MessagingPolicySyncError {
   if (status === 404) return "engine_not_found";
@@ -363,13 +370,29 @@ export function relaycastMessagingPolicyEngine(input: {
         : { kind: "error", error: "rejected", status: 200 };
     },
     async workspaceForKey(workspaceKey) {
-      const done = await call(`${base}/v1/workspace`, { method: "GET", headers: { authorization: `Bearer ${workspaceKey}` } });
+      const headers = { authorization: `Bearer ${workspaceKey}` };
+      const done = await call(`${base}/v1/workspace`, { method: "GET", headers });
       if ("kind" in done) return done;
       const { response, parsed } = done;
       if (response.status === 401 || response.status === 403) return { kind: "error", error: "key_rejected", status: response.status };
       if (response.status !== 200) return failed(response.status, parsed);
-      const id = (parsed?.data as Record<string, unknown> | undefined)?.id;
-      return typeof id === "string" && id.length > 0 ? { kind: "ok", relaycastWorkspaceId: id } : { kind: "error", error: "rejected", status: 200 };
+      const data = parsed?.data as Record<string, unknown> | undefined;
+      // An observer token reads this route too, and is marked in the answer: it is no proof.
+      if (!data || Object.keys(data).some((key) => key.startsWith("observer"))) {
+        return { kind: "error", error: "key_rejected", status: 200, code: "observer_token" };
+      }
+      const id = data.id;
+      if (typeof id !== "string" || id.length === 0) return { kind: "error", error: "rejected", status: 200 };
+      // Only a full workspace key passes this route's auth; an unknown token id then answers 404.
+      const full = await call(`${base}/v1/observer-tokens/${OBSERVER_PROBE_ID}`, { method: "GET", headers });
+      if ("kind" in full) return full;
+      if (full.response.status === 401 || full.response.status === 403) {
+        return { kind: "error", error: "key_rejected", status: full.response.status, code: "not_workspace_key" };
+      }
+      const fullKey = full.response.status === 200
+        || (full.response.status === 404 && errorCode(full.parsed) === "observer_token_not_found");
+      if (!fullKey) return failed(full.response.status, full.parsed);
+      return { kind: "ok", relaycastWorkspaceId: id };
     },
   };
 }
@@ -385,13 +408,14 @@ type SyncRow = {
   verified_relaycast_workspace_id: string | null;
   engine_checked_relaycast_workspace_id: string | null;
   adopt_engine_policy: boolean;
+  last_error: string | null;
   failures: number;
   due: boolean;
   leased: boolean;
 };
 
 const SYNC_COLUMNS = `relaycast_workspace_id, acked_generation::text AS acked_generation, acked_mode, acked_agents_digest,
-  verified_relaycast_workspace_id, engine_checked_relaycast_workspace_id, adopt_engine_policy, failures,
+  verified_relaycast_workspace_id, engine_checked_relaycast_workspace_id, adopt_engine_policy, last_error, failures,
   (next_attempt_at IS NULL OR next_attempt_at <= now()) AS due, (lease_until IS NOT NULL AND lease_until >= now()) AS leased`;
 
 export type MessagingPolicySyncStatus = {
@@ -416,6 +440,8 @@ export type MessagingPolicySyncStatus = {
   ambiguousAgents: number | null;
   /** The operator allowed the next push to move past a policy this Control did not write. */
   adoptPending: boolean;
+  /** Another Control workspace is bound to the same Relaycast workspace: nothing is synced (shared_binding). */
+  sharedBinding: boolean;
 };
 
 /** What the operator and the workspace's owners and admins see on GET /messaging-policy. */
@@ -432,6 +458,9 @@ export async function messagingPolicySyncStatus(db: SqlExecutor, workspaceId: st
     [workspaceId],
   );
   const time = (value: Date | string | null | undefined) => (value == null ? null : iso(value));
+  const { rows: [shared] } = await db.query<{ shared: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM workspaces w JOIN workspaces o ON o.relaycast_workspace_id = w.relaycast_workspace_id AND o.id <> w.id
+                     WHERE w.id = $1) AS shared`, [workspaceId]);
   return {
     enabled,
     relaycastWorkspaceId: row?.relaycast_workspace_id ?? null,
@@ -446,6 +475,7 @@ export async function messagingPolicySyncStatus(db: SqlExecutor, workspaceId: st
     ownedAgents: row?.owned_agents ?? null,
     ambiguousAgents: row?.ambiguous_agents ?? null,
     adoptPending: row?.adopt_engine_policy ?? false,
+    sharedBinding: shared?.shared ?? false,
   };
 }
 
@@ -588,7 +618,7 @@ export async function syncWorkspaceMessagingPolicy(
     const policy = await messagingPolicy(tx, workspaceId);
     const { rows: [sync] } = await tx.query<SyncRow>(
       `SELECT ${SYNC_COLUMNS} FROM workspace_messaging_policy_sync WHERE workspace_id = $1`, [workspaceId]);
-    return { workspace, policy, sync };
+    return { workspace, policy, sync, bound: await boundWorkspaces(tx, workspace?.relaycastWorkspaceId ?? null) };
   }).catch(() => null);
   if (!look) return "failed";
   const relaycastWorkspaceId = look.workspace?.relaycastWorkspaceId;
@@ -598,24 +628,39 @@ export async function syncWorkspaceMessagingPolicy(
   if (sync?.leased) return "busy";
   const pushedHere = sync?.acked_generation != null && sync.relaycast_workspace_id === relaycastWorkspaceId;
   const acked = pushedHere ? Number(sync!.acked_generation) : null;
-  let task: "push" | "off_check" | null = null;
-  /** The engine's generation, when a read-back found it ahead of or equal to ours with another mode. */
+  let task: "push" | "off_check" | "shared" | "foreign" | "clear" | null = null;
+  /** The engine's generation, when the operator adopted a policy the engine holds that is ahead of ours. */
   let engineAhead: number | null = null;
-  if (!pushedHere && look.policy.mode === "off") {
+  if (look.bound > 1) {
+    // Two Control workspaces would overwrite each other's policy on one engine workspace.
+    task = "shared";
+  } else if (!pushedHere && look.policy.mode === "off") {
     // Mode off stays off, but a policy the engine already holds there is turned off (checked once per binding).
     if (sync?.engine_checked_relaycast_workspace_id === relaycastWorkspaceId) return "skipped_off";
     task = "off_check";
   } else if (pushedHere && look.policy.generation === acked) {
-    if (now - (remembered.reconciledAt ?? 0) >= (deps.reconcileMs ?? MESSAGING_POLICY_RECONCILE_MS)) {
-      // The engine may have been reset or restored: read it back.
+    // A workspace stopped on another writer's policy is read back on every attempt, until that clears.
+    const stopped = sync!.last_error === "foreign_policy" || sync!.last_error === "shared_binding";
+    if (stopped || now - (remembered.reconciledAt ?? 0) >= (deps.reconcileMs ?? MESSAGING_POLICY_RECONCILE_MS)) {
+      // The engine may have been reset or restored, or written by someone else: read it back.
       const status = await engine.get(relaycastWorkspaceId);
       memo.set(workspaceId, { ...remembered, reconciledAt: now });
       if (status.kind === "ok" && (status.generation !== acked || status.mode !== sync!.acked_mode)) {
         deps.log?.("messaging_policy.sync.drift", {
           workspace_id: workspaceId, acked_generation: acked, engine_generation: status.generation, engine_mode: status.mode,
         });
-        task = "push";
-        if (status.generation >= acked!) engineAhead = status.generation;
+        if (status.generation < acked!) {
+          // Behind what it acknowledged (an engine reset or restore): push it again.
+          task = "push";
+        } else if (sync!.adopt_engine_policy) {
+          task = "push";
+          engineAhead = status.generation;
+        } else {
+          // Ahead, or the same generation with another mode: another writer. Left to the operator.
+          task = "foreign";
+        }
+      } else if (status.kind === "ok" && stopped) {
+        task = "clear";
       }
     }
     if (!task) {
@@ -656,14 +701,27 @@ export async function syncWorkspaceMessagingPolicy(
   };
   const errorOf = (result: EngineError) => fail(result.error, { status: result.status, ...(result.code ? { code: result.code } : {}) });
   try {
+    if (task === "shared") return await fail("shared_binding");
+    if (task === "foreign") return await fail("foreign_policy", { status: null });
+    if (task === "clear") {
+      await guarded(
+        `UPDATE workspace_messaging_policy_sync
+            SET last_attempt_at = now(), last_error = NULL, failures = 0, next_attempt_at = NULL,
+                lease_id = NULL, lease_until = NULL, updated_at = now()
+          WHERE workspace_id = $1 AND lease_id = $2`, []);
+      return "current";
+    }
     // Recheck the mode under the lease: the look above may be stale. (A rebind since the look is caught
     // by the binding read before verifying and by the snapshot before every PUT.)
-    let read: { policy: Awaited<ReturnType<typeof messagingPolicy>> };
+    let read: { policy: Awaited<ReturnType<typeof messagingPolicy>>; bound: number };
     try {
-      read = { policy: await bounded(database, (tx) => messagingPolicy(tx, workspaceId)) };
+      read = await bounded(database, async (tx) => ({
+        policy: await messagingPolicy(tx, workspaceId), bound: await boundWorkspaces(tx, relaycastWorkspaceId),
+      }));
     } catch {
       return await fail("snapshot_failed");
     }
+    if (read.bound > 1) return await fail("shared_binding");
     if (!pushedHere && read.policy.mode === "off" && task === "push") {
       await release();
       return "skipped_off";
@@ -683,8 +741,8 @@ export async function syncWorkspaceMessagingPolicy(
           WHERE workspace_id = $1 AND lease_id = $2`, [relaycastWorkspaceId]);
     }
 
-    /** Set when this push may move past whatever generation the engine holds. */
-    let mayPass = pushedHere || state.adopt_engine_policy;
+    /** The operator allowed this push to move past whatever generation the engine holds. */
+    const adopted = state.adopt_engine_policy;
     if (task === "off_check") {
       const status = await engine.get(relaycastWorkspaceId);
       if (status.kind === "error" && status.error !== "engine_not_found") return await errorOf(status);
@@ -697,10 +755,11 @@ export async function syncWorkspaceMessagingPolicy(
             WHERE workspace_id = $1 AND lease_id = $2`, [relaycastWorkspaceId]);
         return "checked";
       }
-      // The engine enforces or audits a policy Control has off: turn it off, past its generation.
+      // The engine enforces or audits a policy this Control never wrote (maybe another's). Turning it
+      // off is the operator's call: adopt, then the push turns it off past its generation.
       deps.log?.("messaging_policy.sync.engine_not_off", { workspace_id: workspaceId, engine_generation: status.generation, engine_mode: status.mode });
+      if (!adopted) return await fail("foreign_policy");
       engineAhead = status.generation;
-      mayPass = true;
     }
 
     let mapping: AttestedAgentOwners;
@@ -757,9 +816,12 @@ export async function syncWorkspaceMessagingPolicy(
       // The higher of what the 409 and a fresh read say the engine holds.
       const held = status.kind === "ok" ? Math.max(status.generation, result.generation ?? 0) : result.generation;
       if (held === null) return status.kind === "error" ? await errorOf(status) : await fail("stale_generation", { status: 409 });
-      // A Relaycast workspace this Control never pushed already holds a policy: it may be another
-      // Control's. Moving past it is the operator's call (POST .../messaging-policy/sync/adopt).
-      if (!mayPass && held > 0) return await fail("foreign_policy", { status: 409 });
+      // Moving past a policy another writer may own is the operator's call (POST .../sync/adopt). It
+      // is one when this Control never pushed to that Relaycast workspace, or when the engine is ahead
+      // of every generation this Control ever made. The same generation with another body is this
+      // Control's own push whose acknowledgement was lost.
+      const ours = pushedHere && held <= snapshot.generation;
+      if (!adopted && !ours && held > 0) return await fail("foreign_policy", { status: 409 });
       deps.log?.("messaging_policy.sync.stale", { workspace_id: workspaceId, generation: snapshot.generation, engine_generation: held });
       await bounded(database, (tx) => bumpPast(tx, workspaceId, Math.max(held, snapshot!.generation)));
     }
@@ -769,6 +831,14 @@ export async function syncWorkspaceMessagingPolicy(
   } finally {
     options.held?.delete(leaseId);
   }
+}
+
+/** How many Control workspaces are bound to a Relaycast workspace. */
+async function boundWorkspaces(db: SqlExecutor, relaycastWorkspaceId: string | null): Promise<number> {
+  if (relaycastWorkspaceId === null) return 0;
+  const { rows: [row] } = await db.query<{ bound: number }>(
+    "SELECT count(*)::int AS bound FROM workspaces WHERE relaycast_workspace_id = $1", [relaycastWorkspaceId]);
+  return row?.bound ?? 0;
 }
 
 /** Move the workspace's generation past `generation`, so the next push is newer than what the engine holds. */
@@ -808,6 +878,12 @@ export async function retireMessagingPolicy(
     tx.query("DELETE FROM messaging_policy_retirements WHERE relaycast_workspace_id = $1 AND lease_id = $2", [relaycastWorkspaceId, leaseId]));
   const fields = { relaycast_workspace_id: relaycastWorkspaceId, workspace_id: claimed.workspace_id, reason: claimed.reason };
   try {
+    // A Control workspace bound to it now owns whatever policy it holds: never turn that off.
+    if (await bounded(database, (tx) => boundWorkspaces(tx, relaycastWorkspaceId)) > 0) {
+      await forget();
+      deps.log?.("messaging_policy.sync.retirement_dropped", { ...fields, cause: "bound" });
+      return "superseded";
+    }
     const result = await engine.put(relaycastWorkspaceId, {
       relaycastWorkspaceId, generation: Number(claimed.generation), mode: "off", defaultScope: "everyone",
       people: [], guestGrants: [], agents: [],

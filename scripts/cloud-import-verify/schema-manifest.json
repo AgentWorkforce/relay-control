@@ -162,7 +162,7 @@
     {"name":"0163_assistant_notices.sql","sha256":"b535bce810041be380274575624981843b1a1eab31f5afcaa2fc9834ac918887"},
     {"name":"0164_chat_wake_progress.sql","sha256":"c1efd09d8aadfbf0de083f921409c95a626ec857c6813e969df9480bd156d882"},
     {"name":"0165_messaging_scope_settings.sql","sha256":"08a56c81f4149f6d32ab2ac0db043cf58ca66fb5aa1642349d7c5ad8ce24afbf"},
-    {"name":"0166_messaging_policy_sync.sql","sha256":"5f178501997810c8a2753bd670ad6ddcd13db9601bcfe4bbd4582bb24ce2a550"}
+    {"name":"0166_messaging_policy_sync.sql","sha256":"34698a600d7127d8cea4589497fdb7e4d55392c095cf4379436a47666362c33a"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -3809,7 +3809,6 @@
     {"kind":"index","name":"public.relay_spawns.relay_spawns_live","definition":{"definition":"CREATE INDEX relay_spawns_live ON public.relay_spawns USING btree (workspace_id, user_id) WHERE (state <> ALL (ARRAY['failed'::text, 'released'::text]))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.relay_spawns.relay_spawns_pkey","definition":{"definition":"CREATE UNIQUE INDEX relay_spawns_pkey ON public.relay_spawns USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_spawns.relay_spawns_workspace","definition":{"definition":"CREATE INDEX relay_spawns_workspace ON public.relay_spawns USING btree (workspace_id, created_at)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
-    {"kind":"index","name":"public.relay_spawns.relay_spawns_workspace_ready","definition":{"definition":"CREATE INDEX relay_spawns_workspace_ready ON public.relay_spawns USING btree (workspace_id) WHERE (state = 'ready'::text)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.relay_task_policies.relay_task_policies_pkey","definition":{"definition":"CREATE UNIQUE INDEX relay_task_policies_pkey ON public.relay_task_policies USING btree (workspace_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_tasks.relay_tasks_pkey","definition":{"definition":"CREATE UNIQUE INDEX relay_tasks_pkey ON public.relay_tasks USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_tasks.relay_tasks_spawn","definition":{"definition":"CREATE UNIQUE INDEX relay_tasks_spawn ON public.relay_tasks USING btree (spawn_id) WHERE (spawn_id IS NOT NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
@@ -4239,5 +4238,5 @@
   "optional":{
 
   },
-  "sha256":"f378dfac09eb50b0219ccf4af70a4cf307ae932fc5b3922e7ca0059e36aae94f"
+  "sha256":"25125f110acb809edec42c0cbf65a61ce37632100c3af437a9e1b64ee686fddf"
 }
