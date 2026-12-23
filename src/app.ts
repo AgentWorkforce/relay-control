@@ -72,8 +72,9 @@ import { accessAdministratorProbe, confirmsAccessAdministrator, sessionAccessCon
 import {
   PeopleInputError, PersonNotFoundError, peopleAudit, peopleReport, personSessions, recordPeopleView, UsagePeopleStore,
 } from "./usage/people.js";
+import { recordTeamsView, teamsAudit, teamsReport } from "./usage/teams.js";
 import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
-import { readWorkGroups, workGroupsCursor, workGroupsError, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
+import { readWorkGroups, workGroupsCursor, workGroupsError, workGroupsUnsupported, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
 import { safeRequestError, safeRequestTarget } from "./request-target.js";
 export { safeRequestPath } from "./request-target.js";
@@ -3725,6 +3726,42 @@ finally {button.disabled=false}
       return;
     }
 
+    // Usage page Teams (docs/usage.md, "Teams"): owner-only, per team. Needs
+    // usage_people too: a team of one shows one person's figures.
+    const teamsUsageRoute = /^\/api\/v1\/organizations\/([^/]+)\/usage\/teams(?:\/(audit))?$/.exec(path);
+    if (teamsUsageRoute && method === "GET") {
+      let organizationId: string;
+      try {
+        organizationId = decodeURIComponent(teamsUsageRoute[1]!);
+      } catch {
+        throw new HttpError(400, "invalid_request", "Invalid organization id");
+      }
+      const auth = await organizationAccess(request, organizationId);
+      if (auth.kind !== "user" || await store.memberRole(organizationId, auth.principal.userId) !== "owner") {
+        throw new HttpError(403, "forbidden", "Organization owner role required");
+      }
+      requireFeature("teams");
+      requireFeature("usage_people");
+      if (teamsUsageRoute[2] === "audit") {
+        if ([...url.searchParams.keys()].length > 0) throw new HttpError(400, "invalid_request", "No parameters are accepted");
+        json(response, 200, { events: await teamsAudit(store.database, store, organizationId) }, true);
+        return;
+      }
+      let days: number;
+      try {
+        days = usageDays(url);
+      } catch (error) {
+        if (error instanceof UsageRangeError) throw new HttpError(400, "invalid_request", error.message);
+        throw error;
+      }
+      const owner = { userId: auth.principal.userId, token: auth.token, readerKind: readerKindOf(request) };
+      const teams = await teamsReport({ config, store, people, organizationId, owner, days, now: input.now?.() ?? new Date() });
+      // Every served report is audited, cached or not, before it leaves Control.
+      await recordTeamsView(store.database, { organizationId, viewerUserId: owner.userId, days });
+      json(response, 200, { teams }, true);
+      return;
+    }
+
     // Fleet view (docs/fleet.md): owners and admins, members with their
     // Desktop machines, policy state and (with usage_people) usage.
     const fleetRoute = /^\/api\/v1\/organizations\/([^/]+)\/fleet$/.exec(path);
@@ -4885,7 +4922,12 @@ finally {button.disabled=false}
           if (browser && !cookieDeleteAllowed(request, browserOrigins)) return workGroupsError(403, "forbidden");
           if (principal.pendingHandoff) return workGroupsError(403, "forbidden");
           if (!principal.scopes.includes("rth:read")) return workGroupsError(403, "forbidden");
-          const cursor = workGroupsCursor(url.searchParams);
+          const contracts = url.searchParams.getAll("contract");
+          if (contracts.length && (contracts.length !== 1 || contracts[0] !== "2")) {
+            return workGroupsUnsupported("unsupported_contract");
+          }
+          const version = contracts.length ? 2 : 1;
+          const cursor = workGroupsCursor(url.searchParams, version);
           if (cursor === null) return workGroupsError(409, "stale_cursor");
           rateLimit(response, `work-groups:${principal.userId}:${workspace.id}`,
             { limit: 30, windowMs: 60_000 }, "rate_limited", "Too many work groups requests");
@@ -4894,7 +4936,7 @@ finally {button.disabled=false}
           const read = await readWorkGroups(config, {
             userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
             role: workspace.role, callerToken: access.token, readerKind: readerKindOf(request),
-          }, cursor, { teamScoped: async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync });
+          }, cursor, version, { teamScoped: async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync });
           if (read.status !== 200) return read;
           // The Reader cannot see a member removed (or a sign-in revoked)
           // while the read was in flight, so authorize again at the response
