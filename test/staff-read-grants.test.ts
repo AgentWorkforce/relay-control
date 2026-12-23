@@ -141,6 +141,30 @@ async function setup(t: TestContext, env?: Record<string, string>) {
     return issued.body.access_token as string;
   };
 
+  /** A consented, S256-redeemed ios_native sign-in (device scopes plus owner-inbox:access). */
+  const iosToken = async (userId: string, workspaceId: string) => {
+    const verifier = Buffer.alloc(32, 31).toString("base64url");
+    const started = await request(origin, "/api/v1/auth/device/start", { method: "POST", body: {
+      client_kind: "ios_native", code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+      code_challenge_method: "S256" } });
+    assert.equal(started.status, 201);
+    const row = (await database.query<{ organization_id: string }>(
+      "SELECT organization_id FROM workspaces WHERE id=$1", [workspaceId])).rows[0]!;
+    const browser = await database.transaction(tx => store.issueBrowserSession(tx, {
+      userId, organizationId: row.organization_id, workspaceId, label: "Fixture browser" }));
+    const approved = await request(origin, "/cloud/api/v1/auth/device/approve", {
+      method: "POST", cookie: `agent_relay_session=${browser.accessToken}`, headers: { origin },
+      body: { action: "approve_ios_native", consent: "workspace_and_owner_inbox", user_code: started.body.user_code,
+        workspace_id: workspaceId },
+    });
+    assert.equal(approved.status, 200, approved.raw);
+    const issued = await request(origin, "/api/v1/auth/device/token", {
+      method: "POST", body: { device_code: started.body.device_code, code_verifier: verifier } });
+    assert.equal(issued.status, 200, issued.raw);
+    assert.equal(issued.body.client_kind, "ios_native");
+    return issued.body.access_token as string;
+  };
+
   // The operator organization (recorded as the installation's own) and a customer.
   const operator = await organization("Operator", "staff@operator.test");
   const operatorWorkspace = await workspace(operator.id, "ops");
@@ -195,7 +219,7 @@ async function setup(t: TestContext, env?: Record<string, string>) {
 
   return {
     database, origin, operator, operatorWorkspace, customer, customerWorkspace, otherCustomerWorkspace,
-    staffToken, member, deviceToken, grantsPath, mint, mintGrant, rpc, call, connect, introspect, auditActions,
+    staffToken, member, deviceToken, iosToken, grantsPath, mint, mintGrant, rpc, call, connect, introspect, auditActions,
   };
 }
 
@@ -334,6 +358,17 @@ test("only an owner of the operator organization on its domain reaches the route
   // Without domain rows the owner rule alone applies.
   await env.database.query("DELETE FROM organization_domains WHERE organization_id = $1", [env.operator.id]);
   assert.equal((await env.mint(offDomain)).status, 201);
+});
+
+test("a staff owner's iOS sign-in is consented for one workspace and never mints or lists staff read grants", async (t) => {
+  const env = await setup(t);
+  const native = await env.iosToken(env.operator.ownerId, env.operatorWorkspace);
+  // The same person over a CLI login can (the route is reachable for them).
+  assert.equal((await env.mint(env.staffToken)).status, 201);
+  for (const workspaceId of [env.customerWorkspace, env.operatorWorkspace]) {
+    assert.equal((await env.mint(native, undefined, workspaceId)).status, 404);
+    assert.equal((await request(env.origin, env.grantsPath(workspaceId), { token: native })).status, 404);
+  }
 });
 
 test("mint input is validated, the lifetime CHECK holds, and minting is rate limited", async (t) => {

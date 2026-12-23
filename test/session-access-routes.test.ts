@@ -49,6 +49,16 @@ function relaygateStub() {
   /** Per-session metadata reads, and the sessions this reader may not read (404). */
   const metadata: Upstream[] = [];
   const unreadable = new Set<string>();
+  /**
+   * Who relaygate takes the caller for. `narrower` is a `sessionAccessNarrowers`
+   * member (a workspace owner or admin): the card, and a change that only
+   * narrows and names the token's workspace and a directory version; never the
+   * history or a reset (relaygate's narrowerAccessChange).
+   */
+  const role = { value: "admin" as "admin" | "narrower" };
+  /** The `actor` relaygate's GET card names (the caller's own powers); undefined leaves it out, as an older relaygate does. */
+  const cardActor = { value: undefined as string | undefined };
+  const tokenWorkspace = new Map<string, string>();
   const directory = new Map<string, { version: number; body: string; groups: Map<string, { groupId: string; gid: number; state: "active" | "tombstoned" }> }>();
   const directoryTrace: string[] = [];
   const directoryWrite = { bump: false };
@@ -91,6 +101,7 @@ function relaygateStub() {
       serial++;
       const accessToken = `rth_at_read_${String(serial).padEnd(43, "a")}`;
       issued.add(accessToken);
+      tokenWorkspace.set(accessToken, String(body.workspaceId));
       res.end(JSON.stringify({
         sessionId: `fake-reader-session-${serial}`, userId: body.userId, orgId: body.orgId, workspaceId: body.workspaceId,
         audience: body.audience, scopes: ["rth:read"], accessToken,
@@ -168,12 +179,15 @@ function relaygateStub() {
     assert.ok(match, `unexpected upstream path ${url.pathname}`);
     access.push({ method: req.method ?? "", path: url.pathname, query: url.searchParams, bearer: req.headers.authorization, body });
     const sessionId = decodeURIComponent(match[1]!);
-    const force = forced.get(`${req.method} ${sessionId}`);
+    // `GET <id>/history` names one sub-route; `GET <id>` names the card and its sub-routes.
+    const keyed = <T>(table: Map<string, T>) =>
+      (match[2] ? table.get(`${req.method} ${sessionId}/${match[2]}`) : undefined) ?? table.get(`${req.method} ${sessionId}`);
+    const force = keyed(forced);
     if (force === "drop") {
       req.socket.destroy();
       return;
     }
-    const reply = replies.get(`${req.method} ${sessionId}`);
+    const reply = keyed(replies);
     if (reply) {
       res.statusCode = reply.status;
       if (reply.contentType) res.setHeader("content-type", reply.contentType);
@@ -195,12 +209,32 @@ function relaygateStub() {
       return;
     }
     const policy = policyOf(sessionId);
+    if (role.value === "narrower" && (req.method !== "GET" || match[2])) {
+      const denied = () => {
+        res.statusCode = 403;
+        res.end(JSON.stringify({ ok: false, error: { code: "relaygate_denied" } }));
+      };
+      if (match[2]) return denied();
+      const bit: Record<string, number> = { r: 4, w: 2, rw: 6 };
+      const narrows = (next: unknown, previous: unknown[], key: (entry: Record<string, unknown>) => unknown) =>
+        next === undefined || (Array.isArray(next) && (next as Array<Record<string, unknown>>).every((entry) => {
+          const had = (previous as Array<Record<string, unknown>>).find((held) => key(held) === key(entry));
+          return had !== undefined && ((bit[entry.perm as string] ?? 0) & ~(bit[had.perm as string] ?? 0)) === 0;
+        }));
+      const mode = body.mode as string | undefined;
+      const modeNarrows = mode === undefined ||
+        (mode[0] === policy.mode[0] && [0, 1, 2].every((i) => (Number(mode[i]) & ~Number(policy.mode[i])) === 0));
+      const workspace = tokenWorkspace.get(bearer);
+      if (body.workspaceId !== workspace || !Number.isSafeInteger(body.expectedDirectoryVersion) || !modeNarrows ||
+          !narrows(body.users, policy.users, (entry) => entry.userId) || !narrows(body.acl, policy.acl, (entry) => entry.gid) ||
+          (body.label !== undefined && body.label !== policy.label)) return denied();
+    }
     if (match[2] === "history") {
       res.end(JSON.stringify({ rows: history.filter((row) => row.session_id === sessionId) }));
       return;
     }
     if (req.method === "GET") {
-      res.end(JSON.stringify(answer(sessionId)));
+      res.end(JSON.stringify({ ...answer(sessionId), ...(cardActor.value !== undefined ? { actor: cardActor.value } : {}) }));
       return;
     }
     if (body.expectedVersion !== policy.version) {
@@ -255,7 +289,11 @@ function relaygateStub() {
   const noteDirectory = (workspaceId: string, version: number) => {
     directory.set(workspaceId, { version, body: "{\"seed\":true}", groups: new Map() });
   };
-  return { server, mints, access, forced, replies, policies, history, actor, metadata, unreadable, directoryTrace, directoryWrite, noteDirectory };
+  const directoryVersion = (workspaceId: string) => directory.get(workspaceId)?.version;
+  return {
+    server, mints, access, forced, replies, policies, history, actor, metadata, unreadable, directoryTrace, directoryWrite, noteDirectory,
+    role, cardActor, directoryVersion,
+  };
 }
 
 /**
@@ -517,7 +555,11 @@ test("dashboard: the four routes for a device, with the person's own read token"
     { userId: env.teammate.userId, email: "teammate@example.test", name: "Fake Teammate", perm: "r", member: true },
   ]);
   const patch = upstreamPatches(env)[0]!;
+  // A confirmed session access administrator's change names no workspace, so it binds nothing.
   assert.deepEqual(patch.body, { mode: "000", users: [{ userId: env.teammate.userId, perm: "r" }], expectedVersion: 1, reason: "restrict" });
+  assert.deepEqual(env.gate.directoryTrace, [], "an administrator's change publishes no directory");
+  assert.ok(env.gate.access.some((call) => call.path.endsWith("/access/history") && call.query.get("limit") === "1"),
+    "the administrator check ran before the write");
   assert.ok(!JSON.stringify(patch.body).includes("@"), "no email upstream");
 
   const history = await env.http("GET", `${env.route("/history")}?after=0&limit=10`);
@@ -526,7 +568,7 @@ test("dashboard: the four routes for a device, with the person's own read token"
   assert.equal(history.body.nextAfter, null);
   assert.deepEqual(history.body.rows[0].actor, { userId: env.ownerId, email: "owner@example.test", name: "Fake Owner", member: true });
   assert.equal(history.body.rows[0].before, null);
-  const historyCall = env.gate.access.find((call) => call.path.endsWith("/history"))!;
+  const historyCall = env.gate.access.filter((call) => call.path.endsWith("/history")).at(-1)!;
   assert.equal(historyCall.query.get("after"), "0");
   assert.equal(historyCall.query.get("limit"), "10");
 
@@ -542,6 +584,35 @@ test("dashboard: the four routes for a device, with the person's own read token"
     assert.match(call.bearer!, /^Bearer rth_at_read_/);
     assert.notEqual(call.bearer, `Bearer ${env.pair.accessToken}`);
   }
+});
+
+test("the card says the caller's own powers as viewer, on both dashboard paths and the MCP tool", async (t) => {
+  const env = await setup(t);
+  // relaygate's `actor`, and what Control passes on: an older relaygate says
+  // nothing, and an unknown value is not trusted as a power.
+  const cases: Array<[string | undefined, string | null]> = [
+    ["admin", "admin"], ["owner", "owner"], ["narrower", "narrower"], [undefined, null], ["deny", null], ["root", null],
+  ];
+  for (const [actor, viewer] of cases) {
+    env.gate.cardActor.value = actor;
+    const device = await env.http("GET", env.route(""));
+    assert.equal(device.status, 200);
+    assert.equal(device.body.viewer, viewer, `bearer, actor ${actor}`);
+    assert.equal(device.body.access.version, 1);
+    assert.ok(!("viewer" in device.body.access) && !("actor" in device.body.access), "the policy carries no viewer");
+    const browser = await env.http("GET", env.route(""), { cookie: true });
+    assert.equal(browser.status, 200);
+    assert.equal(browser.body.viewer, viewer, `/cloud, actor ${actor}`);
+    const tool = await env.tool("get_session_access", { session_id: SESSION });
+    assert.equal(tool.structuredContent.outcome, "ok");
+    assert.equal(tool.structuredContent.viewer, viewer, `MCP, actor ${actor}`);
+    assert.equal(tool.structuredContent.access.version, 1);
+  }
+  // Writes answer with the policy alone: relaygate says the caller's powers only on the card.
+  env.gate.cardActor.value = "admin";
+  const set = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "restrict" } });
+  assert.equal(set.status, 200);
+  assert.equal(set.body.viewer, undefined);
 });
 
 test("dashboard: answers for each outcome", async (t) => {
@@ -701,7 +772,9 @@ test("read audit export: a session access administrator gets the export unchange
   assert.equal(answer.status, 200);
   assert.equal(JSON.stringify(answer.body).includes("restricted"), false);
   assert.deepEqual(answer.body.records.map((record: any) => [record.id, record.requested_session_id, record.result_sessions]), seeded);
-  assert.deepEqual(env.gate.access.map((call) => [call.method, call.path]), [["GET", "/v1/sessions/fake-open/access"]]);
+  // The administrator check is relaygate's admin-only history read, one row.
+  assert.deepEqual(env.gate.access.map((call) => [call.method, call.path]), [["GET", "/v1/sessions/fake-open/access/history"]]);
+  assert.deepEqual([...env.gate.access[0]!.query.entries()], [["after", "0"], ["limit", "1"]]);
   assert.match(env.gate.access[0]!.bearer!, /^Bearer rth_at_read_/);
   assert.equal(env.gate.metadata.length, 0);
 });
@@ -717,9 +790,14 @@ test("read audit export: the administrator check fails closed on any answer but 
     }, true],
     ["404 empty body", { status: 404, body: "" }, true],
     ["404 non-JSON body", { status: 404, body: "<html>Not Found</html>", contentType: "text/html" }, true],
-    ["200 naming another session", {
-      status: 200, body: JSON.stringify({ runtime: true, access: { sessionId: "fake-other", version: 1 } }), contentType: json,
+    ["200 rows naming another session", {
+      status: 200, body: JSON.stringify({ rows: [{ seq: 1, session_id: "fake-other", version: 1 }] }), contentType: json,
     }, true],
+    // The access card, which relaygate also shows the session owner and a narrower.
+    ["200 access card", {
+      status: 200, body: JSON.stringify({ runtime: true, access: { sessionId: "fake-open", version: 1 } }), contentType: json,
+    }, true],
+    ["403 relaygate_denied", 403, true],
   ];
   for (const [label, answer, restricted] of cases) {
     const env = await setup(t);
@@ -728,7 +806,7 @@ test("read audit export: the administrator check fails closed on any answer but 
     else env.gate.replies.set("GET fake-open", answer);
     const read = await env.http("GET", path);
     assert.equal(read.status, 200, label);
-    assert.deepEqual(env.gate.access.map((call) => call.path), ["/v1/sessions/fake-open/access"], label);
+    assert.deepEqual(env.gate.access.map((call) => call.path), ["/v1/sessions/fake-open/access/history"], label);
     if (restricted) {
       assert.equal(read.body.records.every((record: any) => typeof record.restricted === "boolean"), true, label);
       assert.equal(read.body.records.some((record: any) => record.restricted), false, `${label}: every session readable here`);
@@ -779,6 +857,199 @@ test("read audit export: a non-administrator sees only the sessions its own read
   assert.equal(lines[0], [...EXPORT_COLUMNS, "restricted"].join(","));
   assert.deepEqual(lines.slice(1).map((line) => line.split(",").at(-1)), ["true", "true", "false"]);
   assert.equal(lines.join("\n").includes("fake-private"), false);
+});
+
+test("read audit export: a workspace owner or admin who may only narrow access (card 200, history 403) gets the restricted export", async (t) => {
+  const env = await setup(t);
+  const { path } = await seedAudit(env);
+  env.gate.role.value = "narrower";
+  env.gate.unreadable.add("fake-private");
+  // relaygate shows a narrower the card, so the card proves nothing.
+  const card = await env.http("GET", `/api/v1/workspaces/${env.workspace.id}/sessions/fake-open/access`);
+  assert.equal(card.status, 200);
+  const history = await env.http("GET", `/api/v1/workspaces/${env.workspace.id}/sessions/fake-open/access/history`);
+  assert.deepEqual([history.status, history.body.error], [403, "not_access_admin"]);
+  const before = env.gate.access.length;
+
+  const answer = await env.http("GET", path);
+  assert.equal(answer.status, 200);
+  const [mixed, single, none] = answer.body.records;
+  assert.deepEqual(mixed.result_sessions, [
+    { session_id: "fake-open", source: "codex", owner_user_ids: [env.ownerId] },
+    { session_id: null, source: "claude", owner_user_ids: null },
+  ]);
+  assert.deepEqual([mixed.restricted, single.restricted, none.restricted], [true, true, false]);
+  assert.equal(single.requested_session_id, null);
+  assert.equal(JSON.stringify(answer.body).includes("fake-private"), false, "no session id it cannot read");
+  assert.equal(JSON.stringify(answer.body).includes(env.former.userId), false, "no owner of a session it cannot read");
+  assert.deepEqual(env.gate.access.slice(before).map((call) => [call.method, call.path]),
+    [["GET", "/v1/sessions/fake-open/access/history"]], "one administrator check, and never the card");
+  assert.deepEqual(env.gate.metadata.map((call) => call.path).sort(), ["/v1/sessions/fake-open/metadata", "/v1/sessions/fake-private/metadata"]);
+
+  const csv = await fetch(`${env.controlUrl}${path}?format=csv`, { headers: { authorization: `Bearer ${env.pair.accessToken}` } });
+  assert.equal(csv.status, 200);
+  const text = await csv.text();
+  assert.equal(text.split("\r\n")[0], [...EXPORT_COLUMNS, "restricted"].join(","));
+  assert.equal(text.includes("fake-private") || text.includes(env.former.userId), false);
+});
+
+test("dashboard: a workspace owner or admin who may only narrow removes one person's grant, or a group, through the raw change", async (t) => {
+  const env = await setup(t);
+  env.gate.role.value = "narrower";
+  env.gate.policies.set(SESSION, {
+    version: 1, mode: "640", acl: [{ gid: 12, perm: "r" }, { gid: 13, perm: "r" }],
+    users: [{ userId: env.teammate.userId, perm: "r" }, { userId: env.ownerId, perm: "r" }], label: null,
+  });
+  const patches = () => env.gate.access.filter((call) => call.method === "PATCH");
+
+  const removed = await env.http("PATCH", env.route(""), {
+    body: { members: [{ email: "owner@example.test", perm: "r" }], reason: "remove teammate" },
+  });
+  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  assert.deepEqual(removed.body.access.members.map((grant: { userId: string }) => grant.userId), [env.ownerId]);
+  const published = env.gate.directoryVersion(env.workspace.id);
+  assert.equal(typeof published, "number", "a workspace without a directory gets an empty one, published");
+  assert.deepEqual(patches().at(-1)!.body, {
+    users: [{ userId: env.ownerId, perm: "r" }],
+    workspaceId: env.workspace.id, expectedDirectoryVersion: published, expectedVersion: 1, reason: "remove teammate",
+  });
+  // The token relaygate saw names the same workspace Control named.
+  assert.ok(env.gate.mints.every((mint) => mint.workspaceId === env.workspace.id));
+
+  const ungrouped = await env.http("PATCH", env.route(""), { body: { groups: [{ gid: 12, perm: "r" }], reason: "remove group" } });
+  assert.equal(ungrouped.status, 200, JSON.stringify(ungrouped.body));
+  assert.deepEqual(ungrouped.body.access.groups, [{ gid: 12, perm: "r" }]);
+  assert.equal(patches().at(-1)!.body.workspaceId, env.workspace.id);
+  assert.equal(patches().at(-1)!.body.expectedDirectoryVersion, env.gate.directoryVersion(env.workspace.id));
+
+  // Widening, the history and a reset stay relaygate's to refuse.
+  const widened = await env.http("PATCH", env.route(""), {
+    body: { members: [{ email: "owner@example.test", perm: "r" }, { email: "teammate@example.test", perm: "r" }], reason: "add back" },
+  });
+  assert.deepEqual([widened.status, widened.body.error], [403, "not_access_admin"]);
+  // The card does not say what relaygate will allow, so the directory was published before its refusal.
+  assert.ok(env.gate.directoryTrace.includes("PUT /internal/v1/directory"));
+  const history = await env.http("GET", env.route("/history"));
+  assert.deepEqual([history.status, history.body.error], [403, "not_access_admin"]);
+  const reset = await env.http("POST", env.route("/reset"), { body: { reason: "defaults" } });
+  assert.deepEqual([reset.status, reset.body.error], [403, "not_access_admin"]);
+});
+
+test("dashboard: the raw change never takes its workspace or directory version from the client", async (t) => {
+  const env = await setup(t);
+  for (const extra of [{ workspaceId: "fake-other-workspace" }, { expectedDirectoryVersion: 7 },
+    { workspaceId: env.workspace.id, expectedDirectoryVersion: 7 }]) {
+    const refused = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x", ...extra } });
+    assert.deepEqual([refused.status, refused.body.error], [400, "invalid_request"], JSON.stringify(extra));
+    assert.match(refused.body.message, /^Unknown field: (workspaceId|expectedDirectoryVersion)$/);
+  }
+  assert.equal(env.gate.access.length, 0);
+  assert.equal(env.gate.directoryTrace.length, 0);
+});
+
+test("dashboard: a refused raw change publishes no directory, and a stale or unpublished directory changes nothing", async (t) => {
+  const env = await setup(t);
+  // Not a session access administrator, so the change names the workspace directory.
+  env.gate.forced.set(`GET ${SESSION}/history`, 403);
+  const patches = () => env.gate.access.filter((call) => call.method === "PATCH");
+  env.gate.forced.set(`GET ${SESSION}`, 403);
+  const denied = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x", expectedVersion: 1 } });
+  assert.deepEqual([denied.status, denied.body.error], [403, "not_access_admin"]);
+  assert.equal(env.gate.directoryTrace.length, 0, "a denial does not publish the directory");
+  assert.equal(patches().length, 0);
+  env.gate.forced.delete(`GET ${SESSION}`);
+
+  env.gate.forced.set("PUT directory", 409);
+  const stale = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x" } });
+  assert.deepEqual([stale.status, stale.body.error, stale.body.directoryVersion], [409, "directory_stale", 99]);
+  env.gate.forced.set("PUT directory", 500);
+  const down = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x" } });
+  assert.deepEqual([down.status, down.body.error], [503, "session_access_unavailable"]);
+  assert.match(down.body.message, /directory could not be published/);
+  assert.equal(patches().length, 0);
+
+  env.gate.forced.delete("PUT directory");
+  env.gate.directoryWrite.bump = true;
+  const raced = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x" } });
+  assert.deepEqual([raced.status, raced.body.error], [409, "directory_stale"]);
+  assert.equal(patches().length, 1);
+});
+
+test("dashboard: only a confirmed session access administrator's raw change goes without the workspace directory", async (t) => {
+  const json = "application/json";
+  // Any answer to the administrator check but relaygate's own names the workspace (fail closed).
+  for (const [label, history, named] of [
+    ["admin, rows", undefined, false],
+    ["admin, unknown session", { status: 404, body: JSON.stringify({ error: "relaygate_not_found" }), contentType: json }, false],
+    ["403", { status: 403, body: JSON.stringify({ error: "relaygate_denied" }), contentType: json }, true],
+    ["404 route not proxied", { status: 404, body: JSON.stringify({ error: { code: "relaygate_route_not_proxied" } }), contentType: json }, true],
+    ["200 card", { status: 200, body: JSON.stringify({ runtime: true, access: { sessionId: SESSION, version: 1 } }), contentType: json }, true],
+  ] as const) {
+    const env = await setup(t);
+    if (history) env.gate.replies.set(`GET ${SESSION}/history`, history);
+    const changed = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x" } });
+    assert.equal(changed.status, 200, `${label}: ${JSON.stringify(changed.body)}`);
+    const patch = env.gate.access.filter((call) => call.method === "PATCH").at(-1)!;
+    if (named) {
+      assert.equal(patch.body.workspaceId, env.workspace.id, label);
+      assert.equal(patch.body.expectedDirectoryVersion, env.gate.directoryVersion(env.workspace.id), label);
+    } else {
+      assert.equal("workspaceId" in patch.body || "expectedDirectoryVersion" in patch.body, false, label);
+      assert.deepEqual(env.gate.directoryTrace, [], label);
+    }
+  }
+});
+
+test("dashboard: no answer to the administrator check is unavailable, and nothing is published or written", async (t) => {
+  for (const [label, answer] of [["502", 502], ["401", 401], ["lost", "drop"]] as const) {
+    const env = await setup(t);
+    env.gate.forced.set(`GET ${SESSION}/history`, answer);
+    const changed = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x" } });
+    assert.deepEqual([changed.status, changed.body.error], [503, "session_access_unavailable"], label);
+    assert.deepEqual(env.gate.directoryTrace, [], label);
+    assert.equal(env.gate.access.filter((call) => call.method === "PATCH").length, 0, label);
+  }
+});
+
+test("dashboard: relaygate's workspace refusals of a raw change say what happened", async (t) => {
+  const env = await setup(t);
+  env.gate.role.value = "narrower";
+  for (const [detail, message] of [
+    ["session workspace is not attested", /could not confirm this session belongs to this workspace/],
+    ["directory group is not in this session workspace", /belongs to another workspace/],
+    ["something else", /^relaygate refused the change as invalid$/],
+  ] as const) {
+    env.gate.replies.set(`PATCH ${SESSION}`, {
+      status: 400, body: JSON.stringify({ error: "relaygate_bad_request", detail }), contentType: "application/json",
+    });
+    const refused = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x" } });
+    assert.deepEqual([refused.status, refused.body.error], [400, "invalid_request"], detail);
+    assert.match(refused.body.message, message, detail);
+  }
+});
+
+test("dashboard: a workspace owner or admin who may only narrow removes a workspace group but cannot add one", async (t) => {
+  const env = await setup(t);
+  const directory = new WorkspaceGroupDirectory(env.database, env.workspace.id);
+  await directory.enable();
+  const founders = (await directory.createNamedGroup("Founders")).id;
+  const other = await directory.createGroup();
+  await directory.setMemberGroups(env.ownerId, [founders, other]);
+  const shared = await env.http("POST", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(shared.status, 200, JSON.stringify(shared.body));
+
+  env.gate.role.value = "narrower";
+  const listed = await env.http("GET", env.route("/groups"));
+  assert.equal(listed.status, 200);
+  const added = await env.http("POST", env.route("/groups"), { body: { groupId: other } });
+  assert.deepEqual([added.status, added.body.error], [403, "not_access_admin"]);
+  const removed = await env.http("DELETE", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  assert.deepEqual(removed.body.groups, []);
+  assert.deepEqual(removed.body.access.groups, [{ gid: 12, perm: "r" }]);
+  const patch = env.gate.access.filter((call) => call.method === "PATCH").at(-1)!;
+  assert.equal(patch.body.workspaceId, env.workspace.id);
+  assert.equal(patch.body.expectedDirectoryVersion, env.gate.directoryVersion(env.workspace.id));
 });
 
 test("dashboard: one workspace group read is added, repeated, and removed", async (t) => {
@@ -963,4 +1234,110 @@ test("dashboard: a group share writes nothing when the directory or the access c
   assert.equal(invalid.status, 400);
   assert.equal(invalid.body.error, "invalid_request");
   assert.equal(env.gate.directoryTrace.length, published);
+});
+
+test("dashboard: a session audience is private, the caller's own teams, or the workspace, and never a team the caller is not in", async (t) => {
+  const env = await setup(t);
+  const patches = () => env.gate.access.filter((call) => call.method === "PATCH");
+  const put = (body: unknown, cookie = false) => env.http("PUT", env.route("/audience"), { body, cookie });
+
+  assert.equal((await put({ audience: "everyone" })).status, 400);
+  assert.equal((await put({ audience: "teams" })).status, 400);
+  assert.equal((await put({ audience: "private", teamIds: [randomUUID()] })).status, 400);
+  assert.equal((await put({ audience: "private" }, true)).body.error, "csrf_rejected");
+  const off = await put({ audience: "workspace" });
+  assert.equal(off.status, 409);
+  assert.equal(off.body.error, "team_sync_off");
+  assert.equal(patches().length, 0);
+
+  // Private needs no team sync: owner digit kept, every read grant dropped, workspace bound.
+  // A write grant stays, without its read: `rw` becomes `w`.
+  env.gate.policies.set(SESSION, {
+    version: 1, mode: "640", acl: [{ gid: 12, perm: "r" }], users: [{ userId: env.teammate.userId, perm: "rw" }], label: null,
+  });
+  const privateOnly = await put({ audience: "private" });
+  assert.equal(privateOnly.status, 200, JSON.stringify(privateOnly.body));
+  assert.equal(patches().at(-1)!.body.mode, "600");
+  assert.deepEqual(patches().at(-1)!.body.acl, []);
+  assert.deepEqual(patches().at(-1)!.body.users, [{ userId: env.teammate.userId, perm: "w" }]);
+  assert.equal(patches().at(-1)!.body.workspaceId, env.workspace.id);
+  assert.equal(patches().at(-1)!.body.reason, "set session audience: private");
+
+  const { OrganizationTeams } = await import("../src/teams/store.js");
+  const { setWorkspaceAudienceSettings, syncTeamDirectory, teamGroupsFor } = await import("../src/teams/directory-sync.js");
+  const teams = new OrganizationTeams(env.database);
+  const actor = { kind: "bootstrap" } as const;
+  const design = await teams.create({ organizationId: env.org.id, name: "Design", actor });
+  const finance = await teams.create({ organizationId: env.org.id, name: "Finance", actor });
+  await teams.assign({ organizationId: env.org.id, teamId: design.id, userId: env.ownerId, actor });
+  await teams.assign({ organizationId: env.org.id, teamId: finance.id, userId: env.teammate.userId, actor });
+  await setWorkspaceAudienceSettings(env.database, env.workspace.id, { teamSync: true });
+  await syncTeamDirectory(env.database, env.workspace.id);
+
+  const outside = await put({ audience: "teams", teamIds: [finance.id] });
+  assert.equal(outside.status, 403);
+  assert.equal(outside.body.error, "not_in_team");
+  const unknown = await put({ audience: "teams", teamIds: [randomUUID()] });
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.body.error, "unknown_team");
+  const before = patches().length;
+
+  const team = await put({ audience: "teams", teamIds: [design.id], members: ["teammate@example.test"] });
+  assert.equal(team.status, 200, JSON.stringify(team.body));
+  assert.equal(patches().length, before + 1);
+  const teamPatch = patches().at(-1)!;
+  assert.equal(teamPatch.body.mode, "600");
+  const acl = teamPatch.body.acl as Array<{ gid: number; perm: string }>;
+  assert.equal(acl.length, 1);
+  assert.equal(acl[0]!.perm, "r");
+  assert.ok(acl[0]!.gid >= 1_000_000);
+  // Named in the audience, the kept write grant reads again.
+  assert.deepEqual(teamPatch.body.users, [{ userId: env.teammate.userId, perm: "rw" }]);
+  assert.equal(typeof teamPatch.body.expectedDirectoryVersion, "number");
+
+  const workspace = await put({ audience: "workspace" });
+  assert.equal(workspace.status, 200, JSON.stringify(workspace.body));
+  const workspaceAcl = patches().at(-1)!.body.acl as Array<{ gid: number; perm: string }>;
+  assert.equal(workspaceAcl.length, 1);
+  assert.notEqual(workspaceAcl[0]!.gid, acl[0]!.gid);
+  assert.deepEqual(patches().at(-1)!.body.users, [{ userId: env.teammate.userId, perm: "w" }]);
+  assert.equal((await teamGroupsFor(env.database, env.workspace.id)).size, 2);
+});
+
+test("dashboard: in a team-scoped workspace a raw change only narrows group reads, and a team's group is shared only as an audience", async (t) => {
+  const env = await setup(t);
+  const { OrganizationTeams } = await import("../src/teams/store.js");
+  const { setWorkspaceAudienceSettings, syncTeamDirectory, teamGroupsFor } = await import("../src/teams/directory-sync.js");
+  const patch = (body: Record<string, unknown>) => env.http("PATCH", env.route(""), { body: { reason: "fixture", ...body } });
+
+  // Off: the raw change is unchanged (relaygate decides).
+  assert.equal((await patch({ groups: [{ gid: 12, perm: "r" }, { gid: 99, perm: "r" }] })).status, 200);
+  env.gate.policies.get(SESSION)!.acl = [{ gid: 12, perm: "r" }];
+
+  await setWorkspaceAudienceSettings(env.database, env.workspace.id, { teamSync: true });
+  const writes = () => env.gate.access.filter((call) => call.method === "PATCH").length;
+  const before = writes();
+  const added = await patch({ groups: [{ gid: 12, perm: "r" }, { gid: 99, perm: "r" }] });
+  assert.equal(added.status, 400);
+  assert.match(added.body.message, /session audience/);
+  assert.equal((await patch({ groups: [{ gid: 12, perm: "rw" }] })).status, 400);
+  assert.equal((await patch({ mode: "660" })).status, 400);
+  assert.equal((await patch({ mode: "604" })).status, 400);
+  // A reset restores the installation defaults, which may read wider: refused.
+  const reset = await env.http("POST", env.route("/reset"), { body: { reason: "fixture" } });
+  assert.equal(reset.status, 400);
+  assert.match(reset.body.message, /audience to Private/);
+  assert.equal(writes(), before, "nothing widening reaches relaygate");
+  assert.equal(env.gate.access.filter((call) => call.path.endsWith("/reset")).length, 0);
+  assert.equal((await patch({ mode: "600", groups: [] })).status, 200);
+  assert.equal((await patch({ members: [{ email: "teammate@example.test", perm: "r" }] })).status, 200);
+
+  const teams = new OrganizationTeams(env.database);
+  const actor = { kind: "bootstrap" } as const;
+  const design = await teams.create({ organizationId: env.org.id, name: "Design", actor });
+  await syncTeamDirectory(env.database, env.workspace.id);
+  const designGroup = (await teamGroupsFor(env.database, env.workspace.id)).get(design.id)!;
+  const shared = await env.http("POST", env.route("/groups"), { body: { groupId: designGroup } });
+  assert.equal(shared.status, 409);
+  assert.equal(shared.body.error, "group_managed_by_team");
 });

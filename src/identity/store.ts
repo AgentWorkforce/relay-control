@@ -3,7 +3,7 @@ import type { Database, SqlExecutor } from "../database.js";
 import { encryptSecret, hashSecret, opaqueToken, type EncryptionKeyring } from "../crypto.js";
 import { recordAudit, type AuditActor } from "../admin/audit.js";
 import type { IssuedTokens } from "../store.js";
-import { insertWorkspace } from "../workspace-create.js";
+import { insertWorkspace, type NewWorkspaceOptions } from "../workspace-create.js";
 import { asciiDomain, emailDomain, normalizeEmailAddress, type BootstrapConfig } from "./config.js";
 import {
   lockIdentity,
@@ -16,8 +16,9 @@ import {
 import type { RelaycastProvisioner } from "./bootstrap.js";
 import type { SignupSource } from "./signup-source.js";
 
-export type Role = "owner" | "admin" | "member";
-const ROLE_RANK: Record<Role, number> = { member: 0, admin: 1, owner: 2 };
+/** `guest` is the limited role: a member of the organization with the least authority. */
+export type Role = "owner" | "admin" | "member" | "guest";
+const ROLE_RANK: Record<Role, number> = { guest: 0, member: 1, admin: 2, owner: 3 };
 const EMAIL_LOGIN_TTL_MS = 15 * 60 * 1_000;
 const BOOTSTRAP_ACTOR: AuditActor = { kind: "service", subject: "installation-bootstrap" };
 /** Serializes bootstrap and sign-in joins against createOrganization's lock. */
@@ -244,6 +245,8 @@ export class IdentityStore {
        * organization when it has none, the rest admin, once each.
        */
       adminEmails?: string[];
+      /** How a workspace this store creates starts (src/workspace-create.ts). */
+      newWorkspace?: NewWorkspaceOptions;
     },
   ) {}
 
@@ -390,7 +393,7 @@ export class IdentityStore {
           name: "Default",
           relaycastWorkspaceId: relaycast.id,
           relaycastApiKeyCiphertext: encryptSecret(relaycast.apiKey, this.keyring.active),
-        });
+        }, this.options.newWorkspace);
         await recordAudit(tx, {
           organizationId: id,
           actor: { kind: "user", userId: input.userId },
@@ -675,7 +678,7 @@ export class IdentityStore {
         name: input.name,
         relaycastWorkspaceId: input.relaycastWorkspaceId,
         relaycastApiKeyCiphertext: encryptSecret(input.relaycastApiKey, this.keyring.active),
-      });
+      }, this.options.newWorkspace);
       await tx.query(
         "UPDATE installation_bootstrap SET workspace_id = $1, updated_at = now() WHERE installation_slot = 1",
         [id],
@@ -733,7 +736,7 @@ export class IdentityStore {
   }): Promise<{ invitation: Invitation; token: string }> {
     const email = normalizeEmailAddress(input.email);
     if (!email) throw new IdentityError(400, "invalid_request", "Enter a valid email address.");
-    if (!(input.role in ROLE_RANK)) throw new IdentityError(400, "invalid_request", "role must be owner, admin, or member");
+    if (!isRole(input.role)) throw new IdentityError(400, "invalid_request", ROLE_INVALID);
     if (input.actor.kind === "user" && input.role === "owner" && input.actor.role !== "owner") {
       throw new IdentityError(403, "forbidden", "Only an owner can invite another owner.");
     }
@@ -991,7 +994,7 @@ export class IdentityStore {
           name: "Default",
           relaycastWorkspaceId: relaycast.id,
           relaycastApiKeyCiphertext: encryptSecret(relaycast.apiKey, this.keyring.active),
-        });
+        }, this.options.newWorkspace);
         inserted = true;
         context.roles.set(organizationId, "owner");
         context.joined = { role: "owner", via: "personal" };
@@ -1310,7 +1313,8 @@ export class IdentityStore {
          LEFT JOIN users u ON u.id = $2 AND u.last_workspace_id = w.id
         WHERE w.organization_id = $1
         ORDER BY (u.id IS NOT NULL) DESC, w.created_at, w.id LIMIT 1`,
-      [organizationId, userId],
+      // A guest is named only the first workspace, not the last one they used as a member.
+      [organizationId, context.role(organizationId) === "guest" ? null : userId],
     );
     if (!workspace.rows[0]) {
       throw new IdentityError(503, "not_ready", "Agent Relay is still creating this installation's workspace. Try again in a minute.");
@@ -1513,7 +1517,8 @@ export class IdentityStore {
            LEFT JOIN users u ON u.id = $2 AND u.last_workspace_id = w.id
           WHERE w.organization_id = $1
           ORDER BY (w.id = $3::uuid) IS TRUE DESC, (u.id IS NOT NULL) DESC, w.created_at, w.id LIMIT 1`,
-        [input.organizationId, input.userId, claimedWorkspaceId],
+        // A guest is named only the first workspace.
+        membership.rows[0].role === "guest" ? [input.organizationId, null, null] : [input.organizationId, input.userId, claimedWorkspaceId],
       );
       if (!workspace.rows[0]) {
         throw new IdentityError(503, "not_ready", "Agent Relay is still creating this organization's workspace. Try again in a minute.");
@@ -1709,6 +1714,13 @@ export class IdentityStore {
     );
     return result.rows[0]!;
   }
+}
+
+/** The 400 message for a role that is not one of ours. */
+export const ROLE_INVALID = "role must be owner, admin, member, or guest";
+
+export function isRole(value: unknown): value is Role {
+  return typeof value === "string" && Object.hasOwn(ROLE_RANK, value);
 }
 
 export function roleAtLeast(role: Role, minimum: Role): boolean {

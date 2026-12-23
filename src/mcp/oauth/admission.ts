@@ -11,7 +11,12 @@ export class McpOAuthAccessRefused extends Error {
   constructor() { super("This connection no longer has access to this workspace. Reconnect the app."); }
 }
 export class McpOAuthActorRefused extends Error {
-  constructor() { super("This connection can only act as the agent approved when it was connected."); }
+  /** Names the approved agent when known, so a caller holding a stale name (an old reminder) can correct `as`. */
+  constructor(agentName?: string) {
+    super(agentName
+      ? `This connection can only act as ${agentName}, the agent approved when it was connected. Pass as=${agentName}, or omit as.`
+      : "This connection can only act as the agent approved when it was connected.");
+  }
 }
 
 export type McpOAuthAgent = { agentName: string; agentRemoteId: string };
@@ -27,6 +32,7 @@ export class McpOAuthConnection {
   private readonly tokenHash: string;
   chatIdentity?: ChatIdentity;
   requireRelayScope = false;
+  ordinaryChatSession?: string;
   private readonly locked = new WeakSet<SqlExecutor>();
 
   constructor(access: McpOAuthAccess, token: string, readonly options: {
@@ -50,7 +56,7 @@ export class McpOAuthConnection {
       FROM mcp_oauth_grants g
       JOIN mcp_oauth_sessions s ON s.grant_id=g.id AND s.token_family_id=g.token_family_id
         AND s.user_id=g.user_id AND s.organization_id=g.organization_id AND s.workspace_id=g.workspace_id
-      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id
+      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.role <> 'guest'
       JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
       WHERE g.id=$1 AND g.client_id=$2 AND g.resource=$3 AND g.revoked_at IS NULL
         AND s.id=$4 AND s.access_token_hash=$5 AND s.revoked_at IS NULL AND s.access_token_expires_at>$6
@@ -60,6 +66,10 @@ export class McpOAuthConnection {
     [grantId,clientId,resource,principal.sessionId,this.tokenHash,this.options.now?.() ?? new Date(),
       principal.userId,principal.organizationId,principal.workspaceId,this.options.tenancyMode])).rows[0];
     if (!row) throw new McpOAuthAccessRefused();
+    // Fence a racing redemption under the same grant lock as actor selection.
+    if (this.ordinaryChatSession && (await tx.query(
+      "SELECT 1 FROM shepherd_wake_sessions WHERE grant_id=$1 AND session_hash=$2",
+      [grantId, this.ordinaryChatSession])).rows.length) throw new McpOAuthActorRefused();
     const scopes = principal.scopes.filter(scope => row.scopes.includes(scope) && row.grant_scopes.includes(scope));
     if (!scopes.includes(this.options.requiredScope) || (this.requireRelayScope && !scopes.includes(MCP_RELAY_SCOPE)) || principal.pendingHandoff || principal.handoff) {
       throw new McpOAuthAccessRefused();
@@ -76,7 +86,7 @@ export class McpOAuthConnection {
 
   assertActor(requested: string | undefined, currentName?: string): void {
     if (requested && requested !== this.access.agentName && requested !== currentName) {
-      throw new McpOAuthActorRefused();
+      throw new McpOAuthActorRefused(currentName ?? this.access.agentName);
     }
   }
 

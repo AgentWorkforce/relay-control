@@ -99,7 +99,7 @@ export function composeAgentRules(bundle: AgentRulesBundle, audience: AgentRules
 
 /** Patterns no rules text may contain: secrets and credential-bearing URLs. */
 const SECRET_PATTERNS: readonly RegExp[] = [
-  /crsr_[A-Za-z0-9_-]{8,}/, /whsec_[A-Za-z0-9+/=]{8,}/, /\b(?:sh_at|sh_wk|sh_fr|mcp_at|cld_at|rk_live|sk-ant)[_-][A-Za-z0-9_-]{8,}/,
+  /crsr_[A-Za-z0-9_-]{8,}/, /whsec_[A-Za-z0-9_+/=-]{8,}/, /\b(?:sh_at|sh_wk|sh_fr|mcp_at|cld_at|rk_live|sk-ant)[_-][A-Za-z0-9_-]{8,}/,
   /https?:\/\/[^\s/@:]+:[^\s/@]+@/, /api2\.cursor\.sh\/automations\/webhook\/[A-Za-z0-9_-]+/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
 ];

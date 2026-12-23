@@ -123,16 +123,25 @@ export function workGroupsCursor(query: URLSearchParams, version: WorkGroupsVers
  * Direct Readers can opt in to this read only. It still uses the existing
  * person-bound token and membership checks. Session access stays separate.
  */
+export const WORK_GROUPS_TEAM_SCOPED = "team_scoped_sessions";
+
 export async function readWorkGroups(
   config: SelfhostConfig,
   identity: HistoryIdentity,
   cursor: string | undefined,
   version: WorkGroupsVersion,
+  options: { teamScoped?: () => Promise<boolean> } = {},
 ): Promise<WorkGroupsOutcome> {
   const direct = config.directReaderWorkGroups && !config.relaygatePublicUrl &&
     config.sessionReadMcpReads && config.sessionReadApi?.mintReaderKind === false;
   if ((!direct && !sessionAccessConfigured(config)) || !config.sessionReadApi?.url || !config.relayhistoryUrl) {
     return workGroupsUnsupported();
+  }
+  // A direct Reader never applies per-session access, so a team-scoped
+  // workspace (docs/team-scoped-sessions.md) reads work groups only through
+  // relaygate. An error deciding counts as scoped.
+  if (direct && !sessionAccessConfigured(config) && (await (options.teamScoped?.() ?? Promise.resolve(false)).catch(() => true))) {
+    return workGroupsUnsupported(WORK_GROUPS_TEAM_SCOPED);
   }
   const params = new URLSearchParams();
   if (version === 2) params.set("contract", "2");

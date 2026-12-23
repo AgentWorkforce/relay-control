@@ -1,3 +1,4 @@
+import { setWorkspaceAudienceSettings } from "../src/teams/directory-sync.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
@@ -302,6 +303,21 @@ test("direct Reader opt-in keeps the caller binding without reader_kind and requ
   assert.equal(env.readerCalls()[0]!.authorization, `Bearer ${READ_TOKEN}`);
 });
 
+test("a team-scoped workspace never reads work groups from a direct Reader", async (t) => {
+  const env = await setup(t);
+  env.config.sessionReadApi.mintReaderKind = false;
+  env.config.directReaderWorkGroups = true;
+  env.config.relaygatePublicUrl = null;
+  await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: true });
+  env.reply(page("page-one"));
+  assertError(await env.get(), 501, "unsupported_by_backend", "team_scoped_sessions");
+  assertError(await env.get("?contract=2"), 501, "unsupported_by_backend", "team_scoped_sessions");
+  assertError(await env.get("?contract=2&cursor=wg2.next"), 501, "unsupported_by_backend", "team_scoped_sessions");
+  assert.equal(env.calls.length, 0);
+  await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: false });
+  assert.equal((await env.get()).status, 200);
+});
+
 test("answers 501 work_groups_not_configured when session access or the Reader is not configured", async (t) => {
   const unsetters: Record<string, (config: SelfhostConfig) => void> = {
     sessionReadApi: (config) => { (config as Record<string, unknown>).sessionReadApi = undefined; },
@@ -356,6 +372,18 @@ test("a member removed while the read is in flight gets the usual 403 and none o
 });
 
 test("a cursor request is rechecked the same way, for the same person and workspace", async (t) => {
+  const env = await setup(t);
+  env.reply(pageAfter(() => env.database.query(
+    "DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.org.id, env.org.owner.id])));
+  const answer = await env.get("?cursor=synthetic-continuation");
+  assertError(answer, 403, "forbidden");
+  assert.equal(answer.raw, JSON.stringify({ error: answer.body.error }), "the body is the error envelope and nothing else");
+  assert.equal(answer.raw.includes("example-"), false, "zero page data");
+  const [call] = env.readerCalls();
+  assert.deepEqual(query(call!), { cursor: "synthetic-continuation", workspace: env.alpha.id });
+});
+
+test("a v2 cursor request is rechecked the same way, for the same person and workspace", async (t) => {
   const env = await setup(t);
   env.reply(pageAfter(() => env.database.query(
     "DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.org.id, env.org.owner.id]),

@@ -10,10 +10,10 @@ import { copilotSigner } from "./support/copilot-signer.js";
 const ownerHash = (userId: string) => createHash("sha256").update(userId).digest("hex");
 const PROOF = "_agent_relay_attestation";
 
-async function rpc(origin: string, token: string, body: unknown, path = MCP_PATH) {
+async function rpc(origin: string, token: string, body: unknown, path = MCP_PATH, extraHeaders: Record<string, string> = {}) {
   const response = await fetch(`${origin}${path}`, {
     method: "POST",
-    headers: { authorization: `Bearer ${token}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+    headers: { authorization: `Bearer ${token}`, accept: "application/json, text/event-stream", "content-type": "application/json", ...extraHeaders },
     body: typeof body === "string" ? body : JSON.stringify(body),
   });
   const text = await response.text();
@@ -21,8 +21,8 @@ async function rpc(origin: string, token: string, body: unknown, path = MCP_PATH
 }
 
 /** A verified Desktop with one synced Copilot chat identity, its signing key and a Copilot provider credential. */
-async function copilotDesktop(t: TestContext) {
-  const env = await copilotDesktopSetup(t);
+async function copilotDesktop(t: TestContext, overrides: Parameters<typeof copilotDesktopSetup>[3] = {}) {
+  const env = await copilotDesktopSetup(t, {}, undefined, overrides);
   const parent = await env.desktopSignIn({ hostName: "sf-mini" });
   const signer = await copilotSigner();
   const sourceId = "desktop-source-copilot";
@@ -68,7 +68,7 @@ test("desktop identities round-trip and advertise copilot_session_attestation", 
     assert.equal(listed.status, 200);
     assert.deepEqual(listed.body, {
       identities: [{ agent_id: chat.id, linked_mcp: null, linked_at: null }],
-      capabilities: { native_session_identity: 1, codex_active_sender: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1, antigravity_session_identity: 1, claude_attestation_handoff: 1,
+      capabilities: { native_session_identity: 1, codex_active_sender: 1, spawned_native_session_identity: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1, antigravity_session_identity: 1, claude_attestation_handoff: 1,
         claude_attestation_async_handoff: 1 },
     });
   }
@@ -126,7 +126,7 @@ test("a signed Copilot call joins and sends as the verified desktop identity; th
   const sent = await rpc(env.origin, secret, await call("send_relay_message", { to: "peer", text: "hello from copilot" }), `/cloud${MCP_PATH}`);
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
   assert.notEqual(sent.body.result.isError, true, JSON.stringify(sent.body.result));
-  assert.equal(sent.body.result.structuredContent.reply_guidance, "replies will be injected into your session by Agent Relay Desktop");
+  assert.equal(sent.body.result.structuredContent.reply_guidance, "Desktop is linked. Check Desktop for a current receiver for this chat. A supported active receiver can inject replies. If Desktop reports the receiver unavailable, injection is unavailable. Missing or stale receiver evidence leaves injection unconfirmed.");
   const conversation = env.world.conversations.find((row) => row.participants.includes("peer"));
   assert.deepEqual(conversation?.participants.slice().sort(), ["copilot-chat", "peer"]);
   const dm = env.world.bodies.find((row) => row.method === "POST" && row.path === "/v1/dm");
@@ -137,8 +137,84 @@ test("a signed Copilot call joins and sends as the verified desktop identity; th
   assert.equal(hosted.rows.length, 0);
 
   // Managed calls cannot choose another actor.
-  const as = await rpc(env.origin, secret, await call("send_relay_message", { to: "peer", text: "x", as: "someone" }));
-  assert.equal(as.body.result.isError, true);
+  const posts = () => env.world.bodies.filter((row) => row.method === "POST" && row.path === "/v1/dm").length;
+  const before = posts();
+  for (const other of [{ as: "someone" }, { as: "peer" }, { as: `peer@cloud-${chat.id}` }, { as_person: true }]) {
+    const as = await rpc(env.origin, secret, await call("send_relay_message", { to: "peer", text: "x", ...other }));
+    assert.equal(as.body.result.isError, true, JSON.stringify(other));
+    assert.match(as.body.result.content[0].text, /^Nothing was sent or changed\. .*Call again without as/, JSON.stringify(other));
+  }
+  assert.equal(posts(), before, "a refused actor sends nothing");
+});
+
+test("a managed chat may name itself in as, and the call acts as the verified identity", async (t) => {
+  const { env, secret, chat, call } = await copilotDesktop(t, { approvalsPageEnabled: true });
+  const posts = () => env.world.bodies.filter((row) => row.method === "POST" && row.path === "/v1/dm");
+  for (const [index, as] of ["copilot-chat", "Copilot-Chat", `copilot-chat@cloud-${chat.id}`].entries()) {
+    const sent = await rpc(env.origin, secret, await call("send_relay_message", { to: "peer", text: `own ${index}`, as }));
+    assert.notEqual(sent.body.result.isError, true, `${as}: ${JSON.stringify(sent.body.result)}`);
+    assert.equal(posts().length, index + 1, `${as} sends exactly once`);
+  }
+  assert.deepEqual(env.world.conversations.find((row) => row.participants.includes("peer"))?.participants.slice().sort(), ["copilot-chat", "peer"]);
+  for (const [tool, args] of [["relay_status", {}], ["check_relay_inbox", {}], ["read_relay_conversation", { agent: "peer" }]] as const) {
+    const own = await rpc(env.origin, secret, await call(tool, { ...args, as: "copilot-chat" }));
+    assert.notEqual(own.body.result.isError, true, `${tool}: ${JSON.stringify(own.body.result)}`);
+    const other = await rpc(env.origin, secret, await call(tool, { ...args, as: "peer" }));
+    assert.equal(other.body.result.isError, true, tool);
+  }
+  const asked = await rpc(env.origin, secret, await call("ask_owner_question", { question: "Ship it?", severity: "normal", idempotency_key: "own-name-question", as: "copilot-chat" }));
+  assert.notEqual(asked.body.result.isError, true, JSON.stringify(asked.body.result));
+  const request_id = asked.body.result.structuredContent.request_id as string;
+  const found = await rpc(env.origin, secret, await call("get_owner_question", { request_id, as: "copilot-chat" }));
+  assert.notEqual(found.body.result.isError, true, JSON.stringify(found.body.result));
+  const hidden = await rpc(env.origin, secret, await call("get_owner_question", { request_id, as: "peer" }));
+  assert.equal(hidden.body.result.isError, true);
+  const hosted = await env.database.query("SELECT 1 FROM hosted_relay_participants");
+  assert.equal(hosted.rows.length, 0);
+});
+
+test("tools/list offers a managed chat no choice of actor; other connections keep it", async (t) => {
+  const { env, parent, secret } = await copilotDesktop(t);
+  const fields = async (token: string) => {
+    const listed = await rpc(env.origin, token, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const tools = listed.body.result.tools as { name: string; inputSchema: { properties?: Record<string, unknown> } }[];
+    assert.ok(tools.some((tool) => tool.name === "send_relay_message"));
+    return tools.filter((tool) => ["as", "as_person", "hosted"].some((field) => field in (tool.inputSchema.properties ?? {}))).map((tool) => tool.name);
+  };
+  assert.deepEqual(await fields(secret), []);
+  const hosted = await fields(parent.accessToken);
+  for (const tool of ["send_relay_message", "post_relay_channel", "ask_owner_question"]) assert.ok(hosted.includes(tool), tool);
+});
+
+test("batched managed tools/list hides actors while a neighboring call cannot bypass identity", async (t) => {
+  const { env, parent, secret } = await copilotDesktop(t);
+  const list = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+  const singleton = await rpc(env.origin, parent.accessToken, [list], MCP_PATH, { "x-agent-relay-desktop": "1" });
+  assert.equal(singleton.status, 200);
+  assert.equal(Array.isArray(singleton.body), false, "the SDK unwraps a one-response batch");
+  for (const tool of singleton.body.result.tools as { name: string; inputSchema: { properties?: Record<string, unknown> } }[]) {
+    for (const field of ["as", "as_person", "hosted"]) {
+      assert.equal(field in (tool.inputSchema.properties ?? {}), false, `${tool.name}.${field} in singleton`);
+    }
+  }
+  const foreign = { jsonrpc: "2.0", id: 2, method: "tools/call", params: {
+    name: "send_relay_message", arguments: { to: "peer", text: "foreign batch", as: "peer" },
+  } };
+  const result = await rpc(env.origin, parent.accessToken, [list, foreign], MCP_PATH, { "x-agent-relay-desktop": "1" });
+  assert.equal(result.status, 200);
+  assert.ok(Array.isArray(result.body), JSON.stringify(result.body));
+  const replies = result.body as { id: number; result: Record<string, any> }[];
+  const listed = replies.find((reply) => reply.id === 1)?.result.tools as
+    { name: string; inputSchema: { properties?: Record<string, unknown> } }[];
+  assert.ok(listed.some((tool) => tool.name === "send_relay_message"));
+  for (const tool of listed) for (const field of ["as", "as_person", "hosted"]) {
+    assert.equal(field in (tool.inputSchema.properties ?? {}), false, `${tool.name}.${field}`);
+  }
+  assert.equal(replies.find((reply) => reply.id === 2)?.result.isError, true);
+  const posts = env.world.bodies.filter((row) => row.method === "POST" && row.path === "/v1/dm");
+  assert.equal(posts.length, 0, "the batched call was refused before sending");
+  const copilotBatch = await rpc(env.origin, secret, [list]);
+  assert.equal(copilotBatch.status, 400, "Copilot proof admission rejects batches before listing");
 });
 
 test("a Copilot call without proof is unavailable, with no hosted fallback", async (t) => {
