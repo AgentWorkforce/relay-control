@@ -280,6 +280,30 @@ event cannot open another item after closure. No body, branch text, sender, proo
 event ID is copied. Wake access grants no general ledger operations, launches,
 assignments or provider writes.
 
+### Optional GitHub evidence on verified DMs
+
+`SELFHOST_SHEPHERD_WAKE_EVIDENCE=on` defaults off. It requires staging wake
+triage, a matching GitHub App read installation and one of the two pinned
+Control or Relay App observers. Only the first authenticated callback read
+for a verified, reply-eligible root DM can return `githubEvidence`.
+The entire stored message must match one of the following commands.
+
+- `shepherd pr status` reports open PRs, drafts, `merge-train:hold` labels,
+  conflicts, unknown mergeability and CI rollups for the observer's repo.
+  A truncated page (100 PRs or 50 labels per PR) yields only the open total.
+- `shepherd run 123` reads workflow run 123 in that repo with Actions read
+  access. It reports attempt, head, state, conclusion and job counts.
+  More than 100 jobs omits the counts. A changed attempt invalidates the read.
+
+Treat the timestamped result as private evidence. A complete snapshot
+does not establish merge readiness. Never infer zero from omitted fields
+on `partial` or `unavailable`. GitHub reads have a shared four-second limit.
+They run outside the grant lock, then Control checks the session, event
+and consent again. No new message, sharing or landing authority is granted.
+Interactive tools are unchanged. Old callbacks keep their original rights
+on activation. Drain new callbacks before rollback because unsetting
+the flag invalidates proofs issued with it enabled.
+
 ### PR label evidence
 
 For open pull requests, `shepherd_changes` reports `mergeHold`. True means GitHub

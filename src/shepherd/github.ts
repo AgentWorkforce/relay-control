@@ -262,10 +262,10 @@ type Repo = { workspaceId: string; repo: string; repoId: string };
 
 // Every route starts on the immutable ID. Neither callers nor GitHub responses
 // supply an origin, a redirect target or an arbitrary GraphQL document.
-async function pinnedReader(github: TaskGithub, scope: Repo) {
+export async function pinnedReader(github: TaskGithub, scope: Repo, timeoutMs = 8000) {
   if (!/^[1-9]\d{0,15}$/.test(scope.repoId)) return null;
   const base = "https://api.github.com/repositories/" + scope.repoId;
-  const signal = AbortSignal.timeout(8000);
+  const signal = AbortSignal.timeout(timeoutMs);
   const timeout = new Promise<never>((_, reject) => {
     signal.addEventListener("abort", () => reject(new Error("Timeout")), { once: true });
   });

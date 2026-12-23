@@ -82,7 +82,10 @@ export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|u
   const shepherds = enabled && eventsEnabled && env.SELFHOST_REPO_SHEPHERDS
     ? parseShepherds(env.SELFHOST_REPO_SHEPHERDS) : undefined;
   if (flag(env, "SELFHOST_SHEPHERD_EVENT_TRIAGE", false) && stagingCiIntake) {
-    for (const b of shepherds ?? []) if (b.workspaceId === stagingCiIntake) b.stagingEventTriageWorkspace = stagingCiIntake;
+    for (const b of shepherds ?? []) if (b.workspaceId === stagingCiIntake) {
+      b.stagingEventTriageWorkspace = stagingCiIntake;
+      if (flag(env, "SELFHOST_SHEPHERD_WAKE_EVIDENCE", false)) b.stagingWakeEvidence = true;
+    }
   }
   if (stagingCiIntake && env.SELFHOST_SHEPHERD_WRITER_REPLY_WORKSPACE === stagingCiIntake) {
     for (const b of shepherds ?? []) {

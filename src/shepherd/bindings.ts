@@ -44,6 +44,7 @@ const binding = z.strictObject({
 // Runtime-only scope. The strict binding JSON cannot opt into a staging capability.
 export type ShepherdBinding = z.infer<typeof binding> & {
   stagingEventTriageWorkspace?: string;
+  stagingWakeEvidence?: true;
   stagingWriterReplies?: true;
 };
 
