@@ -88,6 +88,13 @@ export class PostgresWagStore implements WagStore {
          FOR UPDATE OF s FOR SHARE OF n, t
       `, [input.spawnId, input.workspaceId, input.nodeId, input.workerId, input.nodeTokenId])).rows[0];
       if (!spawn) return null;
+      // Revocation belongs to the spawn, even if Control's issuer changes.
+      // The spawn lock serializes this check with revokeSpawn's tombstone.
+      const revoked = await tx.query(`
+        SELECT 1 FROM relay_workloads
+         WHERE spawn_id = $1 AND workspace_id = $2 AND revoked_at IS NOT NULL
+      `, [input.spawnId, input.workspaceId]);
+      if (revoked.rows.length) return null;
       const inserted = await tx.query<{ subject: string }>(`
         INSERT INTO relay_workloads (issuer, subject, spawn_id, worker_id, permission_tier, scopes, workspace_id, owner_id)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)

@@ -4,7 +4,8 @@ import { z } from "zod";
 import { hashSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import type { ShepherdBinding } from "./bindings.js";
-import { invalidateWatchedHeads, watchReasons } from "./ledger.js";
+import { requireDispatchWriter } from "./effect-fence.js";
+import { invalidateWatchedHeads, lockLedger, watchReasons } from "./ledger.js";
 import type { WatchCursor, WatchScan } from "./watch.js";
 
 export const watchInput = z.strictObject({
@@ -47,6 +48,10 @@ export type WatchBatch = { stagingCiIntake?:string; closures?:ClosureBatch;prior
 // Must be called under the current grant and subscription lock. Compare the
 // persisted generation to discard late results from competing replicas.
 export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior,scan,closures,stagingCiIntake,startedAt=now,cycleStartedAt=startedAt}:WatchBatch) {
+  if (b.writerEpoch !== undefined) {
+    await lockLedger(tx,b);
+    await requireDispatchWriter(tx,b);
+  }
   const keys=scope(b);
   await tx.query(`INSERT INTO shepherd_watch(workspace_id,user_id,repo_id,workflow)
     VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,keys);

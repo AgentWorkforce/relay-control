@@ -129,14 +129,16 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # Match the Dockerfile for the test shards. Node 24.24.0 crashed
+          # inside V8 in runs 51352937840 and 51355273298 (jit_page.has_value).
+          node-version: 24.23.0
           cache: npm
 
       - name: Install dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Test
-        run: node --import tsx --test --test-concurrency=2 --test-shard=${{ matrix.shard }} test/*.test.ts
+        run: node --import tsx scripts/node-test-shard.ts ${{ matrix.shard }} test/*.test.ts
 
   # Keep the required status stable. A failed or skipped dependency must
   # fail this check, not cause GitHub to treat a skipped check as passing.
@@ -172,7 +174,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
@@ -191,7 +193,7 @@ jobs:
     # Every real-PostgreSQL suite (test files that read TEST_DATABASE_URL: lock
     # order, multi-connection races, OAuth sessions, delegation, the copier and
     # approve_relay_device). `npm test` skips them without a server, so they never ran in
-    # CI. A GitHub-hosted runner, because service containers need Docker; PostgreSQL
+    # CI. A GitHub-hosted runner, because the disposable server needs Docker. PostgreSQL
     # 15 like the import verifier. scripts/test-postgres-suites.sh gives each suite its
     # own fresh database, since some migrate into the public schema and require it empty.
     name: PostgreSQL suites
@@ -202,21 +204,6 @@ jobs:
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    services:
-      postgres:
-        # The official image from its public ECR copy: Docker Hub rate-limits GitHub-hosted runners.
-        image: public.ecr.aws/docker/library/postgres:15
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U postgres"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=20
-    env:
-      POSTGRES_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -224,14 +211,38 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Run the PostgreSQL suites
-        run: npm run test:postgres
+        # Service containers fail before the first step if ECR rate-limits
+        # the runner. Pull the same official major from Docker Hub on failure.
+        run: |
+          set -euo pipefail
+          image=public.ecr.aws/docker/library/postgres:15
+          if ! docker pull "$image"; then
+            echo "::warning::Public ECR unavailable. Trying the official PostgreSQL 15 image on Docker Hub."
+            image=docker.io/library/postgres:15
+            docker pull "$image"
+          fi
+          container=$(docker run --detach --rm --pull=never --publish 127.0.0.1::5432 \
+            --env POSTGRES_PASSWORD=postgres "$image")
+          trap 'docker stop --time 5 "$container" >/dev/null' EXIT
+          address=$(docker port "$container" 5432/tcp)
+          [[ "$address" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          export POSTGRES_ADMIN_URL="postgres://postgres:postgres@$address/postgres"
+          for _ in {1..60}; do
+            if pg_isready -q -d "$POSTGRES_ADMIN_URL"; then
+              npm run test:postgres
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Disposable PostgreSQL server did not become ready."
+          exit 1
 
   cloud-import-harness:
     # The cloud-import verifier's real-Postgres harness (scripts/cloud-import-verify/dry-run.ts).
@@ -282,7 +293,7 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
