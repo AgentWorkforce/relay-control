@@ -76,9 +76,17 @@ export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|u
     reason="oidc_signing_key";detail=error.message;
   }
   if(publicBaseUrl!==undefined && !mcpOAuthPublicOriginAllowed(publicBaseUrl)) reason="public_url",detail="SELFHOST_PUBLIC_URL must be an HTTPS origin (or loopback HTTP) to serve OAuth";
+  const workspace = env.SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE;
+  const stagingCiIntake = env.SELFHOST_ENVIRONMENT === "staging" &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(workspace ?? "") ? workspace : undefined;
+  const shepherds = enabled && eventsEnabled && env.SELFHOST_REPO_SHEPHERDS
+    ? parseShepherds(env.SELFHOST_REPO_SHEPHERDS) : undefined;
+  if (flag(env, "SELFHOST_SHEPHERD_EVENT_TRIAGE", false) && stagingCiIntake) {
+    for (const b of shepherds ?? []) if (b.workspaceId === stagingCiIntake) b.stagingEventTriageWorkspace = stagingCiIntake;
+  }
   return {enabled,unavailable:enabled && reason?{reason,detail}:null,eventsEnabled,pumpEnabled,grokCloudCopy,grokDynamicPrompt,
-    ...(env.SELFHOST_ENVIRONMENT==="staging" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(env.SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE??"") ? {stagingCiIntake:env.SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE} : {}),
-    ...(enabled && eventsEnabled && env.SELFHOST_REPO_SHEPHERDS ? {shepherds:parseShepherds(env.SELFHOST_REPO_SHEPHERDS)} : {}),
+    ...(stagingCiIntake ? {stagingCiIntake} : {}),
+    ...(shepherds ? {shepherds} : {}),
     ...(providerEventsToken ? {providerEventsToken} : {}),oidc:reason?null:oidc};
 }
 
