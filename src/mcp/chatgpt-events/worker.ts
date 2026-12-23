@@ -1,3 +1,4 @@
+import { redundantPrEdit } from "../../shepherd/pr-edits.js";
 import { ingestWorkerReport } from "../../shepherd/reports.js";
 import { existingWakeToken, issueWake, wakeAudiences, WAKE_RECOVERY_AFTER_MS } from "./shepherd-wake.js";
 import { EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorkspace, RELAY_WAKE_ALLOWED } from "./workspace.js";
@@ -148,7 +149,9 @@ function providerEventId(grant: string, participant: string, name: string, sourc
 // payloads. Page both axes to bound each delivery PK lookup to 64 x 32 pairs.
 async function priorProviderDeliveries(tx: SqlExecutor, subscriptions: (CallbackScope & { id: string })[], event: ProviderEvent) {
   const seen = new Set<string>();
-  const named = subscriptions.filter(s => s.chat_identity_id);
+  // A previously named PR callback can return to the default inbox.
+  // Retained IDs (including coalesced edits) must stay in their original inbox.
+  const named = subscriptions.filter(s => s.chat_identity_id || event.name === "github.pull_request");
   const inboxPage = 32;
   for (let i = 0; i < named.length; i += 64) {
     const batch = named.slice(i, i + 64);
@@ -252,6 +255,21 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
         await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, provider_relay_workspace_id, relay_workspace_id)
           VALUES ($1, $2, $3, $4, $5, $6, $7, $7)`, [id, sub.grant_id, sub.participant_id, sub.agent_name, now, payload, sub.relaycast_workspace_id]);
         copy.stored = true;
+      }
+      // Keep the inbox entry, cursor and explicit replay, even for redundant
+      // callbacks. The scope and subscription filters above still apply.
+      if (name === "github.pull_request" && copy.data.action === "edited") {
+        const b = shepherds.find(binding => binding.participantId === sub.participant_id);
+        if (b?.coalescePrEdits && b.wakeSubscriptionIds?.includes(sub.id)
+            && Object.keys(sub.arguments).every(key => key === "repo")
+            && await redundantPrEdit(tx, b, sub.id, id, copy.data, now)) {
+          // Retain the subscription/source association across retries and
+          // inbox moves. Zero attempts, no send proof and no delivery credit.
+          await tx.query(`INSERT INTO mcp_chat_event_deliveries
+            (event_id, subscription_id, next_attempt_at, status, disposition)
+            VALUES ($1, $2, $3, 'failed', 'coalesced_pr_edit') ON CONFLICT DO NOTHING`, [id, sub.id, now]);
+          continue;
+        }
       }
       const added = await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at)
         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING event_id`, [id, sub.id, now]);

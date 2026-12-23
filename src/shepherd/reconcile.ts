@@ -58,6 +58,9 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
     WHERE e.grant_id=$1 AND e.participant_id=$2 AND s.grant_id=$1 AND s.participant_id=$2
       AND ${READABLE_EVENT_WORKSPACE} AND ${RELAY_WAKE_ALLOWED}
       AND s.chat_identity_id=$3 AND s.status='active' AND NOT s.retired AND s.refresh_before>$4
+      -- Intentionally suppressed callbacks retain a terminal marker for
+      -- retry isolation. Never let them consume the 50-slot alert window.
+      AND d.disposition IS DISTINCT FROM 'coalesced_pr_edit'
       AND (d.status='failed' OR (d.status IN ('pending','sending') AND failure.first_failed_at <= $5
         AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)))
       AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries other

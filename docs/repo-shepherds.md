@@ -179,6 +179,52 @@ have closed, moved, been deleted or changed visibility. Recheck the source
 directly. The watcher can invalidate readiness on linked open tasks and
 schedule a new check. It cannot accept work or authorize a landing.
 
+## Moving the Control observer to review branches
+
+Keep Control on `workflow: "pulls"` until its PR queue is drained. Omitting
+the workflow disables discovery. Only the existing staging intake scope for
+`AgentWorkforce/relay-control` (repository ID `1450141592`, agent
+`gpt-repo-relay-control-shepherd`) also accepts `workflow: "branches"`.
+Relay App keeps its own branch binding. This switch does not transfer
+ownership or change GitHub protections, approvals, worker grants or releases.
+
+1. Reconcile the final PRs, closure watermark, pending CI investigations,
+   callbacks, task owners, holds and timers. Resolve outstanding refreshes
+   under the old workflow. End the synthetic worker exercise and remove
+   `workerPilot` before changing Control's workflow. Its Control binding
+   requires pulls even after expiry.
+2. Verify the publisher sends branch events. In the existing Control chat
+   subscribe to `github.branch` with these arguments. Omitting actions
+   subscribes only to branch creation.
+
+   ```json
+   {"repo":"AgentWorkforce/relay-control","branchPrefix":"review/","actions":["created","updated","deleted"]}
+   ```
+
+   Verify the exact active thisChat subscription and pin its ID alongside
+   the existing Relay DM and other approved subscriptions. Changing the
+   workflow neither installs nor removes subscriptions. Reconcile the old
+   PR subscription through its final cursor before retiring it. Keep the
+   existing chat, grant, participant, repo ID, History settings and DM pins.
+3. Follow the [ledger drain and rollback procedure](../src/shepherd/ledger.md#upgrade-and-rollback)
+   across replicas. Review [the read-only preflight](../scripts/preflight-shepherd-ledger.sql)
+   for this scope. Require zero open combined branch and PR claims and zero
+   outstanding refreshes. Preserve all holds. Change only the intended
+   observer's workflow and approved pins. Keep separate tasks for each ref.
+4. Verify the first complete branch rotation in `shepherd_status` and
+   `shepherd_changes`. PR observations and closure checkpoints remain
+   separate. Check the initial inventory manually for existing failures.
+   Subsequent verified failures on unlanded review branches can use the
+   existing staging CI intake when enabled. A missing hosted CI rollup
+   remains unknown. Independent review and local checks must cover the
+   exact candidate and current main before an authorized worker can land.
+   Branch deletion alone never proves a merge. Verify a DM reply, History
+   receipt and create, update and delete notifications on a test ref.
+5. To revert, drain again and repeat the preflight. Restore the prior
+   workflow and verified subscriptions, reconcile any intervening PRs and
+   confirm fresh coverage before relying on the old watch. Keep both
+   sets of observations and the shared ledger.
+
 ## Dedicated GitHub App for shepherd reads
 
 An operator can configure a separate installation for `shepherd_github`
@@ -294,3 +340,49 @@ A reopen replaces the terminal observation. Terminal records count as historical
 and cannot be readiness candidates. An alert includes at most 20 closure
 receipts. No closure grants approval, completes a task or changes its assignee.
 Recheck the final head and post-merge checks before marking work done.
+
+## Optional duplicate PR edit filtering
+
+For a pinned observer using the pulls watch, an operator may set
+`coalescePrEdits` to `true` on that binding. Omit the field to disable it.
+Upgrade all API and reconciliation replicas before enabling this field.
+To roll back, remove it from every replica first. Earlier reconcilers treat
+retained markers as delivery failures and can issue false missed-event
+alerts. Keep the marker-aware reconciler running until this count reaches
+zero through normal retention, or backport its exclusion before downgrade.
+Never purge the rows to expedite rollback. They prevent retry redirection.
+
+```sql
+SELECT count(*) FROM mcp_chat_event_deliveries
+WHERE disposition = 'coalesced_pr_edit';
+```
+
+Only the broad repository subscription is eligible. Control still records
+each distinct provider fact for the interactive inbox and explicit replay.
+It skips a new callback only when a complete healthy watch verified the
+open PR in the last 12 minutes and the same subscription already has an
+active or delivered callback for the same normalized edit within two
+minutes. A PR on an earlier page counts only if its own verification falls
+inside both the latest completed rotation and that 12-minute window.
+Delivery IDs and update timestamps may differ. For the V2 fallback reference
+at `/github/record`, only an ID equal to `github:<deliveryId>` is ignored.
+Other IDs, paths and URLs remain significant. Comment edits
+require an identified issue comment and its text. PR edits require the
+watched head and PR body. Missing or truncated evidence keeps delivery on.
+
+New comments, changed content, review activity, pushes, closure, merge,
+focused subscriptions and Relay messages keep their normal callbacks.
+A suppressed edit retains a terminal delivery row with status `failed`,
+disposition `coalesced_pr_edit` and zero attempts. Reconciliation excludes
+these markers from delivery health and missed-event alerts before applying
+its 50-row limit. Use `status = 'failed' AND disposition IS DISTINCT FROM
+'coalesced_pr_edit'` for transport failure counts so failures with a null
+disposition remain visible. These markers keep retries tied to the original
+inbox and issue no wake proof or triage access. An authorized cursor replay
+can still queue the event in that same inbox. For all PR subscriptions,
+including those moved back to the default inbox, a retained delivery row
+prevents a retry from addressing the old event to a new participant.
+
+A previous delivery alone does not prove a model read.
+Check read progress separately and compare callback counts with retained
+journal entries before attributing any reduction to the filter.

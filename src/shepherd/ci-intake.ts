@@ -7,7 +7,8 @@ import type { WatchItem } from "./watch.js";
 export function eligibleIntake(b:ShepherdBinding, workspace?:string) {
   return workspace===b.workspaceId && b.mode==="observe" && !b.workerPilot &&
     !!b.wakeSubscriptionIds?.length && b.agentName==="gpt-repo-"+b.repo.split("/")[1]+"-shepherd" &&
-    ((b.repoId==="1450141592" && b.repo==="AgentWorkforce/relay-control" && b.workflow==="pulls") ||
+    ((b.repoId==="1450141592" && b.repo==="AgentWorkforce/relay-control" &&
+      (b.workflow==="pulls" || b.workflow==="branches")) ||
      (b.repoId==="1455893451" && b.repo==="AgentWorkforce/relay-app" && b.workflow==="branches"));
 }
 

@@ -288,3 +288,45 @@ test("the staging reconciler materializes one investigation across repeated fail
     assert.equal((await db.query("SELECT task_id FROM shepherd_tasks")).rows.length,Number(open));
   }
 });
+
+test("switching Control to review branches keeps PR checkpoints separate and never treats missing CI as green",async t=>{
+  const db=new PGliteDatabase();
+  t.after(()=>db.close());
+  await migrate(db);
+  const sub="sub_"+"a".repeat(32);
+  const {b,now}=await enroll(db,"AgentWorkforce/relay-control","1450141592",sub,"gpt-repo-relay-control-shepherd");
+  const pulls={...b,workflow:"pulls" as const,wakeSubscriptionIds:[sub]};
+  const branches={...pulls,workflow:"branches" as const};
+  await db.transaction(tx=>saveBatch(tx,pulls,now,{scan:{items:[],errors:[],wrapped:true,next:{}}}));
+  const prior=await checkpoint(db,pulls);
+  assert.ok(prior?.completed_at);
+  assert.equal(await checkpoint(db,branches),undefined);
+  const head="a".repeat(40), base="b".repeat(40);
+  const page=(nodes:unknown[])=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});
+  let failed=false;
+  const worker=new ShepherdReconciler(db,[branches],{
+    token:async()=>"test-installation-token",
+    fetchImpl:async (url,init)=>{
+      if (String(url)!=="https://api.github.com/graphql")
+        return Response.json({id:Number(b.repoId),node_id:"node",full_name:b.repo});
+      assert.doesNotMatch(String(init?.body),/CLOSED,MERGED/);
+      const target={oid:head,statusCheckRollup:failed
+        ? {state:"FAILURE",contexts:page([{context:"test",state:"FAILURE"}])} : null};
+      const compare={baseTarget:{oid:head},headTarget:{oid:base},aheadBy:0,behindBy:1};
+      const nodes=["review/candidate","archive/review/candidate"].map(name=>({prefix:"refs/heads/",name,target,compare}));
+      return Response.json({data:{node:{id:"node",nameWithOwner:b.repo,main:{target:{oid:base}},changes:page(nodes)}}});
+    },
+  },undefined,b.workspaceId);
+  for (const cycle of [0,1,2]) {
+    failed=cycle>0;
+    assert.equal((await worker.runOnce(new Date(+now+cycle*660000)))[0]?.health,"ok");
+    const watch=await observations(db,branches,{});
+    assert.equal(watch.fault,null);
+    assert.equal(watch.items?.length,1);
+    assert.equal(watch.items?.[0]?.ref_key,"branch:review/candidate");
+    assert.deepEqual((await db.query(`SELECT evidence->>'ci' AS ci,evidence->'ready' AS ready
+      FROM shepherd_observations WHERE workflow='branches'`)).rows,[{ci:failed?"failing":"unknown",ready:false}]);
+    assert.equal((await db.query("SELECT task_id FROM shepherd_tasks")).rows.length,Number(failed));
+    assert.deepEqual(await checkpoint(db,pulls),prior);
+  }
+});

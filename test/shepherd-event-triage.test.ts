@@ -10,13 +10,13 @@ import { runLedger } from "../src/shepherd/ledger.js";
 import type { WatchItem } from "../src/shepherd/watch.js";
 import { eventEnvelope, rotatingWakeFixture } from "./chatgpt-events.fixture.js";
 
-async function pilot(t: test.TestContext, app = false) {
+async function pilot(t: test.TestContext, app = false, branches = app) {
   const repo = app ? "relay-app" : "relay-control";
   const f = await rotatingWakeFixture(t, undefined, "gpt-repo-" + repo + "-shepherd");
   const b = f.binding;
   b.repo = "AgentWorkforce/" + repo;
   b.repoId = app ? "1455893451" : "1450141592";
-  b.workflow = app ? "branches" : "pulls";
+  b.workflow = branches ? "branches" : "pulls";
   const raw = JSON.stringify([b]);
   const config = (enable?: string, environment = "staging", workspace = b.workspaceId) =>
     loadMcpOAuthConfig({ SELFHOST_ENVIRONMENT: environment, SELFHOST_MCP_EVENTS: "on",
@@ -165,16 +165,24 @@ test("untrusted DMs, reports, threads, consent changes and expired claims cannot
   assert.deepEqual(await f.tasks(),[]);
 });
 
-for (const app of [false,true]) test("wake triage and verified CI share one task for " + (app ? "branches" : "PRs"), async t => {
-  const f = await pilot(t,app);
+for (const [app, branches] of [[false,false], [false,true], [true,true]] as const)
+test("wake triage and verified CI share one task for " + (app ? "App" : "Control") + (branches ? " branches" : " PRs"), async t => {
+  const f = await pilot(t,app,branches);
   Object.assign(f.b,f.config("on"));
   const repo = f.b.repo;
-  const name = app ? "github.branch" : "github.pull_request";
-  const sub = await f.sub(name,{repo},"github","work");
+  const name = branches ? "github.branch" : "github.pull_request";
+  const filters = branches ? {repo,branchPrefix:"review/",actions:["created","updated","deleted"]} : {repo};
+  const sub = await f.sub(name,filters,"github","work");
+  if (branches) {
+    for (const branch of ["main","archive/review/current"]) {
+      assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,{name,sourceId:randomUUID(),
+        fields:{repo,branch,action:"updated"}})),[202,{queued:0}]);
+    }
+  }
   f.b.wakeSubscriptionIds!.push(sub.id);
   const branch = (n: number) => "review/untrusted-" + n;
-  const deliver = async (n: number) => {
-    const fields = app ? {repo,branch:branch(n),action:"created"} :
+  const deliver = async (n: number, action = "created") => {
+    const fields = branches ? {repo,branch:branch(n),action} :
       {repo,pullNumber:n,event:"pull_request",action:"opened",title:"private PR",actor:"untrusted"};
     assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,{name,sourceId:randomUUID(),fields})),[202,{queued:1}]);
     await f.worker.deliver();
@@ -185,7 +193,7 @@ for (const app of [false,true]) test("wake triage and verified CI share one task
   const scan = async (head?: string) => {
     f.advance();
     const items: WatchItem[] = [7,8].map(n => ({
-      key:app?"branch:"+branch(n):"pull:"+n, ...(app?{landed:false}:{number:n}), branch:branch(n),
+      key:branches?"branch:"+branch(n):"pull:"+n, ...(branches?{landed:false}:{number:n}), branch:branch(n),
       head:head ?? "1".repeat(40), base:"2".repeat(40), ci:head?"failing":"passing", failedChecks:["untrusted"],
       requested:[],unresolved:0,stale:false,ready:false,errors:[],
     }));
@@ -200,15 +208,15 @@ for (const app of [false,true]) test("wake triage and verified CI share one task
   const task = (await f.database.query<{id:string;revision:number}>("SELECT id,revision FROM relay_tasks")).rows[0]!;
   await f.database.transaction(tx => runLedger(tx,f.b,{action:"check", taskId:task.id, revision:task.revision,
     state:"active",note:"Following up",nextStep:"Review evidence"},f.clock()));
-  if (!app) await f.database.query(`INSERT INTO shepherd_claims(workspace_id,repo_id,resource,task_id)
+  if (!branches) await f.database.query(`INSERT INTO shepherd_claims(workspace_id,repo_id,resource,task_id)
     VALUES ($1,$2,'pr:7',$3)`,[f.b.workspaceId,f.b.repoId,task.id]);
   await scan("3".repeat(40));
   await scan("4".repeat(40));
   await scan("4".repeat(40));
-  const next = await deliver(7);
+  const next = await deliver(7,"updated");
   await f.triage("pool",next);
   await f.triage("pool",next);
-  await f.deny("pool",TRIAGE_TOOL,{eventId:await deliver(8)});
+  await f.deny("pool",TRIAGE_TOOL,{eventId:await deliver(8,"deleted")});
   const rows = await f.tasks();
   assert.equal(rows.filter(r=>r.action==="create").length,2);
   assert.equal(rows.filter(r=>r.action==="wake_triage").length,2);
@@ -223,6 +231,15 @@ for (const app of [false,true]) test("wake triage and verified CI share one task
   assert.equal(triageSubject(f.b,{...input,name:"github.issue",data:{...input.data,issueNumber:4}})?.ref,"issue:4");
 });
 
+test("Control review branches retain the exact observer, repository and staging gates", async t => {
+  const f = await pilot(t, false, true);
+  const b = f.config("on");
+  assert.equal(triageEnabled(b),true);
+  for (const denied of [f.config(), f.config("on","production"), f.config("on","staging",randomUUID()),
+    {...b,agentName:"gpt-repo-relay-app-shepherd"}, {...b,repoId:"1455893451"}, {...b,repo:"AgentWorkforce/relay-app"},
+    {...b,mode:"lead" as const}, {...b,workflow:undefined}, {...b,wakeSubscriptionIds:[]}])
+    assert.equal(triageEnabled(denied),false);
+});
 test("only the App primary may finish a secondary's triaged DM, once",async t=>{
   const f=await pilot(t,true);
   Object.assign(f.b,f.config("on"));
@@ -257,3 +274,39 @@ test("only the App primary may finish a secondary's triaged DM, once",async t=>{
   await f.deny("work","send_relay_message",{...late.reply,automatic_event_id:lateEvent.eventId});
   await f.deny("secondary","send_relay_message",{...late.reply,automatic_event_id:lateEvent.eventId});
 });
+
+for (const scenario of ["relinked","deleted","control","expires during reservation"]) {
+  test("paired DM refuses " + scenario, async t => {
+    const f = await pilot(t, scenario !== "control");
+    Object.assign(f.b, f.config("on"));
+    const pin = f.b.wakeOnlyIdentityId = randomUUID();
+    const hash = (session:string) => chatSessionHash({_meta:{"openai/session":session}},new Headers());
+    await f.database.query(`INSERT INTO mcp_chat_identities (id,grant_id,session_hash,participant_id,created_at,last_seen_at)
+      SELECT $1,grant_id,$2,participant_id,now(),now() FROM mcp_chat_identities WHERE id=$3`,
+      [pin,hash("secondary"),f.b.identityId]);
+    const {alias,canonical,reply} = await f.deliver("check the outstanding issue");
+    const {eventId} = await f.get(alias,"secondary");
+    await f.triage("secondary",eventId);
+    if (scenario === "deleted") await f.database.query("DELETE FROM mcp_chat_identities WHERE id=$1",[pin]);
+    if (scenario === "relinked") await f.database.query("UPDATE mcp_chat_identities SET session_hash=$2 WHERE id=$1",[pin,hash("different")]);
+    let crossed = false;
+    if (scenario === "expires during reservation") {
+      const transaction = f.database.transaction.bind(f.database);
+      f.database.transaction = (run,signal) => transaction(tx => run({
+        exec: tx.exec.bind(tx),
+        async query(sql,params) {
+          if (sql.includes("SET wake_reply_reserved_at=")) {
+            crossed = true;
+            f.advance(10 * 60_000);
+          }
+          return tx.query(sql,params);
+        },
+      }),signal);
+    }
+    await f.deny("work","send_relay_message",{...reply,automatic_event_id:eventId});
+    assert.equal(crossed,scenario==="expires during reservation");
+    const saved=await f.database.query(`SELECT c.replied_at,e.wake_reply_reserved_at FROM mcp_chat_events e
+      JOIN shepherd_wake_claims c ON c.event_id=e.id WHERE e.id=$1`,[canonical]);
+    assert.deepEqual(saved.rows,[{replied_at:null,wake_reply_reserved_at:null}]);
+  });
+}
