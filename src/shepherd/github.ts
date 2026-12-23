@@ -16,6 +16,7 @@ export const githubInput = z.strictObject({
     "checks", "statuses", "annotations", "runs", "run", "jobs", "releases", "deployments", "deployment_statuses",
   ]),
   number: number.optional().describe("Issue or pull number. For run/jobs use a workflow run ID. For annotations use a check run ID. For deployment_statuses use a deployment ID."),
+  attempt: number.optional().describe("Only jobs. One-based workflow run attempt. Omit for the latest jobs."),
   branch: branch.optional().describe("Required for branch, optional for commits and runs."),
   sha: z.string().regex(/^[a-f0-9]{40}$/).optional().describe("Full SHA required for checks, statuses and commit. Optional for runs."),
   state: z.enum(["all", "open", "closed"]).optional().describe("Issue or pull listing state. Default open."),
@@ -29,6 +30,10 @@ function object(value: unknown): Row {
   return value as Row;
 }
 
+function runPath(id: number | undefined, attempt?: number) {
+  return "actions/runs/" + id + (attempt === undefined ? "" : "/attempts/" + attempt);
+}
+
 function route(a: Args) {
   const { action, number: n, sha, branch, state, cursor, page } = a;
   const params = new URLSearchParams();
@@ -37,6 +42,7 @@ function route(a: Args) {
   const list = lists.includes(action);
   const numbered = ["issue", "comments", "pull", "files", "reviews", "review_comments", "threads", "annotations", "run", "jobs", "deployment_statuses"];
   if (numbered.includes(action) !== Boolean(n) || (page && !list) || (cursor && action !== "threads")
+    || (a.attempt !== undefined && action !== "jobs")
     || (state && action !== "issues" && action !== "pulls")
     || (branch && !["branch", "commits", "runs"].includes(action)) || (!branch && action === "branch")
     || (action !== "runs" && ["checks", "statuses", "commit"].includes(action) !== Boolean(sha))) return null;
@@ -55,7 +61,7 @@ function route(a: Args) {
     review_comments: "pulls/" + n + "/comments", threads: "",
     checks: "commits/" + sha + "/check-runs", statuses: "commits/" + sha + "/statuses",
     annotations: "check-runs/" + n + "/annotations", runs: "actions/runs", run: "actions/runs/" + n,
-    jobs: "actions/runs/" + n + "/jobs", releases: "releases", deployments: "deployments",
+    jobs: runPath(n, a.attempt) + "/jobs", releases: "releases", deployments: "deployments",
     deployment_statuses: "deployments/" + n + "/statuses",
   }[action];
   return { list, path: path + (params.size ? "?" + params.toString() : "") };
@@ -164,7 +170,7 @@ export async function runShepherdGithub(
   }
   const github = scoped ?? context.taskGithub;
   if (!github || !/^[1-9]\d{0,15}$/.test(scope.repoId)) return { error: "github_unavailable" };
-  const { action, number, cursor, page } = parsed.data;
+  const { action, number, attempt, cursor, page } = parsed.data;
   try {
     const pinned = await pinnedReader(github, { ...scope, workspaceId: context.workspace.id });
     if (!pinned) return { error: "github_repo_mismatch" };
@@ -198,9 +204,14 @@ export async function runShepherdGithub(
     const evidence = group ? object(data)[group] : data;
     if (!request.list) return { ...result, ...project(object(evidence), token) };
     if (!Array.isArray(evidence)) return { error: "github_unavailable" };
+    // A partial page or fallback to the latest jobs could misrepresent an earlier failure.
+    if (attempt !== undefined && evidence.some(item => {
+      const job = object(item);
+      return job.run_id !== number || job.run_attempt !== attempt;
+    })) return { error: "github_unavailable" };
     const links = action === "jobs" ? {
       // Interactive log access remains subject to GitHub's own authorization.
-      logs: "https://github.com/" + scope.repo + "/actions/runs/" + number,
+      logs: "https://github.com/" + scope.repo + "/" + runPath(number, attempt),
     } : {};
     return { ...result, ...links, ...project(evidence, token), nextPage: evidence.length >= pageSize ? (page ?? 1) + 1 : null };
   } catch (error) {
