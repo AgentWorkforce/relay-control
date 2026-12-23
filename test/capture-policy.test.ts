@@ -171,9 +171,14 @@ test("capture policy: operator upload_control without a window serves the 900 s 
   assert.equal(put.status, 200);
   const projected = { upload_control: "operator", oops_window_seconds: 900 };
   assert.deepEqual(put.body.settings, projected);
-  assert.deepEqual((await app.api(policyPath, { token: tenant.ownerToken })).body.settings, projected);
+  // The organization routes name the served default so the admin UI shows "Not set".
+  assert.deepEqual(put.body.defaulted, ["oops_window_seconds"]);
+  const read = await app.api(policyPath, { token: tenant.ownerToken });
+  assert.deepEqual(read.body.settings, projected);
+  assert.deepEqual(read.body.defaulted, ["oops_window_seconds"]);
   const me = await app.api(`/api/v1/workspaces/${tenant.workspaceId}/access/me`, { token: tenant.memberToken });
   assert.deepEqual(me.body.policy.settings, projected);
+  assert.equal("defaulted" in me.body.policy, false);
   // Storage keeps exactly what was written.
   const stored = await app.database.query<{ settings: unknown }>(
     "SELECT settings FROM capture_policies WHERE organization_id = $1",
@@ -188,8 +193,17 @@ test("capture policy: operator upload_control without a window serves the 900 s 
   ]) {
     const written = await app.api(policyPath, { method: "PUT", token: tenant.ownerToken, body: { settings } });
     assert.deepEqual(written.body.settings, settings);
-    assert.deepEqual((await app.api(policyPath, { token: tenant.ownerToken })).body.settings, settings);
+    assert.equal("defaulted" in written.body, false);
+    const reread = await app.api(policyPath, { token: tenant.ownerToken });
+    assert.deepEqual(reread.body.settings, settings);
+    assert.equal("defaulted" in reread.body, false);
   }
+  // An explicit 900 is stored and not reported as defaulted.
+  const explicit = { upload_control: "operator", oops_window_seconds: 900 };
+  const saved = await app.api(policyPath, { method: "PUT", token: tenant.ownerToken, body: { settings: explicit } });
+  assert.deepEqual(saved.body.settings, explicit);
+  assert.equal("defaulted" in saved.body, false);
+  assert.equal("defaulted" in (await app.api(policyPath, { token: tenant.ownerToken })).body, false);
 });
 
 test("capture policy: SELFHOST_OPERATOR_CONTROLS gates writes only", async (t) => {

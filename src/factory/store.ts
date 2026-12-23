@@ -173,9 +173,10 @@ export async function deleteConnection(executor: SqlExecutor, workspaceId: strin
   await executor.query("DELETE FROM factory_connections WHERE workspace_id = $1", [workspaceId]);
 }
 
-/** True while the user is still a member of the organization (read inside the caller's transaction). */
+/** True while the user is still a member, and not a guest, of the organization (read inside the caller's transaction). */
 export async function isMember(executor: SqlExecutor, organizationId: string, userId: string): Promise<boolean> {
-  return (await memberRole(executor, organizationId, userId)) !== null;
+  const role = await memberRole(executor, organizationId, userId);
+  return role !== null && role !== "guest";
 }
 
 /** The user's current role, or null after removal (read inside the caller's transaction). */
@@ -183,8 +184,8 @@ export async function memberRole(
   executor: SqlExecutor,
   organizationId: string,
   userId: string,
-): Promise<"owner" | "admin" | "member" | null> {
-  const result = await executor.query<{ role: "owner" | "admin" | "member" }>(
+): Promise<"owner" | "admin" | "member" | "guest" | null> {
+  const result = await executor.query<{ role: "owner" | "admin" | "member" | "guest" }>(
     `SELECT role FROM organization_memberships WHERE organization_id = $1 AND user_id = $2`,
     [organizationId, userId],
   );
@@ -589,13 +590,13 @@ export async function findDelivery(
   return result.rows[0] ?? null;
 }
 
-/** Bound bindings for the inbox poll, oldest-polled first (soft cap per tick). */
-export async function boundBindings(executor: SqlExecutor, limit: number): Promise<FactoryBindingRow[]> {
+/** Fetch one page of active inboxes in stable binding-id order. */
+export async function boundBindings(executor: SqlExecutor, limit: number, after: string | null): Promise<FactoryBindingRow[]> {
   const result = await executor.query<FactoryBindingRow>(
     `SELECT ${BINDING_COLUMNS} FROM factory_bindings
-      WHERE state = 'bound' AND hosted_token_envelope IS NOT NULL
+      WHERE state = 'bound' AND hosted_token_envelope IS NOT NULL AND ($2::uuid IS NULL OR id > $2)
       ORDER BY id LIMIT $1`,
-    [limit],
+    [limit, after],
   );
   return result.rows;
 }

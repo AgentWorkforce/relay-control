@@ -1,0 +1,270 @@
+openapi: 3.1.0
+info:
+  title: Personal assistant partner API
+  version: 0.1.0
+  description: Ask a customer's own assistant. The customer approves the exact text first. Customer operations are intentionally absent.
+servers:
+  - url: https://{installation}/cloud/api/v1/assistants/organizations/{organizationId}
+    variables:
+      installation: {default: relay.example.com}
+      organizationId: {default: acme, description: Your own opaque ID for the customer's organization}
+security:
+  - partner: []
+paths:
+  /connections:
+    get:
+      operationId: listOrganizationConnections
+      responses:
+        '200':
+          description: Latest 100, including disconnected accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connections]
+                properties:
+                  connections:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/Connection'
+                        - type: object
+                          required: [userId, connectedAt, revokedAt]
+                          properties:
+                            userId: {type: string}
+                            connectedAt: {type: string, format: date-time}
+                            revokedAt: {type: [string, 'null'], format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/connections:
+    parameters: [{$ref: '#/components/parameters/User'}]
+    get:
+      operationId: listUserConnections
+      responses:
+        '200':
+          description: Active bindings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connections]
+                properties:
+                  connections:
+                    type: array
+                    items: {$ref: '#/components/schemas/Connection'}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/connect-sessions:
+    parameters: [{$ref: '#/components/parameters/User'}]
+    post:
+      operationId: startConnect
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                returnUrl: {type: string, format: uri, description: Must be on a registered return origin}
+      responses:
+        '201':
+          description: Send only this signed-in customer to the URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, url, expiresAt]
+                properties:
+                  id: {type: string, format: uuid}
+                  url: {type: string, format: uri}
+                  expiresAt: {type: string, format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/connect-sessions/{id}:
+    parameters: [{$ref: '#/components/parameters/User'}, {$ref: '#/components/parameters/Id'}]
+    get:
+      operationId: getConnectStatus
+      responses:
+        '200':
+          description: Opening the link is not reported
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, status]
+                properties:
+                  id: {type: string, format: uuid}
+                  status: {type: string, enum: [pending, connected, expired]}
+                  connectionId: {type: string, format: uuid}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/connections/{id}:
+    parameters: [{$ref: '#/components/parameters/User'}, {$ref: '#/components/parameters/Id'}]
+    delete:
+      operationId: disconnect
+      responses:
+        '200':
+          description: Revoked. Pending questions are cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked: {type: boolean, const: true}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/connections/{id}/requests:
+    parameters: [{$ref: '#/components/parameters/User'}, {$ref: '#/components/parameters/Id'}]
+    post:
+      operationId: askAssistant
+      requestBody: {$ref: '#/components/requestBodies/Question'}
+      responses:
+        '200': {$ref: '#/components/responses/Request'}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/threads/{id}/requests:
+    parameters: [{$ref: '#/components/parameters/User'}, {$ref: '#/components/parameters/Id'}]
+    post:
+      operationId: askFollowUp
+      requestBody: {$ref: '#/components/requestBodies/Question'}
+      responses:
+        '200': {$ref: '#/components/responses/Request'}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/requests:
+    parameters: [{$ref: '#/components/parameters/User'}]
+    get:
+      operationId: listRequests
+      responses:
+        '200':
+          description: Latest 100 questions for this user
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requests]
+                properties:
+                  requests:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/Request'
+                        - type: object
+                          required: [question, createdAt, expiresAt]
+                          properties:
+                            question: {type: string}
+                            createdAt: {type: string, format: date-time}
+                            expiresAt: {type: string, format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/requests/{id}:
+    parameters: [{$ref: '#/components/parameters/User'}, {$ref: '#/components/parameters/Id'}]
+    get:
+      operationId: getRequest
+      responses:
+        '200': {$ref: '#/components/responses/Request'}
+        default: {$ref: '#/components/responses/Error'}
+  /users/{userId}/requests/{id}/cancel:
+    parameters: [{$ref: '#/components/parameters/User'}, {$ref: '#/components/parameters/Id'}]
+    post:
+      operationId: cancelRequest
+      responses:
+        '200': {$ref: '#/components/responses/Request'}
+        default: {$ref: '#/components/responses/Error'}
+webhooks:
+  event:
+    post:
+      security: []
+      description: Signed with Standard Webhooks. Holds identifiers only; may repeat or arrive out of order.
+      parameters:
+        - {in: header, name: webhook-id, required: true, schema: {type: string, format: uuid}}
+        - {in: header, name: webhook-timestamp, required: true, schema: {type: string}}
+        - {in: header, name: webhook-signature, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Event'}
+      responses:
+        '204': {description: Stored}
+components:
+  securitySchemes:
+    partner: {type: http, scheme: bearer}
+  parameters:
+    User:
+      in: path
+      name: userId
+      required: true
+      schema: {type: string, pattern: '^[a-zA-Z0-9_-]{1,128}$'}
+    Id:
+      in: path
+      name: id
+      required: true
+      schema: {type: string, format: uuid}
+  requestBodies:
+    Question:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [text, idempotencyKey, expiresAt]
+            additionalProperties: false
+            properties:
+              text: {type: string, minLength: 1, maxLength: 8000}
+              idempotencyKey: {type: string, minLength: 1, maxLength: 512}
+              expiresAt: {type: string, format: date-time}
+  responses:
+    Request:
+      description: Current partner-visible request
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Request'}
+    Error:
+      description: Invalid input, authentication, missing resource, conflict or service unavailable
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: {type: string}
+  schemas:
+    Connection:
+      type: object
+      required: [id, provider]
+      properties:
+        id: {type: string, format: uuid}
+        provider: {type: string, enum: [dot, grok-bot]}
+    Request:
+      type: object
+      required: [id, threadId, connectionId, status]
+      properties:
+        id: {type: string, format: uuid}
+        threadId: {type: string, format: uuid}
+        connectionId: {type: string, format: uuid}
+        status: {type: string, enum: [pending, answered, cancelled, expired]}
+        answer:
+          type: object
+          required: [text, approvedAt]
+          properties:
+            text: {type: string}
+            approvedAt: {type: string, format: date-time}
+      if:
+        properties:
+          status: {const: answered}
+      then: {required: [answer]}
+      else: {not: {required: [answer]}}
+    Event:
+      type: object
+      required: [id, type, createdAt, organizationId, userId, data]
+      properties:
+        id: {type: string, format: uuid}
+        type: {type: string, enum: [connection.created, connection.updated, request.answered, request.expired]}
+        createdAt: {type: string, format: date-time}
+        organizationId: {type: string}
+        userId: {type: string}
+        data:
+          type: object
+          required: [connectionId]
+          properties:
+            connectionId: {type: string, format: uuid}
+            provider: {type: string, enum: [dot, grok-bot]}
+            sessionId: {type: string, format: uuid}
+            status: {type: string, const: revoked}
+            requestId: {type: string, format: uuid}
+            threadId: {type: string, format: uuid}

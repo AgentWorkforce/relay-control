@@ -17,8 +17,10 @@ import {
   type CloudBridgeClaims,
   type CloudBridgeRefusalReason,
 } from "./cloud-bridge.js";
-import { choosePasswordPage, confirmEmailPage, loginPage, messagePage, PAGE_CSP, passwordLinkPage, type InviteBanner } from "./pages.js";
-import { IdentityError, IdentityStore, type CloudBridgeAccountReason, type Role } from "./store.js";
+import { choosePasswordPage, confirmEmailPage, invitePasswordPage, loginPage, messagePage, PAGE_CSP, passwordLinkPage, type InviteBanner } from "./pages.js";
+import {
+  IdentityError, IdentityStore, isRole, ROLE_INVALID, roleAtLeast, type CloudBridgeAccountReason, type Role,
+} from "./store.js";
 import type { Database } from "../database.js";
 import { PasswordHasher } from "./password/hashing.js";
 import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, type HibpFetch } from "./password/policy.js";
@@ -44,6 +46,7 @@ const CLOUD_BRIDGE_CONSUME_PATH = "/cloud/api/v1/auth/cloud-bridge/consume";
 const CLOUD_BRIDGE_ATTEMPT_TTL_MS = 5 * 60 * 1_000;
 /** The form holds one assertion field; the assertion itself is capped lower. */
 const CLOUD_BRIDGE_FORM_MAX_BYTES = 8 * 1_024;
+const PASSWORDS_DO_NOT_MATCH = "The new passwords do not match.";
 /** The account-level refusals, each with its own browser code. */
 const CLOUD_BRIDGE_ACCOUNT_REASONS = ["user_unknown", "org_not_moved", "not_member", "auth_too_old", "signed_out"] as const;
 const CLOUD_BRIDGE_REFUSAL_TEXT: Record<string, { title: string; message: string }> = {
@@ -63,6 +66,8 @@ const RATE = {
   emailPerAddress: { limit: 3, windowMs: 10 * 60 * 1_000 },
   verify: { limit: 30, windowMs: 5 * 60 * 1_000 },
   invite: { limit: 60, windowMs: 60 * 60 * 1_000 },
+  /** Changing one's own password (each attempt also counts toward the login lockout). */
+  passwordChange: { limit: 10, windowMs: 60 * 60 * 1_000 },
   /** Multi mode: personal organizations created at sign-in. */
   personalOrgPerAddress: { limit: 3, windowMs: 60 * 60 * 1_000 },
   personalOrgPerIp: { limit: 10, windowMs: 60 * 60 * 1_000 },
@@ -77,6 +82,11 @@ const RATE = {
   organizationPerUser: { limit: 5, windowMs: 60 * 60 * 1_000 },
   organizationPerIp: { limit: 20, windowMs: 60 * 60 * 1_000 },
 };
+
+const OwnPasswordChange = z.object({
+  currentPassword: z.string().max(1_024),
+  newPassword: z.string().max(1_024),
+}).strict();
 
 const OrganizationCreate = z.object({
   name: z.string().trim().min(1).max(120),
@@ -117,6 +127,8 @@ export type IdentityRouteHelpers = {
   bearer: (request: IncomingMessage) => string | null;
   /** The configured origin (dashboard or public API) the request arrived on. */
   siteBaseUrl: (request: IncomingMessage) => string;
+  /** The dashboard URL for the request's configured site. */
+  dashboardUrl: (request: IncomingMessage) => string;
   browserOrigins: readonly string[];
 };
 
@@ -174,13 +186,23 @@ function redirect(response: ServerResponse, status: 302 | 303, location: string,
   response.end();
 }
 
-async function formBody(request: IncomingMessage): Promise<URLSearchParams> {
+const FORM_MAX_BYTES = 16 * 1_024;
+/**
+ * The choose-password forms carry up to three password-sized fields (the new
+ * password, its confirmation and the temporary password), each at most 1,024
+ * characters in the page; a 4-byte character URL-encodes to 12 bytes. The
+ * body must fit all three so an over-long password reaches the password
+ * policy (and its message) instead of a 413; 4 KiB covers the other fields.
+ */
+const CHOOSE_PASSWORD_FORM_MAX_BYTES = 3 * 1_024 * 12 + 4 * 1_024;
+
+async function formBody(request: IncomingMessage, maxBytes = FORM_MAX_BYTES): Promise<URLSearchParams> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
-    if (size > 16 * 1024) throw new IdentityHttpError(413, "payload_too_large", "Form too large");
+    if (size > maxBytes) throw new IdentityHttpError(413, "payload_too_large", "Form too large");
     chunks.push(buffer);
   }
   const type = request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
@@ -246,6 +268,11 @@ export function createIdentityModule(input: {
   const microsoft = input.microsoftClient !== undefined
     ? input.microsoftClient
     : config.microsoft ? new OidcClient(config.microsoft) : null;
+  function microsoftFor(request: IncomingMessage, helpers: IdentityRouteHelpers): OidcClient | null {
+    if (!microsoft) return null;
+    const sites = config.microsoftSiteOrigins;
+    return !sites.length || sites.includes(new URL(helpers.siteBaseUrl(request)).origin) ? microsoft : null;
+  }
   /** The browser OIDC providers: /login/<slug>/start and /login/<slug>/callback. */
   type Provider = {
     slug: "oidc" | "microsoft";
@@ -279,10 +306,10 @@ export function createIdentityModule(input: {
    * person was going. A `next` under /api/v1 moves to /cloud/api/v1, the only
    * mount a separate dashboard host routes to this service.
    */
-  function passwordPageLinks(next: string, invite: string | null): { forgot: string; register: string } {
+  function passwordPageLinks(request: IncomingMessage, helpers: IdentityRouteHelpers, next: string, invite: string | null): { forgot: string; register: string } {
     const query = new URLSearchParams({ next: cloudPathForNext(next) });
     if (invite) query.set("invite", invite);
-    const dashboard = new URL(input.dashboardUrl);
+    const dashboard = new URL(helpers.dashboardUrl(request));
     const base = `${dashboard.origin}${dashboard.pathname.replace(/\/+$/, "")}`;
     return { forgot: `${base}/#/forgot-password?${query}`, register: `${base}/#/register?${query}` };
   }
@@ -338,7 +365,7 @@ export function createIdentityModule(input: {
     if (found.status === "accepted") return { kind: "invalid", message: "This invite has already been accepted. Sign in to continue." };
     if (found.status === "revoked") return { kind: "invalid", message: "This invite has been canceled. Ask for a new invite." };
     if (found.status === "expired") return { kind: "invalid", message: "This invite has expired. Ask for a new invite." };
-    return { kind: "valid", organizationName: found.organizationName, inviterName: found.inviterName, role: found.role, email: found.email };
+    return { kind: "valid", organizationId: found.organizationId, organizationName: found.organizationName, inviterName: found.inviterName, role: found.role, email: found.email };
   }
 
   async function sendInvite(invitation: { email: string; role: Role; expiresAt: string }, token: string, organizationId: string, auth: Auth): Promise<"sent" | "failed" | "not_configured"> {
@@ -377,16 +404,17 @@ export function createIdentityModule(input: {
     throw error;
   }
 
-  /** Owners and the operator may set anyone's; admins only a member's. */
-  function temporaryPasswordAllowed(auth: Auth, targetRole: Role): void {
+  /** Owners and the operator may set anyone's; admins only a member's or guest's. */
+  function temporaryPasswordAllowed(auth: Auth, targetRole: Role, action = "set a temporary password"): void {
     if (auth.kind === "bootstrap") return;
     // Setting a password is an account action: only the dashboard's account
     // session carries it, never a CLI, Desktop or legacy token.
-    if (!auth.principal.scopes.includes(ACCOUNT_SCOPE) || auth.principal.pendingHandoff || auth.principal.handoff) {
-      throw new IdentityHttpError(403, "reauthentication_required", "Sign in to the dashboard to set a temporary password");
+    if (!auth.principal.scopes.includes(ACCOUNT_SCOPE) || auth.principal.pendingHandoff || auth.principal.handoff ||
+        auth.principal.nonPersonalSignIn || auth.principal.provisionedByTokenId) {
+      throw new IdentityHttpError(403, "reauthentication_required", `Sign in to the dashboard to ${action}`);
     }
-    if (auth.principal.role !== "owner" && targetRole !== "member") {
-      throw new IdentityHttpError(403, "forbidden", "Only an owner can set a temporary password for an owner or admin.");
+    if (auth.principal.role !== "owner" && roleAtLeast(targetRole, "admin")) {
+      throw new IdentityHttpError(403, "forbidden", `Only an owner can ${action} for an owner or admin.`);
     }
   }
 
@@ -436,18 +464,38 @@ export function createIdentityModule(input: {
 
   /** GET /login/<slug>/start: PKCE + state + nonce in an encrypted cookie, then the provider. */
   async function providerStart(request: IncomingMessage, response: ServerResponse, url: URL, helpers: IdentityRouteHelpers, provider: Provider): Promise<void> {
-    const client = provider.client;
+    const client = provider.slug === "microsoft" ? microsoftFor(request, helpers) : provider.client;
     if (!client) {
       sendHtml(response, 404, messagePage(provider.notConfigured));
-      return;
-    }
-    if (limited(`${provider.slug}-start:${limiterKey(clientIp(request))}`, RATE.oidcStart)) {
-      sendHtml(response, 429, messagePage({ title: "Too many attempts", message: "Too many sign-in attempts. Try again in a few minutes." }));
       return;
     }
     const next = safeNextPath(url.searchParams.get("next"));
     const invite = inviteParam(url.searchParams.get("invite"));
     const redirectUri = client.config.redirectUrl ?? `${helpers.siteBaseUrl(request)}/login/${provider.slug}/callback`;
+    // The attempt cookie is host-only, and the provider returns to the
+    // redirect URI's host. A start on another host of this install (an API
+    // host serving MCP OAuth, say) would set the cookie where the callback
+    // never sees it and fail as "Sign-in expired". Restart on the callback's
+    // host; `next` is a same-site path, so the flow resumes there.
+    // Only a request on one of this install's own public hosts is moved, and
+    // the restart lands on the callback's host, so this never loops (a proxy
+    // that rewrites Host keeps the old behaviour).
+    const callback = new URL(redirectUri);
+    const requestHost = typeof request.headers.host === "string" ? request.headers.host.trim().toLowerCase() : "";
+    const knownHost = requestHost !== "" && new URL(helpers.siteBaseUrl(request)).host.toLowerCase() === requestHost;
+    if (knownHost && requestHost !== callback.host.toLowerCase()) {
+      const callbackOrigin = callback.origin;
+      const restart = new URLSearchParams({ next });
+      if (invite) restart.set("invite", invite);
+      redirect(response, 302, `${callbackOrigin}/login/${provider.slug}/start?${restart}`);
+      return;
+    }
+    // Charged only here, where a provider attempt is created, so a cross-host
+    // restart above does not count twice against the per-IP limit.
+    if (limited(`${provider.slug}-start:${limiterKey(clientIp(request))}`, RATE.oidcStart)) {
+      sendHtml(response, 429, messagePage({ title: "Too many attempts", message: "Too many sign-in attempts. Try again in a few minutes." }));
+      return;
+    }
     const pkce = pkcePair();
     const attempt = {
       p: `${provider.slug}-attempt`,
@@ -741,6 +789,23 @@ export function createIdentityModule(input: {
     if (method === "GET" && publicPath === "/login") {
       const next = safeNextPath(url.searchParams.get("next"));
       const invite = inviteParam(url.searchParams.get("invite"));
+      const inviteBanner = await banner(invite ?? (url.searchParams.has("invite") ? "invalid" : null));
+      // An open invite for an address with no password yet, and in no other
+      // organization: choose one here, with no emailed link (SMTP off or
+      // failing makes no difference). Anyone else signs in instead.
+      const inviteSetPassword = passwordRoutes && inviteBanner?.kind === "valid" && inviteBanner.organizationId &&
+        await passwordRoutes.inviteSetPasswordOffered(inviteBanner.email, inviteBanner.organizationId)
+        ? { minLength: PASSWORD_MIN_LENGTH }
+        : null;
+      const microsoftHere = microsoftFor(request, helpers);
+      let microsoftHandoff: { url: string; host: string } | null = null;
+      if (microsoft && !microsoftHere && invite && inviteBanner?.kind === "valid") {
+        const site = config.microsoftSiteOrigins.find((origin) => helpers.browserOrigins.includes(origin));
+        if (site) {
+          const query = new URLSearchParams({ next, invite });
+          microsoftHandoff = { url: `${site}/login?${query}`, host: new URL(site).host };
+        }
+      }
       const started = await controlStore.startDeviceAuthorization(DASHBOARD_DEVICE_CLIENT, null, { reserved: true });
       const cookies = [setCookie(
         DEVICE_COOKIE,
@@ -751,12 +816,14 @@ export function createIdentityModule(input: {
       sendHtml(response, 200, loginPage({
         next,
         invite,
-        banner: await banner(invite ?? (url.searchParams.has("invite") ? "invalid" : null)),
+        banner: inviteBanner,
+        inviteSetPassword,
         oidc: oidc ? { displayName: oidc.config.displayName } : null,
-        microsoft: microsoft ? { displayName: microsoft.config.displayName } : null,
+        microsoft: microsoftHere ? { displayName: microsoftHere.config.displayName } : null,
+        microsoftHandoff,
         emailLogin,
         password: passwordRoutes !== null,
-        passwordLinks: passwordRoutes?.selfService ? passwordPageLinks(next, invite) : null,
+        passwordLinks: passwordRoutes?.selfService ? passwordPageLinks(request, helpers, next, invite) : null,
         setupKey: passwordRoutes ? await passwordRoutes.setupKeyOffered() : false,
         // Only a password or setup-key form can produce these redirects.
         notice: passwordRoutes === null
@@ -780,7 +847,7 @@ export function createIdentityModule(input: {
         return true;
       }
       if (method === "GET" && publicPath === `/login/${provider.slug}/callback`) {
-        if (!provider.client) return false;
+        if (!provider.client || (provider.slug === "microsoft" && !microsoftFor(request, helpers))) return false;
         await providerCallback(request, response, url, provider);
         return true;
       }
@@ -844,8 +911,8 @@ export function createIdentityModule(input: {
       return true;
     }
 
-    // ---- temporary password: choose a new one (the /login form's second step) ---
-    if (method === "POST" && publicPath === "/login/password/change") {
+    // ---- invite link: choose a first password (no email) ------------------------
+    if (method === "POST" && publicPath === "/login/password/invite") {
       if (!passwordRoutes) {
         disabledMethod(response, "password");
         return true;
@@ -856,9 +923,62 @@ export function createIdentityModule(input: {
       }
       const form = await formBody(request);
       const next = safeNextPath(form.get("next"));
+      const invite = inviteParam(form.get("invite"));
+      const back = `/login?next=${encodeURIComponent(next)}${invite ? `&invite=${encodeURIComponent(invite)}` : ""}`;
+      try {
+        const result = await passwordRoutes.formCompleteInvite(request, {
+          invite: invite ?? "",
+          email: form.get("email"),
+          password: form.get("password") ?? "",
+        }, helpers.siteBaseUrl(request));
+        if (result.joined) log("member joined", { via: result.joined.via, role: result.joined.role, domain: emailDomain(result.email) });
+        redirect(response, 303, next, [sessionCookie(result.tokens)]);
+      } catch (error) {
+        const known = identityErrorResponse(error);
+        if (!known) throw error;
+        // A rejected password (policy, breach list) keeps the invite usable.
+        const described = known.status === 400 && invite ? await store.describeInvitation(invite) : null;
+        if (described && invite) {
+          sendHtml(response, 400, invitePasswordPage({
+            invite,
+            email: described.email,
+            organizationName: described.organizationName,
+            next,
+            minLength: PASSWORD_MIN_LENGTH,
+            notice: { kind: "error", text: known.body.message },
+          }));
+          return true;
+        }
+        sendHtml(response, known.status, messagePage({
+          title: known.status === 410 ? "Invite unavailable" : "Unable to continue",
+          message: known.body.message,
+          back,
+        }));
+      }
+      return true;
+    }
+
+    // ---- temporary password: choose a new one (the /login form's second step) ---
+    if (method === "POST" && publicPath === "/login/password/change") {
+      if (!passwordRoutes) {
+        disabledMethod(response, "password");
+        return true;
+      }
+      if (!sameOriginForm(request, helpers)) {
+        sendHtml(response, 403, messagePage({ title: "Unable to sign in", message: "Cross-origin request refused." }));
+        return true;
+      }
+      const form = await formBody(request, CHOOSE_PASSWORD_FORM_MAX_BYTES);
+      const next = safeNextPath(form.get("next"));
       const back = `/login?next=${encodeURIComponent(next)}`;
       const email = (form.get("email") ?? "").slice(0, 320);
       const current = (form.get("current") ?? "").slice(0, 1_024);
+      // Checked before the temporary password is spent: a mistyped new
+      // password must not lock the user out.
+      if (form.get("confirm") !== form.get("password")) {
+        sendHtml(response, 400, choosePasswordPage({ kind: "temporary", email, secret: current, next, minLength: PASSWORD_MIN_LENGTH, notice: { kind: "error", text: PASSWORDS_DO_NOT_MATCH } }));
+        return true;
+      }
       try {
         const result = await passwordRoutes.formChangeTemporary(request, { email, current, password: form.get("password") ?? "" }, helpers.siteBaseUrl(request));
         if (!result) {
@@ -890,7 +1010,7 @@ export function createIdentityModule(input: {
         sendHtml(response, 403, messagePage({ title: "Unable to sign in", message: "Cross-origin request refused." }));
         return true;
       }
-      const form = await formBody(request);
+      const form = await formBody(request, CHOOSE_PASSWORD_FORM_MAX_BYTES);
       const next = safeNextPath(form.get("next"));
       const back = `/login?next=${encodeURIComponent(next)}`;
       const key = (form.get("setup_key") ?? "").slice(0, 256);
@@ -903,6 +1023,26 @@ export function createIdentityModule(input: {
             return true;
           }
           sendHtml(response, 200, choosePasswordPage({ kind: "setup_key", email: checked.email, secret: key, next, minLength: PASSWORD_MIN_LENGTH }));
+          return true;
+        }
+        // Checked before the setup key is spent: a mistyped new password
+        // must not lock the administrator out. The key is only checked (as in
+        // step one), never spent, and the page names the administrator only
+        // for a live key.
+        if (form.get("confirm") !== password) {
+          const checked = await passwordRoutes.formCheckSetupKey(request, key);
+          if (!checked) {
+            redirect(response, 303, `${back}&error=setup_key_invalid`);
+            return true;
+          }
+          sendHtml(response, 400, choosePasswordPage({
+            kind: "setup_key",
+            email: checked.email,
+            secret: key,
+            next,
+            minLength: PASSWORD_MIN_LENGTH,
+            notice: { kind: "error", text: PASSWORDS_DO_NOT_MATCH },
+          }));
           return true;
         }
         const result = await passwordRoutes.formCompleteSetupKey(request, { key, password });
@@ -938,7 +1078,7 @@ export function createIdentityModule(input: {
         return true;
       }
       if (method === "GET") {
-        sendHtml(response, 200, passwordLinkPage({ kind, minLength: PASSWORD_MIN_LENGTH }));
+        sendHtml(response, 200, passwordLinkPage({ kind, minLength: PASSWORD_MIN_LENGTH, emailReset: passwordRoutes.selfService }));
         return true;
       }
       if (!sameOriginForm(request, helpers)) {
@@ -952,7 +1092,7 @@ export function createIdentityModule(input: {
       if (kind === "reset" && !token && !passwordRoutes.selfService) {
         sendHtml(response, 404, messagePage({
           title: "Email is not configured",
-          message: "This installation cannot email reset links. Ask an owner or admin to set a temporary password for you.",
+          message: "This installation cannot email reset links. Ask an owner or admin of your organization for a password reset link.",
         }));
         return true;
       }
@@ -961,7 +1101,7 @@ export function createIdentityModule(input: {
         sendHtml(response, 200, messagePage({
           title: "Check your email",
           kind: "ok",
-          message: "If that address has a password here, we've sent it a reset link. It works once and expires in 30 minutes.",
+          message: "If that address has a password here, we've sent it a reset link. It works once and expires in 30 minutes. If no email arrives, ask an owner or admin of your organization for a password reset link.",
         }));
         return true;
       }
@@ -1098,7 +1238,7 @@ export function createIdentityModule(input: {
       sendJson(response, 200, {
         methods: signinMethods,
         oidc: oidc ? { displayName: oidc.config.displayName } : null,
-        microsoft: microsoft ? { displayName: microsoft.config.displayName } : null,
+        microsoft: microsoftFor(request, helpers) ? { displayName: microsoft!.config.displayName } : null,
         logo_url: config.logoUrl,
         // Shown beside the logo, so it is only public once a logo is set.
         org_name: config.logoUrl ? config.loginOrgName : null,
@@ -1107,6 +1247,11 @@ export function createIdentityModule(input: {
         password_policy: passwordRoutes ? { min_length: PASSWORD_MIN_LENGTH, max_length: PASSWORD_MAX_LENGTH } : null,
         // Register and reset (emailed links) are available: SMTP is configured.
         password_self_service: passwordRoutes?.selfService ?? false,
+        // An invite link lets its address choose a first password with no
+        // email (POST /api/v1/auth/password/invite), and owners and admins can
+        // create a copyable reset link. Absent on an older relaycontrol.
+        invite_password_setup: passwordRoutes !== null,
+        password_reset_links: passwordRoutes !== null,
         // Show the "First-time setup: enter setup key" field (POST
         // /api/v1/auth/password/setup-key): a key is live and the bootstrap
         // admin has never signed in.
@@ -1137,15 +1282,48 @@ export function createIdentityModule(input: {
       void auth;
       sendJson(response, 200, {
         oidc: oidc ? { displayName: oidc.config.displayName, allowedDomains: oidc.config.allowedDomains } : null,
-        microsoft: microsoft ? { displayName: microsoft.config.displayName } : null,
+        microsoft: microsoftFor(request, helpers) ? { displayName: microsoft!.config.displayName } : null,
         emailLink: emailLogin,
         password: passwordRoutes !== null,
         passwordSelfService: passwordRoutes?.selfService ?? false,
         temporaryPasswords: passwordRoutes !== null,
+        // An invite link lets its address choose a first password, no email.
+        invitePasswordSetup: passwordRoutes !== null,
+        // POST .../memberships/{userId}/password-reset-link is served.
+        passwordResetLinks: passwordRoutes !== null,
+        // POST /api/v1/me/password: a signed-in person changes their own password.
+        passwordChange: passwordRoutes !== null,
         inviteEmail: mailer !== null,
         autoJoinDomains: config.autoJoinDomains,
         inviteTtlHours: Math.round(config.inviteTtlMs / 3_600_000),
       });
+      return true;
+    }
+
+    // ---- API: change your own password (signed in, no email involved) ------------------
+    if (path === "/api/v1/me/password" && passwordRoutes) {
+      if (method !== "POST") throw new IdentityHttpError(405, "method_not_allowed", "Use POST");
+      const auth = await helpers.authenticate(request);
+      if (auth.kind !== "user") throw new IdentityHttpError(403, "forbidden", "Sign in as a person to change a password");
+      if (!helpers.bearer(request) && !cookieRequestAllowed(request, helpers.browserOrigins)) {
+        throw new IdentityHttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      // An account action: only the dashboard's account session carries it.
+      if (!auth.principal.scopes.includes(ACCOUNT_SCOPE) || auth.principal.pendingHandoff || auth.principal.handoff) {
+        throw new IdentityHttpError(403, "reauthentication_required", "Sign in to the dashboard to change your password");
+      }
+      const body = parseBody(OwnPasswordChange, await helpers.requestObject(request));
+      if (limited(`password-change:${auth.principal.userId}`, RATE.passwordChange)) {
+        throw new IdentityHttpError(429, "rate_limited", "Too many password changes. Try again later.");
+      }
+      const revoked = await passwordRoutes.changeOwnPassword(request, {
+        userId: auth.principal.userId,
+        email: auth.principal.email,
+        tokenFamilyId: auth.principal.tokenFamilyId,
+        currentPassword: body.currentPassword,
+        newPassword: body.newPassword,
+      }, helpers.siteBaseUrl(request));
+      sendJson(response, 200, { status: "password_changed", revoked });
       return true;
     }
 
@@ -1286,6 +1464,57 @@ export function createIdentityModule(input: {
       return true;
     }
 
+    // ---- API: password reset link for a member (no email) ------------------------------
+    // The member opens it and chooses a new password themselves; completing it
+    // revokes every session, as an emailed reset does.
+    const memberResetLink = /^\/api\/v1\/organizations\/([^/]+)\/memberships\/([^/]+)\/password-reset-link$/.exec(path);
+    if (memberResetLink) {
+      if (method !== "POST") throw new IdentityHttpError(405, "method_not_allowed", "Use POST");
+      let organizationId: string;
+      let userId: string;
+      try {
+        organizationId = decodeURIComponent(memberResetLink[1]!);
+        userId = decodeURIComponent(memberResetLink[2]!);
+      } catch {
+        throw new IdentityHttpError(400, "invalid_request", "Malformed organization or user id in the path.");
+      }
+      const auth = await helpers.organizationAccess(request, organizationId, true);
+      if (!helpers.bearer(request) && !cookieRequestAllowed(request, helpers.browserOrigins)) {
+        throw new IdentityHttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      if (!passwordRoutes) {
+        throw new IdentityHttpError(404, "signin_method_disabled", "Password sign-in is not enabled on this installation.");
+      }
+      if (auth.kind === "user" && limited(`password-reset-link:${auth.principal.userId}`, RATE.invite)) {
+        throw new IdentityHttpError(429, "rate_limited", "Too many reset links. Try again later.");
+      }
+      const member = await store.memberForTemporaryPassword(organizationId, userId);
+      if (!member) throw new IdentityHttpError(404, "membership_not_found", "That person is not a member of this organization.");
+      // The same rules as a temporary password: owners for anyone, admins only
+      // for a member, the dashboard's account session, and never for someone
+      // who also belongs to another organization.
+      temporaryPasswordAllowed(auth, member.role, "create a password reset link");
+      if (await store.otherOrganizationCount(organizationId, member.email) > 0) {
+        throw new IdentityHttpError(409, "member_of_other_organizations", "That person also belongs to another organization here, so only they can reset their password.");
+      }
+      const issued = await passwordRoutes.issueResetLink({
+        userId,
+        organizationId,
+        email: member.email,
+        site: helpers.siteBaseUrl(request),
+        ...(auth.kind === "user" ? { issuerUserId: auth.principal.userId } : {}),
+      });
+      // Never the link or its token.
+      await store.audit({
+        organizationId,
+        actor: auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
+        action: "password.reset_link.create",
+        target: `user=${userId} ${member.email} expires=${issued.expiresAt.toISOString()}`,
+      });
+      sendJson(response, 201, { userId, email: member.email, resetUrl: issued.url, expiresAt: issued.expiresAt.toISOString() });
+      return true;
+    }
+
     // ---- API: operator-assigned auto-join domains (DG-002) ------------------------
     // Assigning a domain lets every verified address at it join the
     // organization, so only the installation operator (bootstrap bearer) may
@@ -1348,9 +1577,9 @@ export function createIdentityModule(input: {
     if (collection && method === "POST") {
       const body = await helpers.requestObject(request);
       const email = typeof body.email === "string" ? body.email : "";
-      const role = (typeof body.role === "string" ? body.role : "member") as Role;
-      if (role !== "owner" && role !== "admin" && role !== "member") {
-        throw new IdentityHttpError(400, "invalid_request", "role must be owner, admin, or member");
+      const role = typeof body.role === "string" ? body.role : "member";
+      if (!isRole(role)) {
+        throw new IdentityHttpError(400, "invalid_request", ROLE_INVALID);
       }
       // temporaryPassword: true also sets a temporary password for the
       // invitee (returned once), so a copied invite link works without email.

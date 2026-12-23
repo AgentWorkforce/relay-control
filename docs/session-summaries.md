@@ -38,11 +38,17 @@ Readers can expose nullable `shortSummary` and `shortSummaryGeneratedAt`
 fields on list rows. When either field is omitted, its output is null and
 `short_summary_status` is `unsupported`; session metadata remains usable.
 When both fields are present, the status is `empty` for a null summary and
-`available` for recorded text. The current reader omits the fields for
-compatibility with older clients; this tool requests the explicit
-`includeShortSummary=recorded` extension. Readers with that extension disabled
-answer 501, which remains unsupported: the tool never retries without the
-parameter or switches backends. Recorded text is bounded to 1000 Unicode
+`available` for recorded text. The tool normally requests the fields with
+`includeShortSummary=recorded`. On the pipeline AWS stack, set
+`transcriptStore.sessionReadApi.listShortSummary` to `true`. On the self-host
+Helm umbrella chart, set `sessions-pipeline.sessionReadApi.summaries.listShortSummary`
+to `true`. Both settings render `READ_API_LIST_SHORT_SUMMARY_ENABLED=true` on
+the serving reader. Control forwards the request to its configured History origin;
+setting the flag on Control itself has no effect. When the reader returns 501 with
+`param_includeShortSummary`, the tool retries the same reader once without
+the parameter and omits the opt-in for five minutes. Session metadata remains
+available, and omitted summary fields report `unsupported`. The tool does not
+switch backends. Recorded text is bounded to 1000 Unicode
 code points. Null stays null: task titles, the generic list
 `summary` field and transcript content are never substituted. The list tool
 makes no per-session detail calls.
@@ -93,7 +99,7 @@ credentials, generates summaries, changes privacy settings or selects a
 different backend after a reader refusal. `401`, `403`, `404`, `501`, transient
 errors and missing attestation preserve existing fail-closed behavior.
 
-The list and the point summary share one reader selection. A native user
+By default the list and point summary share one reader selection. A native user
 session reads both through the per-user session-read route when
 `SESSION_READ_API_MCP_READS=true` and through the workspace-scoped History
 reader otherwise; staff, Desktop and OAuth grants always read both through the
@@ -101,8 +107,7 @@ workspace-scoped reader. Either way the reader replaces any caller `workspace`
 parameter with the admitted workspace and refuses a response that attests
 another one. A failed read is never retried on the other reader.
 
-By default that one install-wide setting decides for every workspace, and
-self-host stays a single reader for both tools. An install may additionally
+An install may additionally
 set `SESSION_READ_API_POINT_SUMMARY_WORKSPACE` to one complete workspace UUID.
 When the workspace admitted for the request (from MCP admission, never a tool
 argument) equals that id, a native user session's `get_session_summary`
@@ -112,7 +117,7 @@ per-session events, turns, metadata and timing reads, relayfacts, every other
 workspace, and staff, Desktop and OAuth grants keep the selection above. The
 value is trimmed and compared in lowercase (the form workspace ids are stored
 in); an empty, malformed, wildcard, prefix or comma-separated value selects no
-workspace; a set but unusable value logs one startup warning that never
+workspace. A nonempty malformed value logs one startup warning that never
 includes the value. A selected read keeps every rule above: the forced workspace,
 required attestation, final 403/404/501 outcomes, fail-closed refusal of a
 malformed body, and no fallback to History. Unset, behaviour is unchanged.

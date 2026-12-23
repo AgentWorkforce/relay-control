@@ -6,7 +6,8 @@ capture policy ([capture-policy.md](capture-policy.md)), which stays exactly as 
 This file is the allowlist the client pins: a key not listed here is refused on write and never served.
 
 Storage: the organization's `capture_policies` row (migration 0072 adds `workspace_settings`, `workspace_revision`
-and `consent`). The capture section is the row's existing `settings`.
+and `consent`). The capture section is the row's existing `settings`, except the v2-only capture keys (see
+"v2-only capture keys"), which are stored in `workspace_settings.capture.locked`.
 
 ## Document
 
@@ -40,6 +41,7 @@ and `consent`). The capture section is the row's existing `settings`.
 | capture | `upload_control` | `operator` \| `user` | locked only | no |
 | capture | `oops_window_seconds` | integer 0..86400 | locked only | no |
 | capture | `user_retroactive_delete` | boolean | locked only | no |
+| capture | `periodic_publish_seconds` | integer 1..3600 (v2 only; absent is the only "off", `0` is refused) | locked only | no |
 | spawn | `accept_spawns` | boolean | locked or defaults | yes |
 | spawn | `spawn_allow_teammates` | boolean | locked or defaults | yes |
 | spawn | `spawn_max_agents` | integer 1..32 | locked or defaults | no |
@@ -60,6 +62,39 @@ and `consent`). The capture section is the row's existing `settings`.
 
 Capture keys keep the capture policy's validation and served projection (an `operator` upload control without a
 window serves `oops_window_seconds: 900`).
+
+### v2-only capture keys
+
+`periodic_publish_seconds` is a capture key that exists only in this document. It is not a capture policy key: it
+is stored in `workspace_settings.capture.locked`, never appears in the v1 `policy.settings` (on `access/me` or the
+capture route, whose `PUT` refuses it as an unknown key), never moves the capture `revision`, and never changes the
+upload revision check. Writing it moves `workspace_revision` like any write here.
+
+- Meaning (Agent Relay Desktop): the seconds the session collector waits between passes once active sessions are
+  caught up. Backlog catch-up is not throttled, and it never shortens or bypasses the oops window or retroactive
+  delete. Desktop reads it at `sections.capture.locked.periodic_publish_seconds`.
+- Absent is the only "off". `0`, negatives, non-integers, non-numbers and values over 3600 are 400 `invalid_policy`
+  (`periodic_publish_seconds must be an integer from 1 to 3600`). Desktop also reads absent, `0` or an out-of-range
+  value as off.
+- Locked only, like every capture key: in `capture.defaults` it is 400 `invalid_policy`
+  (`periodic_publish_seconds: capture keys are always locked`); the Desktop allowlist accepts capture keys only from
+  `locked`.
+- Not person-only: it changes only how often an already-permitted upload runs, never what is shared, so `consent`
+  may not name it.
+- Operator organization only. `PUT` accepts it only for the operator organization, resolved as for staff read grants
+  (docs/staff-read-grants.md, "Who is staff"): `installation_bootstrap.organization_id` (slot 1) in multi tenancy,
+  the only organization in single tenancy. Any other organization, or no resolvable operator organization (no slot-1
+  organization, or single tenancy with more than one organization), gets 403 `operator_organization_only`
+  (`periodic_publish_seconds may be set only in the operator organization`). A value is validated (400) before this
+  check. On a self-hosted installation the operator organization is that customer's own, so it applies only to
+  their own fleet there. The match is per organization, not per workspace.
+- Served to no workspace yet. The key is meant for one internal fleet workspace, and Control has no trusted
+  per-workspace binding that names it, so `access/me` and the enrollment key exchange never serve it, the operator
+  organization's workspaces included, whatever is stored. The organization route (`GET`/`PUT`) shows the stored value
+  for the operator organization only. Serving needs a new contract, for example an installation-level setting naming
+  the internal workspace id, written only by bootstrap or an operator, never from a request or an enrollment
+  (`workspaceServedV2Capture` in src/workspace-policy.ts is the one switch).
+- Nothing is defaulted: an organization that never sets it is served exactly the document it was served before.
 
 ## Deployment default and override roles
 
@@ -141,7 +176,8 @@ Also under `/cloud/api/v1/...` with the session cookie; cookie writes need JSON 
   wrong type or range, a key in both `locked` and `defaults`, a capture key in `defaults`, `admin_senders` on write,
   a consent entry that is not a person-only key.
 - 403 `operator_controls_not_entitled` (writes with the switch off), 403 `csrf_rejected` (cookie write from a
-  disallowed origin), 403 for members.
+  disallowed origin), 403 for members, 403 `operator_organization_only` (`periodic_publish_seconds` outside the
+  operator organization).
 - 409 `revision_mismatch`: `Workspace policy is at revision N, not M`.
 
 ## Audit

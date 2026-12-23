@@ -1,0 +1,10 @@
+{
+  "name": "assistant-pilot-sandbox",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18.0" },
+  "dependencies": {
+    "@electric-sql/pglite": "0.3.16",
+    "zod": "4.6.7"
+  }
+}

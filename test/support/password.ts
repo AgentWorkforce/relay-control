@@ -107,8 +107,11 @@ export async function setup(t: test.TestContext, options: {
   trustedProxies?: string | null;
   passwordHasher?: PasswordHasher;
   dashboardUrl?: string;
+  extraSites?: SelfhostConfig["extraSites"];
   /** false: no SMTP and no mailer (SELFHOST_SIGNIN_METHODS=password). */
   smtp?: boolean;
+  /** SMTP configured, but every send fails (as with SMTP AUTH disabled at the provider). */
+  smtpFailing?: boolean;
   /** SELFHOST_ENROLLMENT_SELF_RENEWAL as loaded (absent: on). */
   enrollmentSelfRenewal?: boolean;
   /** Multi mode: creates personal organizations' Relaycast workspaces (absent: none). */
@@ -143,6 +146,7 @@ export async function setup(t: test.TestContext, options: {
     internalServiceToken: null,
     oauthRedirectUrl: `${origin}/api/v1/integrations/oauth/callback`,
     dashboardUrl: options.dashboardUrl ?? `${origin}/`,
+    ...(options.extraSites ? { extraSites: options.extraSites } : {}),
     port: 0,
     host: "127.0.0.1",
     ...(options.enrollmentSelfRenewal === undefined ? {} : { enrollmentSelfRenewal: options.enrollmentSelfRenewal }),
@@ -160,6 +164,11 @@ export async function setup(t: test.TestContext, options: {
   });
   const clock = { now: Date.now() };
   const mailer = fakeMailer();
+  if (options.smtpFailing) {
+    mailer.send = async () => {
+      throw new Error("535 5.7.8 Authentication failed");
+    };
+  }
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: identityConfig.tenancy.mode });
   const bootstrap = identityConfig.bootstrap!;
   const identityStore = new IdentityStore(database, KEYRING, {

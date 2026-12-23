@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isReservedClientName } from "../../reserved-client-names.js";
+import { hasProviderManagementProfile, PROVIDER_MANAGEMENT_PROFILE_PARAM } from "../provider-management-profile.js";
 
 /**
  * Pure OAuth wire contract ported from Cloud 1776499a's lib/auth/mcp-oauth.ts.
@@ -316,20 +317,25 @@ export function createMcpOAuthProtocol(config: McpOAuthProtocolConfig) {
   }
 
   /**
-   * The one query parameter a resource URL may carry: the agent name a Grok Bot
+   * One optional query parameter is the agent name a Grok Bot
    * asks the consent screen to suggest (`relay-events?agent_name=<bot>`). It is
    * a display hint only. Grants, tokens and audience checks always use the
    * canonical resource URL without it, and the consent decision re-validates
    * whatever name the person approves.
-   * Reads the agent name hint from a resource URL's query. `undefined` means no
-   * query at all; `null` means the query is not exactly one valid hint.
+   * Reads a valid agent name hint after removing the provider tool profile.
+   * Both are connection options. The OAuth audience is the canonical URL.
    */
   function resourceAgentNameHint(url: URL, resourcePath: string): string | null | undefined {
     if (!url.search) return undefined;
+    const params = new URLSearchParams(url.search);
+    if (hasProviderManagementProfile(url)) {
+      params.delete(PROVIDER_MANAGEMENT_PROFILE_PARAM);
+      if (params.size === 0) return undefined;
+    }
     if (!AGENT_NAME_HINT_RESOURCES.has(resourcePath)) return null;
-    const keys = [...url.searchParams.keys()];
+    const keys = [...params.keys()];
     if (keys.length !== 1 || keys[0] !== MCP_RESOURCE_AGENT_NAME_PARAM) return null;
-    const name = url.searchParams.get(MCP_RESOURCE_AGENT_NAME_PARAM) ?? "";
+    const name = params.get(MCP_RESOURCE_AGENT_NAME_PARAM) ?? "";
     return AGENT_NAME_HINT_PATTERN.test(name) ? name : null;
   }
 
@@ -359,7 +365,7 @@ export function createMcpOAuthProtocol(config: McpOAuthProtocolConfig) {
 
   /**
    * A token-endpoint `resource` compared against a stored grant: drops a valid
-   * agent name hint (the grant holds the canonical URL) and a trailing slash.
+   * agent name hint or provider profile and a trailing slash.
    * Anything else is returned as-is, so it still fails the exact comparison.
    */
   function canonicalMcpResourceParam(raw: string): string {

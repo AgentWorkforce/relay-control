@@ -78,7 +78,9 @@ When `SELFHOST_RELAYGATE_PUBLIC_URL` is set, or `SESSION_READ_MINT_INCLUDE_READE
 the body also carries `reader_kind`, taken from how the caller authenticated and never from
 the request body: `browser` for a cookie session with no bearer, `device` for
 an `sh_at_` bearer (a request with both a cookie and a bearer is `device`),
-and `mcp` for every MCP read made on the person's behalf. Relaygate records it
+and `mcp` for every MCP read made on the person's behalf. Owner-scoped Relay Share
+checks use the fixed server-side kind `share`; no request body, header or MCP
+marker can select it. Relaygate records the kind
 and strips it before proxying, because the read API's internal schema is
 strict; otherwise the body is exactly as above. MCP reads that hop
 over Control's public session-read route prove themselves with the
@@ -98,8 +100,16 @@ without a relaygate public URL) such rules match nothing. Set it to `true` only
 when the service receiving the mint accepts or strips the field, as relaygate
 does; a read API that receives it directly refuses the body.
 
+For Relay Share behind relaygate, configure the gate to accept the `share`
+reader kind on the owner-scoped proof route, publish its read policy, and then
+enable Share in Control. A gate policy refusal (`relaygate_denied`) or an
+unproxied proof route (`relaygate_route_not_proxied`) reports
+`share_unsupported`. A policy refusal affects only that request; a missing
+route holds support checks for about 60 seconds. Temporary gate or read-service failures report temporary
+unavailability. Share's read credential is used only within Control.
+
 `SESSION_READ_MINT_INCLUDE_ROLE=true` (default false) adds `role` to both
-bodies: `"owner"`, `"admin"` or `"member"`, the caller's organization role
+bodies: `"owner"`, `"admin"`, `"member"` or `"guest"`, the caller's organization role
 from the same live membership row Control authorizes the request with, read
 on every mint and refresh. A gateway in front of the read API can record it
 with the minted token's owner, so a later read token maps to a role. Every
@@ -276,16 +286,31 @@ against AWS before an operator sets `SELFHOST_HISTORY_UPLOAD_DIRECT=on`; run
 
 The read API serves the recall contract that `src/sessions/routes.ts`
 proxies: `GET /v1/sessions`, `/v1/sessions/activity`,
-`/v1/sessions/:id/events`, `/v1/events?session=&q=`, `/v1/sessions/:id/turns`,
+`/v1/sessions/:id/events`, `/v1/sessions/:id/live` (server-sent events),
+`/v1/events?session=&q=`, `/v1/sessions/:id/turns`,
 `/timing`, `/metadata`, `/catalog`, `/v1/sessions/titles`,
 `/v1/delivery/records`. Every read is a GET with the read token as `Bearer`
 and `workspace=` set to the authorized workspace; the response must attest the
 workspace through `X-Relayhistory-Workspace-Id`.
 
 Views the backend does not serve (for example `/v1/sessions/output` and
-`/v1/digest/daily`) answer `501 unsupported_by_backend` with a reason. Any
-first page the backend cannot answer exactly is also a 501, never an
-approximation.
+`/v1/digest/daily`) answer `501 unsupported_by_backend` with a reason. A backend
+may also refuse a page it cannot answer completely with 501; Control preserves
+that refusal instead of converting it into results.
+
+A successful 200 may instead explicitly report incomplete coverage. Workspace
+session lists (including agent lists) and transcript search preserve
+`incomplete: {reason: "session_partial"}` (or
+`"session_partial_unbounded"`) on dashboard lists/search and MCP search results,
+including empty and cursor pages. HTTP lists/search also derive
+`X-Sessions-Read-Incomplete` from that reason. Excluded session IDs/counts and
+arbitrary upstream headers are never forwarded as coverage metadata. A valid
+header-only reason is retained; conflicting, unknown or malformed indicators
+fail through the normal backend-error path instead of appearing complete.
+Complete pages have no added field or header. MCP focus/context reads refuse
+partial pages with an explicit incomplete-coverage message rather than claiming
+a complete transcript window. A 200 without a coverage indicator keeps the
+existing response shape; Control does not add an inferred completeness claim.
 
 How relaycontrol answers each upstream outcome on the dashboard session
 routes (`/cloud/api/v1/workspaces/{ws}/sessions...`):
@@ -308,11 +333,12 @@ unsupported view, a 410 as an explicit restart instruction, and any other
 non-200 read as their usual "unavailable" tool error.
 
 `SESSION_READ_API_MCP_READS=true` additionally gives MCP its own per-user read
-pair through Control (see the README); without it MCP reads use the same
-dashboard path above. Both paths use the read API, so cursors stay valid
+pair through Control for native user sessions (see the README). By default
+MCP reads use the same dashboard path above. Both paths use the read API, so cursors stay valid
 whichever one is selected. `SESSION_READ_API_POINT_SUMMARY_WORKSPACE`, when set
-to one workspace UUID, selects the per-user pair for that workspace's MCP point
-summary reads only (see docs/session-summaries.md).
+to one workspace UUID, selects the per-user pair for that workspace's native
+MCP point summaries only. Staff, Desktop and OAuth grants always use the
+workspace reader (see [Authority and failures](session-summaries.md#authority-and-failures)).
 
 ## Session access
 
@@ -327,12 +353,15 @@ sessions-only install without a public relaygate URL qualifies. Otherwise the
 MCP tools are not listed and the routes answer
 `404 session_access_not_configured`.
 
-relaygate checks that the caller is a session access administrator before it
-looks the session up. An administrator can manage a session they cannot
-themselves read, and a non-administrator gets the 403 answer
+relaygate lets a session access administrator manage the whole card. It also
+lets the Control user who owns the session list it and add or remove
+directory-group read grants, and nothing else: not the mode, the per-person
+grants, policy groups, the owning group, the label, reset, or history. An
+administrator can manage a session they cannot themselves read. Anyone who is
+neither an administrator nor that owner gets the 403 answer
 (`not_access_admin`) whether or not the session exists. An administrator gets
 404 (`not_found`, "Session not found.") only for a session id relaygate does
-not know.
+not know. The owner of a session relaygate does not know is in that same 403.
 
 Surfaces:
 
@@ -342,6 +371,102 @@ Surfaces:
 | `set_session_access` | `PATCH .../access` | `PATCH /v1/sessions/{id}/access` |
 | `reset_session_access` | `POST .../access/reset` | `POST /v1/sessions/{id}/access/reset` |
 | `get_session_access_history` | `GET .../access/history?after=&limit=` | `GET /v1/sessions/{id}/access/history` |
+|  | `GET`, `POST` and `DELETE .../access/groups` | the current ACL, after publishing the workspace directory |
+
+The card (`get_session_access` and `GET .../access`) also carries `viewer`,
+the caller's own powers on it, from relaygate's card `actor` (relaygate #78):
+`admin` (change, reset and read history), `owner` (narrow, and share by read
+with workspace groups and people) or `narrower` (a workspace owner or admin:
+only remove or reduce grants). It is null when relaygate does not say, or
+names anything else; a client then keeps its earlier behaviour. Write answers
+do not carry it. It is not a history row's `actor`, the person who made a
+change. Over MCP only `admin` can change access: `set_session_access` names no
+workspace directory, so relaygate refuses an owner's change, and relaygate
+grants the narrower power only to a desktop or browser sign-in, never to
+reader kind `mcp`. An owner shares from the dashboard or desktop.
+
+### Share a session with a workspace group
+
+`GET`, `POST` and `DELETE /api/v1/workspaces/{ws}/sessions/{id}/access/groups`
+share one session with one workspace directory group. Tags grant no read.
+Organization teams grant no read. A session may be shared with several groups.
+Each call changes one group: Control reads the current ACL, adds or removes
+that one `{gid, perm: "r"}`, and sends relaygate the full replacement at the
+current version. It does not change the mode or the per-person list. The
+session stays closed to everyone else only when its mode already says so.
+
+Control asks relaygate whether the caller may administer this session before
+it reads the workspace directory or publishes it. Relaygate allows a session
+access administrator, or the Control user who owns the session in this
+workspace. That check does not say whether the session or the group exists. A
+denial does not publish.
+Before the write, Control publishes the workspace directory
+(`PUT /internal/v1/directory` on the session read API, with the issuer secret)
+and reads the gid relaygate allocated. Relaygate owns that gid. The ACL write
+names that authenticated workspace and the directory version just read.
+Relaygate compares the version in the same transaction as the ACL write. It
+does not take the session's workspace from that write. Before the write it
+reads the session metadata from the read API with the caller's credential
+for that workspace. When relaygate signs upstream reads, that request
+carries `X-Relaygate-Assertion`. The fallback service token is not used, so
+one service token cannot attest a second workspace. A 200
+establishes that the session exists in that org, workspace and session. The
+response header `x-relayhistory-workspace-id` repeats the verified token
+workspace and must match this workspace. It does not prove the session id is
+unique across workspaces. Relaygate stores the binding only in the same
+transaction as a successful ACL write, after the version and lease checks. A
+stale or expired write stores nothing. A missing scoped read, or a binding
+already committed for another workspace, is refused and the session is not
+changed. A later person or device read returns only that bound workspace's
+copy. Direct reads, lists, and searches drop a copy whose workspace evidence
+is missing or names another workspace. Directory gids from another workspace
+do not grant the read. Aggregates that require every owned session to be
+readable stay refused while those sessions are bound to more than one
+workspace. If that metadata read fails, the answer is 503 and the session is not
+changed. A
+newer directory is 409 `directory_stale` and the session is not changed. A
+new or changed grant from a snapshot whose lease has ended is 409
+`directory_expired` and the session is not changed. Publish the directory
+and retry the grant. Removing a grant, including a reset, still succeeds
+after the lease ends. If the
+directory cannot be published, the answer is 503 `directory_unavailable` and
+the session is not changed. A group that is not an active directory group
+cannot be granted (404 `unknown_group`). Removing a share accepts an active
+or tombstoned group. Each retired share can be removed on its own. Granting
+the same group again does not write.
+
+The response is `{ access, groups }`. `groups` lists the directory groups
+currently on the ACL: `{ groupId, group_id, display_name, gid, perm, state }`.
+`groupId` remains the share request key; `group_id` and `display_name` support
+Desktop labels. A legacy unnamed group uses its ID as the display name, and a
+tombstoned group retains its saved name on GET. A desktop label reads
+`shared with` plus `display_name`, and removing that label is the DELETE.
+relaygate allows this route for a session access administrator or the
+Control user who owns the session in this workspace. The owner can list, add,
+and remove directory read grants here. The same access PATCH also sets mode,
+per-person grants, policy groups, the owning group, and the label; this route
+does not let the owner change those, and it does not let the owner reset the
+policy or read its history. A person who can read the session only through a
+group share cannot share it further. Anyone else receives 403 whether or not
+the session exists. People who later join the group
+inherit the read once a snapshot that includes them is published and its
+lease is open. Removing a person changes Control's directory rows and
+advances Control's directory version. The admin API immediately publishes a
+new snapshot when the read API is configured; periodic renewal retries failed
+publication. Until a newer snapshot is published, relaygate keeps enforcing the
+previous one. A removed member, and an agent acting for them, loses the read
+when that newer snapshot is published and enforced, or when the
+already-published snapshot's lease ends, whichever comes first. Relaygate
+grants nothing from a published snapshot whose `validUntil` is missing or
+past. That expiry needs no newer snapshot and no further share. A publish at
+the same directory version leaves `validUntil` unchanged: matching bytes are
+unchanged, and different bytes are rejected. Extending the lease takes a
+newer directory version. Control republishes each enabled workspace about
+every 10 seconds with the same issuer-secret PUT, without an access-admin
+call, and only when the read API URL and secret are set. The snapshot
+advances the directory version 30 seconds after it was issued, and publishing
+that newer version extends the lease. A failed renewal does not extend the
+lease. Reads stop when the published lease ends.
 
 Every upstream call carries the acting person's own read token, minted for
 that person with reader kind `mcp` (tools), `browser` (cookie) or `device`
@@ -353,6 +478,29 @@ agent identity token. A cookie-carried PATCH or POST needs an allowed Origin
 
 Changing access:
 
+- A dashboard PATCH from anyone relaygate does not confirm as a session access
+  administrator names the caller's authenticated workspace (`workspaceId`)
+  and the workspace directory version Control has just published
+  (`expectedDirectoryVersion`), the same way a group share does. Relaygate
+  lets the session owner and a `sessionAccessNarrowers` member (with the usual
+  policy, a workspace owner or admin) change access only with both, and a
+  narrower may only narrow: remove or reduce per-person and group grants and
+  clear mode bits. Neither is taken from the client: a body naming either is
+  400 `invalid_request`. Control first reads the card, then makes the same
+  administrator check as the read audit export (the admin-only
+  `GET /v1/sessions/{id}/access/history`, one row). A confirmed
+  administrator's change is sent without either field, so it binds the
+  session to no workspace. No answer to that check (lost, 401 or 5xx) is 503
+  `session_access_unavailable` and nothing is published or written; any other
+  answer names them. A caller refused the
+  card publishes nothing. One who sees the card publishes the directory before
+  relaygate decides the change, so a refused widening has still published it.
+  A workspace without a directory gets an empty one, as for the Private
+  audience. A newer directory is 409 `directory_stale`; a directory that
+  cannot be published is 503 `session_access_unavailable`; in both the session
+  is not changed. A session relaygate cannot attest in this workspace, or one
+  bound to another, is 400 `invalid_request` with a message saying so. A
+  narrower's reset and history read are 403 `not_access_admin`.
 - `mode` is three digits (owner, group, other), each 0, 2, 4 or 6. `"000"`
   with `r` entries restricts reading to those entries.
 - `members` (emails) and `groups` (`{gid, perm}`), when given, **replace** the
@@ -422,6 +570,19 @@ a 404, a timeout, an error, an id past the bound) is treated as unreadable.
   deadline. A connection that does not read with a person's read token gets
   no session ids. This applies to owners and admins too: a claim is the
   agent's own declaration, never verified ownership, so no agent is exempt.
+- MCP `list_relay_agents`: every agent stays listed. An agent's
+  `session_id` (declared in its metadata, or synced from Desktop's
+  `native_session_id`) is shown for the caller's own agents (`is_mine`), and
+  for any other agent only when the same check as `list_team_activity` proves
+  the caller can read that session. Otherwise the agent is listed exactly as
+  it would be with no session: `session_id` and `session_attribution` are
+  null, `session_kind` is the kind its metadata records (or null), and
+  `session_unavailable_reason` is what a sessionless agent gets (null, or
+  `enrichment_failed` / `ambiguous_sync` from the Desktop lookup), so nothing
+  says a session was hidden. Only the returned page is checked: at most 40 ids, 4 at a
+  time, within 5 seconds. A connection that does not read with a person's read
+  token gets no session ids for other people's agents, and a failed check
+  hides the id.
 - Read audit export ([shared-session-read-audit.md](shared-session-read-audit.md#per-session-access)):
   an exporter that is not a session access administrator gets session ids and
   owners only for sessions it can read.

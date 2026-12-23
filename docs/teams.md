@@ -13,6 +13,9 @@ not in the default set. `GET /api/v1/capabilities` reports `teams`.
   is deleted.
 - The tables are `organization_teams` and `organization_team_assignments`
   (migration 0096).
+- A workspace can scope session reads by team, with extra access members
+  beside the one primary team: see
+  [team-scoped-sessions.md](team-scoped-sessions.md).
 
 ## API
 
