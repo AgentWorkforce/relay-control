@@ -40,7 +40,7 @@ async function fakeEngine(t: TestContext) {
   /** Keys in `keys` that are observer tokens: GET /v1/workspace reads, full-key routes refuse. */
   const observers = new Set<string>();
   const calls: Call[] = [];
-  const state = { missingRoute: false, delayMs: 0, failStatus: 0, always409: false, unmarkedObservers: false };
+  const state = { missingRoute: false, delayMs: 0, failStatus: 0, always409: false, unmarkedObservers: false, probeMissing: false };
   const server = createServer(async (req: IncomingMessage, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -68,7 +68,8 @@ async function fakeEngine(t: TestContext) {
     }
     if (path.startsWith("/v1/observer-tokens/") && req.method === "GET") {
       // Full workspace key only (relaycast requireWorkspaceKey).
-      if (!key || !keys.has(key) || observers.has(key)) send(401, { ok: false, error: { code: "unauthorized", message: "Workspace key required" } });
+      if (state.probeMissing) send(404, { ok: false, error: { code: "not_found", message: "Not found" } });
+      else if (!key || !keys.has(key) || observers.has(key)) send(401, { ok: false, error: { code: "unauthorized", message: "Workspace key required" } });
       else send(404, { ok: false, error: { code: "observer_token_not_found", message: "Observer token not found" } });
       return;
     }
@@ -330,7 +331,7 @@ test("more than one Control workspace on one Relaycast workspace: neither is syn
   // Another organization binds the same Relaycast workspace (the store allows it with the same key).
   const b = await env.organization("globex", { relaycastId: a.relaycastId, key: "rk_acme" });
   await env.setMode(b.workspaceId, "enforce");
-  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 1 WHERE workspace_id = $1", [a.workspaceId]);
+  // acme is otherwise current: only the read-only look can see the sharing.
   await env.pass();
   assert.equal(env.engine.puts().length, 1, "neither workspace pushes");
   assert.equal((await env.syncRow(a.workspaceId)).last_error, "shared_binding");
@@ -338,6 +339,15 @@ test("more than one Control workspace on one Relaycast workspace: neither is syn
   const status = await env.call(BOOTSTRAP, "GET", env.ws(a.workspaceId, "/messaging-policy"));
   assert.equal(status.body.sync.sharedBinding, true);
   assert.equal(status.body.sync.lastError, "shared_binding");
+  // Sharing that starts after the look is caught under the lease.
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rw_globex' WHERE id = $1", [b.workspaceId]);
+  await env.due(a.workspaceId);
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 1 WHERE workspace_id = $1", [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId, {
+    afterLook: async () => { await env.database.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [b.workspaceId, a.relaycastId]); },
+  }), "failed");
+  assert.equal(env.engine.puts().length, 1);
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "shared_binding");
   // One of them moves away: the other syncs again.
   await env.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rw_globex' WHERE id = $1", [b.workspaceId]);
   await env.due(a.workspaceId);
@@ -647,6 +657,17 @@ test("the push target is verified: a key that belongs to another Relaycast works
   assert.equal(env.engine.putsTo("rw_watched").length, 0);
   assert.equal((await env.syncRow(watcher.workspaceId)).last_error, "key_rejected:not_workspace_key");
   assert.equal((await env.syncRow(watcher.workspaceId)).verified_relaycast_workspace_id, null);
+
+  // A full-key probe that answers anything else (here a bare 404) proves nothing.
+  env.engine.state.unmarkedObservers = false;
+  env.engine.state.probeMissing = true;
+  const probed = await env.organization("probed");
+  await env.setMode(probed.workspaceId, "enforce");
+  await env.sync!.idle();
+  assert.equal(env.engine.putsTo(probed.relaycastId).length, 0);
+  assert.equal((await env.syncRow(probed.workspaceId)).last_error, "engine_not_found:not_found");
+  assert.equal((await env.syncRow(probed.workspaceId)).verified_relaycast_workspace_id, null);
+  env.engine.state.probeMissing = false;
 
   // A key the engine does not know.
   const stray = await env.organization("stray", { keyFor: null });
