@@ -310,7 +310,7 @@ test("readiness distinguishes incomplete scans, prior observations, empty scans 
   assert.equal(result.historicalRefs, 1);
   assert.equal(result.ageSeconds, 89);
   assert.deepEqual(result.verified, { refs: 4, ci: { passing: 1, failing: 1, pending: 1, unknown: 1 },
-    readyCandidates: 1, unresolvedPRs: 1, unknownResolution: 1 });
+    readyCandidates: 1, stalePRs: 0, unknownStaleness: 0, unresolvedPRs: 1, unknownResolution: 1 });
   assert.doesNotMatch(JSON.stringify(result), /private-branch/);
   for (const patch of [{ workspaceId: randomUUID() }, { userId: randomUUID() }, { repoId: "99" }, { workflow: "branches" as const }])
     assert.equal((await read({ ...b, ...patch })).coverage, "unknown");
@@ -851,4 +851,51 @@ test("failed CI intake preserves pending overflow and never advances a task afte
   await page({items:[],errors:[],next:{},wrapped:true});
   await drain();
   assert.equal(await count(),10);
+});
+
+test("Work pages use the scoped watch generation and reject drift without leaking a new page", async t => {
+  const { rotatingWakeFixture } = await import("./chatgpt-events.fixture.js");
+  const f = await rotatingWakeFixture(t);
+  const b = f.binding;
+  b.workflow = "pulls";
+  const status = async () => (await f.tool("shepherd_status", {}, "work")).github;
+  const page = (args: Record<string, unknown>) => f.tool("shepherd_changes", args, "work");
+  assert.equal((await status()).generation, null);
+  const items = Array.from({length:21}, (_,i) => ({
+    key:"pull:"+(i+1), number:i+1, branch:"feature", head:"1".repeat(40), base:"2".repeat(40),
+    ci:"passing" as const, failedChecks:[], requested:[], unresolved:0,
+    stale:i===0 ? null : i===1, ready:false, errors:[],
+  }));
+  const scan = {items, next:{}, wrapped:true, errors:[]};
+  await f.database.transaction(tx=>saveBatch(tx,b,f.clock(),{scan}));
+  const brief = await status();
+  assert.equal(brief.generation, "1");
+  assert.equal(brief.verified.stalePRs, 1);
+  assert.equal(brief.verified.unknownStaleness, 1);
+  const first = await page({});
+  assert.equal(first.generation,brief.generation);
+  assert.equal(first.nextOffset,20);
+  const next = {expectedGeneration:first.generation,offset:first.nextOffset};
+  const last = await page(next);
+  assert.equal(last.items.length,1);
+  assert.equal(last.nextOffset,null);
+  await f.deny("peer","shepherd_changes",next);
+  f.advance();
+  await f.database.transaction(async tx=>saveBatch(tx,b,f.clock(),{
+    prior:await checkpoint(tx,b),scan:{...scan,wrapped:false,next:{after:"private-cursor"}},
+  }));
+  const partial = await status();
+  assert.equal(partial.generation,"2");
+  assert.equal(partial.coverage,"partial");
+  assert.equal(partial.verified,null);
+  const stale = await f.rpc("tools/call",{name:"shepherd_changes",arguments:next},"work");
+  assert.equal(stale.isError,true);
+  assert.equal(stale.structuredContent.error,"watch_generation_changed");
+  assert.equal(stale.structuredContent.items,undefined);
+  assert.doesNotMatch(JSON.stringify(stale),/private-cursor/);
+  assert.equal((await page({})).generation,"2");
+  assert.equal((await observations(f.database,{...b,workflow:"branches"},next)).error,"watch_generation_changed");
+  await f.database.query("UPDATE shepherd_watch SET generation=9007199254740993");
+  assert.equal((await status()).generation,"9007199254740993");
+  assert.equal((await page({expectedGeneration:"9007199254740993"})).items.length,20);
 });
