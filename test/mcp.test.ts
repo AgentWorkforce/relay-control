@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -8,16 +8,15 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { ApiTokenStore } from "../src/admin/api-tokens.js";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
-import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import type { TelemetryModule } from "../src/telemetry/module.js";
 import { createRelaycastWorld, type RelaycastWorld } from "./support/relaycast-world.js";
-import { PGliteDatabase } from "./support/harness.js";
+import { freshMigratedDatabase } from "./support/migrated-database.js";
 import { RECIPIENT_CARD_NOTE } from "../src/mcp/relay-agent-cards.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { registerCapabilityDiscovery } from "../src/mcp/capabilities.js";
 import type { McpContext } from "../src/mcp/context.js";
-import { RelayToolError } from "../src/mcp/relay-participants.js";
+import { RelayToolError, WORKSPACE_LEADER_REFUSAL_REASONS } from "../src/mcp/relay-participants.js";
 
 async function listen(server: Server): Promise<string> {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -208,15 +207,14 @@ function fakeRelaycast(state: {
 
 const PUBLIC_ORIGIN = "https://control.internal.example";
 
-async function setup(t: TestContext, telemetry?: TelemetryModule) {
+async function setup(t: TestContext, telemetry?: TelemetryModule, shares = false) {
   const historyAudience = "https://history.selfhosted.test";
   const history = await startHistory(t);
   const agents: unknown[] = [];
   const relay = { agents, presence: [] as unknown[] | "fail", calls: [] as RelaycastCall[], world: createRelaycastWorld(agents),
     namesLookup: undefined as "fail" | "hang" | "roster" | undefined,
     rosterLookup: undefined as "hang" | undefined, rosterSignal: undefined as AbortSignal | undefined };
-  const database = new PGliteDatabase();
-  await migrate(database);
+  const database = await freshMigratedDatabase();
   const config: SelfhostConfig = {
     databaseUrl: "unused-in-test",
     publicBaseUrl: PUBLIC_ORIGIN,
@@ -234,7 +232,12 @@ async function setup(t: TestContext, telemetry?: TelemetryModule) {
     host: "127.0.0.1",
   };
   const store = new ControlPlaneStore(database, config.encryptionKeyring, 0);
-  const control = createServer(createApp({ config, store, messagingFetch: fakeRelaycast(relay), telemetry }));
+  const control = createServer(createApp({ config, store, messagingFetch: fakeRelaycast(relay), telemetry,
+    ...(shares ? { sessionSharesEnabled: true, shareCheck: {
+      async verify() { return { outcome: "unavailable" as const }; },
+      async events() { throw Error(); },
+    } } : {}),
+  }));
   const origin = await listen(control);
   t.after(async () => {
     await close(control);
@@ -343,8 +346,10 @@ test("initialize advertises the self-host server and its tools on both paths", a
     assert.deepEqual(tools.map((tool) => tool.name).sort(), [
       "ask_customer_support",
       "ask_owner_question",
+      "cancel_owner_request",
       "check_relay_inbox",
       "describe_capabilities",
+      "file_task_escalation",
       "get_agent_rules",
       "get_owner_approval_request",
       "get_owner_question",
@@ -364,10 +369,12 @@ test("initialize advertises the self-host server and its tools on both paths", a
       "post_relay_channel",
       "read_relay_channel",
       "read_relay_conversation",
+      "redeem_owner_approval",
       "relay_status",
       "relayfacts_get",
       "relayfacts_list",
       "request_owner_approval",
+      "resolve_owner_request",
       "search_shared_sessions",
       "send_relay_message",
       "set_relay_agent_card",
@@ -418,6 +425,35 @@ function telemetryWithObserver(observeError: TelemetryModule["observeError"]): T
   // The app boundary consumes these callbacks; module storage has its own suite.
   return { observeError, observeRequest: () => {}, handle: async () => false } as unknown as TelemetryModule;
 }
+
+test("a failed capability-link request redacts its token from every app error sink", async t => {
+  const token = "a".repeat(43);
+  const errors: unknown[] = [];
+  const requests: unknown[] = [];
+  const telemetry = {
+    observeError: (error: unknown, context: unknown) => errors.push({ error: String(error), context }),
+    observeRequest: (request: unknown) => requests.push(request),
+    handle: async () => false,
+  } as unknown as TelemetryModule;
+  const env = await setup(t, telemetry, true);
+  await env.database.query(`INSERT INTO session_shares
+    (id,owner_user_id,owner_organization_id,owner_workspace_id,session_id,source,token_hash,expires_at)
+    VALUES ($1,$2,$3,$4,'own-session','codex',$5,now()+interval '1 day')`,
+  [randomUUID(), env.ownerId, env.orgId, env.workspaceId, createHash("sha256").update(token).digest("hex")]);
+  const query = env.database.query.bind(env.database);
+  t.mock.method(env.database, "query", async (sql: string, params?: unknown[]) => {
+    if (sql.includes("SELECT name,email FROM users")) throw new Error(`failed /cloud/shared/${token}`);
+    return query(sql, params);
+  });
+  const log = t.mock.method(console, "error", () => {});
+  const response = await fetch(`${env.origin}/cloud/shared/${token}?cursor=${token}`);
+  assert.equal(response.status, 500);
+  const body = await response.text();
+  const captured = JSON.stringify({ errors, requests, logs: log.mock.calls.map(call => call.arguments), body });
+  assert.ok(!captured.includes(token));
+  assert.ok(!captured.includes("cursor="));
+  assert.match(captured, /\/cloud\/shared\/\[redacted\]/);
+});
 
 test("MCP telemetry failures and writable error names never leak or change the response", async t => {
   const observed = t.mock.fn((_error: unknown, _context: { path: string; status: number }) => { throw Error("SECRET observer failure"); });
@@ -549,7 +585,10 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   assert.deepEqual(available.sort(), ["agent_rules", "capability_discovery", "relay_messaging", "relayfacts", "shared_session_reads", "team_activity"]);
   const messaging = data.groups.find((group: any) => group.id === "relay_messaging");
   assert.equal(messaging.status, "available");
-  assert.equal(messaging.tools.length, 19);
+  assert.equal(messaging.tools.length, 23);
+  assert.ok(messaging.tools.includes("redeem_owner_approval"));
+  assert.ok(messaging.tools.includes("resolve_owner_request"));
+  assert.ok(messaging.tools.includes("file_task_escalation"));
   assert.ok(!messaging.tools.includes("become_workspace_leader"));
   assert.ok(!messaging.tools.includes("leave_workspace_leader"));
   assert.ok(messaging.tools.includes("ask_owner_question"));
@@ -559,9 +598,8 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   const connectRooms = data.groups.find((group: any) => group.id === "connect");
   assert.equal(connectRooms.status, "unavailable");
   assert.equal(connectRooms.tools.length, 11);
-  assert.equal(connectRooms.reason, "Relay Connect rooms are not available on this self-hosted installation.");
-  assert.match(connectRooms.how_to_enable, /no setting for this on the self-hosted server/);
-  assert.match(connectRooms.how_to_enable, /Joining a public hosted Connect invite from Agent Relay Desktop is separate/);
+  assert.equal(connectRooms.reason, "Relay Connect is off on this installation.");
+  assert.match(connectRooms.how_to_enable, /adds connect to SELFHOST_FEATURES/);
   assert(!connectRooms.reason.includes("edition"));
 });
 
@@ -584,6 +622,16 @@ test("describe_capabilities reports provider opt-in and owner or admin restricti
   const capy = oauth.groups.find(group => group.id === "capy_binding");
   assert.equal(capy?.status, "unavailable");
   assert.match(capy.how_to_enable ?? "", /\?tool_profile=provider-management/);
+});
+
+test("describe_capabilities advertises only the implemented Connect tools when enabled", () => {
+  const report = describeCapabilities({ endpointUrl: "https://relay.example.test/mcp", authMode: "cli_login",
+    scopes: ["cli:auth"], workspaceId: "workspace", role: "owner", providers: [], connect: true });
+  const connect = report.groups.find(group => group.id === "connect");
+  assert.equal(connect?.status, "available");
+  assert.deepEqual(connect?.tools, ["create_connect", "join_connect", "recover_connect", "connect_send",
+    "connect_inbox", "connect_status", "leave_connect", "remove_connect_guest", "extend_connect", "connect_opt_out", "end_connect"]);
+  assert.match(connect.call_requirements ?? "", /Hosted agents and observer links are not available/);
 });
 
 test("describe_capabilities does not advertise managed relay tools without a synced native identity", () => {
@@ -697,6 +745,18 @@ test("transcript searches default to 90 days on first and cursor pages and prese
   structured(await client.callTool({ name: "search_shared_sessions", arguments: { agent: "Builder" } }));
   const listing = env.history.paths.filter(path => path.startsWith("/v1/sessions?")).at(-1)!;
   assert.equal(new URL(listing, "http://fixture").searchParams.get("since"), null);
+});
+
+test("a session still being indexed says so instead of a generic outage", async (t) => {
+  const env = await setup(t);
+  env.history.failEvents(503, { error: { code: "backend_unavailable", reason: "session_partial", message: "SECRET upstream detail" } });
+  const client = await connect(t, `${env.origin}${MCP_PATH}`, { authorization: `Bearer ${env.accessToken}` });
+  await client.listTools();
+  const result = await client.callTool({ name: "search_shared_sessions", arguments: { query: "deploy" } });
+  assert.equal(result.isError, true);
+  const text = (result.content as Array<{ text?: string }>).map((part) => part.text ?? "").join("\n");
+  assert.match(text, /still being indexed/);
+  assert.equal(text.includes("SECRET"), false);
 });
 
 test("a failed transcript search is text, so clients do not check it against the success schema", async (t) => {
@@ -1106,6 +1166,124 @@ test("list_relay_agents session enrichment fails open and refuses ambiguous Desk
   const ambiguousRow = ambiguous.agents.find((agent: any) => agent.name === peer.name);
   assert.deepEqual([ambiguousRow.session_id, ambiguousRow.session_kind, ambiguousRow.session_attribution,
     ambiguousRow.session_unavailable_reason], [null, "claude", null, "ambiguous_sync"]);
+});
+
+test("list_relay_agents shows another member's agent session only when the caller may read it", async (t) => {
+  const env = await setup(t);
+  const declared = (name: string, session: string, owner: string) => env.relay.world.addAgent(name, {
+    source: "relay-desktop", owner_hash: sha256(owner), injectable: "true", session_id: session, session_kind: "codex",
+  });
+  declared("mine", "sess-mine", env.ownerId);
+  declared("teammate-open", "sess-open", "teammate-1");
+  declared("teammate-private", "sess-private", "teammate-2");
+  env.history.hiddenSessions.add("sess-mine");
+  env.history.hiddenSessions.add("sess-private");
+  const client = await relayClient(t, env);
+  const list = async () => {
+    const agents = structured(await client.callTool({ name: "list_relay_agents", arguments: { status: "all" } })).agents;
+    return Object.fromEntries(agents.map((agent: any) => [agent.name,
+      [agent.is_mine, agent.session_id, agent.session_kind, agent.session_attribution, agent.session_unavailable_reason]]));
+  };
+  const probes = () => env.history.reads.filter(read => read.path.endsWith("/metadata")).map(read => read.path).sort();
+
+  // Without per-session access, bindings are shown as declared and nothing is probed (as list_team_activity).
+  assert.deepEqual(await list(), {
+    mine: [true, "sess-mine", "codex", "declared", null],
+    "teammate-open": [false, "sess-open", "codex", "declared", null],
+    "teammate-private": [false, "sess-private", "codex", "declared", null],
+  });
+  assert.deepEqual(probes(), []);
+
+  // Per-session access: the caller's own agent keeps its id unprobed; another
+  // member's agent keeps it only when the caller's read token proves it readable.
+  env.config.sessionReadApi = { ...env.config.sessionReadApi, mintReaderKind: true };
+  assert.deepEqual(await list(), {
+    mine: [true, "sess-mine", "codex", "declared", null],
+    "teammate-open": [false, "sess-open", "codex", "declared", null],
+    "teammate-private": [false, null, "codex", null, null],
+  });
+  assert.deepEqual(probes(), ["/v1/sessions/sess-open/metadata", "/v1/sessions/sess-private/metadata"]);
+  // As list_team_activity: no field says a session was hidden.
+  const rows = structured(await client.callTool({ name: "list_relay_agents", arguments: { status: "all" } })).agents;
+  const row = (name: string) => rows.find((agent: any) => agent.name === name);
+  assert.deepEqual(Object.keys(row("teammate-private")).sort(), Object.keys(row("teammate-open")).sort());
+  assert.doesNotMatch(JSON.stringify(row("teammate-private")), /sess-private|not_readable|hidden/);
+
+  // The readability check failing (History unreachable) hides every other member's session.
+  const unreachable = "http://127.0.0.1:9";
+  env.config.relayhistoryUrl = unreachable;
+  env.config.sessionReadApi = { ...env.config.sessionReadApi, url: unreachable };
+  assert.deepEqual(await list(), {
+    mine: [true, "sess-mine", "codex", "declared", null],
+    "teammate-open": [false, null, "codex", null, null],
+    "teammate-private": [false, null, "codex", null, null],
+  });
+});
+
+/** A roster row's session fields, for comparing a hidden session with no session. */
+const sessionFields = (row: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(row).filter(([key]) => key.startsWith("session_")));
+
+test("list_relay_agents hides an unreadable session as a sessionless row when Desktop enrichment fails", async (t) => {
+  const env = await setup(t);
+  env.config.sessionReadApi = { ...env.config.sessionReadApi, mintReaderKind: true };
+  env.relay.world.addAgent("hidden-declared", {
+    source: "relay-desktop", owner_hash: sha256("teammate-2"), injectable: "true", session_id: "sess-private", session_kind: "codex",
+  });
+  env.relay.world.addAgent("sessionless", { source: "relay-desktop", owner_hash: sha256("teammate-2"), session_kind: "codex" });
+  env.history.hiddenSessions.add("sess-private");
+  const client = await relayClient(t, env);
+  const originalQuery = env.database.query.bind(env.database);
+  env.database.query = (async <T extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
+    if (sql.includes("FROM desktop_relay_identities") && sql.includes("native_session_kind IS NOT NULL")) throw new TypeError("down");
+    return originalQuery<T>(sql, params);
+  }) as typeof env.database.query;
+  t.after(() => { env.database.query = originalQuery; });
+  t.mock.method(console, "warn", () => {});
+
+  const agents = structured(await client.callTool({ name: "list_relay_agents", arguments: { status: "all" } })).agents;
+  const hidden = agents.find((agent: any) => agent.name === "hidden-declared");
+  const sessionless = agents.find((agent: any) => agent.name === "sessionless");
+  assert.deepEqual(sessionFields(sessionless), {
+    session_id: null, session_kind: "codex", session_attribution: null, session_unavailable_reason: "enrichment_failed",
+  });
+  assert.deepEqual(sessionFields(hidden), sessionFields(sessionless));
+  assert.deepEqual(Object.keys(hidden), Object.keys(sessionless));
+  assert.equal(hidden.is_mine, false);
+});
+
+test("list_relay_agents hides an unreadable synced Desktop session with the sessionless session kind", async (t) => {
+  const env = await setup(t);
+  const teammate = await memberToken(env, "member");
+  const synced = env.relay.world.addAgent("hidden-synced", { source: "relay-desktop", session_kind: "claude" });
+  env.relay.world.addAgent("sessionless-synced", { source: "relay-desktop", session_kind: "claude" });
+  await env.database.query(
+    `INSERT INTO desktop_relay_identities
+       (id, workspace_id, organization_id, user_id, relaycast_workspace_id, source_id,
+        agent_name, agent_remote_id, address, token_ciphertext, native_session_kind, native_session_id)
+     VALUES ($1, $2, $3, $4, 'rc-first', $5, $6, $7, $6 || '@fixture', 'encrypted', 'opencode', 'ses_HIDDEN01')`,
+    ["00000000-0000-4000-8000-000000000201", env.workspaceId, env.orgId, teammate.userId,
+      "00000000-0000-4000-8000-000000000202", synced.name, synced.id],
+  );
+  env.history.hiddenSessions.add("ses_HIDDEN01");
+  const client = await relayClient(t, env);
+  const list = async () => {
+    const agents = structured(await client.callTool({ name: "list_relay_agents", arguments: { status: "all" } })).agents;
+    return [agents.find((agent: any) => agent.name === "hidden-synced"), agents.find((agent: any) => agent.name === "sessionless-synced")];
+  };
+
+  // Without per-session access the synced binding is shown, owned by the teammate.
+  const [shown] = await list();
+  assert.deepEqual([shown.is_mine, shown.owner?.user_id, shown.session_id, shown.session_kind, shown.session_attribution],
+    [false, teammate.userId, "ses_HIDDEN01", "opencode", "synced"]);
+
+  env.config.sessionReadApi = { ...env.config.sessionReadApi, mintReaderKind: true };
+  const [hidden, sessionless] = await list();
+  assert.deepEqual(sessionFields(sessionless), {
+    session_id: null, session_kind: "claude", session_attribution: null, session_unavailable_reason: null,
+  });
+  assert.deepEqual(sessionFields(hidden), sessionFields(sessionless));
+  assert.deepEqual(Object.keys(hidden), Object.keys(sessionless));
 });
 
 test("agent card owner enrichment fails open when its journal or membership read fails", async (t) => {
@@ -1554,6 +1732,104 @@ test("join_relay recovers a participant whose token Relaycast rejects, and later
   assert.equal(takeovers(env, "owner-rotated").length, 1);
 });
 
+test("leadership refuses a released rejected-token fallback without blocking join recovery", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-recover" } }));
+  const remote = env.relay.world.agents.get("leader-recover")!;
+  env.relay.world.rotateToken(remote.name);
+  remote.status = "released";
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    assert.match(toolError(await client.callTool({ name, arguments: {} })), /Nothing was sent.*was released/);
+    const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+    assert.equal(event.refusal_reason, "released");
+    assert.equal(event.mutation_attempted, false);
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+  const recovered = structured(await client.callTool({ name: "join_relay", arguments: { name: remote.name } }));
+  assert.equal(recovered.recovered, true);
+  assert.equal(takeovers(env, remote.name).length, 1);
+});
+
+test("leadership keeps an active hosted roster fallback's upstream token refusal", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-token-refused" } }));
+  const remote = env.relay.world.agents.get("leader-token-refused")!;
+  env.relay.world.rotateToken(remote.name);
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    assert.match(toolError(await client.callTool({ name, arguments: {} })), /rejected.*join_relay.*recover/);
+    const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+    assert.equal(event.refusal_reason, "upstream_refusal");
+    assert.equal(event.agent_id, remote.id);
+    assert.equal(event.agent_name, remote.name);
+    assert.equal(event.mutation_attempted, false);
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+  assert.equal(structured(await client.callTool({ name: "join_relay", arguments: { name: remote.name } })).recovered, true);
+});
+
+test("leadership prioritizes drift over a released replacement in the 401 fallback", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-replacement" } }));
+  const remote = env.relay.world.agents.get("leader-replacement")!;
+  const expected = { id: remote.id, name: remote.name };
+  env.relay.world.rotateToken(remote.name);
+  remote.id = "replacement";
+  remote.status = "released";
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    assert.match(toolError(await client.callTool({ name, arguments: {} })), /identity changed/);
+    const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+    assert.equal(event.refusal_reason, "identity_changed");
+    assert.equal(event.agent_id, expected.id);
+    assert.equal(event.agent_name, expected.name);
+    assert.equal(event.mutation_attempted, false);
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+});
+
+test("leadership keeps released token-proof drift visible before marking the agent gone", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-raw-proof" } }));
+  const expected = env.relay.world.agents.get("leader-raw-proof")!;
+  const handle = env.relay.world.handle;
+  let fault: "id" | "source" | "workspace" | "owner" = "id";
+  t.mock.method(env.relay.world, "handle", async (...args: Parameters<typeof handle>) => {
+    const result = await handle(...args);
+    if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== expected.token || !result) return result;
+    const body = result.body as { ok: boolean; data: Record<string, unknown> };
+    const metadata = { ...(body.data.metadata as Record<string, unknown>) };
+    if (fault === "source") metadata.source = "other-source";
+    if (fault === "workspace") metadata.cloud_workspace_id = "other-workspace";
+    if (fault === "owner") metadata.owner_hash = "other-owner";
+    return { ...result, body: { ...body, data: { ...body.data, metadata, status: "released",
+      ...(fault === "id" ? { id: "replacement" } : {}),
+    } } };
+  });
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const value of ["id", "source", "workspace", "owner"] as const) {
+    fault = value;
+    for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+      assert.match(toolError(await client.callTool({ name, arguments: {} })), /identity changed/);
+      const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+      assert.equal(event.refusal_reason, "identity_changed");
+      assert.equal(event.agent_id, expected.id);
+      assert.equal(event.agent_name, expected.name);
+      assert.equal(event.mutation_attempted, false);
+    }
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+});
+
 test("a rejected token fails every other relay tool explicitly, and leave_relay still removes it", async (t) => {
   const env = await setup(t);
   env.relay.world.addAgent("peer-bot");
@@ -1808,6 +2084,76 @@ test("an addressed MCP send pins one machine and retains its retry receipt", asy
   const refused = await client.callTool({ name: "send_relay_message", arguments: { ...args, to: "machine-peer@another-machine" } });
   assert.match(toolError(refused), /Unknown agent name or stale machine address/);
   assert.equal(env.relay.world.bodies.filter(call => call.path === "/v1/dm").length, beforeRefusal);
+});
+
+test("a person agent's device or direct sender address resolves; another agent's stale machine is still refused", async (t) => {
+  const env = await setup(t);
+  // Relaycast engine 15 stamps a person agent's messages <person>@<device id>,
+  // or <person>@direct for an unknown device; its roster address is unchanged.
+  const person = env.relay.world.addAgent("pat-person", {}, "human");
+  const roster = `pat-person@cloud-${person.id}`;
+  env.relay.world.addAgent("machine-peer");
+  const client = await relayClient(t, env);
+  for (const [to, text] of [["pat-person@dev_7f3a91c2", "reply via device"], ["pat-person@direct", "reply via direct"]]) {
+    const sent = structured(await client.callTool({ name: "send_relay_message", arguments: { to, text } }));
+    assert.equal(sent.to, "pat-person", to);
+    assert.equal(sent.to_address, roster, to);
+    // Sent by name: the device address is not the roster address the engine lists.
+    assert.deepEqual(env.relay.world.bodies.filter(call => call.path === "/v1/dm").at(-1)?.body, { to: "pat-person", text });
+    const card = structured(await client.callTool({ name: "get_relay_agent_card", arguments: { agent: to } }));
+    assert.equal(card.name, "pat-person", to);
+  }
+  assert.equal(env.relay.world.deliveries.filter(row => row.agent === "pat-person").length, 2);
+  // A non-person agent keeps exact matching: a device id, `direct` or another machine is stale.
+  const before = env.relay.world.bodies.filter(call => call.path === "/v1/dm").length;
+  for (const to of ["machine-peer@dev_7f3a91c2", "machine-peer@direct", `machine-peer@cloud-${person.id}`]) {
+    assert.match(toolError(await client.callTool({ name: "send_relay_message", arguments: { to, text: "x" } })),
+      /Unknown agent name or stale machine address/, to);
+    assert.match(toolError(await client.callTool({ name: "get_relay_agent_card", arguments: { agent: to } })),
+      /Unknown agent name or stale machine address/, to);
+  }
+  // A person address still needs a machine part and the person's exact name.
+  for (const to of ["pat-person@", "Pat-person@direct", "pat@direct"]) {
+    assert.equal((await client.callTool({ name: "send_relay_message", arguments: { to, text: "x" } })).isError, true, to);
+  }
+  assert.equal(env.relay.world.bodies.filter(call => call.path === "/v1/dm").length, before);
+  assert.equal(env.relay.world.deliveries.filter(row => row.agent === "machine-peer").length, 0);
+});
+
+test("an address that names more than one person agent is refused, never resolved to one of them", async (t) => {
+  const env = await setup(t);
+  // Names may contain `@`. With any machine accepted for a person,
+  // `pat@home@direct` names both pat (machine `home@direct`) and pat@home
+  // (machine `direct`): the engine refuses it as ambiguous, and so must Control.
+  env.relay.world.addAgent("pat", {}, "human");
+  env.relay.world.addAgent("pat@home", {}, "human");
+  // Case variants are different names: each address resolves to its exact name only.
+  env.relay.world.addAgent("Lee", {}, "human");
+  env.relay.world.addAgent("lee", {}, "human");
+  const client = await relayClient(t, env);
+  const dms = () => env.relay.world.bodies.filter(call => call.path === "/v1/dm").length;
+  const from = env.relay.calls.length;
+  for (const tool of ["send_relay_message", "get_relay_agent_card"] as const) {
+    const args = tool === "send_relay_message" ? { to: "pat@home@direct", text: "x" } : { agent: "pat@home@direct" };
+    assert.match(toolError(await client.callTool({ name: tool, arguments: args })), /Unknown agent name or stale machine address/, tool);
+  }
+  assert.equal(dms(), 0);
+  // Every reading is looked up in one bounded lookup, never the roster.
+  assert.deepEqual(agentLookups(env, from).listings, []);
+  assert.deepEqual(agentLookups(env, from).names[0], ["pat", "pat@home"]);
+  // One reading only: pat@dev_1 names pat alone.
+  assert.equal(structured(await client.callTool({ name: "send_relay_message", arguments: { to: "pat@dev_1", text: "x" } })).to, "pat");
+  for (const name of ["Lee", "lee"]) {
+    const sent = structured(await client.callTool({ name: "send_relay_message", arguments: { to: `${name}@dev_1`, text: name } }));
+    assert.equal(sent.to, name);
+  }
+  assert.deepEqual(env.relay.world.deliveries.map(row => row.agent).sort(), ["Lee", "lee", "pat"]);
+  // Duplicate roster rows for one person name are a broken answer: refused, not one picked.
+  const duplicate = { ...(env.relay.agents.find(row => (row as { name: string }).name === "lee") as object), id: "ag_duplicate" };
+  env.relay.agents.push(duplicate);
+  const before = dms();
+  assert.equal((await client.callTool({ name: "send_relay_message", arguments: { to: "lee@direct", text: "x" } })).isError, true);
+  assert.equal(dms(), before);
 });
 
 // Bounded agent lookup: one name (or one inbox batch) per lookup, never the roster.
@@ -2280,6 +2626,56 @@ test("workspace leader tools and capability plans default off, and cached calls 
   assert.equal(env.relay.world.leaderAudit.length, 0);
 });
 
+test("workspace leader refusal reason vocabulary is stable", () => {
+  assert.deepEqual(WORKSPACE_LEADER_REFUSAL_REASONS, ["disabled", "no_identity", "sender_unavailable", "identity_changed", "released", "unsupported_install", "shared_identity", "rate_limited", "upstream_refusal", "local_refusal"]);
+});
+
+test("workspace leader audit separates typed identity refusals from lookup rate limits", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-reason" } }));
+  const self = env.relay.world.agents.get("leader-reason")!;
+  const original = env.relay.world.handle;
+  let lookups = 0;
+  let reason: "identity_changed" | "released" | "rate_limited" | "failed" = "identity_changed";
+  let targetLookup = 2;
+  t.mock.method(env.relay.world, "handle", async (...args: Parameters<typeof original>) => {
+    const result = await original(...args);
+    if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== self.token || ++lookups !== targetLookup || !result) return result;
+    if (reason === "rate_limited" || reason === "failed") return { status: reason === "rate_limited" ? 429 : 503, body: { ok: false, error: { code: reason } } };
+    const body = result.body as { ok: boolean; data: Record<string, unknown> };
+    return { ...result, body: { ...body, data: { ...body.data,
+      ...(reason === "released" ? { status: "released" } : { id: "replacement", name: "UNTRUSTED_OBSERVED_NAME" }),
+    } } };
+  });
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const lookup of [1, 2]) {
+    targetLookup = lookup;
+    for (const next of ["identity_changed", "released", "rate_limited", "failed"] as const) {
+      reason = next;
+      for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+        lookups = 0;
+        const text = toolError(await client.callTool({ name, arguments: {} }));
+        assert.ok(lookups >= lookup);
+        assert.match(text, reason === "rate_limited" ? /rate limited.*Nothing changed.*Wait/
+          : reason === "failed" ? /outcome may be unknown/ : /Nothing was sent/);
+        if (reason === "released") assert.match(text, /was released.*Reconnect/);
+        const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+        assert.equal(event.outcome, reason === "failed" ? "failed" : "refused");
+        assert.equal(event.refusal_reason, reason === "failed" ? null : reason);
+        assert.equal(event.mutation_attempted, false);
+        if (lookup === 2 || reason === "identity_changed" || reason === "released") {
+          assert.equal(event.agent_id, self.id);
+          assert.equal(event.agent_name, self.name);
+        }
+      }
+    }
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+  assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);
+});
+
 
 test("workspace leader failures give safe membership retry guidance for both tools", async t => {
   enableWorkspaceLeaderSelf(t);
@@ -2310,6 +2706,7 @@ test("workspace leader 403 and 404 refusals do not invite retries and are contex
       assert.doesNotMatch(text, /Refresh list_relay_agents|outcome may be unknown|safe to repeat|idempotency_key/);
       const event = warning.mock.calls.at(-1)!.arguments[1] as Record<string, unknown>;
       assert.equal(event.outcome, "refused");
+      assert.equal(event.refusal_reason, "upstream_refusal");
       assert.equal(event.action, action);
       assert.equal(event.no_op, null);
       assert.equal(event.upstream_status, status);
@@ -2350,6 +2747,7 @@ test("workspace leader unknown outcomes and mutating mismatches are audited with
         .filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership");
       const event = records.at(-1)!.arguments[1] as Record<string, unknown>;
       assert.equal(event.outcome, outcome === "mismatch" ? "mismatch" : "failed");
+      assert.equal(event.refusal_reason, null);
       assert.equal(event.action, action);
       assert.equal(event.no_op, null);
       assert.equal(event.mutation_attempted, true);
@@ -2366,8 +2764,11 @@ test("leaving workspace leadership before joining neither registers nor binds an
   const env = await setup(t);
   const client = await relayClient(t, env);
   const before = env.relay.world.agents.size;
+  const warning = t.mock.method(console, "warn", () => {});
   const result = await client.callTool({ name: "leave_workspace_leader", arguments: {} });
   assert.match(toolError(result), /existing Relay identity/);
+  const event = warning.mock.calls.at(-1)!.arguments[1] as Record<string, unknown>;
+  assert.equal(event.refusal_reason, "no_identity");
   assert.equal(env.relay.world.agents.size, before);
   assert.equal((await env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
   assert.equal(env.relay.world.leaderAudit.length, 0);

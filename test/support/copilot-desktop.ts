@@ -2,15 +2,17 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { TestContext } from "node:test";
+import { createAdminModule } from "../../src/admin/routes.js";
 import { createApp } from "../../src/app.js";
 import type { SelfhostConfig } from "../../src/config.js";
+import type { Database } from "../../src/database.js";
 import { migrate } from "../../src/migrations.js";
 import { ControlPlaneStore } from "../../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./harness.js";
 import { createRelaycastWorld, type RelaycastWorld } from "./relaycast-world.js";
 
 /**
- * A self-host control plane on PGlite with an in-process Relaycast world, and
+ * A self-host control plane with an in-process Relaycast world, and
  * the real Desktop browser sign-in (consent screen + S256 redemption) that
  * yields a verified Desktop parent. Shared by the Copilot / desktop-MCP tests.
  */
@@ -35,6 +37,11 @@ function relaycastFetch(roster: unknown[], world: RelaycastWorld): typeof fetch 
         ? roster.filter(row => names.includes((row as { name?: string }).name ?? "")) : roster });
     }
     if (url.pathname === "/v1/agents/presence") return json(200, { ok: true, data: [] });
+    // A Relaycast without device tokens: its exact missing-route answer, so a
+    // person credential falls back to the shared agent token.
+    if (/^\/v1\/agents\/[^/]+\/device-tokens(?:\/|$)/.test(url.pathname)) {
+      return json(404, { ok: false, error: { code: "not_found", message: "Route not found" } });
+    }
     const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) as Record<string, any> : null;
     const handled = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
       (headers.get("authorization") ?? "").replace(/^Bearer /, ""), body, headers.get("idempotency-key"));
@@ -42,17 +49,28 @@ function relaycastFetch(roster: unknown[], world: RelaycastWorld): typeof fetch 
   }) as typeof fetch;
 }
 
+/** GitHub is down unless a test serves it: no test reaches the real API. */
+const githubDown = (async () => Response.json({ message: "unavailable" }, { status: 503 })) as typeof fetch;
+
 /** A gate-only install: relaygate's public URL, and a fetch that serves it in front of the Relaycast world. */
 export type DesktopGate = { url: string; fetch: (relaycast: typeof fetch, world: RelaycastWorld) => typeof fetch };
 
 export async function copilotDesktopSetup(t: TestContext,
-  modules: Pick<Parameters<typeof createApp>[0], "capy" | "features" | "now" | "relaycastInternalSecret" | "delegationOidcFetch" | "delegationGithubFetch"> = {}, gate?: DesktopGate,
-  overrides: Partial<SelfhostConfig> = {}) {
-  const database = new PGliteDatabase();
+  modules: Pick<Parameters<typeof createApp>[0], "capy" | "features" | "now" | "relaycastInternalSecret" | "delegationOidcFetch" | "delegationGithubFetch" | "assistantEmail"> & { /** Mount the admin module (integration connections). */ withAdmin?: boolean } = {}, gate?: DesktopGate,
+  overrides: Partial<SelfhostConfig> = {}, database: Database = new PGliteDatabase(),
+  tenancy: "single" | "multi" = "single") {
+  const { withAdmin, ...appModules } = modules;
+  const control = createServer();
+  t.after(async () => {
+    try {
+      if (control.listening) await close(control);
+    } finally {
+      await database.close();
+    }
+  });
   await migrate(database);
   const roster: unknown[] = [];
   const world = createRelaycastWorld(roster);
-  const control = createServer();
   const origin = await listen(control);
   const config: SelfhostConfig = {
     databaseUrl: "unused-in-test",
@@ -72,13 +90,10 @@ export async function copilotDesktopSetup(t: TestContext,
     ...(gate ? { relaygatePublicUrl: gate.url } : {}),
     ...overrides,
   };
-  const store = new ControlPlaneStore(database, KEYRING, 0);
+  const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy });
   const messagingFetch = gate ? gate.fetch(relaycastFetch(roster, world), world) : relaycastFetch(roster, world);
-  control.on("request", createApp({ config, store, messagingFetch, ...modules }));
-  t.after(async () => {
-    await close(control);
-    await database.close();
-  });
+  control.on("request", createApp({ config, store, messagingFetch, delegationGithubFetch: githubDown,
+    ...(withAdmin ? { admin: createAdminModule({ config, database, keyring: KEYRING }) } : {}), ...appModules }));
   const org = await request(origin, "/api/v1/organizations", {
     method: "POST", token: BOOTSTRAP, body: { name: "Acme", ownerEmail: "owner@acme.test", ownerName: "Owner" },
   });

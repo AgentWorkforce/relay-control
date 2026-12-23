@@ -3,7 +3,7 @@ import test from "node:test";
 import { historyReadable, type McpContext } from "../src/mcp/context.js";
 import { MCP_HISTORY_SCOPE } from "../src/mcp/oauth/protocol.js";
 import {
-  BINDING_PROBE_CONCURRENCY, BINDING_PROBE_MAX, readTeamActivity, type TeamActivityInput,
+  BINDING_PROBE_CONCURRENCY, BINDING_PROBE_MAX, readableSessionBindings, readTeamActivity, type TeamActivityInput,
 } from "../src/mcp/team-activity.js";
 import type { PresenceRow, RosterAgent } from "../src/messaging/relaycast.js";
 import type { Principal } from "../src/store.js";
@@ -195,6 +195,32 @@ test("a caller the History reader refuses gets no bindings and no reads", async 
   assert.deepEqual(data.agents.map(binding), [[null, null, null], [null, null, null]]);
   assert.equal(data.activity_source, "unread");
   assert.equal(data.truncated.agents_with_session, 0);
+});
+
+test("readableSessionBindings applies list_team_activity's rule to another roster and fails closed", async () => {
+  const deadline = () => Date.now() + 1_000;
+  const probed: string[] = [];
+  const probe = (refuse: Set<string>): McpContext["readHistory"] => async (path) => {
+    assert.ok(isProbe(path), path);
+    probed.push(sessionOf(path));
+    if (refuse.has(sessionOf(path))) throw new Error("not found");
+    return { sessionId: sessionOf(path) };
+  };
+  // No per-session access: shown as declared, nothing read.
+  assert.equal(await readableSessionBindings(context({ agents: [] }), ["sess-a"], deadline()), null);
+  // A caller the History reader refuses proves nothing.
+  assert.deepEqual(await readableSessionBindings(context({ agents: [], sessionBindings: "none" }), ["sess-a"], deadline()), new Set());
+  assert.deepEqual(probed, []);
+  // Probe mode: one probe per distinct id; only an answer for exactly that session proves it.
+  const readable = await readableSessionBindings(context({ agents: [], sessionBindings: "probe",
+    readHistory: probe(new Set(["sess-private"])) }), ["sess-open", "sess-private", "sess-open"], deadline());
+  assert.deepEqual([...readable!], ["sess-open"]);
+  assert.deepEqual(probed.sort(), ["sess-open", "sess-private"]);
+  // A reader that fails outright, or no time left, proves nothing.
+  const failing = context({ agents: [], sessionBindings: "probe", readHistory: async () => { throw new Error("reader down"); } });
+  assert.deepEqual(await readableSessionBindings(failing, ["sess-open"], deadline()), new Set());
+  assert.deepEqual(await readableSessionBindings(context({ agents: [], sessionBindings: "probe",
+    readHistory: async () => assert.fail("no probe past the deadline") }), ["sess-open"], Date.now() - 1), new Set());
 });
 
 test("historyReadable admits only callers that read with a person's read token", () => {

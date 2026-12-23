@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { SelfhostConfig } from "../config.js";
 import { ReadCursorExpiredError, UpstreamError } from "../relayhistory.js";
 import { MCP_READER_HEADER } from "../session-read.js";
-import { isRecord, unsupportedReason, WORKSPACE_ATTESTATION_HEADER, type HistoryIdentity, type HistoryRead } from "../sessions/history.js";
+import { isRecord, unsupportedReason, upstreamReadFailure, WORKSPACE_ATTESTATION_HEADER, type HistoryIdentity, type HistoryRead } from "../sessions/history.js";
 import type { AccessReply, AccessRequest } from "../sessions/access.js";
 
 /**
@@ -148,9 +148,11 @@ export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIde
     // reported (relayfacts tells a disabled flag from other refusals).
     if(response.status===501) return {status:"unsupported",reason:await unsupportedReason(response)};
     if(!response.ok) {
-      await response.body?.cancel().catch(()=>{});
-      if(response.status===410 && cursor) throw new ReadCursorExpiredError();
-      throw new UpstreamError("read",response.status);
+      if(response.status===410 && cursor) {
+        await response.body?.cancel().catch(()=>{});
+        throw new ReadCursorExpiredError();
+      }
+      throw await upstreamReadFailure(response);
     }
     if(response.headers.get(WORKSPACE_ATTESTATION_HEADER)!==identity.workspaceId) {
       await response.body?.cancel().catch(()=>{});

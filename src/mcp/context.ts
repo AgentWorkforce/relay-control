@@ -1,3 +1,4 @@
+import type { ShepherdGithub } from "../shepherd/read-app.js";
 import type { CursorCloudDeps } from "./cursor-cloud.js";
 import type { MemoryPolicy } from "@agent-relay/spawn-placement";
 import type { CapyBindings } from "../capy/bindings.js";
@@ -9,9 +10,10 @@ import type { SelfhostConfig } from "../config.js";
 import { ReadCursorExpiredError, UpstreamError } from "../relayhistory.js";
 import { readWorkspaceHistory } from "../sessions/history.js";
 import { accessViaSessionRead, readViaSessionRead } from "./session-read-reader.js";
-import type { AccessDeps } from "../sessions/access.js";
+import type { AccessDeps, AccessTransport } from "../sessions/access.js";
 import { DESKTOP_MCP_SCOPE, DESKTOP_MCP_TOKEN } from "../auth/desktop-mcp-credentials.js";
 import { mcpReaderMarker } from "../session-read.js";
+import { fencedTransport } from "../sessions/audience-fence.js";
 import { MCP_HISTORY_SCOPE } from "./oauth/protocol.js";
 import type { EncryptionKeyring } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
@@ -25,6 +27,10 @@ import type { CustomerSupportConnection } from "./customer-support.js";
 import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
 import type { RelayLaunchCheck } from "./relay-launch-check.js";
+import type { ActionClass, ApprovalEnvironment } from "../delegation/scope.js";
+import type { RedeemResult } from "../delegation/service.js";
+import type { SessionShareService } from "../sessions/share-service.js";
+import type { ConnectStore } from "../connect/store.js";
 
 export type McpWorkspace = {
   id: string;
@@ -38,6 +44,9 @@ export type McpWorkspace = {
 export type McpMember = { userId: string; email: string; name: string | null };
 
 /** Everything one MCP request's tools may use. Built after admission. */
+import type { TaskGithub } from "./relay-task-github.js";
+import type { SessionVisibility } from "./relay-task-visibility.js";
+
 export type McpContext = {
   principal: Principal;
   workspace: McpWorkspace;
@@ -45,6 +54,10 @@ export type McpContext = {
   role: WorkspaceRole;
   /** Site origin citations link to (the dashboard or public origin the request arrived on). */
   origin: string;
+  /** Exact public origins this installation accepts for one-session share links. */
+  shareLinkOrigins?: readonly string[];
+  /** Dashboard address selected for this request's configured site. */
+  shareDashboardUrl?: string;
   /** Owners can decide approval requests and answer inbox questions on this install. */
   approvalsPageEnabled: boolean;
   /** The URL this request was served at. */
@@ -53,6 +66,11 @@ export type McpContext = {
   now?: () => Date;
   chatEventsEndpoint?: string;
   desktopCall: DesktopCallContext;
+  /** Server-bound exact bearer recheck. Scoped worker inbox transactions fail
+   * closed if the runtime did not supply this credential adapter. */
+  verifyRequesterCredential?: (tx: SqlExecutor) => Promise<boolean>;
+  /** This request is tools/list. A desktop-managed chat is not offered a choice of actor there. */
+  listingTools?: boolean;
   /** Present only after the MCP-only OAuth resolver admits its exact resource. */
   oauth?: McpOAuthConnection;
   /**
@@ -72,6 +90,19 @@ export type McpContext = {
   slashy?: boolean;
   /** The rules source for get_agent_rules (docs/agent-rules.md); absent for staff read grants. */
   agentRules?: AgentRules;
+  /**
+   * Relay Tasks PR/CI reads (src/mcp/relay-task-github.ts): GitHub through the
+   * workspace's GitHub connection when it has one, else the public API.
+   */
+  taskGithub?: TaskGithub;
+  /** Only assigned Events chats. Never a Relay Tasks or launch credential. */
+  shepherdGithub?: ShepherdGithub;
+  /**
+   * Relay task answers' caller-scoped session visibility (the sessions Reader
+   * as this person). Absent means unavailable: every session-bearing agent
+   * reference in a task answer is hidden (fail closed).
+   */
+  taskVisibility?: SessionVisibility;
   /** Cursor cloud agent runs (./cursor-cloud.ts); present only for OAuth contexts when the feature is on. */
   cursorCloud?: CursorCloudDeps;
   customerSupport?: CustomerSupportConnection;
@@ -98,6 +129,7 @@ export type McpContext = {
   /** relay_messaging: the participant store, its key envelope, and the Relaycast client. */
   relay: {
     database: Database;
+    sharePersonalOriginAvailable?: (executor: Pick<SqlExecutor, "query">) => Promise<boolean>;
     keyring: EncryptionKeyring;
     client: RelaycastClient;
     /** The Mcp-Session-Id header, when the client sent one. */
@@ -119,6 +151,9 @@ export type McpContext = {
      */
     gateClient?: RelaycastClient;
   };
+  /** Redeem the exact approved action as this authenticated MCP request's own Relay identity. */
+  redeemOwnerApproval?: (input: { recipientAgentId: string; recipientToken: string; approvalId: string;
+    action: { class: ActionClass; target: string }; targetEnvironment?: ApprovalEnvironment }) => Promise<RedeemResult>;
   /** Amp control (SELFHOST_AMP_ENABLED); absent when the feature is off. */
   amp?: AmpDeps;
   /** Replicas agents (SELFHOST_REPLICAS_ENABLED); absent when the feature is off. */
@@ -127,6 +162,8 @@ export type McpContext = {
   webhookInbox?: AgentLinkDeps;
   /** Agent launch tools (SELFHOST_FEATURES launch); false or absent when the feature is off. */
   launch?: boolean;
+  /** Isolated Connect rooms, selected by SELFHOST_FEATURES. */
+  connect?: { store: ConnectStore; publicOrigin: string };
   /** Factory sessions (SELFHOST_FACTORY_ENABLED); absent when the feature is off. */
   factory?: FactoryMcpDeps;
   /**
@@ -135,6 +172,10 @@ export type McpContext = {
    * person's own exchanged session with rth:read; see sessionAccessDeps.
    */
   sessionAccess?: AccessDeps;
+  /** One-session link service, admitted only for a person when the feature and check are available. */
+  sessionShares?: SessionShareService;
+  /** Recheck the admitted connection's history scope before each share tool call. */
+  shareScope?: () => boolean;
   /** Internal native send resolver; absent until a complete Capy module is mounted. */
   capy?: Pick<CapyBindings, "agentFor">;
   /** Explicit exact-grant reply permits; never the native resolver or a persona pin. */
@@ -155,15 +196,41 @@ export class SharedSessionsToolError extends Error {
   }
 }
 
+/**
+ * Read API 501 reasons an agent can act on. Every other reason is named in the
+ * generic message so the agent, the read audit and support see which view the
+ * backend refused instead of a bare "unsupported_by_backend".
+ */
+const UNSUPPORTED_REASON_MESSAGES: Record<string, string> = {
+  agent_filter_not_ready:
+    "Agent session search is not activated on this installation yet (unsupported_by_backend: agent_filter_not_ready). " +
+    "An administrator must run the one-time agent-catalog activation. Until then, find the sessions with " +
+    "list_session_summaries or search_shared_sessions query text.",
+};
+/**
+ * A backend code is shown only when it is a plain code (ASCII letters, digits
+ * and underscores, as in `param_includeAgentName`), never arbitrary upstream text.
+ */
+const REASON_CODE = /^[A-Za-z0-9_]{1,64}$/u;
+
+/** The public message for a 501 reason. Own keys only: `constructor` or `__proto__` is just an unlisted code. */
+function unsupportedMessage(reason: string): string {
+  if (Object.hasOwn(UNSUPPORTED_REASON_MESSAGES, reason)) return UNSUPPORTED_REASON_MESSAGES[reason]!;
+  return REASON_CODE.test(reason)
+    ? `The selected backend does not support this view (unsupported_by_backend: ${reason}).`
+    : "The selected backend does not support this view (unsupported_by_backend).";
+}
+
 /** The read API answered 501 for this view; `reason` is its code (see unsupportedReason). */
 export class BackendUnsupportedError extends SharedSessionsToolError {
   constructor(readonly reason: string) {
-    super("The selected backend does not support this view (unsupported_by_backend).");
+    super(unsupportedMessage(reason));
     this.name = "BackendUnsupportedError";
   }
 }
 
 export const UNAVAILABLE_MESSAGE = "Shared session history is temporarily unavailable. Please try again.";
+export const INDEXING_MESSAGE = "This session is still being indexed. Try again in a minute.";
 const ATTESTATION_MESSAGE =
   "Workspace-scoped shared session history is not available yet. Please try again later.";
 
@@ -262,6 +329,7 @@ export function historyReader(
           throw new SharedSessionsToolError(ATTESTATION_MESSAGE);
         }
         if (options.timeoutMessage && error.status === 504) throw new SharedSessionsToolError(options.timeoutMessage);
+        if (error.reason === "session_partial") throw new SharedSessionsToolError(INDEXING_MESSAGE);
         console.error("[selfhost-mcp] History read failed", { stage: error.stage, upstreamStatus: error.status ?? null });
       }
       throw new SharedSessionsToolError(UNAVAILABLE_MESSAGE);
@@ -283,6 +351,8 @@ export function sessionAccessDeps(
   workspace: McpWorkspace,
   callerToken: string,
   members: () => Promise<McpMember[]>,
+  scopedWorkspace?: () => Promise<boolean>,
+  database?: Database,
 ): AccessDeps {
   const identity = {
     userId: principal.userId,
@@ -293,7 +363,12 @@ export function sessionAccessDeps(
     readerKind: "mcp" as const,
   };
   const marker = mcpReaderMarker(config.sessionReadApi.secret);
-  return { send: request => accessViaSessionRead(config, identity, request, marker), members };
+  const direct: AccessTransport = request => accessViaSessionRead(config, identity, request, marker);
+  // With the default-audience ledger on, every write commits its fence first (audience-fence.ts).
+  const send = config.sessionAudience && database
+    ? fencedTransport({ db: database, orgId: workspace.organizationId, workspaceId: workspace.id, userId: principal.userId }, direct)
+    : direct;
+  return { send, members, ...(scopedWorkspace ? { scopedWorkspace } : {}) };
 }
 
 export function toolError(error: unknown, options: { correlationId?: string } = {}) {

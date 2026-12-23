@@ -92,17 +92,27 @@ export function workGroupsCursor(query: URLSearchParams): string | undefined | n
  * read token, and refuses any reply whose X-Relayhistory-Workspace-Id is not
  * that workspace. There is no fallback to any broader read.
  *
- * "Not configured" is the `session_access` capability's condition
- * (sessionAccessConfigured plus a read API URL), so a 501 here agrees with
- * what GET /api/v1/capabilities advertises.
+ * Direct Readers can opt in to this read only. It still uses the existing
+ * person-bound token and membership checks. Session access stays separate.
  */
+export const WORK_GROUPS_TEAM_SCOPED = "team_scoped_sessions";
+
 export async function readWorkGroups(
   config: SelfhostConfig,
   identity: HistoryIdentity,
   cursor: string | undefined,
+  options: { teamScoped?: () => Promise<boolean> } = {},
 ): Promise<WorkGroupsOutcome> {
-  if (!sessionAccessConfigured(config) || !config.sessionReadApi?.url || !config.relayhistoryUrl) {
+  const direct = config.directReaderWorkGroups && !config.relaygatePublicUrl &&
+    config.sessionReadMcpReads && config.sessionReadApi?.mintReaderKind === false;
+  if ((!direct && !sessionAccessConfigured(config)) || !config.sessionReadApi?.url || !config.relayhistoryUrl) {
     return workGroupsUnsupported();
+  }
+  // A direct Reader never applies per-session access, so a team-scoped
+  // workspace (docs/team-scoped-sessions.md) reads work groups only through
+  // relaygate. An error deciding counts as scoped.
+  if (direct && !sessionAccessConfigured(config) && (await (options.teamScoped?.() ?? Promise.resolve(false)).catch(() => true))) {
+    return workGroupsUnsupported(WORK_GROUPS_TEAM_SCOPED);
   }
   const params = new URLSearchParams();
   if (cursor !== undefined) params.set("cursor", cursor);
