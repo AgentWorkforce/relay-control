@@ -29,8 +29,14 @@ this feature. The task ledger and memory remain authoritative.
    verified automatic replies. Ordinary outbound message text, provider
    payloads, raw tool arguments and results, and owner-approval tools are
    excluded. Scrubbing is defense in depth. Never put secrets in a note.
-5. Confirm relay_events_status.session_history in the actual chat and an
-   unattended wake. Check mode, session_id, delivery.pending, delivery.failed
+   The first successful callback read queues one get_event activity record
+   under the primary identity, including reads by a pinned secondary or a
+   rotating session. The record excludes the callback proof and event data.
+   This is best effort after the read commits. A History outage does not
+   prevent a read, and a repeated read does not retry capture.
+5. Confirm relay_events_status.session_history in the interactive chat.
+   Verify unattended reads separately through History and wake progress.
+   Check mode, session_id, delivery.pending, delivery.failed
    and delivery.last_admitted_at. A configured mode only confirms capture.
    Record a unique synthetic note twice with the same key, kind, source and
    summary. Reuse a key only for the same logical note. Check the native

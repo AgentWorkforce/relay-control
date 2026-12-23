@@ -234,9 +234,13 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
     ]);
   if (claim)
     await tx.query("UPDATE shepherd_wake_claims SET session_hash=$2 WHERE token_hash=$1", [row.token_hash, claimSession]);
-  if (claim)
-    await tx.query("UPDATE mcp_chat_events SET wake_read_at=coalesce(wake_read_at,$2) WHERE id=$1", [row.event_id, service.clock()]);
-  return { binding, row, event };
+  // Only the first committed read can produce History activity, including
+  // when the callback is retried or the transport is shared.
+  const firstRead = claim && (await tx.query(
+    "UPDATE mcp_chat_events SET wake_read_at=$2 WHERE id=$1 AND wake_read_at IS NULL RETURNING id",
+    [row.event_id, service.clock()],
+  )).rows.length === 1;
+  return { binding, row, event, firstRead };
 }
 
 const reply = z.strictObject({
@@ -269,6 +273,7 @@ export async function wakeTool(
     if (tool === "get_event") {
       const input = z.strictObject({ eventId: z.string().regex(/^evt_w[a-f0-9]{32}$/) }).parse(args);
       failure = "read_error";
+      const started = service.clock();
       const read = await service.withGrant(oauth, (tx) =>
         lookup(tx, service, context, session, { token: input.eventId }, named),
       );
@@ -283,6 +288,22 @@ export async function wakeTool(
             },
           ],
         };
+      }
+      // Callback reads bypass the interactive RPC recorder. Keep proof,
+      // arguments and event data out of History, even in messages mode.
+      if (read.firstRead && read.binding.historySync) {
+        try {
+          await service.withGrant(oauth, async (tx, _grant, now) => {
+            const records = toolRecords(
+              { ...read.binding, organizationId: context.workspace.organizationId },
+              "get_event", {}, { result: { isError: false } }, started, now,
+            );
+            await enqueueHistory(tx, read.binding, records, now, service.keyring, service.historyOrigin,
+              read.row.relaycast_workspace_id);
+          });
+        } catch {
+          console.warn("[shepherd-history] wake read capture unavailable");
+        }
       }
       // Grant-locked snapshot, rechecked under the sender lock before the
       // external write. replied_at records a reservation, not a receipt.
