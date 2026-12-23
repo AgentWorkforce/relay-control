@@ -1,5 +1,6 @@
 import { pilotOpen, requirePilotWorker } from "./worker-pilot.js";
-import { decryptSecret } from "../crypto.js";
+import { admitFollowUp, settleEffect, type Effect } from "./effect-fence.js";
+import { decryptSecret, hashSecret } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
 import type { ChatEventsWorker } from "../mcp/chatgpt-events/worker.js";
 import { replyPreference, verifiedMember } from "../mcp/chatgpt-events/replies.js";
@@ -93,26 +94,58 @@ export async function verifyManualReceipt(db: Database, transport: FollowUpTrans
 export async function deliverFollowUp(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp,
   pinnedSubscription: (tx:SqlExecutor,b:ShepherdBinding,now:Date) => Promise<string | undefined>,
   signal: AbortSignal, now?: Date) {
+  // Keep the authorized target, epoch and request immutable across awaits.
+  b = { ...b, wakeSubscriptionIds: b.wakeSubscriptionIds?.slice() };
+  item = { ...item };
   const root=await dispatchRoot(db,transport,b,item,signal,"follow-up",now);
   if (!root) return;
   const {row,via,token,conversation}=root;
-  const attempt = await db.transaction(async tx => {
+  const prepared = await db.transaction(async tx => {
     const at = now ?? new Date();
     if (!await pinnedSubscription(tx, b, at)) return;
     const current = await authorize(tx, b, item, at, "follow-up");
     if (!current || current.token_ciphertext !== row.token_ciphertext || current.relaygate_agent_id !== row.relaygate_agent_id ||
         current.relaycast_workspace_id !== row.relaycast_workspace_id) return;
-    return reserveFollowUp(tx, b, item, at);
+    const attempt = await reserveFollowUp(tx, b, item, at);
+    if (!attempt) return;
+    const request = {
+      parentId: item.parent, idempotencyKey: "shepherd-follow-up:" + attempt.id,
+      text: `Please report progress or blockers on task ${item.taskId}, generation ${attempt.generation}. Reply with the next status report (sequence ${attempt.sequence} or later). Omit private details.`,
+    };
+    if (b.writerEpoch === undefined) return {attempt, request};
+    const writer = {binding:b, epoch:b.writerEpoch};
+    const effect: Effect = {
+      id: attempt.id, taskId: item.taskId, generation: attempt.generation, kind: "follow_up",
+      target: item.recipient,
+      payloadHash: hashSecret(JSON.stringify(["follow-up-v1", row.relaycast_workspace_id, row.relaygate_agent_id,
+        conversation.id, item.name, item.revision, request])),
+    };
+    await admitFollowUp(tx, writer, effect);
+    return {attempt, request, fence:{writer, effect}};
   }, signal);
-  if (!attempt) return;
+  if (!prepared) return;
+  const {attempt, request, fence} = prepared;
   if (item.pilotRoot && b.workerPilot) {
     if (!pilotOpen(b,new Date())) return;
     signal=AbortSignal.any([signal,AbortSignal.timeout(Math.max(0,Date.parse(b.workerPilot.expiresAt)-Date.now()))]);
   }
   signal.throwIfAborted();
-  const sent = await via.replyToMessage({token, signal, parentId:item.parent, idempotencyKey:"shepherd-follow-up:"+attempt.id,
-    text:`Please report progress or blockers on task ${item.taskId}, generation ${attempt.generation}. Reply with the next status report (sequence ${attempt.sequence} or later). Omit private details.`});
-  if (sent.conversationId !== conversation.id || !/^[1-9]\d{0,19}$/.test(sent.message.id))
+  const sent = await via.replyToMessage({token, signal, ...request});
+  const id = sent.message.id;
+  if (sent.conversationId !== conversation.id || !/^[1-9]\d{0,19}$/.test(id))
     throw new Error("Unverified follow-up receipt");
-  await db.transaction(tx => completeFollowUp(tx, b, item.taskId, attempt, sent.message.id, now ?? new Date()));
+  if (fence) {
+    // An HTTP response alone never clears the writer hold. Independently
+    // prove this exact reply in the already verified DM thread.
+    const reply = await via.getMessage(token, id, signal);
+    if (reply?.id !== id || reply.agentId !== b.agentId || reply.threadId !== request.parentId)
+      throw new Error("Unverified follow-up sender or thread");
+    const page = await via.listMessages(token, conversation.id, {signal, limit:1, before:String(BigInt(id)+1n)});
+    if (!page.messages.some(m => m.id === id && m.sender === b.agentName && m.text === request.text))
+      throw new Error("Unverified follow-up content");
+  }
+  await db.transaction(async tx => {
+    await completeFollowUp(tx, b, item.taskId, attempt, id, now ?? new Date());
+    if (fence) await settleEffect(tx, fence.writer, fence.effect, "sent", "relay-reply:" + id);
+  });
 }

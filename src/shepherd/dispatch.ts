@@ -15,6 +15,7 @@ export const dispatchInput = z
   .strict();
 
 export async function runShepherdDispatch(context: McpContext, scope: LedgerScope, raw: unknown, now: Date) {
+  if (scope.writerEpoch !== undefined) throw new RelayTaskError(403, "writer_transport_disabled");
   // OAuth participants on gate-only installs cannot invoke the launch API.
   // Refuse before reserving so the ledger does not show a phantom attempt.
   if (context.relay.gateClient) throw new RelayTaskError(403, "gate_oauth_launch_refused");

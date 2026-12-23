@@ -28,6 +28,9 @@ const binding = z.strictObject({
   historySync: z.enum(["activity","messages"]).optional(),
   workflow: z.enum(["pulls","branches"]).optional(),
   workerPilot: workerPilot.optional(),
+  // Server pin only. Never infer the current epoch from a database read.
+  writerEpoch: z.string().regex(/^[1-9][0-9]{0,18}$/)
+    .refine(value => BigInt(value) <= 9223372036854775807n).optional(),
   mode: z.enum(["observe","lead"]).default("observe"),
   targets: z.array(z.strictObject({ node: label, harness: label,
     cwd: z.string().startsWith("/").max(512).refine(p => !p.split("/").includes("..")) })).max(16).default([]),
@@ -40,6 +43,8 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
     const rows = z.array(binding).max(100).parse(JSON.parse(raw));
     const used = new Set<string>();
     for (const row of rows) {
+      if (row.writerEpoch !== undefined && (row.mode !== "lead" || !row.wakeSubscriptionIds?.length ||
+          row.automationIdentityIds.length || row.workerPilot || row.wakeOnlyIdentityId || row.targets.length)) throw Error();
       if (row.workerPilot) {
         const pilot = row.repo==="AgentWorkforce/relay-control" ? ["relay-control","pulls"] :
           row.repo==="AgentWorkforce/relay-app" ? ["relay-app","branches"] : undefined;
@@ -55,7 +60,7 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
       if (row.wakeOnlyIdentityId) ids.push(row.wakeOnlyIdentityId);
       for (const key of [...(row.wakeSubscriptionIds ?? []),...ids.map(value => value.toLowerCase()),
         row.workspaceId+":name:"+row.agentName.toLowerCase(), row.workspaceId+":agent:"+row.agentId,
-        row.workspaceId+":repo:"+row.repoId,row.workspaceId+":slug:"+row.repo.toLowerCase()]) {
+        row.workspaceId.toLowerCase()+":repo:"+row.repoId,row.workspaceId+":slug:"+row.repo.toLowerCase()]) {
         if (used.has(key)) throw Error();
         used.add(key);
       }

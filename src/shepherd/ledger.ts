@@ -1,3 +1,4 @@
+import { requireDispatchWriter } from "./effect-fence.js";
 import { pilotDenied, pilotKeys, pilotOpen, pilotStamp, pilotText, requirePilotWorker, reserved, type PilotScope } from "./worker-pilot.js";
 import { ownerEvidence } from "./owner-inbox.js";
 import { hashSecret } from "../crypto.js";
@@ -11,6 +12,8 @@ import { RelayTaskError, TASK_TREE_MAX_DEPTH } from "../mcp/relay-task-input.js"
 /** Server-derived binding. Only the trusted caller may construct this, after
  * checking membership, configured assignment, named inbox and OAuth grant. */
 export type LedgerScope = PilotScope & {
+  writerEpoch?: string;
+  wakeOnlyIdentityId?: string;
   workspaceId: string;
   userId: string;
   repo: string;
@@ -695,9 +698,19 @@ export async function runLedger(
     return offsetPage(result.rows, offset);
   }
   await lockLedger(tx, s);
-  if (input.action === "create") return createTask(tx, s, input, now);
+  if (input.action === "create") {
+    const created = await createTask(tx, s, input, now);
+    if (s.writerEpoch !== undefined) await requireDispatchWriter(tx, s);
+    return created;
+  }
   const r = await load(tx, s, input.taskId, true);
   if (r.revision !== input.revision) fail("revision_conflict");
+  if (s.writerEpoch !== undefined) {
+    await requireDispatchWriter(tx, s, r.id);
+    // A client-sent DM cannot be fenced by verifying a receipt afterwards.
+    if (input.action === "reserve_dispatch" || input.action === "receipt" ||
+        (input.action === "check" && input.followedUp)) throw new RelayTaskError(403, "writer_transport_disabled");
+  }
   const d = r.details;
   const synthetic=!!r.details.pilotStamp;
   if (synthetic) {
@@ -967,6 +980,7 @@ export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: u
   const input = report.parse(raw);
   await lockLedger(tx, s);
   const r = await load(tx, s, input.taskId, true);
+  if (s.writerEpoch !== undefined) await requireDispatchWriter(tx, s, r.id);
   if (r.details.ownerRequestId || (await ownerEvidence(tx, s, [r], now))(r).pending) fail("owner_request_pending");
   if (r.details.pilotStamp) {
     await requirePilotTask(tx,s,r,now);
@@ -1182,6 +1196,9 @@ export async function prepareLaunch(
   await lockLedger(tx, s);
   const r = await load(tx, s, input.taskId, true);
   if (r.revision !== input.revision) fail("revision_conflict");
+  // Even lifecycle checks may trigger remote reconciliation. Require a
+  // fenced native journal before exposing any launch operation to a writer.
+  if (s.writerEpoch !== undefined) throw new RelayTaskError(403, "writer_transport_disabled");
   if (r.details.pilotStamp || s.workerPilot) pilotDenied();
   if (input.action === "spawn") {
     if (r.owner_agent_name || r.spawn_id) fail("task_not_unassigned");

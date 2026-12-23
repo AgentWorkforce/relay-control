@@ -4,8 +4,8 @@ import test from "node:test";
 import { PostgresDatabase, type Database } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { hashSecret } from "../src/crypto.js";
-import type { ShepherdBinding } from "../src/shepherd/bindings.js";
-import { advanceWriter, beginEffect, freezeWriter, installWriter, reserveEffect, settleEffect,
+import { parseShepherds, type ShepherdBinding } from "../src/shepherd/bindings.js";
+import { advanceWriter, admitFollowUp, beginEffect, freezeWriter, installWriter, reserveEffect, settleEffect,
   type Effect, type Writer } from "../src/shepherd/effect-fence.js";
 import { PGliteDatabase } from "./support/harness.js";
 
@@ -34,6 +34,25 @@ async function setup(db: Database) {
     db.transaction(tx => settleEffect(tx, writer, e, outcome, receipt));
   return { w, b, reserve, settle };
 }
+
+test("writer epochs are explicit primary lead config only, never a client dispatch option", async () => {
+  const setup = {...binding(), wakeSubscriptionIds:["sub_"+"a".repeat(32)]};
+  const parse = (extra:object) => parseShepherds(JSON.stringify([{...setup,...extra}]))[0]!;
+  assert.equal(parse({}).writerEpoch,undefined);
+  assert.equal(parse({writerEpoch:"1"}).writerEpoch,"1");
+  for (const writerEpoch of ["", "0", "01", "-1", "9223372036854775808", 1, null]) {
+    assert.throws(()=>parse({writerEpoch}),/Invalid/);
+  }
+  for (const patch of [{mode:"observe"}, {wakeSubscriptionIds:undefined}, {automationIdentityIds:[randomUUID()]},
+    {targets:[{node:"host",harness:"test",cwd:"/test"}]}, {wakeOnlyIdentityId:randomUUID()}])
+    assert.throws(()=>parse({...patch,writerEpoch:"1"}),/Invalid/);
+  const { dispatchInput, runShepherdDispatch } = await import("../src/shepherd/dispatch.js");
+  const input = {action:"status",taskId:randomUUID(),revision:0};
+  assert.equal(dispatchInput.safeParse({...input,writerEpoch:"1"}).success,false);
+  for (const action of ["spawn","status","release"])
+    await assert.rejects(runShepherdDispatch({} as never,parse({writerEpoch:"1"}),{...input,action},new Date()),
+      /writer_transport_disabled/);
+});
 
 test("effect fence refuses stale identities, changed intents and uncertain transfers", async t => {
   const db = new PGliteDatabase();
@@ -134,6 +153,14 @@ test("Postgres serializes competing starts, freezes, receipts and activation", {
     for (const r of results) if (r.status === "rejected") assert.match(String(r.reason), failure);
   }
   await oneWinner([installWriter(db, b), installWriter(db, b)], /writer_exists/);
+  const reminder = { ...operation(), kind: "follow_up" as const };
+  const admit = (effect: Effect) => db.transaction(tx => admitFollowUp(tx,
+    {binding:{...b,writerEpoch:"1"},epoch:"1"}, effect));
+  await oneWinner([admit(reminder), admit({...reminder,id:randomUUID()})], /unresolved_effect/);
+  const winner = (await db.query<{effect_id:string}>(
+    "SELECT effect_id FROM shepherd_effects WHERE task_id=$1 AND state='sending'", [reminder.taskId])).rows;
+  assert.equal(winner.length,1);
+  await settle({...reminder,id:winner[0]!.effect_id},"relay-reply:42");
   await oneWinner([reserve(e), reserve(e)], /effect_exists/);
   let transportCalls = 0;
   const start = async () => { await beginEffect(db, w, e, authorized); transportCalls++; };
