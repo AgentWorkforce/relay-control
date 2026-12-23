@@ -31,7 +31,8 @@ concurrency:
 jobs:
   validate:
     name: Validate immutable release request
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # Release jobs run on GitHub-hosted runners only; CI_LINUX_RUNNER is for secret-free test jobs.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       image: ${{ steps.identity.outputs.image }}
@@ -222,7 +223,8 @@ jobs:
     name: Notify Agent Relay release candidate
     needs: [validate, publish]
     if: ${{ needs.publish.result == 'success' && github.ref == 'refs/heads/main' }}
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # Holds the infra dispatch App key: GitHub-hosted only.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
