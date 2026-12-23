@@ -282,11 +282,14 @@ refuses with `400 workspace_mismatch` when they differ.
   - deleting the workspace.
 
   The worker pushes `{ mode: "off" }`, with no people, to that engine workspace at the acknowledged generation plus
-  one. Then it forgets the retirement (`messaging_policy.sync.retired`). The change itself never waits on the engine:
-  the route only asks the worker to push the retirement soon. A `409` means someone pushed there since, and a `404`
-  means the engine workspace is gone. A Control workspace bound to that Relaycast id again owns whatever policy it
+  one, expecting the acknowledged generation (`expectedGeneration`). Then it forgets the retirement
+  (`messaging_policy.sync.retired`). The change itself never waits on the engine: the route only asks the worker to
+  push the retirement soon. A `409` means someone pushed there since, at any generation where the engine has
+  compare-and-set (`cause` `generation_mismatch` when below the retirement's), and a `404` means the engine
+  workspace is gone. A Control workspace bound to that Relaycast id again owns whatever policy it
   holds now, so the retirement is not pushed. In all three cases the retirement is dropped
-  (`messaging_policy.sync.retirement_dropped`, `cause` `newer_generation`, `not_found` or `bound`).
+  (`messaging_policy.sync.retirement_dropped`, `cause` `newer_generation`, `generation_mismatch`, `not_found` or
+  `bound`).
   Other failures back off as below, and a retirement is given up after 50 attempts
   (`messaging_policy.sync.retirement_given_up`). A rebound workspace starts again from "never pushed" on its new
   Relaycast id, and is verified there first.
@@ -313,17 +316,53 @@ refuses with `400 workspace_mismatch` when they differ.
   - **A person, team, allow or guest id.** These are Control's own uuids, so this cannot happen with valid data.
     If one ever did, the push fails with `over_limit:id`. It does not skip the person. A skipped person's agents
     would become unowned, and an unowned recipient is open to anyone. The engine keeps its last policy instead.
-- **Whose policy the engine holds.** The engine accepts any higher generation, so a `409` alone cannot reveal another
-  writer: a PUT above a foreign policy would overwrite it silently. The worker therefore tracks what it may have
-  stored there itself:
-  - **Before each PUT**, it writes the generation it is about to send (`sent_generation`, and the Relaycast id in
-    `sent_relaycast_workspace_id`) under its lease. If the lease is gone it sends nothing.
-  - **"Ours"** is the highest of what the engine acknowledged and what was sent there.
-  - **Right before each PUT**, the worker reads the engine's `GET .../messaging-policy`. It does this on every PUT,
-    with no caching window, so another writer's policy is never missed between reads. A generation above "ours" was
-    written by someone else: a policy on a Relaycast id never pushed from here, a write after this Control's last
-    push, or a restore of Control's database. The worker does not push. It logs `messaging_policy.sync.foreign`,
-    fails with `foreign_policy` and waits the longest backoff.
+- **Whose policy the engine holds.** The engine accepts any higher generation, so a `409 stale_generation` alone
+  cannot reveal another writer: a PUT above a foreign policy would overwrite it silently. Every push is therefore a
+  compare-and-set (relaycast#802, relaycast `docs/messaging-policy.md`, "Compare-and-set (`expectedGeneration`)"):
+  it carries `expectedGeneration`, and the engine applies it only if it holds exactly that generation (`0`: nothing
+  stored). Otherwise it answers `409 generation_mismatch` with what it holds, and writes nothing. The worker tracks
+  what it may have stored there itself:
+  - **Acknowledged** (`acked_generation`, "confirmed"): the generation the engine answered `200` for on this
+    Relaycast id, or `0`.
+  - **Sent** (`sent_generation`, with the Relaycast id in `sent_relaycast_workspace_id`): written under the lease
+    before each PUT, and never lowered while an earlier push may still be in flight. If the lease is gone the
+    worker sends nothing. A definite refusal (`409`, another `3xx` or `4xx`) puts the record back; no answer (a
+    timeout, a dropped connection, a `5xx`) leaves it, because the engine may hold that push.
+  - **"Ours"** is the higher of the two.
+  - **Right before each PUT**, the worker reads the engine's `GET .../messaging-policy`, with no caching window. A
+    generation above "ours" was written by someone else: a policy on a Relaycast id never pushed from here, a write
+    after this Control's last push, or a restore of Control's database. The worker does not push. It logs
+    `messaging_policy.sync.foreign`, fails with `foreign_policy` and waits the longest backoff.
+
+  **What the push expects.** `expectedGeneration` is the generation this Control knows the engine holds as its own
+  write, never one it only recorded as sent:
+  - **The engine holds the acknowledged generation, or less** (a reset or restore): expect exactly what it holds. A
+    write that lands between the read and the PUT makes the PUT a mismatch, however its generation compares with the
+    push's.
+  - **The engine holds more than acknowledged, up to "sent"**: perhaps this Control's push whose answer was lost,
+    perhaps another writer that happened to land there. Only the engine can tell. The push expects the acknowledged
+    generation, which the engine no longer holds. The engine answers an identical replay (same generation, same
+    body) with `200 replayed: true` before it checks `expectedGeneration`, so a retry of the lost push converges,
+    and anything else is a mismatch. The retry is the same body only if the workspace did not change since. So each
+    replica also keeps in memory the last push it got no answer for, and replays it byte for byte, with its own
+    `expectedGeneration`, when the engine holds its generation. Once that replay is acknowledged, the next pass
+    pushes the change, expecting it. After a restart that memory is gone: a lost push followed by a change is a
+    mismatch, so the worker stops on `foreign_policy` rather than guess.
+  - **Adopted** (below): expect exactly what was read, a deliberate overwrite of that write and of nothing written
+    since.
+
+  A push is always newer than what it expects: if the workspace's generation is not, it is moved past first.
+
+  **On `409 generation_mismatch`** the engine wrote nothing, and the sent record is put back. The worker logs
+  `messaging_policy.sync.generation_mismatch` with the engine's generation and mode. If the push expected what the
+  read found, someone wrote in between: the worker reads the engine again, once, and decides as above (a
+  generation above "ours" is `foreign_policy`; its own lost push, if remembered, is replayed). A second mismatch,
+  or a mismatch of a push that expected less than the read found, fails with `foreign_policy:generation_mismatch`
+  and waits the longest backoff. Nothing is overwritten: that is the operator's call.
+
+  This closes the two overwrite races of relay-control#663 on engines with relaycast#802: a writer landing between
+  the read and the PUT, at a generation between "ours" and the push's own, and a sent record left too high by a
+  crash or a lost answer, which used to make a foreign write at or below it count as this Control's.
 
   The operator decides: if the policy may be replaced, `POST /api/v1/workspaces/{id}/messaging-policy/sync/adopt`
   with the bootstrap bearer (audited as `messaging_policy.sync.adopt`) lets the next push move past it, once.
@@ -331,14 +370,24 @@ refuses with `400 workspace_mismatch` when they differ.
   and agent-owner digest. It is recorded only while the workspace is still bound to that Relaycast id. If it was
   rebound or deleted during the PUT, nothing is acknowledged. Instead, that engine workspace gets a retirement one
   above the generation just pushed (`messaging_policy.sync.rebound_during_push`). `acked_generation` only ever grows.
-  On `409 stale_generation` the engine did not take the push, so the record of what was sent is put back. Then it
-  depends on what the engine holds:
+  `409 generation_mismatch` is handled as above. On `409 stale_generation` (an engine without compare-and-set, or a
+  push not newer than the engine's) it depends on what the engine holds:
   - **At or below "ours".** This is this Control's own earlier push, for example one whose acknowledgement was lost,
     held at the same generation with another body. The worker moves the workspace's generation past it and pushes
     once more. A second `409` fails with `stale_generation` and waits for the backoff.
   - **Above "ours".** Someone wrote between the read and the PUT: `foreign_policy`, as above.
 
   Any other failure backs off: 10 seconds, doubling per consecutive failure up to 5 minutes.
+- **Engines without compare-and-set.** An engine older than relaycast#802 validates the body strictly and refuses
+  the field with `400 invalid_request`, `Unrecognized key: "expectedGeneration"`, writing nothing. The engine client
+  then sends the same push once more without it, logs `messaging_policy.sync.engine_without_compare_and_set` once,
+  and sends later pushes without the field, so no extra round trip is paid. It tries the field again once an hour
+  (`MESSAGING_POLICY_CAS_REPROBE_MS`) and after every restart, and logs
+  `messaging_policy.sync.engine_compare_and_set_available` when an upgraded engine takes it. Any other `400`,
+  including one that refuses an `expectedGeneration` value, is a refusal (`rejected`), never a reason to drop the
+  field. On such an engine the pre-PUT read is the only guard, so both races of #663 remain there: upgrade the
+  engine before relying on the sync where anything else writes the policy. `messaging_policy.sync.pushed` says which
+  kind of push it was (`compare_and_set`).
 - **Older engines.** An engine older than relaycast#787 answers `404` on the route. So does a workspace whose stored
   Relaycast id is not on the engine. A failure that needs an upgrade or an operator waits the full 5 minutes at once:
   `engine_not_found`, `foreign_policy`, `key_mismatch`, `key_rejected`, `shared_binding` and `over_limit`. Each failure is logged once
@@ -420,7 +469,8 @@ are `engine_not_found`, `unauthorized`, `rejected`, `unavailable`, `timeout`, `u
 > standing. As senders they count as non-members: under `enforce`, a person whose scope is `teams` or `only` hears
 > from them only through the engine's reply exception.
 
-1. Upgrade the engine to a version with relaycast#787, then set `SELFHOST_MESSAGING_POLICY_SYNC=true`. Each bound
+1. Upgrade the engine to a version with relaycast#787 (relaycast#802 for compare-and-set; above), then set
+   `SELFHOST_MESSAGING_POLICY_SYNC=true`. Each bound
    workspace is verified and its engine policy read once. Nothing is pushed while every mode is `off`, unless the
    engine already held a policy there that is not `off`.
 2. Set one workspace to `audit` with the bootstrap bearer (`PATCH /messaging-policy {"mode":"audit"}`). Check `sync`
@@ -438,7 +488,8 @@ Migration 0166 is expand only. It holds no token or message content, and no exis
 
 - `workspace_messaging_policy_sync`: one row per workspace the sync worker picked up. It holds:
   - the Relaycast workspace, generation, mode and agent-owner digest last acknowledged, and when;
-  - the generation last sent and the Relaycast workspace it went to, written before each PUT;
+  - the generation last sent and the Relaycast workspace it went to, written before each PUT (the compare-and-set
+    added no column: the push a replica got no answer for is kept in its memory only);
   - the Relaycast workspace the stored key was verified for, and the one whose engine policy was checked while off;
   - the operator's one-time adopt flag and the last push's owned and ambiguous agent counts;
   - the last attempt, the last error code, consecutive failures and the backoff;
