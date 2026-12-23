@@ -1033,6 +1033,8 @@ export async function verifyDesktopIdentity(input: {
   userId: string;
   relaycastWorkspaceId: string;
   row: DesktopIdentityRow;
+  /** Claude v2 needs authenticated rename markers on both the sender and its original link. */
+  requireClaudeBinding?: boolean;
   /** Only the internal native Codex DM selector may authenticate this role. */
   allowCodexSender?: boolean;
   /** Self-host workspace id, logged with a rejected gate identity when known. */
@@ -1066,7 +1068,10 @@ export async function verifyDesktopIdentity(input: {
     }
     const [whoami, remote] = await Promise.allSettled([
       input.gate.whoami(token),
-      input.client.getAgent(input.relaycastApiKey, row.agentName),
+      // A name lookup can refer to a replacement. For Claude v2, read
+      // markers through the same credential as the gate identity proof.
+      input.requireClaudeBinding ? input.gate.authenticatedAgent(token)
+        : input.client.getAgent(input.relaycastApiKey, row.agentName),
     ]);
     if (whoami.status === "rejected") {
       if (refused(whoami.reason)) {
@@ -1085,12 +1090,19 @@ export async function verifyDesktopIdentity(input: {
       [who.agentId !== row.agentRemoteId, "whoami_agent_id"],
       [who.name !== row.agentName, "whoami_name"],
       [who.userId !== null && who.userId !== input.userId, "whoami_user_id"],
-      [carded !== null && carded !== row.agentRemoteId, "card_relaygate_agent_id"],
+      [(input.requireClaudeBinding || carded !== null) && carded !== row.agentRemoteId, "card_relaygate_agent_id"],
+      [!!input.requireClaudeBinding && remote.value?.name !== row.agentName, "authenticated_name"],
+      [!!input.requireClaudeBinding && !!remote.value && "workspaceId" in remote.value &&
+        remote.value.workspaceId !== null && remote.value.workspaceId !== input.relaycastWorkspaceId, "authenticated_workspace"],
     ]);
     if (failed) {
       return reject(DESKTOP_IDENTITY_MESSAGES.gone, { reason: failed === "whoami_user_id" ? "not_owned" : "unverified", check: failed });
     }
-    return verifiedLink(row, token, remote.value?.metadata);
+    const verified = verifiedLink(row, token, remote.value?.metadata);
+    if (input.requireClaudeBinding && remote.value && "status" in remote.value && remote.value.status === "released") {
+      return { ...verified, released: true };
+    }
+    return verified;
   }
   let agent;
   try {
@@ -1154,7 +1166,7 @@ export async function linkedDesktopIdentity(input: {
   const refuse = () => new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.unverified);
   if ((result.rows[0]?.native_session_kind === "claude_bound") !== Boolean(binding)) throw refuse();
   const actor = await verifyDesktopIdentity({ keyring: input.keyring, client: input.client,
-    allowCodexSender: input.nativeSession.kind === "codex_sender" && input.allowCodexSender === true,
+    requireClaudeBinding: Boolean(binding), allowCodexSender: input.nativeSession.kind === "codex_sender" && input.allowCodexSender === true,
     ...(input.gate ? { gate: input.gate } : {}),
     ...(input.relaycastApiKey !== undefined ? { relaycastApiKey: input.relaycastApiKey } : {}),
     ...(input.log ? { log: input.log } : {}),
@@ -1168,7 +1180,7 @@ export async function linkedDesktopIdentity(input: {
     return actor;
   }
   const digest = createHash("sha256").update(binding.toolUseId).update(Buffer.from([0])).update(actor.token).digest("base64url");
-  if (binding.agentId !== actor.agentId || !secureEqual(digest, binding.credentialDigest) ||
+  if (actor.released || binding.agentId !== actor.agentId || !secureEqual(digest, binding.credentialDigest) ||
       !actor.markersKnown || actor.forwardingTo) throw refuse();
   if (binding.linkAddress === actor.address) {
     if (actor.aliasOf) throw refuse();
@@ -1178,7 +1190,7 @@ export async function linkedDesktopIdentity(input: {
     const original = await findDesktopIdentityByAddress(input.database, input.workspaceId, input.userId, binding.linkAddress);
     if (!original || original.sourceId !== row.sourceId || original.relaycastWorkspaceId !== row.relaycastWorkspaceId ||
         actor.aliasOf !== original.agentName) throw refuse();
-    const stable = await verifyDesktopIdentity({ ...input, row: original, allowCodexSender: false });
+    const stable = await verifyDesktopIdentity({ ...input, row: original, allowCodexSender: false, requireClaudeBinding: true });
     if (!stable.markersKnown || stable.forwardingTo !== actor.name) throw refuse();
   }
   // A snapshot may change while the external identity checks are in flight.

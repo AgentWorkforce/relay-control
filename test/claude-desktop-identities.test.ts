@@ -850,6 +850,14 @@ test("Desktop v2 snapshot binds argument and handed-off Claude calls to the curr
       { tuid: id, extra: { ...claims(id), ...invalid } }));
     assert(result.body.error || result.body.result?.isError, JSON.stringify(result.body));
   }
+  alias.status = "released";
+  const releasedId = toolUseId();
+  const released = await rpc(env.origin, parent.accessToken, await call("send_relay_message", args,
+    { tuid: releasedId, extra: claims(releasedId) }));
+  assert.equal(released.body.result?.isError, true);
+  assert.ok(!JSON.stringify(released.body).includes(alias.token));
+  assert.equal(env.world.messages.size, writes);
+  alias.status = "online";
   const staleId = toolUseId();
   assert.equal((await hand({ attestation: await sign("send_relay_message", staleId, { extra: claims(staleId) }) })).status, 204);
   env.world.rotateToken(alias.name);

@@ -40,6 +40,10 @@ agent ID, original link address and an unpadded base64url SHA-256 digest of
 the UTF-8 tool-use ID, a zero byte and the current sender token. Actor resolution
 checks the signed binding against the synced credential. A verified original
 address can identify the chat on join while the current sender handles its DM.
+A released sender cannot act. On gate-only installs, version 2 reads each
+side's rename markers through its authenticated gate token. The agent name
+and `metadata.relaygate.agent_id` must match the verified gate identity. A
+missing stamp on either side requires repair before sending.
 A legacy version 1 proof continues to work for a legacy snapshot. Once the
 native row requires version 2, an outstanding version 1 proof cannot act as it.
 
