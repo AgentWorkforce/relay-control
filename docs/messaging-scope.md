@@ -353,7 +353,14 @@ refuses with `400 workspace_mismatch` when they differ.
 
   A push is always newer than what it expects: if the workspace's generation is not, it is moved past first.
 
-  **On `409 generation_mismatch`** the engine wrote nothing, and the sent record is put back. The worker logs
+  A different mode at the acknowledged generation counts as foreign even if Control has local edits.
+  An adoption is spent when the worker records its one PUT under the lease. During adoption or recovery
+  from an engine reset, a conflict, uncertain response or crash after that record leaves
+  `foreign_policy:cas_race` in the sync status. The winner may still be below the last acknowledgement.
+  Inspect the live policy and binding, then adopt again only if that policy may be replaced. Automatic
+  retries stay paused across restarts until a fresh adoption.
+
+  **On other `409 generation_mismatch` responses** the engine wrote nothing, and the sent record is put back. The worker logs
   `messaging_policy.sync.generation_mismatch` with the engine's generation and mode. If the push expected what the
   read found, someone wrote in between: the worker reads the engine again, once, and decides as above (a
   generation above "ours" is `foreign_policy`; its own lost push, if remembered, is replayed). A second mismatch,
