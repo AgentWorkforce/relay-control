@@ -121,7 +121,7 @@ test("watch evidence committed during a GitHub read fences stale terminal states
     // The scan predates task creation, so its observations commit without a revision bump.
     await f.database.transaction(async tx => saveBatch(tx, binding, f.clock(), {
       startedAt, prior: await checkpoint(tx, binding), scan: { errors: [], wrapped: true, next: {}, items: [{
-        key: "pull:4", number: 4, branch, head: state === "closed" ? head : "b".repeat(40), base: "c".repeat(40),
+        key: "pull:4", number: 4, mergeHold: false, branch, head: state === "closed" ? head : "b".repeat(40), base: "c".repeat(40),
         ci: "failing", failedChecks: [], requested: [], unresolved: 0, stale: false, ready: false, errors: [],
       }] },
     }));
