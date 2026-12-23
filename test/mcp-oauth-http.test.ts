@@ -218,6 +218,19 @@ test("bounded public requests, CSRF and per-peer registration limits apply befor
   assert.equal(redirect.searchParams.get("state"),"");
 });
 
+test("consent from the configured dashboard origin is accepted on a split API/dashboard install",async()=>{
+  // Provider sign-in finishes on the dashboard host (relay-control #429), so Connect posts from there.
+  const dashboard="https://app.selfhosted.company";
+  const {module,calls}=harness({resources:[SHARED],oidc:{SELFHOST_DASHBOARD_URL:dashboard+"/"}});
+  const consent={params,decision:"approve",workspace_id:principal.workspaceId,agent_name:"fake-agent"};
+  const approved=(await module.handle(web(API+"/authorize",consent,{origin:dashboard})))!;
+  assert.equal(approved.status,200);
+  assert.equal(new URL((await approved.json()).redirect_to).searchParams.get("code"),"mcpac_fake");
+  calls.length=0;
+  assert.equal((await module.handle(web(API+"/authorize",consent,{origin:"https://evil.example.test"})))!.status,403);
+  assert.equal(calls.includes("code"),false);
+});
+
 test("token, refresh and revocation for known clients never consume the registration limit",async()=>{
   const {module,calls}=harness({resources:[SHARED]});
   for(let index=0;index<500;index++) {

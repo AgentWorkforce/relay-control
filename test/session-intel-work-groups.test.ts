@@ -1,3 +1,4 @@
+import { setWorkspaceAudienceSettings } from "../src/teams/directory-sync.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
@@ -276,6 +277,42 @@ test("is rate limited per user and workspace", async (t) => {
   const limited = await env.get();
   assertError(limited, 429, "rate_limited");
   assert.ok(Number(limited.headers.get("retry-after")) > 0);
+});
+
+test("direct Reader opt-in keeps the caller binding without reader_kind and requires MCP reads", async (t) => {
+  const env = await setup(t);
+  env.config.sessionReadApi.mintReaderKind = false;
+  env.config.directReaderWorkGroups = true;
+  env.config.relaygatePublicUrl = "https://gate.example.test";
+  assertError(await env.get(), 501, "unsupported_by_backend", "work_groups_not_configured");
+  env.config.relaygatePublicUrl = null;
+  env.config.sessionReadMcpReads = false;
+  assertError(await env.get(), 501, "unsupported_by_backend", "work_groups_not_configured");
+  assert.equal(env.calls.length, 0);
+  env.config.sessionReadMcpReads = true;
+  env.reply(page("page-one"));
+  const answer = await env.get();
+  assert.equal(answer.status, 200, answer.raw);
+  const mint = JSON.parse(env.calls[0]!.raw);
+  assert.equal("reader_kind" in mint, false);
+  assert.equal(mint.userId, env.org.owner.id);
+  assert.equal(mint.orgId, env.org.id);
+  assert.equal(mint.workspaceId, env.alpha.id);
+  assert.deepEqual(mint.scopes, ["rth:read"]);
+  assert.equal(env.readerCalls()[0]!.authorization, `Bearer ${READ_TOKEN}`);
+});
+
+test("a team-scoped workspace never reads work groups from a direct Reader", async (t) => {
+  const env = await setup(t);
+  env.config.sessionReadApi.mintReaderKind = false;
+  env.config.directReaderWorkGroups = true;
+  env.config.relaygatePublicUrl = null;
+  await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: true });
+  env.reply(page("page-one"));
+  assertError(await env.get(), 501, "unsupported_by_backend", "team_scoped_sessions");
+  assert.equal(env.calls.length, 0);
+  await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: false });
+  assert.equal((await env.get()).status, 200);
 });
 
 test("answers 501 work_groups_not_configured when session access or the Reader is not configured", async (t) => {

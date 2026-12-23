@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test, { type TestContext } from "node:test";
@@ -220,9 +221,12 @@ async function setup(t: TestContext, deployment: Pick<SelfhostConfig, "defaultSh
     assert.equal(issued.status, 200);
     return issued.body.access_token as string;
   };
-  const ownerToken = await login(org.body.owner.id as string);
-  const adminToken = await login(await addMember("admin@acme.test", "admin"));
-  const memberToken = await login(await addMember("member@acme.test", "member"));
+  const ownerId = org.body.owner.id as string;
+  const adminId = await addMember("admin@acme.test", "admin");
+  const memberId = await addMember("member@acme.test", "member");
+  const ownerToken = await login(ownerId);
+  const adminToken = await login(adminId);
+  const memberToken = await login(memberId);
   const accessMe = (token: string) => request(origin, `/api/v1/workspaces/${workspaceId}/access/me`, { token });
   const capturePath = `/api/v1/organizations/${organizationId}/capture-policy`;
   const workspacePolicyPath = `/api/v1/organizations/${organizationId}/workspace-policy`;
@@ -241,9 +245,11 @@ async function setup(t: TestContext, deployment: Pick<SelfhostConfig, "defaultSh
     assert.equal(exchanged.status, 200);
     return exchanged.body;
   };
+  const lookup = (members: unknown, token = INTROSPECT_SECRET, path = "/internal/v1/auth/capture-policy") =>
+    request(origin, path, { method: "POST", token, body: { members } });
   return {
-    origin, database, organizationId, workspaceId, ownerToken, adminToken, memberToken,
-    accessMe, capturePath, workspacePolicyPath, introspect, exchangeFor,
+    origin, database, organizationId, workspaceId, ownerToken, adminToken, memberToken, ownerId, adminId, memberId,
+    accessMe, capturePath, workspacePolicyPath, introspect, exchangeFor, lookup,
   };
 }
 
@@ -353,4 +359,44 @@ test("route: both values unset, access/me serves exactly the stored policies to 
     assert.deepEqual(me.body.workspace_policy, storedV2);
     assert.deepEqual((await env.introspect(token)).body.capture_policy, saved.body);
   }
+});
+
+test("capture policy lookup: each person's policy exactly as introspection serves it, for the sessions pipeline only", async (t) => {
+  const env = await setup(t, { defaultSharingMode: "selected", sharingModeOverrideRoles: ["owner"] });
+  const org = env.organizationId;
+  const nobody = randomUUID();
+  const ask = async () => (await env.lookup([
+    { user: env.memberId, org }, { user: env.ownerId, org }, { user: env.adminId, org }, { user: nobody, org },
+    { user: env.memberId, org: randomUUID() },
+  ])).body.members as { user: string; org: string; role: string | null; capture_policy: unknown }[];
+
+  // Nothing saved yet: the deployment default, projected by role (the owner is an override role).
+  let members = await ask();
+  assert.deepEqual(members.map((m) => m.role), ["member", "owner", "admin", null, null]);
+  assert.equal(members[0]!.user, env.memberId);
+  assert.deepEqual(members[0]!.capture_policy, (await env.introspect(env.memberToken)).body.capture_policy);
+  assert.deepEqual(members[1]!.capture_policy, (await env.introspect(env.ownerToken)).body.capture_policy);
+  assert.deepEqual(members[2]!.capture_policy, (await env.introspect(env.adminToken)).body.capture_policy);
+  assert.deepEqual(members.slice(3).map((m) => m.capture_policy), [null, null]);
+
+  // Saved "new": members get sharing_mode_since, the override owner gets neither.
+  const saved = await request(env.origin, env.capturePath, { method: "PUT", token: env.ownerToken, body: { settings: { sharing_mode: "new" } } });
+  assert.equal(saved.status, 200);
+  members = await ask();
+  assert.deepEqual(members[0]!.capture_policy, (await env.introspect(env.memberToken)).body.capture_policy);
+  assert.equal((members[0]!.capture_policy as { sharing_mode_since?: string }).sharing_mode_since, saved.body.sharing_mode_since);
+  assert.deepEqual(members[1]!.capture_policy, (await env.introspect(env.ownerToken)).body.capture_policy);
+  assert.equal((members[1]!.capture_policy as { sharing_mode_since?: string }).sharing_mode_since, undefined);
+
+  // The live role: a member who leaves gets null.
+  await env.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [env.memberId]);
+  assert.deepEqual((await env.lookup([{ user: env.memberId, org }])).body.members, [{ user: env.memberId, org, role: null, capture_policy: null }]);
+
+  for (const bad of [undefined, [], [{ user: "x", org }], [{ user: nobody }], [{ user: nobody, org: null }], [null],
+    Array.from({ length: 101 }, () => ({ user: nobody, org }))]) {
+    assert.equal((await env.lookup(bad)).status, 400);
+  }
+  assert.equal((await env.lookup([{ user: nobody, org }], "wrong-secret-wrong-secret-wrong-secret")).status, 401);
+  assert.equal((await env.lookup([{ user: nobody, org }], env.ownerToken)).status, 401);
+  assert.equal((await env.lookup([{ user: nobody, org }], INTROSPECT_SECRET, "/cloud/internal/v1/auth/capture-policy")).status, 404);
 });

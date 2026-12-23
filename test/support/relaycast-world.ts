@@ -61,11 +61,17 @@ export function createRelaycastWorld(roster: unknown[]) {
   const nodesHistory = { unsupported: false };
   /** Native spawn/release invocations. `spawnOutcome` decides how the next spawn completes. */
   const invocations = new Map<string, Record<string, any>>();
-  const spawnOutcome = { mode: "ready" as "ready" | "pending" | "failed" | "rejected" };
+  const spawnOutcome = { mode: "ready" as "ready" | "pending" | "failed" | "rejected",
+    /** More fields the node's answer to a ready spawn carries (a current node's approval profile). */
+    output: {} as Record<string, unknown> };
   /** How the next agent-token exact release ends: stop the worker, or fail and leave it running. */
   const releaseOutcome = { mode: "completed" as "completed" | "failed" };
+  /** How a workspace-key exact release ends: done, or sent to a node that never acts on it. */
+  const workspaceReleaseOutcome = { mode: "completed" as "completed" | "pending" };
   /** Workspace leaders patterns per workspace key (PUT/GET /v1/workspace/leaders). */
   const leaderPatterns = new Map<string, string[]>();
+  const leaderIds = new Map<string, Set<string>>();
+  const leaderAudit: Array<{ agent_id: string; agent_name: string; action: string; no_op: boolean; timestamp: string }> = [];
   /** The Relaycast workspace id the by-message proof reports. */
   const deliveryWorkspace = { id: "rw_primary" };
 
@@ -76,8 +82,8 @@ export function createRelaycastWorld(roster: unknown[]) {
   function syncRoster(): void {
     roster.splice(0, roster.length, ...[...agents.values()].map(rosterEntry));
   }
-  function addAgent(name: string, metadata: Record<string, unknown> = {}): Agent {
-    const agent = { id: `ag_${next()}`, name, type: "agent", metadata, token: `at_${name}_${next()}`, status: "online" };
+  function addAgent(name: string, metadata: Record<string, unknown> = {}, type = "agent"): Agent {
+    const agent = { id: `ag_${next()}`, name, type, metadata, token: `at_${name}_${next()}`, status: "online" };
     agents.set(name, agent);
     syncRoster();
     return agent;
@@ -160,6 +166,18 @@ export function createRelaycastWorld(roster: unknown[]) {
       agent.workspaceKey = bearer;
       return ok({ id: agent.id, name: agent.name, token: agent.token }, 201);
     }
+    if ((method === "POST" || method === "DELETE") && path === "/v1/workspace/leaders/self") {
+      if (!caller || workspace || !caller.workspaceKey) return fail(403, "agent_token_required");
+      const key = caller.workspaceKey!;
+      const ids = leaderIds.get(key) ?? new Set<string>();
+      const action = method === "POST" ? "add" : "remove";
+      const no_op = action === "add" ? ids.has(caller.id) : !ids.has(caller.id);
+      if (action === "add") ids.add(caller.id); else ids.delete(caller.id);
+      leaderIds.set(key, ids);
+      const event = { agent_id: caller.id, agent_name: caller.name, action, no_op, timestamp: new Date().toISOString() };
+      leaderAudit.push(event);
+      return ok(event);
+    }
     if (method === "PUT" && path === "/v1/workspace/leaders" && workspace) {
       const given = body?.patterns;
       if (!Array.isArray(given) || given.length > 64) return fail(400, "invalid_request");
@@ -207,7 +225,7 @@ export function createRelaycastWorld(roster: unknown[]) {
       if (spawnOutcome.mode === "ready") {
         const worker = addAgent(input.name, { fleet: { invocation_id: id, node_id: node.id } });
         invocation.status = "completed";
-        invocation.output = { name: worker.name, spawned: true, ready: true };
+        invocation.output = { ...spawnOutcome.output, name: worker.name, spawned: true, ready: true };
       } else if (spawnOutcome.mode === "failed") {
         invocation.status = "failed";
         invocation.error = "spawn_failed: harness exited (token at_secret)";
@@ -215,9 +233,10 @@ export function createRelaycastWorld(roster: unknown[]) {
       invocations.set(id, invocation);
       return once(ok({ invocation_id: id, status: invocation.status === "completed" ? "dispatched" : invocation.status }, 202));
     }
-    if ((match = /^\/v1\/actions\/(spawn|release)\/invocations\/([^/]+)$/.exec(path)) && method === "GET" && caller) {
+    if ((match = /^\/v1\/actions\/(spawn|release)\/invocations\/([^/]+)$/.exec(path)) && method === "GET") {
+      // As the engine's requireSender: the workspace key may read any invocation of the workspace.
       const invocation = invocations.get(decodeURIComponent(match[2]!));
-      if (!invocation || invocation.caller_id !== caller.id) return fail(404, "not_found");
+      if (!invocation || (caller && invocation.caller_id !== caller.id)) return fail(404, "not_found");
       return ok(invocation);
     }
     if (method === "POST" && path === "/v1/agents/release-exact" && caller) {
@@ -238,6 +257,7 @@ export function createRelaycastWorld(roster: unknown[]) {
       const agent = agents.get(body!.name);
       if (!agent) return fail(404, "agent_not_found");
       if (agent.id !== body!.expected_agent_id) return fail(409, "agent_identity_conflict");
+      if (workspaceReleaseOutcome.mode === "pending") return once(ok({ invocation_id: `inv_${next()}`, status: "dispatched" }));
       agents.delete(agent.name);
       syncRoster();
       return once(ok({ status: "completed" }));
@@ -263,11 +283,23 @@ export function createRelaycastWorld(roster: unknown[]) {
       agent.token = `at_${agent.name}_${next()}`;
       return ok({ agent_id: agent.id, token: agent.token });
     }
+    if ((match = /^\/v1\/agents\/([^/]+)\/revoke-token$/.exec(path)) && method === "POST" && workspace) {
+      const agent = agents.get(decodeURIComponent(match[1]!));
+      if (!agent) return fail(404, "agent_not_found");
+      if (agent.id !== body!.expected_agent_id) return fail(409, "agent_identity_conflict");
+      agent.token = `revoked_${next()}`;
+      return ok({ audit_id: `aud_${next()}` });
+    }
     if (method === "GET" && path === "/v1/agents" && workspace) {
       // The roster; with `names`, the engine's bounded lookup of those names only.
       const names = query.getAll("names");
       const entries = [...agents.values()].map(rosterEntry);
       return ok(names.length ? entries.filter(entry => names.includes(entry.name)) : entries);
+    }
+    if ((match = /^\/v1\/agents\/([^/]+)$/.exec(path)) && method === "DELETE" && workspace) {
+      if (!agents.delete(decodeURIComponent(match[1]!))) return fail(404, "agent_not_found");
+      syncRoster();
+      return ok(null);
     }
     if ((match = /^\/v1\/agents\/([^/]+)$/.exec(path)) && method === "GET" && workspace) {
       const agent = agents.get(decodeURIComponent(match[1]!));
@@ -308,7 +340,7 @@ export function createRelaycastWorld(roster: unknown[]) {
     }
     if (method === "GET" && path === "/v1/dm/conversations" && caller) {
       return ok(conversations.filter(item => item.participants.includes(caller.name)).map(item => ({
-        id: item.id, type: "1:1", participants: item.participants.map(agent_name => ({ agent_name })) })));
+        id: item.id, type: "1:1", participants: item.participants.map(agent_name => ({ agent_name, agent_id: agents.get(agent_name)?.id })) })));
     }
     if ((match = /^\/v1\/dm\/([^/]+)\/messages$/.exec(path)) && method === "GET" && caller) {
       const conversation = conversations.find(item => item.id === match![1] && item.participants.includes(caller.name));
@@ -319,8 +351,12 @@ export function createRelaycastWorld(roster: unknown[]) {
       return ok(rows.slice(-limit).reverse());
     }
     if (method === "GET" && path === "/v1/deliveries" && caller) {
-      return ok(deliveries.filter(row => row.agent === caller.name && !row.acked).map(row => ({
-        id: row.id, conversation_id: row.message.conversation_id, reason: row.reason, channel_id: row.message.channel_id, message: row.message })));
+      const cursor = Number(query.get("after_seq") ?? 0), limit = Number(query.get("limit") ?? 100);
+      return ok(deliveries.map((row, index) => ({ row, seq: index + 1 }))
+        .filter(({ row, seq }) => row.agent === caller.name && !row.acked && seq > cursor).slice(0, limit)
+        .map(({ row, seq }) => ({
+          id: row.id, seq, conversation_id: row.message.conversation_id, reason: row.reason, channel_id: row.message.channel_id, message: row.message,
+        })));
     }
     if ((match = /^\/v1\/deliveries\/by-message\/([^/]+)$/.exec(path)) && method === "GET" && caller) {
       // Relaycast #543: only this token's own pending delivery of the message;
@@ -416,7 +452,7 @@ export function createRelaycastWorld(roster: unknown[]) {
 
   return {
     quoteRedactions, agents, conversations, messages, deliveries, channels, subscriptions, bodies, handle, addAgent,
-    nodes, everyStateNodesFailures, nodesHistory, invocations, spawnOutcome, releaseOutcome, leaderPatterns, deliveryWorkspace,
+    nodes, everyStateNodesFailures, nodesHistory, invocations, spawnOutcome, releaseOutcome, workspaceReleaseOutcome, failures, leaderPatterns, leaderIds, leaderAudit, deliveryWorkspace,
     /** An agent's unacknowledged deliveries. */
     pending(agent: string) {
       return deliveries.filter(row => row.agent === agent && !row.acked);
