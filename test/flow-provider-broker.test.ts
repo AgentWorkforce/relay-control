@@ -502,6 +502,18 @@ test("an active admin can approve and run an ordinary repository, while a member
     code: "flow_repository_forbidden",
   });
   await cp.db.query(
+    "UPDATE organization_memberships SET role='guest' WHERE organization_id=$1 AND user_id=$2",
+    [cp.org.id, cp.identity.userId],
+  );
+  await assert.rejects(cp.providers.allow(input, true), {
+    code: "flow_repository_forbidden",
+  });
+  assert.equal(
+    (await cp.post("repository/admit", { ...cp.identity, repository: repo }))
+      .status,
+    403,
+  );
+  await cp.db.query(
     "UPDATE organization_memberships SET role='admin' WHERE organization_id=$1 AND user_id=$2",
     [cp.org.id, cp.identity.userId],
   );

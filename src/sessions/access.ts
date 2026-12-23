@@ -66,6 +66,27 @@ export type AccessDeps = {
   send: AccessTransport;
   /** Current members of the caller's organization. */
   members: () => Promise<AccessMember[]>;
+  /**
+   * True when the workspace has team-scoped sessions on
+   * (docs/team-scoped-sessions.md). A raw change may then only narrow group
+   * reads, and a reset is refused; adding a group goes through the validated
+   * audience call. A throwing check means scoped (fail closed). Absent means
+   * not scoped: only the audience and group-share calls, which validate the
+   * groups themselves, leave it out. Every raw route must pass it.
+   */
+  scopedWorkspace?: () => Promise<boolean>;
+  /**
+   * The caller's authenticated workspace and its current published directory
+   * version, for a raw change that names neither. relaygate lets the session
+   * owner and a `sessionAccessNarrowers` member (a workspace owner or admin)
+   * write only with both, and checks the version in the same transaction as
+   * the write. Asked only after relaygate showed the caller the card, so a
+   * caller denied the card never publishes the directory. The workspace is
+   * never taken from the client. null (a confirmed session access
+   * administrator) or absent: the change is sent as given, so an
+   * administrator's change does not bind the session to this workspace.
+   */
+  directory?: (sessionId: string) => Promise<{ workspaceId: string; directoryVersion: number } | AccessFailure | null>;
 };
 
 export type Perm = "r" | "w" | "rw";
@@ -88,6 +109,28 @@ export type AccessPolicy = {
   label: string | null;
   updatedAt: string | null;
 };
+
+/**
+ * The caller's own powers on a session's access card, as relaygate's GET card
+ * reports them (`actor`):
+ * - `admin`: a session access administrator (`sessionAccessAdmins`, an
+ *   installation operator), who may replace, reset and read the history;
+ * - `owner`: the Control user who owns the session, who may narrow it and
+ *   share it by read (groups and people), but not reset or read history;
+ * - `narrower`: a `sessionAccessNarrowers` member (a workspace owner or
+ *   admin), who may only remove or reduce grants and clear group or other bits.
+ * Not the history row's `AccessActor`.
+ */
+export type AccessViewer = "admin" | "owner" | "narrower";
+
+const VIEWERS: readonly string[] = ["admin", "owner", "narrower"];
+
+/**
+ * The GET card: the policy and the caller's powers on it. `viewer` is null
+ * when relaygate did not say (one older than the `actor` field) or said
+ * something unknown; a client then keeps its earlier behaviour.
+ */
+export type AccessCard = { access: AccessPolicy; viewer: AccessViewer | null };
 
 /**
  * The Control person behind a history row: relaygate records a Control person
@@ -145,6 +188,23 @@ export const ACCESS_MESSAGES = {
   not_configured: "Session access management is not available on this installation.",
 } as const;
 
+export const DIRECTORY_UNAVAILABLE = "The workspace directory could not be published. Nothing was changed.";
+
+/**
+ * relaygate's own 400 details for a change that names this workspace (fixed
+ * strings, never caller data), as messages a person can act on.
+ */
+const REFUSED_DETAIL: Record<string, string> = {
+  "session workspace is not attested":
+    "relaygate could not confirm this session belongs to this workspace. Nothing was changed.",
+  "directory group is not in this session workspace":
+    "This session, or one of its workspace groups, belongs to another workspace, so it cannot be changed from here. Nothing was changed.",
+  "directory workspace and version are required":
+    "This change needs the workspace directory. Nothing was changed.",
+  "a retired directory group cannot be added or changed":
+    "A retired workspace group cannot be added or changed. Nothing was changed.",
+};
+
 /** relaygate's limits (SessionAccessPatch). */
 export const MAX_ACCESS_ENTRIES = 64;
 export const MAX_REASON_LENGTH = 200;
@@ -189,11 +249,24 @@ function sessionPath(sessionId: string, suffix = ""): string {
 }
 
 /**
- * Whether a `GET /v1/sessions/{id}/access` answer proves the caller is a
- * session access administrator. Fails closed: a backend without the access
- * routes (relaygate's own `relaygate_route_not_proxied`, or any other server's
- * plain 404 for an unknown path) must not make everyone an administrator.
- * - 200 counts only with `{ access: { sessionId: <the asked id> } }`;
+ * The read relaygate allows only a session access administrator
+ * (`sessionAccessAdmins`): one row of the session's access history. The card
+ * (`GET .../access`) is not that check: relaygate also shows it to the session
+ * owner and to a `sessionAccessNarrowers` member (a workspace owner or admin),
+ * neither of whom may read the session or its history.
+ */
+export function accessAdministratorProbe(sessionId: string): AccessRequest {
+  return { method: "GET", path: sessionPath(sessionId, "/history"), query: new URLSearchParams({ after: "0", limit: "1" }) };
+}
+
+/**
+ * Whether the answer to accessAdministratorProbe proves the caller is a
+ * session access administrator. Fails closed: a narrower or owner (403), a
+ * backend without the access routes (relaygate's own
+ * `relaygate_route_not_proxied`, or any other server's plain 404 for an
+ * unknown path), or any answer not shaped like relaygate's must not make
+ * anyone an administrator.
+ * - 200 counts only with `{ rows: [...] }`, every row naming the asked session;
  * - 404 counts only with relaygate's session-not-found code
  *   `relaygate_not_found` (`{ error: { code } }` or `{ error: "<code>" }`),
  *   because relaygate checks administration before existence;
@@ -201,7 +274,12 @@ function sessionPath(sessionId: string, suffix = ""): string {
  */
 export function confirmsAccessAdministrator(status: number, body: unknown, sessionId: string): boolean {
   if (!isRecord(body)) return false;
-  if (status === 200) return isRecord(body.access) && body.access.sessionId === sessionId;
+  // An empty page names no session. That still counts: only relaygate's
+  // admin-only history route answers this path with `{ rows }`, and a session
+  // with no change yet has no rows.
+  if (status === 200) {
+    return Array.isArray(body.rows) && body.rows.every((row) => isRecord(row) && row.session_id === sessionId);
+  }
   if (status === 404) {
     const code = isRecord(body.error) ? body.error.code : body.error;
     return code === "relaygate_not_found";
@@ -417,6 +495,12 @@ function policyOf(body: unknown, sessionId: string, members: Map<string, AccessM
   };
 }
 
+function viewerOf(body: unknown): AccessViewer | null {
+  return isRecord(body) && typeof body.actor === "string" && VIEWERS.includes(body.actor)
+    ? body.actor as AccessViewer
+    : null;
+}
+
 function snapshotOf(value: unknown, members: Map<string, AccessMember>): AccessSnapshot | null | undefined {
   if (value === null || value === undefined) return null;
   if (!isRecord(value)) return undefined;
@@ -520,18 +604,21 @@ function mapFailure(reply: AccessReply, write: boolean): AccessFailure | null {
   if (status === 409) {
     return { outcome: "conflict", currentVersion: currentVersionOf(body), message: ACCESS_MESSAGES.conflict };
   }
-  if (status === 400) return invalid("relaygate refused the change as invalid");
+  if (status === 400) {
+    const detail = isRecord(body) && typeof body.detail === "string" ? body.detail : "";
+    return invalid(REFUSED_DETAIL[detail] ?? "relaygate refused the change as invalid");
+  }
   // 401 (the read token was refused), 5xx and anything else. A retried write
   // still carries its expectedVersion, so a change that did apply conflicts
   // instead of applying twice.
   return failure("unavailable");
 }
 
-async function readPolicy(
+async function readCard(
   deps: AccessDeps,
   sessionId: string,
   members: Map<string, AccessMember>,
-): Promise<AccessResult<AccessPolicy>> {
+): Promise<AccessResult<AccessCard>> {
   let reply: AccessReply;
   try {
     reply = await deps.send({ method: "GET", path: sessionPath(sessionId) });
@@ -540,8 +627,18 @@ async function readPolicy(
   }
   const failed = mapFailure(reply, false);
   if (failed) return failed;
-  const policy = policyOf((reply as { body: unknown }).body, sessionId, members);
-  return policy ? { outcome: "ok", value: policy } : failure("unavailable");
+  const body = (reply as { body: unknown }).body;
+  const policy = policyOf(body, sessionId, members);
+  return policy ? { outcome: "ok", value: { access: policy, viewer: viewerOf(body) } } : failure("unavailable");
+}
+
+async function readPolicy(
+  deps: AccessDeps,
+  sessionId: string,
+  members: Map<string, AccessMember>,
+): Promise<AccessResult<AccessPolicy>> {
+  const card = await readCard(deps, sessionId, members);
+  return card.outcome === "ok" ? { outcome: "ok", value: card.value.access } : card;
 }
 
 async function writePolicy(
@@ -579,6 +676,18 @@ export async function getAccess(deps: AccessDeps, sessionId: unknown): Promise<A
 }
 
 /**
+ * The card a person opens: the policy and what the caller may do with it
+ * (`viewer`). Writes answer with the policy alone; relaygate reports the
+ * caller's powers only on the GET card.
+ */
+export async function getAccessCard(deps: AccessDeps, sessionId: unknown): Promise<AccessResult<AccessCard>> {
+  if (!validSessionId(sessionId)) return invalid("Invalid session id");
+  const members = await loadMembers(deps);
+  if (!members) return failure("unavailable");
+  return readCard(deps, sessionId, memberIndex(members));
+}
+
+/**
  * Change the policy. `members` and `groups`, when given, replace the current
  * per-person and group lists (relaygate's PATCH replaces `users` and `acl`).
  * Without `expectedVersion` the current version is read first; a stale
@@ -600,10 +709,30 @@ export async function setAccess(deps: AccessDeps, sessionId: unknown, change: Ac
   }
   const index = memberIndex(members);
   let expectedVersion = valid.expectedVersion;
-  if (expectedVersion === undefined) {
+  const scoped = (valid.groups !== undefined || valid.mode !== undefined) && deps.scopedWorkspace
+    ? await deps.scopedWorkspace().catch(() => true) : false;
+  const named = valid.workspaceId === undefined && deps.directory ? deps.directory : undefined;
+  if (expectedVersion === undefined || scoped || named) {
     const current = await readPolicy(deps, sessionId, index);
     if (current.outcome !== "ok") return current;
-    expectedVersion = current.value.version;
+    if (scoped) {
+      const widened = scopedWidening(current.value, valid);
+      if (widened) return invalid(widened);
+    }
+    expectedVersion ??= current.value.version;
+  }
+  if (named) {
+    let directory: Awaited<ReturnType<typeof named>>;
+    try {
+      directory = await named(sessionId);
+    } catch {
+      return { outcome: "unavailable", message: DIRECTORY_UNAVAILABLE };
+    }
+    if (isFailure(directory)) return directory;
+    if (directory) {
+      valid.workspaceId = directory.workspaceId;
+      valid.expectedDirectoryVersion = directory.directoryVersion;
+    }
   }
   // Only opaque user ids go upstream: never an email or a name.
   const body: Record<string, unknown> = {
@@ -618,6 +747,32 @@ export async function setAccess(deps: AccessDeps, sessionId: unknown, change: Ac
   return writePolicy(deps, sessionId, { method: "PATCH", path: sessionPath(sessionId), body }, index);
 }
 
+function permWithin(next: Perm, held: Perm): boolean {
+  return next === held || held === "rw";
+}
+
+/**
+ * In a team-scoped workspace, a raw change may only narrow what groups read:
+ * the mode's group and other digits may lose bits, never gain them, and each
+ * group entry must already be there with at least that perm.
+ */
+export function scopedWidening(current: Pick<AccessPolicy, "mode" | "groups">, next: { mode?: string; groups?: Array<{ gid: number; perm: Perm }> }): string | null {
+  if (next.mode !== undefined) {
+    for (const digit of [1, 2]) {
+      const have = Number(current.mode[digit] ?? "0");
+      const want = Number(next.mode[digit]);
+      if ((want & ~have) !== 0) return "In this workspace, choose a session audience to widen access; mode may only narrow";
+    }
+  }
+  for (const entry of next.groups ?? []) {
+    const held = current.groups.find((group) => group.gid === entry.gid);
+    if (!held || !permWithin(entry.perm, held.perm)) {
+      return "In this workspace, choose a session audience to share with a team or the workspace; groups may only be removed or narrowed";
+    }
+  }
+  return null;
+}
+
 /** Remove the runtime override: authorization follows the policy defaults again. */
 export async function resetAccess(deps: AccessDeps, sessionId: unknown, input: ResetInput): Promise<AccessResult<AccessPolicy>> {
   if (!validSessionId(sessionId)) return invalid("Invalid session id");
@@ -626,6 +781,11 @@ export async function resetAccess(deps: AccessDeps, sessionId: unknown, input: R
   if (typeof reason !== "string") return reason;
   const given = versionOf(input.expectedVersion);
   if (isFailure(given)) return given;
+  // A reset restores the installation defaults, which may read wider than the
+  // audience; in a team-scoped workspace, Private is the way back.
+  if (deps.scopedWorkspace && await deps.scopedWorkspace().catch(() => true)) {
+    return invalid("This workspace has team-scoped sessions. Set the session's audience to Private instead of resetting it.");
+  }
   const members = await loadMembers(deps);
   if (!members) return failure("unavailable");
   const index = memberIndex(members);

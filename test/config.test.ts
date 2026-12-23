@@ -12,6 +12,7 @@ import {
   loadRuntimeDatabaseRole,
   loadSharingModeOverrideRoles,
 } from "../src/config.js";
+import { issuingApprovalEnvironment } from "../src/delegation/scope.js";
 
 const completeEnv = {
   DATABASE_URL: "postgres://control:secret@postgres/control",
@@ -26,6 +27,38 @@ const completeEnv = {
   SELFHOST_ENCRYPTION_KEY_ID: "test-key",
   SELFHOST_ENCRYPTION_KEY: "00".repeat(32),
 };
+
+test("disabled OAuth or Events leaves dormant shepherd signing inputs untouched", () => {
+  const env = {
+    ...completeEnv, SELFHOST_MCP_EVENTS: "on",
+    SELFHOST_SHEPHERD_GITHUB_APP_PRIVATE_KEY_FILE: "/missing-key",
+    SELFHOST_SHEPHERD_GITHUB_APP_ALLOWLIST: "invalid",
+  };
+  assert.equal(loadConfig({ ...env, SELFHOST_MCP_EVENTS: "off" }).shepherdReadApp, null);
+  assert.equal(loadConfig({ ...env, SELFHOST_MCP_OAUTH: "off" }).shepherdReadApp, null);
+  assert.throws(() => loadConfig(env), /SELFHOST_SHEPHERD_GITHUB_APP/);
+});
+
+test("approval environment defaults to production and validates stage names", () => {
+  assert.equal(issuingApprovalEnvironment(completeEnv), "production");
+  assert.equal(issuingApprovalEnvironment({ ...completeEnv, SELFHOST_ENVIRONMENT: "staging" }), "staging");
+  assert.equal(issuingApprovalEnvironment({ ...completeEnv, SELFHOST_ENVIRONMENT: "preview" }), "preview");
+  assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_ENVIRONMENT: "Preview !" }));
+});
+
+test("Cloud's dashboard workspace selector leaves both Control MCP reader modes unchanged", () => {
+  for (const mode of ["true", "false"]) {
+    const env = { ...completeEnv, SESSION_READ_API_MCP_READS: mode };
+    const baseline = loadConfig(env);
+    const selected = loadConfig({
+      ...env,
+      SESSIONS_READ_96BULLS_DASHBOARD_RECORDED_WORKSPACE: "11111111-2222-4333-8444-555555555555",
+    });
+    assert.equal(selected.sessionReadMcpReads, mode === "true");
+    assert.deepEqual(selected.sessionReadApi, baseline.sessionReadApi);
+    assert.equal(selected.relayhistoryUrl, baseline.relayhistoryUrl);
+  }
+});
 
 test("customer support uses an optional complete dedicated service connection, never a customer allowlist", () => {
   assert.equal(loadConfig(completeEnv).customerSupport, null);
@@ -166,6 +199,32 @@ test("SELFHOST_RELAY_NODE_SELF_MINT defaults on and is strictly boolean", () => 
   }
 });
 
+test("SELFHOST_TEAM_SYNC_BACKFILL defaults off and is strictly boolean", () => {
+  assert.equal(loadConfig(completeEnv).teamSyncBackfill, false);
+  for (const off of ["", "  ", "false"]) {
+    assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: off }).teamSyncBackfill, false, off);
+  }
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: "true" }).teamSyncBackfill, true);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: " true " }).teamSyncBackfill, true);
+  for (const bad of ["1", "on", "yes", "TRUE"]) {
+    assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: bad }), /SELFHOST_TEAM_SYNC_BACKFILL/, bad);
+  }
+});
+
+test("SELFHOST_MESSAGING_POLICY_SYNC defaults off, is strictly boolean and needs the internal secret", () => {
+  const { RELAYCAST_INTERNAL_SECRET: _secret, ...withoutSecret } = completeEnv as Record<string, string | undefined>;
+  assert.equal(loadConfig(withoutSecret).messagingPolicySync, false);
+  for (const off of ["", "  ", "false"]) {
+    assert.equal(loadConfig({ ...withoutSecret, SELFHOST_MESSAGING_POLICY_SYNC: off }).messagingPolicySync, false, off);
+  }
+  assert.throws(() => loadConfig({ ...withoutSecret, SELFHOST_MESSAGING_POLICY_SYNC: "true" }), /RELAYCAST_INTERNAL_SECRET/);
+  const withSecret = { ...withoutSecret, RELAYCAST_INTERNAL_SECRET: "i".repeat(32) };
+  assert.equal(loadConfig({ ...withSecret, SELFHOST_MESSAGING_POLICY_SYNC: "true" }).messagingPolicySync, true);
+  for (const bad of ["1", "on", "yes", "TRUE"]) {
+    assert.throws(() => loadConfig({ ...withSecret, SELFHOST_MESSAGING_POLICY_SYNC: bad }), /SELFHOST_MESSAGING_POLICY_SYNC/, bad);
+  }
+});
+
 test("SELFHOST_ENROLLMENT_SELF_RENEWAL defaults on and is strictly boolean", () => {
   assert.equal(loadConfig(completeEnv).enrollmentSelfRenewal, true);
   for (const on of ["", "  ", "true", "1", "on", "TRUE"]) {
@@ -208,6 +267,18 @@ test("the read API mint role is default off and strictly boolean", () => {
   assert.equal(loadConfig({ ...completeEnv, SESSION_READ_MINT_INCLUDE_ROLE: "false" }).sessionReadMintIncludeRole, false);
   assert.equal(loadConfig({ ...completeEnv, SESSION_READ_MINT_INCLUDE_ROLE: "true" }).sessionReadMintIncludeRole, true);
   assert.throws(() => loadConfig({ ...completeEnv, SESSION_READ_MINT_INCLUDE_ROLE: "1" }), /SESSION_READ_MINT_INCLUDE_ROLE/);
+});
+
+test("SELFHOST_SESSION_READ_TIMEOUT_MS defaults to 15000 and is bounded to 1000..58000", () => {
+  assert.equal(loadConfig(completeEnv).sessionReadTimeoutMs, 15_000);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_SESSION_READ_TIMEOUT_MS: "50000" }).sessionReadTimeoutMs, 50_000);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_SESSION_READ_TIMEOUT_MS: " 1000 " }).sessionReadTimeoutMs, 1_000);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_SESSION_READ_TIMEOUT_MS: "58000" }).sessionReadTimeoutMs, 58_000);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_SESSION_READ_TIMEOUT_MS: "" }).sessionReadTimeoutMs, 15_000);
+  for (const bad of ["999", "58001", "0", "-1", "1.5", "15s", "1e4", "abc", "0x3a98"]) {
+    assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_SESSION_READ_TIMEOUT_MS: bad }),
+      /SELFHOST_SESSION_READ_TIMEOUT_MS must be an integer from 1000 to 58000/, bad);
+  }
 });
 
 test("the session erase API is default off and requires its full configuration", () => {

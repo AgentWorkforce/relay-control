@@ -3,16 +3,18 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SelfhostConfig } from "../config.js";
 import { UpstreamError } from "../relayhistory.js";
 import { readerKindOf } from "../session-read.js";
-import { recordedSummary } from "./summary.js";
+import { briefTitleOf, HARNESS_NAME, recordedSummary } from "./summary.js";
 import { handleSessionAccessRoutes } from "./access-routes.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
 import { AGENT_VALUE, agentPrefixTooShort, MAX_AGENT_LENGTH, selectAgent } from "./agent-query.js";
 import {
   isRecord,
   nonEmptyString,
+  openWorkspaceStream,
   readWorkspaceHistory as readHistory,
   UNSUPPORTED_BY_BACKEND,
   type HistoryIdentity,
+  type HistoryRead,
 } from "./history.js";
 
 /**
@@ -62,6 +64,8 @@ const PREFIX = /^\/api\/v1\/workspaces\/([^/]+)\/sessions(?:\/(.*))?$/;
  * self-hosted desktop reads transcripts the same way.
  */
 const REFLEX_EVENTS = /^\/api\/v1\/workspaces\/([^/]+)\/reflex\/sessions\/([^/]+)\/events$/;
+/** The same session's live stream, for Desktop and iPad. */
+const REFLEX_LIVE = /^\/api\/v1\/workspaces\/([^/]+)\/reflex\/sessions\/([^/]+)\/live$/;
 const CONTROL = /[\u0000-\u001f\u007f]/u;
 const DAY_MS = 86_400_000;
 /** Most UTC days RelayHistory serves in one activity or output read. */
@@ -182,6 +186,21 @@ function upstreamShape(message: string): UpstreamError {
   return new UpstreamError("read", undefined, message);
 }
 
+/**
+ * The session's cached brief title from a `/v1/sessions/titles` read, for the
+ * summary route. A backend that does not serve titles for this workspace (501,
+ * including a workspace off the read API's titles allowlist) or at all (404)
+ * gives `null`, never a failed summary. A malformed or misattributed page is
+ * an upstream failure, as every other read here.
+ */
+function sessionTitle(read: HistoryRead | null, source: string, sessionId: string): string | null {
+  if (!read || read.status === "not_found" || read.status === "unsupported") return null;
+  if (read.status !== "ok") throw upstreamShape("Session backend returned invalid brief titles");
+  const title = briefTitleOf(read.body, source, sessionId);
+  if (title === undefined) throw upstreamShape("Session backend returned invalid brief titles");
+  return title;
+}
+
 function sessionPathId(ctx: SessionRouteContext, raw: string): string {
   let sessionId: string;
   try {
@@ -285,6 +304,107 @@ const EVENTS_RULES: Record<string, Rule> = {
   limit: { pattern: /^\d{1,4}$/ },
 };
 
+const LIVE_RULES: Record<string, Rule> = {
+  source: { max: 512 },
+  cursor: { max: 8_192 },
+};
+/** A client that stops reading but stays connected is cut off, so it cannot hold a stream open. */
+const LIVE_STALL_MS = 10_000;
+
+/** Resolves true once the socket drained, false when it closed or stalled. */
+function drained(response: ServerResponse): Promise<boolean> {
+  return new Promise((resolve) => {
+    const settle = (ok: boolean) => {
+      clearTimeout(timer);
+      response.off("drain", onDrain).off("close", onClose);
+      resolve(ok);
+    };
+    const onDrain = () => settle(true);
+    const onClose = () => settle(false);
+    const timer = setTimeout(() => settle(false), LIVE_STALL_MS);
+    response.on("drain", onDrain).on("close", onClose);
+  });
+}
+
+/**
+ * `GET .../sessions/:sessionId/live?source=`: the session's newest events as the
+ * read API stores them, as server-sent events. Each connection lasts about 30
+ * seconds and every reconnect comes back through `workspaceAccess`, so a removed
+ * member stops receiving when the current one ends. A refusal keeps its status
+ * and reason: the client then reads pages, as before this route.
+ */
+async function sessionLive(ctx: SessionRouteContext, workspaceId: string, sessionId: string): Promise<boolean> {
+  const url = new URL(ctx.url);
+  url.searchParams.delete("workspace");
+  const input = query({ ...ctx, url }, LIVE_RULES, ["source"]);
+  const access = await ctx.workspaceAccess(ctx.request, workspaceId);
+  const { response } = ctx;
+  const left = new AbortController();
+  const onClose = () => left.abort();
+  response.on("close", onClose);
+  try {
+    const opened = await openWorkspaceStream(
+      ctx.config,
+      identityOf(access, ctx.request),
+      `/v1/sessions/${encodeURIComponent(sessionId)}/live`,
+      params({ source: input.source, cursor: input.cursor, maxContent: "100000" }),
+      left.signal,
+    );
+    if (!("body" in opened)) {
+      if (opened.retryAfter) response.setHeader("Retry-After", opened.retryAfter);
+      ctx.json(response, opened.status, {
+        error: opened.status === 501 ? UNSUPPORTED_BY_BACKEND : opened.reason,
+        reason: opened.reason,
+        message: "The live stream is not available for this session.",
+      }, true);
+      return true;
+    }
+    const reader = opened.body.getReader();
+    if (response.destroyed) {
+      await reader.cancel().catch(() => {});
+      return true;
+    }
+    response.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "private, no-store",
+      "x-accel-buffering": "no",
+      "x-content-type-options": "nosniff",
+    });
+    response.flushHeaders();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done || response.destroyed) break;
+        if (!response.write(value) && !(await drained(response))) {
+          response.destroy();
+          break;
+        }
+      }
+    } catch {
+      // The upstream broke off mid-stream. The client resumes from its last cursor.
+    } finally {
+      await reader.cancel().catch(() => {});
+      if (!response.writableEnded && !response.destroyed) response.end();
+    }
+    return true;
+  } catch (error) {
+    if (left.signal.aborted) return true;
+    throw error;
+  } finally {
+    response.off("close", onClose);
+  }
+}
+
+async function reflexSessionLive(ctx: SessionRouteContext, match: RegExpExecArray): Promise<boolean> {
+  let workspaceId: string;
+  try {
+    workspaceId = decodeURIComponent(match[1]!);
+  } catch {
+    return false;
+  }
+  return sessionLive(ctx, workspaceId, sessionPathId(ctx, match[2]!));
+}
+
 function eventsLimit(ctx: SessionRouteContext, raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
   const limit = Number(raw);
@@ -324,8 +444,9 @@ async function readSessionEvents(
  * (AgentWorkforce/cloud#6464): RelayHistory's `{sessionId, events, nextCursor}`,
  * events in the order requested, read for exactly the authorized workspace and
  * refused unless the page attests it. A caller's `workspace` selector is
- * discarded, never forwarded. `source` is optional here, as it is upstream:
- * the desktop does not send it.
+ * discarded, never forwarded. `source` is optional here, as it is upstream,
+ * but clients should send it: with it the read is exact for that source
+ * rather than resolved from the session's newest copy.
  */
 async function reflexSessionEvents(ctx: SessionRouteContext, match: RegExpExecArray): Promise<boolean> {
   let workspaceId: string;
@@ -371,6 +492,8 @@ export async function handleSessionRoutes(ctx: SessionRouteContext): Promise<boo
 async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
   const reflex = REFLEX_EVENTS.exec(ctx.path);
   if (reflex && ctx.method === "GET") return reflexSessionEvents(ctx, reflex);
+  const reflexLive = REFLEX_LIVE.exec(ctx.path);
+  if (reflexLive && ctx.method === "GET") return reflexSessionLive(ctx, reflexLive);
   const match = PREFIX.exec(ctx.path);
   if (!match || ctx.method !== "GET") return false;
   let workspaceId: string;
@@ -400,6 +523,10 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     const since = instant(ctx, input.since, "since");
     const until = instant(ctx, input.until, "until");
     const access = await ctx.workspaceAccess(ctx.request, workspaceId);
+    // The directory has a bounded substring filter, not the dashboard's
+    // exact project-id filter. Narrow there first, then retain only exact
+    // ids below, preserving the directory cursor even on an empty page.
+    if (input.project && input.project.length > 200) throw new UnsupportedView("param_project");
     if (input.includeAgentName && !ctx.config.sessionReadApi) {
       throw new UnsupportedView("param_includeAgentName");
     }
@@ -419,9 +546,12 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
       agent,
       cursor: input.cursor,
       source: input.source,
-      project: input.project,
-      since,
-      until,
+      projectContains: input.project,
+      // The directory filters last activity, unlike event reads, and uses
+      // different parameter names. `until` is inclusive on the dashboard;
+      // lastTsBefore is exclusive on the reader (timestamps here are ms).
+      lastTsAfter: since,
+      lastTsBefore: until ? new Date(Date.parse(until) + 1).toISOString() : undefined,
       includeAgentName: input.includeAgentName,
       ...(input.ranking ? { search: "hybrid" } : {}),
     }), { agentFilter: Boolean(agent) });
@@ -432,7 +562,9 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     if (read.status !== "ok" || !Array.isArray(read.body.sessions)) {
       throw upstreamShape("RelayHistory returned an invalid session page");
     }
-    const items = read.body.sessions.map(sessionItem).map((item) =>
+    const items = read.body.sessions.map(sessionItem)
+      .filter(item => !input.project || item.projectId === input.project)
+      .map((item) =>
       input.ranking ? { ...item, sessionURL: citationPath(String(item.sessionId), String(item.source)) } : item);
     const incomplete = read.body.incomplete as { reason: string } | undefined;
     const members = await workspaceMembers(ctx, access.workspace.organizationId);
@@ -615,27 +747,41 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     return true;
   }
 
-  // GET .../sessions/:sessionId/{events|turns|summary|timing|catalog}?source=
+  // GET .../sessions/:sessionId/{events|live|turns|summary|timing|catalog}?source=
   if (segments.length === 2) {
     const sessionId = sessionPathId(ctx, segments[0]!);
     const resource = segments[1];
+    if (resource === "live") return sessionLive(ctx, workspaceId, sessionId);
     if (resource === "summary") {
       const input = query(ctx, { source: { max: 512 }, kind: { values: ["short"] } }, ["source"]);
       const access = await ctx.workspaceAccess(ctx.request, workspaceId);
-      const read = await readWorkspaceHistory(
-        ctx.config,
-        identityOf(access, ctx.request),
-        `/v1/sessions/${encodeURIComponent(sessionId)}/summary`,
-        params({ source: input.source, kind: input.kind ?? "short" }),
-        { allowNotFound: true },
-      );
-      if (read.status === "not_found") {
-        send({ summary: { status: "empty", kind: "short", state: null } });
-        return true;
-      }
-      const summary = recordedSummary(read.body);
+      const identity = identityOf(access, ctx.request);
+      const source = input.source!;
+      // The title read runs beside the summary read; the summary's outcome is
+      // decided first, so a summary answers exactly as it did without a title.
+      const [summaryRead, titleRead] = await Promise.allSettled([
+        readWorkspaceHistory(
+          ctx.config,
+          identity,
+          `/v1/sessions/${encodeURIComponent(sessionId)}/summary`,
+          params({ source, kind: input.kind ?? "short" }),
+          { allowNotFound: true },
+        ),
+        // A source that is not a harness name has no titles key.
+        HARNESS_NAME.test(source)
+          ? readHistory(ctx.config, identity, "/v1/sessions/titles", params({ key: `${source}:${sessionId}` }), {
+            allowNotFound: true,
+          })
+          : Promise.resolve(null),
+      ]);
+      if (summaryRead.status === "rejected") throw summaryRead.reason;
+      const read = summaryRead.value;
+      const summary = read.status === "not_found"
+        ? { status: "empty" as const, kind: "short" as const, state: null }
+        : recordedSummary(read.body);
       if (!summary) throw upstreamShape("Session backend returned an invalid recorded summary");
-      send({ summary });
+      if (titleRead.status === "rejected") throw titleRead.reason;
+      send({ summary, title: sessionTitle(titleRead.value, source, sessionId) });
       return true;
     }
     if (resource === "events") {

@@ -107,6 +107,7 @@ export async function setup(t: test.TestContext, options: {
   trustedProxies?: string | null;
   passwordHasher?: PasswordHasher;
   dashboardUrl?: string;
+  extraSites?: SelfhostConfig["extraSites"];
   /** false: no SMTP and no mailer (SELFHOST_SIGNIN_METHODS=password). */
   smtp?: boolean;
   /** SMTP configured, but every send fails (as with SMTP AUTH disabled at the provider). */
@@ -145,6 +146,7 @@ export async function setup(t: test.TestContext, options: {
     internalServiceToken: null,
     oauthRedirectUrl: `${origin}/api/v1/integrations/oauth/callback`,
     dashboardUrl: options.dashboardUrl ?? `${origin}/`,
+    ...(options.extraSites ? { extraSites: options.extraSites } : {}),
     port: 0,
     host: "127.0.0.1",
     ...(options.enrollmentSelfRenewal === undefined ? {} : { enrollmentSelfRenewal: options.enrollmentSelfRenewal }),

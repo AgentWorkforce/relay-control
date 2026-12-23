@@ -5,28 +5,167 @@ on:
   push:
     branches: [main]
 
+# Never cancel the entire main run. Check the tip before joining a shared
+# job queue, including for delayed push events. Keep PR cancellation separate.
+concurrency:
+  group: control-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
+  # Decides whether this change is documentation only. Docs-only changes skip the Node
+  # shards and the PostgreSQL jobs; "Typecheck and test" still runs typecheck and the
+  # synthetic ledger and still reports, so the required check never goes missing.
+  # Documentation means Markdown at the repository root (except README.md, which ships
+  # in the npm package and the image) or under docs/ or scripts/. Markdown elsewhere is
+  # code, a test input or an image input (agent-rules/ is the runtime rules bundle,
+  # agent/ the deployed lead prompt, examples/ is copied into the assistant-pilot
+  # image), and non-Markdown files under docs/ are served or tested (OpenAPI, JSON
+  # schemas), so they always take the full run.
+  # Diff the tested merge against its immutable PR base. Compare main to a
+  # green ancestor so failed or still-queued code never earns a docs-only skip.
+  # Missing history, API errors and empty diffs all take the full path.
+  changes:
+    name: Check main tip and classify changes
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      main_queue: ${{ steps.tip.outputs.main_queue }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify the change
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          full() { echo "Full run: $1"; echo "docs_only=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          if [ "$EVENT" = pull_request ]; then
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || full "missing base"
+            git merge-base --is-ancestor "$BASE_SHA" HEAD || full "base unavailable"
+            base=$BASE_SHA
+          else
+            base=
+            shas=$(gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=50" \
+              --jq '.workflow_runs[].head_sha') || full "could not list successful main runs"
+            for sha in $shas; do
+              if git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then base=$sha; break; fi
+            done
+            [ -n "$base" ] || full "no successful CI run on an ancestor main commit"
+          fi
+          changed=$(git diff --name-only --no-renames "$base" HEAD) || full "git diff failed"
+          [ -n "$changed" ] || full "no changed files since $base"
+          # Never print PR-controlled file names as workflow commands. Git
+          # quotes embedded newlines and other unusual names, which go full.
+          while IFS= read -r path; do
+            [[ "$path" != README.md && "$path" =~ ^([^/]+|(docs|scripts)/.+)\.md$ ]] || full "non-doc change"
+          done <<< "$changed"
+          echo "Docs-only: skipping the Node shards and PostgreSQL jobs."
+          echo "docs_only=true" >> "$GITHUB_OUTPUT"
+
+      # Last step before queue admission. Before this point every push has
+      # its own run. If the API is unavailable, run in isolation. Re-runs
+      # always bypass this check and use their own group, even on an old SHA.
+      - name: Admit first-attempt main jobs only for the observed tip
+        id: tip
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          if ! tip=$(gh api "repos/$REPOSITORY/git/ref/heads/main" --jq .object.sha) || ! [[ "$tip" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Tip unavailable. Running outside the shared queue."
+            exit 0
+          fi
+          if [[ "$tip" != "$SHA" ]]; then
+            echo "::error::Superseded main push. Re-run this workflow for independent proof of this SHA."
+            exit 1
+          fi
+          echo "main_queue=true" >> "$GITHUB_OUTPUT"
+
+  # Each costly lane keeps its running job and at most one pending main
+  # job. The tip lookup and admission are not atomic. A newer push can
+  # arrive in between. Re-run a displaced tip to obtain green proof.
+  # Check run_attempt again for partial retries reusing changes outputs.
   owner-inbox-parity:
+    needs: changes
+    concurrency:
+      group: control-ci-parity-${{ github.run_attempt == '1' && needs.changes.outputs.main_queue == 'true' && 'main' || github.run_id }}
+      cancel-in-progress: false
     if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
     uses: ./.github/workflows/owner-inbox-parity.yml
     secrets: inherit
+  tests:
+    name: Node tests (${{ matrix.shard }})
+    needs: changes
+    concurrency:
+      group: control-ci-node-${{ matrix.shard }}-${{ github.run_attempt == '1' && needs.changes.outputs.main_queue == 'true' && 'main' || github.run_id }}
+      cancel-in-progress: false
+    if: needs.changes.outputs.docs_only != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/11', '2/11', '3/11', '4/11', '5/11', '6/11', '7/11', '8/11', '9/11', '10/11', '11/11']
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Test
+        run: node --import tsx --test --test-concurrency=2 --test-shard=${{ matrix.shard }} test/*.test.ts
+
+  # Keep the required status stable. A failed or skipped dependency must
+  # fail this check, not cause GitHub to treat a skipped check as passing.
+  # The one exception: a docs-only change (changes job) skips the Node shards
+  # and PostgreSQL jobs on purpose, so only then is `skipped` accepted for them.
   verify:
     name: Typecheck and test
-    needs: owner-inbox-parity
+    needs: [changes, owner-inbox-parity, tests, postgres-suites, cloud-import-harness]
     if: always()
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    # The growing suite can exceed 30 minutes on a slower runner while tests are
-    # still passing; allow it to finish rather than cancelling mid-suite.
-    timeout-minutes: 45
+    timeout-minutes: 10
     steps:
-      - name: Require paired inbox validation
+      - name: Require paired inbox validation and all test jobs
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only == 'true' }}
           REQUIRE_PARITY: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
           PARITY_RESULT: ${{ needs.owner-inbox-parity.result }}
-        run: test "$REQUIRE_PARITY" = false || test "$PARITY_RESULT" = success
+          TEST_RESULT: ${{ needs.tests.result }}
+          POSTGRES_RESULT: ${{ needs.postgres-suites.result }}
+          IMPORT_RESULT: ${{ needs.cloud-import-harness.result }}
+        run: |
+          set -e
+          ran_or_docs_only() { test "$1" = success || { test "$DOCS_ONLY" = true && test "$1" = skipped; }; }
+          test "$CHANGES_RESULT" = success
+          test "$REQUIRE_PARITY" = false || test "$PARITY_RESULT" = success
+          ran_or_docs_only "$TEST_RESULT"
+          ran_or_docs_only "$POSTGRES_RESULT"
+          ran_or_docs_only "$IMPORT_RESULT"
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -42,36 +181,27 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Test
-        run: npm test
-
       - name: Test synthetic response-policy ledger
         run: node --test --test-concurrency=1 test/response-policy-synthetic.test.mjs
+
+      - name: Test Core observation enrollment contract
+        run: node --test --test-concurrency=1 test/core-observation-enrollment.test.mjs
 
   postgres-suites:
     # Every real-PostgreSQL suite (test files that read TEST_DATABASE_URL: lock
     # order, multi-connection races, OAuth sessions, delegation, the copier and
     # approve_relay_device). `npm test` skips them without a server, so they never ran in
-    # CI. A GitHub-hosted runner, because service containers need Docker; PostgreSQL
+    # CI. A GitHub-hosted runner, because the disposable server needs Docker. PostgreSQL
     # 15 like the import verifier. scripts/test-postgres-suites.sh gives each suite its
     # own fresh database, since some migrate into the public schema and require it empty.
     name: PostgreSQL suites
+    needs: changes
+    concurrency:
+      group: control-ci-pg-${{ github.run_attempt == '1' && needs.changes.outputs.main_queue == 'true' && 'main' || github.run_id }}
+      cancel-in-progress: false
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U postgres"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=20
-    env:
-      POSTGRES_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -86,18 +216,48 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Run the PostgreSQL suites
-        run: npm run test:postgres
+        # Service containers fail before the first step if ECR rate-limits
+        # the runner. Pull the same official major from Docker Hub on failure.
+        run: |
+          set -euo pipefail
+          image=public.ecr.aws/docker/library/postgres:15
+          if ! docker pull "$image"; then
+            echo "::warning::Public ECR unavailable. Trying the official PostgreSQL 15 image on Docker Hub."
+            image=docker.io/library/postgres:15
+            docker pull "$image"
+          fi
+          container=$(docker run --detach --rm --pull=never --publish 127.0.0.1::5432 \
+            --env POSTGRES_PASSWORD=postgres "$image")
+          trap 'docker stop --time 5 "$container" >/dev/null' EXIT
+          address=$(docker port "$container" 5432/tcp)
+          [[ "$address" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          export POSTGRES_ADMIN_URL="postgres://postgres:postgres@$address/postgres"
+          for _ in {1..60}; do
+            if pg_isready -q -d "$POSTGRES_ADMIN_URL"; then
+              npm run test:postgres
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Disposable PostgreSQL server did not become ready."
+          exit 1
 
   cloud-import-harness:
     # The cloud-import verifier's real-Postgres harness (scripts/cloud-import-verify/dry-run.ts).
     # `npm test` skips those suites without it, so importer, copier and verifier drift would go
     # unnoticed. Runs on every push to main, and on pull requests that touch src/, scripts/,
-    # migrations/, the cloud-import tests, the package files or this workflow.
+    # migrations/, the cloud-import tests, the package files or this workflow; never for a
+    # docs-only change (see the changes job).
     # The harness runs on PostgreSQL 15 because the committed schema manifest is a PostgreSQL 15
     # catalog fingerprint and newer majors catalog objects differently. ubuntu-latest (26.04) has
     # no postgresql-15 package, so the job pins ubuntu-24.04 and installs 15 from the PostgreSQL
     # apt repository (apt.postgresql.org), which still publishes every supported major.
     name: Cloud import verifier harness (PostgreSQL)
+    needs: changes
+    concurrency:
+      group: control-ci-import-${{ github.run_attempt == '1' && needs.changes.outputs.main_queue == 'true' && 'main' || github.run_id }}
+      cancel-in-progress: false
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -110,12 +270,16 @@ jobs:
         id: scope
         env:
           EVENT: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "$EVENT" != "pull_request" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          changed=$(git diff --name-only "origin/$BASE_REF...HEAD")
+          # A stacked PR's base branch can disappear while a runner is queued.
+          # Use the immutable base of the tested merge. Missing history runs the full verifier.
+          if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! changed=$(git diff --name-only "$BASE_SHA...HEAD"); then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           if echo "$changed" | grep -Eq '^(src/|scripts/|migrations/|test/cloud-import|package(-lock)?\.json$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else

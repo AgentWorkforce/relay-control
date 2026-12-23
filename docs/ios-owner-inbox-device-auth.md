@@ -23,8 +23,16 @@ An optional UUID `workspace_id` restricts which workspace the person may
 approve. The start response is HTTP 201 with `device_code`, `user_code`,
 `verification_uri`, `verification_uri_complete`, `expires_in` and `interval`.
 Open the server's verification URL for the person to sign in and approve the
-code in the browser. **Approve Owner Inbox access** names the permission to
-answer questions and approve or deny requests in that workspace. The page sends
+code in the browser. **Approve workspace and Owner Inbox access** discloses
+that the app signs in to that workspace with ordinary device access (workspace
+resolve, messaging, sessions, work groups, tasks and push registration) and may
+answer questions and approve or deny Owner Inbox requests there, and that it
+cannot use organization-wide routes, enroll or approve other devices, or read
+other workspaces. The page posts `consent: "workspace_and_owner_inbox"`; only
+a submission carrying it records that consent, by renaming the grant's
+server-written client from `Agent Relay for iOS (Owner Inbox)` to
+`Agent Relay for iOS`. A form loaded from the earlier Inbox-only page posts no
+`consent` and stays Inbox-only, whichever server receives it. The page sends
 `action: "approve_ios_native"` with the user code and selected workspace to the
 existing device-approval endpoint. It binds the grant to that person and
 workspace. This action requires a signed-in account browser. A client name
@@ -107,15 +115,33 @@ deployment. The person must complete a fresh native browser consent and
 PKCE exchange, then verify the workspace-scoped Inbox list/detail and
 prepare/confirm routes with the new bearer.
 
-Native exchanges issue only `owner-inbox:access`, including after refresh. They
-do not carry CLI, history or account scopes and cannot mint enrollment keys.
+Native exchanges issue the ordinary device scopes (`cli:auth`, `rth:read`,
+`rth:sync`, `rth:acquire`) plus `owner-inbox:access`, including after refresh,
+so a native session reaches the same workspace, messaging, session, work-group,
+task and push routes as any device sign-in. They carry no `account` or
+`desktop:workspaces` scope. A native session (any session carrying
+`owner-inbox:access`) is still refused on organization-wide routes
+(the organization list, memberships and other administration, fleet),
+enrollment keys, device approval, and staff read grants, whatever the
+person's organization role. Native credentials are bearer-only: sent as the
+`agent_relay_session` cookie they are not a session, so they cannot mint a
+Desktop handoff, consent to MCP OAuth, or create desktop-feed install tokens.
+
+Only a grant approved on the current consent page (client `Agent Relay for
+iOS`) is issued the device scopes. A grant approved under the earlier
+Inbox-only page (which left `Agent Relay for iOS (Owner Inbox)`), and every session issued or
+refreshed from one, stays `owner-inbox:access` only: generic person
+authentication refuses it, and HTTP routes other than the identity endpoint
+answer `403 insufficient_scope`. The person regains device access by
+completing a fresh native consent.
 Consent links use the configured dashboard origin; legacy routed consent links
 redirect there before checking the account cookie. Collection takes the same
 identity and user locks as password reset before locking the grant. Inbox
 authorization locks membership before the exact live session and receipt.
 
-Generic person authentication refuses native Inbox credentials by default. The
-native Inbox adapter explicitly admits them and rechecks the exact live proof.
-The HTTP identity endpoint may return their own workspace/profile metadata;
-refresh and self-revocation retain the existing token lifecycle. Native tokens
-cannot enter organization administration or workspace credential minting.
+`owner-inbox:access` alone grants nothing. The versioned Owner Inbox routes
+admit a native bearer only through the native Inbox adapter, which rechecks the
+exact live proof: the consented, S256-verified, consumed `ios_native` receipt
+bound to this live session, its person, organization and approved workspace,
+and the person's current membership. Ordinary device and Desktop routes that
+require a Desktop-verified sign-in continue to refuse native bearers.

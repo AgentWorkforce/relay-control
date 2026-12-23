@@ -1,5 +1,10 @@
 # GitHub App installation credentials
 
+For a new environment, the [GitHub App recreation kit](github-app-manifest/README.md)
+provides the Agent Relay Code permissions, webhook events, a registration helper,
+and the settings to verify after creation. A new app needs its own environment
+URLs, credentials, and installation; it does not inherit existing connections.
+
 Cloud's `workspace_integrations.installation_id` identifies the existing GitHub
 App installation. Its Nango APP access token lasts an hour and is not an OAuth
 user refresh token. The replacement keeps that installation and mints tokens

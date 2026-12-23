@@ -13,4 +13,4 @@ Capture requires a route-verified per-call signed source attestation and an exac
 
 The fields describe the original creation. Idempotent retries preserve them even when the caller reconnects through a different transport. Existing rows remain null; there is no attribution backfill. Consumers must accept absent or null fields, and should not infer a session from the requester name. Question text and approval `note` remain the existing explanation of why the owner is being asked.
 
-Migration `0121_owner_request_origin.sql` adds nullable text columns only. Apply it through the normal service migration path before running the new code. This change does not apply migrations to a real database.
+Migration `0170_owner_request_origin.sql` adds nullable text columns only. Apply it through the normal service migration path before running the new code. This change does not apply migrations to a real database.

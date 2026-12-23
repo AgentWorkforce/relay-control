@@ -1,14 +1,17 @@
+import { setWorkspaceAudienceSettings } from "../src/teams/directory-sync.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import test, { type TestContext } from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
+import { unsupportedReason } from "../src/sessions/history.js";
+import { readWorkGroups } from "../src/session-intel-work-groups.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
-// Copied from relayhistory-pipeline 60f8869f src/shared/work-groups/fixtures/.
+// Pipeline src/shared/work-groups/fixtures: v1 at 60f8869f and v2 at 839cd327.
 const fixture = (name: string) => JSON.parse(readFileSync(
   new URL(`./fixtures/session-intel-work-groups/${name}.json`, import.meta.url), "utf8")) as Record<string, any>;
 
@@ -301,6 +304,21 @@ test("direct Reader opt-in keeps the caller binding without reader_kind and requ
   assert.equal(env.readerCalls()[0]!.authorization, `Bearer ${READ_TOKEN}`);
 });
 
+test("a team-scoped workspace never reads work groups from a direct Reader", async (t) => {
+  const env = await setup(t);
+  env.config.sessionReadApi.mintReaderKind = false;
+  env.config.directReaderWorkGroups = true;
+  env.config.relaygatePublicUrl = null;
+  await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: true });
+  env.reply(page("page-one"));
+  assertError(await env.get(), 501, "unsupported_by_backend", "team_scoped_sessions");
+  assertError(await env.get("?contract=2"), 501, "unsupported_by_backend", "team_scoped_sessions");
+  assertError(await env.get("?contract=2&cursor=wg2.next"), 501, "unsupported_by_backend", "team_scoped_sessions");
+  assert.equal(env.calls.length, 0);
+  await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: false });
+  assert.equal((await env.get()).status, 200);
+});
+
 test("answers 501 work_groups_not_configured when session access or the Reader is not configured", async (t) => {
   const unsetters: Record<string, (config: SelfhostConfig) => void> = {
     sessionReadApi: (config) => { (config as Record<string, unknown>).sessionReadApi = undefined; },
@@ -334,12 +352,58 @@ test("a database outage answers 502 upstream_failed in the contract's body, neve
 });
 
 /** The Reader's page, sent only after `during` ran: a change made while the read is in flight. */
-function pageAfter(during: () => Promise<unknown>): ReaderReply {
+function pageAfter(during: () => Promise<unknown>, result: ReaderReply = page("page-one")): ReaderReply {
   return (call, workspaceId, response) => {
-    void during().then(() => page("page-one")(call, workspaceId, response),
+    void during().then(() => result(call, workspaceId, response),
       (error: unknown) => { response.writeHead(599); response.end(String(error)); });
   };
 }
+
+test("enabling team sync during a direct Reader request drops v1 and v2 pages", async t => {
+  const env = await setup(t);
+  env.config.sessionReadApi.mintReaderKind = false;
+  env.config.directReaderWorkGroups = true;
+  env.config.relaygatePublicUrl = null;
+  for (const [query, fixture] of [["", "page-one"], ["?contract=2&cursor=wg2.next", "v2-d-semantic-labelled"]] as const) {
+    await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: false });
+    env.reply(pageAfter(() => setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: true }), page(fixture)));
+    const answer = await env.get(query);
+    assertError(answer, 501, "unsupported_by_backend", "team_scoped_sessions");
+    assert.equal(answer.raw, JSON.stringify({ error: answer.body.error }));
+  }
+  assert.equal(env.readerCalls().length, 2);
+});
+
+test("direct Reader refuses missing policy checks and a policy outage on recheck", async t => {
+  const env = await setup(t);
+  env.config.sessionReadApi.mintReaderKind = false;
+  env.config.directReaderWorkGroups = true;
+  env.config.relaygatePublicUrl = null;
+  const identity = { userId: env.org.owner.id, organizationId: env.org.id, workspaceId: env.alpha.id,
+    callerToken: env.pair.accessToken, role: "owner", readerKind: "device" } as const;
+  const missing = await readWorkGroups(env.config, identity, undefined, 2);
+  assert.equal(missing.status, 501);
+  assert.equal(env.calls.length, 0);
+  let probes = 0;
+  env.reply(page("v2-d-semantic-labelled"));
+  const failed = await readWorkGroups(env.config, identity, undefined, 2, {
+    teamScoped: async () => {
+      if (++probes === 2) throw new Error("policy lookup failed");
+      return false;
+    },
+  });
+  assert.equal(failed.status, 501);
+  assert.equal(probes, 2);
+  assert.equal(env.readerCalls().length, 1);
+});
+
+test("ordinary History 501 reasons retain their precedence outside v2 negotiation", async () => {
+  for (const body of [{ reason: "param_contract" }, { error: { code: "param_contract" } }]) {
+    assert.equal(await unsupportedReason(Response.json(body, { status: 501 })), "param_contract");
+  }
+  const mixed = { reason: "other", error: { code: "unsupported_by_backend", reason: "param_contract" } };
+  assert.equal(await unsupportedReason(Response.json(mixed, { status: 501 })), "other");
+});
 
 test("a member removed while the read is in flight gets the usual 403 and none of the page", async (t) => {
   const env = await setup(t);
@@ -364,6 +428,19 @@ test("a cursor request is rechecked the same way, for the same person and worksp
   assert.equal(answer.raw.includes("example-"), false, "zero page data");
   const [call] = env.readerCalls();
   assert.deepEqual(query(call!), { cursor: "synthetic-continuation", workspace: env.alpha.id });
+});
+
+test("a v2 cursor request is rechecked the same way, for the same person and workspace", async (t) => {
+  const env = await setup(t);
+  env.reply(pageAfter(() => env.database.query(
+    "DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.org.id, env.org.owner.id]),
+    page("v2-d-semantic-labelled")));
+  const answer = await env.get("?contract=2&cursor=wg2.continuation");
+  assertError(answer, 403, "forbidden");
+  assert.equal(answer.raw, JSON.stringify({ error: answer.body.error }), "the body is the error envelope and nothing else");
+  assert.equal(answer.raw.includes("example-"), false, "zero page data");
+  const [call] = env.readerCalls();
+  assert.deepEqual(query(call!), { contract: "2", cursor: "wg2.continuation", workspace: env.alpha.id });
 });
 
 test("a sign-in revoked or a role changed while the read is in flight drops the page", async (t) => {
@@ -436,4 +513,110 @@ test("an outage during the re-check answers 502 and drops the page", async (t) =
     console.error = original;
   }
   assert.equal(env.readerCalls().length, 1);
+});
+
+test("negotiates every v2 page and passes the Reader's complete authorized projection", async (t) => {
+  const env = await setup(t);
+  const visible = fixture("v2-d-semantic-shared");
+  const reduced = fixture("v2-e-semantic-reduced-visibility");
+  env.reply(page("v2-d-semantic-shared", { nextCursor: "wg2.synthetic" }));
+  const first = await env.get("?contract=2");
+  assert.equal(first.status, 200, first.raw);
+  assert.deepEqual(first.body.groups, visible.groups);
+  env.reply(page("v2-e-semantic-reduced-visibility"));
+  const second = await env.get("?contract=2&cursor=" + first.body.nextCursor);
+  assert.equal(second.status, 200, second.raw);
+  assert.deepEqual(second.body.groups, first.body.groups.filter((g: { kind: string }) => g.kind !== "semantic"));
+  assert.deepEqual(second.body, { ...reduced, workspace: env.alpha.id });
+  assert.deepEqual(env.readerCalls().map(query), [
+    { contract: "2", workspace: env.alpha.id },
+    { contract: "2", workspace: env.alpha.id, cursor: "wg2.synthetic" },
+  ]);
+  assert.ok(env.readerCalls().every(call => call.authorization === `Bearer ${READ_TOKEN}`));
+});
+
+test("old Reader explicitly refuses negotiation; the caller starts v1 from its first page", async (t) => {
+  const env = await setup(t);
+  const negotiation = fixture("v2-b-old-server-fallback");
+  env.reply(status(negotiation.response.status, negotiation.response.body));
+  assertError(await env.get("?contract=2"), 501, "unsupported_by_backend", "param_contract");
+  assert.equal(env.readerCalls().length, 1);
+  env.reply(page("page-one"));
+  assert.equal((await env.get()).body.contract, "session-intel-work-groups/1");
+  assert.deepEqual(env.readerCalls().map(query), [
+    { contract: "2", workspace: env.alpha.id }, { workspace: env.alpha.id },
+  ]);
+});
+
+test("refuses stripped negotiation, cross-version cursors, concealment and downgrade during continuation", async (t) => {
+  const env = await setup(t);
+  env.reply(page("page-one")); // Reader silently ignored contract=2.
+  assertError(await env.get("?contract=2"), 502, "upstream_failed");
+  env.reply(page("v2-d-semantic-shared", { nextCursor: "wg1.old" }));
+  assertError(await env.get("?contract=2"), 502, "upstream_failed");
+  env.reply(page("v2-d-semantic-shared", { privateMetadata: "unrecognized" }));
+  assertError(await env.get("?contract=2"), 502, "upstream_failed");
+  assertError(await env.get("?contract=2&cursor=wg1.old"), 409, "stale_cursor");
+  assertError(await env.get("?cursor=wg2.new"), 409, "stale_cursor");
+  assert.equal(env.readerCalls().length, 3);
+  env.reply(status(403));
+  assertError(await env.get("?contract=2"), 403, "forbidden");
+  env.reply(status(404));
+  const ambiguous = await env.get("?contract=2");
+  assertError(ambiguous, 502, "upstream_failed");
+  assert.equal(ambiguous.raw.includes("upstream detail"), false);
+  env.reply(status(501, { error: { code: "forbidden", reason: "param_contract" } }));
+  assertError(await env.get("?contract=2"), 501, "unsupported_by_backend", "work_groups_not_configured");
+  env.reply(status(501, { error: { code: "unsupported_by_backend", reason: "param_contract" } }));
+  assertError(await env.get("?contract=2&cursor=wg2.new"), 409, "stale_cursor");
+  assert.equal(env.readerCalls().length, 7);
+  assert.ok(env.readerCalls().every(call => call.query.get("contract") === "2"));
+});
+
+test("only a fresh explicit v2 request can receive the nested negotiation signal", async (t) => {
+  const env = await setup(t);
+  const unsupported = "unsupported_by_backend";
+  const param = "param_contract";
+  const cases = [
+    { reason: param },
+    { error: param },
+    { error: { code: param } },
+    { error: { reason: param } },
+    { error: { code: unsupported, message: param } },
+    { error: { code: "forbidden", reason: param } },
+    { error: { code: unsupported, reason: "other" } },
+    { error: null, correlationId: param },
+  ];
+  for (const body of cases) {
+    env.reply(status(501, body));
+    const answer = await env.get("?contract=2");
+    assert.equal(answer.status, 501);
+    assert.notEqual(answer.body.error.reason, param);
+  }
+  const valid = { error: { code: unsupported, reason: param } };
+  env.reply(status(501, { correlationId: "opaque-value", error: { ...valid.error, message: "localized" } }));
+  assertError(await env.get("?contract=2"), 501, unsupported, param);
+  env.reply(status(403, valid));
+  assertError(await env.get("?contract=2"), 403, "forbidden");
+  env.reply(status(501, valid));
+  assertError(await env.get(), 501, unsupported, "work_groups_not_configured");
+  assert.equal(env.readerCalls().length, cases.length + 3);
+});
+
+
+test("canonical D/E bytes pass the scoped proxy reader with the fixture workspace unchanged", async (t) => {
+  const env = await setup(t);
+  for (const name of ["v2-d-semantic-shared", "v2-d-semantic-labelled", "v2-e-semantic-reduced-visibility"]) {
+    const bytes = readFileSync(new URL(`./fixtures/session-intel-work-groups/${name}.json`, import.meta.url));
+    const expected = JSON.parse(bytes.toString("utf8"));
+    env.reply((_call, _workspace, response) => {
+      response.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": expected.workspace });
+      response.end(bytes);
+    });
+    const result = await readWorkGroups(env.config, {
+      userId: env.org.owner.id, organizationId: env.org.id, workspaceId: expected.workspace,
+      callerToken: env.pair.accessToken, role: "owner", readerKind: "device",
+    }, undefined, 2);
+    assert.deepEqual(result, { status: 200, body: expected });
+  }
 });

@@ -175,7 +175,7 @@ test("unsigned provider claims for either of the same owner's synced chats never
 test("origin migration preserves existing approval and question rows with nullable attribution", async t => {
   const db = new PGliteDatabase(); t.after(() => db.close());
   await db.exec("CREATE TABLE delegation_approval_requests(id text PRIMARY KEY); CREATE TABLE human_inbox_questions(id text PRIMARY KEY); INSERT INTO delegation_approval_requests VALUES ('old-approval'); INSERT INTO human_inbox_questions VALUES ('old-question');");
-  await db.exec(await readFile(new URL("../migrations/0121_owner_request_origin.sql", import.meta.url), "utf8"));
+  await db.exec(await readFile(new URL("../migrations/0170_owner_request_origin.sql", import.meta.url), "utf8"));
   for (const table of ["delegation_approval_requests", "human_inbox_questions"]) {
     const rows = (await db.query(`SELECT * FROM ${table}`)).rows;
     assert.equal(rows.length, 1); assert.deepEqual(fields(rows[0]!), empty);

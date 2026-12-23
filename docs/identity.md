@@ -755,7 +755,7 @@ in without a reset email.
   emailed and never shown again. A newer one replaces the older; canceling the
   invite cancels it.
 - Owners (and the bootstrap bearer) may set one for anyone; admins only for a
-  member. A user principal needs the dashboard's account session (not a CLI
+  member or guest. A user principal needs the dashboard's account session (not a CLI
   or Desktop token). Refused with 409 `member_of_other_organizations` for
   someone who also belongs to another organization, so an owner here cannot
   take over an account that is used elsewhere.
@@ -814,7 +814,7 @@ afterwards; a failed notice does not affect the result:
   exchange issues at that moment, and one minted from an enrollment key
   (relay-control#439). The same rules as temporary passwords decide who may
   create one (owners and the bootstrap bearer for anyone,
-  admins for members, from the dashboard's account session). Both roles are
+  admins for members and guests, from the dashboard's account session). Both roles are
   read again inside the creating transaction, under share locks, so a
   promotion or demotion that lands after the route's own check still counts
   (403 `forbidden`). A path segment that is not valid percent-encoding
@@ -1219,6 +1219,13 @@ It can:
   `subscribe_relay_channel`, `unsubscribe_relay_channel`,
   `post_relay_channel`, `read_relay_channel`) and `describe_capabilities`,
   which reports `auth_mode: "agent_identity"`;
+- use `ask_owner_question` and `get_owner_question` when the owner inbox is
+  enabled, before or after joining Relay. New questions go to the identity's
+  original creator while they are a workspace member, or to the longest-serving
+  organization owner with current access to the workspace. Polling and replay
+  require the original recipient to retain workspace access. If they have left,
+  use a new idempotency key to submit a new question. Use `blocking` when work has
+  stopped and `urgent` when the decision is time-sensitive;
 - act only as its own agent. `join_relay` with no arguments joins as that
   agent. A `join_relay` `name`, or an `as` on any other tool, must equal the
   token's name, ignoring letter case (`name` accepts only lowercase letters,
@@ -1817,10 +1824,43 @@ Audit actions:
 | Role | Can |
 |---|---|
 | `owner` | Everything, including granting or removing `owner` |
-| `admin` | Invite `admin`/`member`, change and remove admins and members, manage workspace settings |
+| `admin` | Invite `admin`/`member`/`guest`, change and remove admins, members and guests, manage workspace settings |
 | `member` | Use the workspace and view settings and members |
+| `guest` | Nothing by default: their own account, and sessions shared with them by link |
 
 The last owner cannot be demoted or removed.
+
+### Guests
+
+`guest` ranks below `member` and is denied by default. A guest sees no member
+list, workspace list, sessions, policy or Relay messages.
+
+- **What a guest can call** is the list in `src/auth/guest-access.ts`: who they
+  are, changing their own password, the installation's capabilities, the
+  organizations they belong to, and claiming and reading sessions shared with
+  them by link (docs/session-shares.md). Every other route answers 403
+  `guest_forbidden`, or 401 where it authenticates on its own. A new route is
+  closed to guests until it is listed there.
+- **Only the first workspace** of the organization is named to a guest. Their
+  sign-in has to be bound to one.
+- **Other services** see `role: "guest"` with empty `scopes` from token
+  introspection, so a service that does not know the role grants nothing. Control
+  mints no session-read token for a guest.
+- **Making a member a guest** ends what removal ends, because the membership row
+  is replaced: they are signed out everywhere and lose MCP connections, desktop
+  enrollment keys, Relay and Desktop identities, provider bindings, machines,
+  Connect host seats, team and directory membership, and the shares they
+  created. They sign in again as a guest. Sessions shared with them stay. As on
+  removal, a Relaycast workspace key their machine already holds is not rotated,
+  and a session-read token issued earlier works until it expires.
+- **New checks of membership** must exclude guests (`role <> 'guest'`) unless
+  they serve the routes above. A membership row alone does not mean access.
+- Auto-join domains and enrollment keys add people as `member`. Auto-join does
+  not change an existing guest, and an enrollment key for one is refused (409
+  `guest_not_allowed`).
+
+Per-person and per-group session access (relaygate) does not reach guests:
+Control gives them no read token, and they see only sessions shared by link. Migration 0127 allows the role.
 
 ## Tenancy
 
@@ -1906,6 +1946,7 @@ capability scope:
 |---|---|---|
 | `GET /cloud/api/auth/session` | `account` | The person, the current organization and workspace, and every organization and workspace they belong to |
 | `POST /cloud/api/auth/workspace` `{workspaceId}` | `account`, same-origin cookie | Replaces the session with one bound to that workspace (a new cookie), revokes the old access and refresh tokens, remembers the choice |
+| `POST /cloud/api/auth/logout` | same-origin cookie, or nothing | Signs this browser out; see [Browser sign-out](#browser-sign-out) |
 | `GET /api/v1/auth/desktop/workspaces` | `desktop:workspaces` (bearer) | The person's workspaces across organizations |
 | `POST /api/v1/auth/desktop/workspaces` `{workspaceId}` | `desktop:workspaces` (bearer) | A new Desktop access/refresh pair bound to that workspace, in the same token family |
 | `/api/v1/cli/login` picker | `account` | Lists every member workspace; a session without `account` stays bound to its own workspace |
@@ -1913,6 +1954,55 @@ capability scope:
 
 Membership is checked live on every request and mint, so removing a person
 from an organization takes effect on their next request.
+
+### Browser sign-out
+
+`POST /cloud/api/auth/logout` signs the browser out. Send it from the
+dashboard page with `Content-Type: application/json` (the body, if any, is
+ignored) and the browser's own `Origin`, exactly like
+`POST /cloud/api/auth/workspace`:
+
+- A cross-origin request, a request with neither a configured `Origin` nor
+  `Sec-Fetch-Site: same-origin`, or one without the JSON content type gets
+  `403 csrf_rejected` and changes nothing. A bearer token gets `401`: this
+  route never signs out the CLI or Desktop (they use
+  `POST /api/v1/auth/token/revoke`).
+- The session the `/cloud` cookie carries is revoked
+  (`revoked_reason = signed_out`) if it is a browser session. Its row holds
+  the access and the refresh token, so both stop working at once and a copied
+  cookie is dead when replayed. Messaging credentials bound to that session
+  are ended. The person's other sessions, other browsers, the CLI, Desktop
+  (including a Desktop sign-in this browser started) and MCP grants are
+  untouched.
+- Only a browser session is revoked. A session counts as one when its label
+  is `relay-dashboard` (`/login`) or `Browser sign-in (...)` (OIDC,
+  Microsoft, password, email link, Cloud bridge; a workspace switch keeps it),
+  its scopes are within `cli:auth rth:read rth:sync account` (so a browser
+  session from before the `account` scope still counts), and it has no
+  Desktop handoff, enrollment key or Desktop client telemetry. A CLI, Desktop,
+  handoff or enrollment token planted as the cookie is left alone; the answer
+  is still `204` with the cleared cookie, and nothing is audited.
+- The answer does not wait for Relaycast: the upstream revoke of those
+  messaging credentials starts after the `204` is sent, with the same
+  5-second bound on its Relaycast calls as `/api/v1/auth/token/revoke`.
+  Anything it does not finish stays pending for a later sweep (the next
+  sign-out or the organization's next messaging credential request).
+- The answer is `204` with `Cache-Control: no-store` and
+  `Set-Cookie: agent_relay_session=; Path=/cloud; Max-Age=0; Secure; HttpOnly; SameSite=Lax`.
+  Cloud's own `agent_relay_session` cookie on `Path=/` is not touched.
+- It is idempotent: no cookie, an unknown cookie or one already signed out
+  also gets `204` and the cleared cookie.
+- A revocation writes one `session.signed_out` audit row (actor the person,
+  target `session=<id>`) in the session's organization and workspace.
+- Because the revocation is not a workspace switch, it also fences the Cloud
+  session bridge: a Cloud sign-in older than the sign-out cannot bridge again.
+  The sign-out takes the person's user lock before it revokes, the lock the
+  bridge sign-in holds while it reads that fence, so a bridge sign-in either
+  commits first or sees the fence.
+
+There is no server-rendered `GET /logout` page. Control's own pages are the
+sign-in forms, which have no signed-in state to leave; the dashboard calls the
+route and then shows `/login`.
 
 ### Person messaging credential
 
@@ -2147,6 +2237,20 @@ launched agent presents to relaygate's `POST /v1/register`:
   `relay_launch.credential.redeemed` (actor: the launching user; target: the
   credential id, spawn id, node name and agent name, plus the expiry on
   issue). The token and its hash are never logged or audited.
+
+#### Membership check
+
+A launched or hosted agent presents its credential once and then renews its own
+relaygate token, so relaygate asks Control whether the person behind it is still
+a member, at each renewal and in a regular sweep:
+`POST /internal/v1/auth/membership` with
+`{"members": [{"user": "<uuid>", "org": "<uuid>"}]}`, 1 to 100 entries,
+authenticated with `RELAYCONTROL_INTROSPECT_SECRET` like introspection (unset:
+404). It answers the same list with `role`: the current organization role, or
+null for someone who is not a member. `org` may be null, for an agent enrolled
+before relaygate kept it: the role is then the person's highest in any
+organization of this install. Nothing is cached or held. Upgrade Control before
+relaygate: a relaygate that gets a 404 here renews without the check.
 
 #### Launch check
 
