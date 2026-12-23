@@ -1803,10 +1803,9 @@ export function createApp(input: {
     })
     : null;
 
-  async function handle(request: IncomingMessage, response: ServerResponse, writeJson = json): Promise<void> {
+  async function handle(request: IncomingMessage, response: ServerResponse, url: URL, writeJson = json): Promise<void> {
     const json = writeJson;
     const method = request.method ?? "GET";
-    const url = new URL(request.url ?? "/", config.publicBaseUrl);
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
 
@@ -5244,6 +5243,19 @@ finally {button.disabled=false}
   }
 
   const handler = (request: IncomingMessage, response: ServerResponse): void => {
+    const target = request.url ?? "/";
+    let url: URL | undefined;
+    if (!/^[\\/]{2}/.test(target)) {
+      try {
+        url = new URL(target, config.publicBaseUrl);
+      } catch {
+        // Reject malformed targets below, including on Node 22.0.
+      }
+    }
+    if (!url) {
+      json(response, 400, { error: "invalid_request", message: "Invalid request target" }, true);
+      return;
+    }
     const safeTarget = safeRequestTarget(request.url, config.publicBaseUrl);
     // telemetry lane: aggregate usage per feature area (no bodies or queries).
     if (telemetry) {
@@ -5253,14 +5265,9 @@ finally {button.disabled=false}
         status: response.statusCode,
       }));
     }
-    let writeJson = json;
-    try {
-      const publicPath = new URL(request.url ?? "/", config.publicBaseUrl).pathname.replace(/\/+$/, "") || "/";
-      writeJson = credentialJsonWriter(normalizeRoutePath(publicPath), request.method ?? "GET", json);
-    } catch {
-      // Let handle's existing error path answer a malformed request URL.
-    }
-    void handle(request, response, writeJson).catch((error: unknown) => {
+    const publicPath = url.pathname.replace(/\/+$/, "") || "/";
+    const writeJson = credentialJsonWriter(normalizeRoutePath(publicPath), request.method ?? "GET", json);
+    void handle(request, response, url, writeJson).catch((error: unknown) => {
       const json = writeJson;
       const reportError = safeRequestError(error, safeTarget);
       if (response.headersSent) {
