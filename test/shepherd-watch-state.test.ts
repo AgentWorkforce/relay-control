@@ -939,3 +939,29 @@ test("partial label evidence never reverts a newer live review head", async t =>
   const history = (await run({action:"history",taskId})).items as {action:string}[];
   assert.equal(history.filter(h=>h.action==="github_head_changed").length,0);
 });
+
+test("the PR hold applies to a new live head until a clear watch verifies it", async t => {
+  const { apply, run, refresh, proof, review, get } = await readinessFixture(t,"pulls");
+  await apply({mergeHold:true,ready:false});
+  const head = "9".repeat(40);
+  const check={...refresh,head,review:{...review,head}, revision:(await get()).revision};
+  await assert.rejects(run(check,{...proof,head}),/verification_blocked/);
+  await apply({head,mergeHold:false});
+  await run({...check,revision:(await get()).revision},{...proof,head});
+});
+
+test("a partial held reopen cannot hide behind a prior terminal observation", async t => {
+  const { apply, run, refresh, proof, now, get } = await readinessFixture(t,"pulls");
+  await apply({terminal:{state:"closed",closedAt:now().toISOString(),mergeCommit:null},
+    ci:"unknown",ready:false,stale:null,unresolved:null});
+  await apply({mergeHold:true,ready:false,errors:["checks_truncated"]});
+  await assert.rejects(run({...refresh,revision:(await get()).revision},proof),/verification_blocked/);
+});
+
+test("independent adverse reviews remain recordable through partial held scans", async t => {
+  const { apply, run, refresh, proof, review, get } = await readinessFixture(t,"pulls");
+  await apply({mergeHold:true,ready:false,errors:["checks_truncated"]});
+  await run({...refresh,revision:(await get()).revision,review:{...review,ciState:"failing"}},proof);
+  assert.equal((await get()).ci_state,"failing");
+  await assert.rejects(run({...refresh,revision:(await get()).revision},proof),/verification_blocked/);
+});

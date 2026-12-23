@@ -399,10 +399,14 @@ async function observed(tx: SqlExecutor, s: LedgerScope, r: Row, workflow: "pull
     [s.workspaceId, s.userId, s.repoId, workflow, key])).rows;
   if (!row) return;
   const item = row.evidence;
-  if (!item || row.fault === "shepherd_repo_denied" || item.key !== key || item.errors.length ||
+  // Partial label evidence is negative only. The rest of the item cannot
+  // establish a clean review, but independent failures must remain reportable.
+  const labelsOnly = workflow === "pulls" && item?.errors.length === 1 &&
+    item.errors[0] === "partial_label_observation" && item.mergeHold !== false;
+  if (!item || row.fault === "shepherd_repo_denied" || item.key !== key || (item.errors.length && !labelsOnly) ||
       !sha.safeParse(item.head).success || !sha.safeParse(item.base).success) fail("verification_blocked");
   if (r.details.branch !== undefined && item.branch !== r.details.branch) {
-    if (item.terminal) fail("verification_blocked");
+    if (item.terminal || (workflow === "pulls" && labelBlocked(item))) fail("verification_blocked");
     return;
   }
   return { ...item, verifiedAt: row.verified_at };
@@ -418,6 +422,12 @@ function stalePull(item: StoredWatchItem & { verifiedAt: Date },
     (item.lastBlockedAt !== undefined && item.lastBlockedAt >= +checkedAt);
 }
 
+// A label follows the PR number across pushes. A terminal receipt alone
+// has no label evidence, but an incomplete reopen can carry a new hold.
+function labelBlocked(item: StoredWatchItem) {
+  return item.mergeHold !== false && (!item.terminal || item.mergeHold !== undefined);
+}
+
 async function verifyWatchedClosure(tx: SqlExecutor, s: LedgerScope, r: Row) {
   const d = r.details;
   if (s.workflow === "pulls" && r.pr_url) {
@@ -431,7 +441,8 @@ async function verifyWatchedClosure(tx: SqlExecutor, s: LedgerScope, r: Row) {
     // PR may have reopened) or an obsolete head. Ties fail closed. An older
     // observation cannot override a later independently verified final push.
     if (stalePull(item, r.pr_state, d.head, r.pr_checked_at)) fail("verification_blocked");
-    if (r.pr_state !== "merged" && r.pr_state !== "closed" && item.head === d.head && watchReasons(item, "pulls").length)
+    if (r.pr_state !== "merged" && r.pr_state !== "closed" &&
+        (labelBlocked(item) || (item.head === d.head && watchReasons(item, "pulls").length)))
       fail("verification_blocked");
   } else if (s.workflow === "branches" && d.branch?.startsWith("review/")) {
     const item = await observed(tx, s, r, "branches", "branch:" + d.branch);
@@ -482,7 +493,7 @@ export async function invalidateWatchedHeads(
     // Never overwrite a PR snapshot from an independent branch ref, even
     // on a legacy task or after an operator changes the workflow.
     if (workflow === "branches" && (r.pr_url || d.branch !== item.branch)) continue;
-    if (item.terminal && r.pr_state===item.terminal.state && d.head===item.head &&
+    if (!labelsOnly && item.terminal && r.pr_state===item.terminal.state && d.head===item.head &&
         r.pr_checked_at && +r.pr_checked_at>Date.parse(item.terminal.closedAt)) continue;
     const previous = d.head ?? null;
     // Label evidence applies to the PR regardless of head. Never substitute
@@ -916,7 +927,7 @@ export async function runLedger(
             d.watchBlock.reasons[0]==="pull_"+item.terminal.state;
           if (d.watchBlock && !closureOnly && (!item || item.head !== review.head || item.ci !== "passing" || item.unresolved !== 0))
             fail("verification_blocked");
-          if (item && item.head === review.head && watchReasons(item, "pulls").length) fail("verification_blocked");
+          if (item && (labelBlocked(item) || (item.head === review.head && watchReasons(item, "pulls").length))) fail("verification_blocked");
         }
       }
       if (!watchedPull || cleanReview) {
