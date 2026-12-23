@@ -1660,6 +1660,50 @@ async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 5_00
   }
 }
 
+test("an adoption cannot follow a rebind to another engine policy", async t => {
+  const env = await setup(t);
+  const { workspaceId } = env.a;
+  await env.setMode(workspaceId, "audit");
+  await env.sync!.idle();
+  await env.database.query("UPDATE workspace_messaging_policy_sync SET adopt_engine_policy = true WHERE workspace_id = $1", [workspaceId]);
+  const target = "rw_acme_foreign";
+  engineKeyMoves(env, "rk_acme", target);
+  env.engine.preset(target, 100, "enforce");
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [workspaceId, target]);
+  const denied = await env.call(BOOTSTRAP, "POST", env.ws(workspaceId, "/messaging-policy/sync/adopt"));
+  assert.equal(denied.status, 409);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, workspaceId), "failed");
+  assert.equal(env.engine.putsTo(target).length, 0);
+  assert.equal((await env.syncRow(workspaceId)).adopt_engine_policy, false);
+});
+
+for (const verified of [false, true]) {
+  test(`returning after a failed rebind cannot overwrite the race winner (verified=${verified})`, async t => {
+    const env = await setup(t);
+    const { workspaceId, relaycastId } = env.a;
+    await env.setMode(workspaceId, "audit");
+    await env.sync!.idle();
+    const acked = (await env.syncRow(workspaceId)).acked_generation as number;
+    await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 10 WHERE workspace_id = $1", [workspaceId]);
+    env.engine.stored.delete(relaycastId);
+    env.engine.state.raceGeneration = acked - 1;
+    assert.equal(await syncWorkspaceMessagingPolicy(env.deps, workspaceId), "failed");
+    const target = "rw_acme_other";
+    if (verified) engineKeyMoves(env, "rk_acme", target);
+    env.engine.preset(target, 100, "enforce");
+    await env.database.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [workspaceId, target]);
+    await env.due(workspaceId);
+    assert.equal(await syncWorkspaceMessagingPolicy(env.deps, workspaceId), "failed");
+    engineKeyMoves(env, "rk_acme", relaycastId);
+    await env.database.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [workspaceId, relaycastId]);
+    await env.due(workspaceId);
+    const count = env.engine.puts().length;
+    await syncWorkspaceMessagingPolicy(env.deps, workspaceId);
+    assert.equal(env.engine.puts().length, count);
+    assert.equal(env.engine.stored.get(relaycastId)!.fingerprint, "racer");
+  });
+}
+
 test("a CAS hold protects the raced binding but permits a fresh verified workspace", async t => {
   const env = await setup(t);
   const { workspaceId, relaycastId } = env.a;

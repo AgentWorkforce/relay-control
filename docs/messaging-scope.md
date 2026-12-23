@@ -362,7 +362,10 @@ refuses with `400 workspace_mismatch` when they differ.
   A generation mismatch reporting a lower or missing generation after an ordinary read also pauses retries.
   Inspect the live policy and binding, then adopt again only if that policy may be replaced. Automatic
   retries for that Relaycast ID stay paused across restarts until a fresh adoption. A different
-  binding must pass key verification and its own policy checks before a push.
+  binding must pass key verification and its own policy checks before a push. Adoption requires a
+  verified current binding (otherwise HTTP 409 `binding_unverified`). Verifying a different binding
+  clears the prior adoption and write evidence. Returning to the old binding then requires fresh
+  verification and explicit adoption of any foreign policy.
 
   **On other `409 generation_mismatch` responses** the engine wrote nothing, and the sent record is put back. The worker logs
   `messaging_policy.sync.generation_mismatch` with the engine's generation and mode. If the push expected what the

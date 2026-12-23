@@ -571,15 +571,21 @@ export async function messagingPolicySyncStatus(db: SqlExecutor, workspaceId: st
  * did not write (lastError foreign_policy): the next push may, once. Also
  * clears the backoff so it is tried now.
  */
-export async function adoptEngineMessagingPolicy(database: Database, input: { workspaceId: string; organizationId: string }): Promise<void> {
-  await database.transaction(async (tx) => {
-    await tx.query(
-      `INSERT INTO workspace_messaging_policy_sync (workspace_id, adopt_engine_policy) VALUES ($1, true)
-       ON CONFLICT (workspace_id) DO UPDATE SET adopt_engine_policy = true, next_attempt_at = NULL, updated_at = now()`,
+export async function adoptEngineMessagingPolicy(database: Database, input: { workspaceId: string; organizationId: string }): Promise<boolean> {
+  return database.transaction(async (tx) => {
+    const { rows } = await tx.query(
+      `UPDATE workspace_messaging_policy_sync s
+          SET adopt_engine_policy = true, next_attempt_at = NULL, updated_at = now()
+         FROM workspaces w
+        WHERE w.id = $1 AND s.workspace_id = w.id
+          AND s.verified_relaycast_workspace_id = w.relaycast_workspace_id
+        RETURNING 1`,
       [input.workspaceId],
     );
+    if (!rows.length) return false;
     await recordAudit(tx, { organizationId: input.organizationId, workspaceId: input.workspaceId, actor: { kind: "bootstrap" },
       action: "messaging_policy.sync.adopt", target: input.workspaceId });
+    return true;
   });
 }
 
@@ -778,6 +784,7 @@ export async function syncWorkspaceMessagingPolicy(
   const release = () => guarded(
     `UPDATE workspace_messaging_policy_sync SET lease_id = NULL, lease_until = NULL, updated_at = now()
       WHERE workspace_id = $1 AND lease_id = $2`, []);
+  let preserveHold = state.last_error === CAS_RACE && !casHeldHere(state, relaycastWorkspaceId);
   const fail = async (error: MessagingPolicySyncError, detail: { status: number | null; code?: string } = { status: null }) => {
     failures += 1;
     onError(error, detail);
@@ -786,7 +793,7 @@ export async function syncWorkspaceMessagingPolicy(
           SET last_attempt_at = now(), last_error = $3, failures = $4,
               next_attempt_at = now() + ($5::text || ' milliseconds')::interval, lease_id = NULL, lease_until = NULL, updated_at = now()
         WHERE workspace_id = $1 AND lease_id = $2`,
-      [detail.code ? `${error}:${detail.code}` : error, failures, String(messagingPolicyRetryDelayMs(failures, error))],
+      [preserveHold ? CAS_RACE : detail.code ? `${error}:${detail.code}` : error, failures, String(messagingPolicyRetryDelayMs(failures, error))],
     );
     return "failed" as const;
   };
@@ -833,16 +840,23 @@ export async function syncWorkspaceMessagingPolicy(
       if (owner.kind === "error") return await errorOf(owner);
       if (owner.relaycastWorkspaceId !== relaycastWorkspaceId) return await fail("key_mismatch");
       // Move the verified ID and discard the old binding's hold atomically.
-      // A crash between verification and PUT must not transfer it to the new ID.
+      // Discard the old binding's write evidence at the same time. Returning
+      // after a failed first push must not treat the old winner as a reset.
+      // The rebind trigger has already queued any required retirement.
       await guarded(
         `UPDATE workspace_messaging_policy_sync
             SET verified_relaycast_workspace_id = $3, verified_at = now(), updated_at = now(),
+                adopt_engine_policy = false, relaycast_workspace_id = NULL,
+                acked_generation = NULL, acked_mode = NULL, acked_agents_digest = NULL, acked_at = NULL,
+                owned_agents = NULL, ambiguous_agents = NULL, engine_checked_relaycast_workspace_id = NULL,
+                sent_generation = NULL, sent_relaycast_workspace_id = NULL,
                 last_error = CASE WHEN last_error = $4 THEN NULL ELSE last_error END
           WHERE workspace_id = $1 AND lease_id = $2`, [relaycastWorkspaceId, CAS_RACE]);
+      preserveHold = false;
     }
 
     /** The operator allowed this push to move past whatever generation the engine holds. */
-    const adopted = state.adopt_engine_policy;
+    const adopted = state.adopt_engine_policy && state.verified_relaycast_workspace_id === relaycastWorkspaceId;
     if (task === "off_check") {
       const status = await engine.get(relaycastWorkspaceId);
       if (status.kind === "error" && status.error !== "engine_not_found") return await errorOf(status);
