@@ -163,8 +163,18 @@ test("a configured observation chat uses only its pinned installation token, inc
       number:4, state:"closed", merged:true, draft:false, head:{sha:finalHead,ref:branch},
       base:{repo:{id:12,full_name:"example/repo"}},
     });
+    if (path === "/graphql") {
+      const variables = JSON.parse(String(init?.body)).variables;
+      assert.deepEqual(variables, {id:"R_12",n0:4});
+      const empty = {nodes:[],totalCount:0,pageInfo:{hasNextPage:false}};
+      return Response.json({data:{node:{id:"R_12",nameWithOwner:"example/repo",p0:{
+        number:4,state:"MERGED",headRefOid:finalHead,mergeCommit:{oid:"d".repeat(40)},isDraft:false,
+        reviewDecision:null,labels:empty,reviewThreads:empty,
+        commits:{nodes:[{commit:{oid:finalHead,statusCheckRollup:null}}]},
+      }}}});
+    }
     assert.equal(path, "/repositories/12");
-    return Response.json({ id: 12, full_name: "example/repo" });
+    return Response.json({ id: 12, node_id:"R_12", full_name: "example/repo" });
   }, { appId: "24", installationId: "42", allowlist, optionalReads: [],
     privateKey: generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey });
   await f.name("lead", "gpt-repo-example");
@@ -180,6 +190,14 @@ test("a configured observation chat uses only its pinned installation token, inc
   assert.deepEqual(calls, []);
   assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.id, 12);
   assert.deepEqual(calls, ["/app/installations/42/access_tokens", "/installation/repositories", "/repositories/12"]);
+
+  const args = {action:"pull_evidence",numbers:[4]};
+  assert.equal((await f.rpc("tools/call",{name:request.name,arguments:args},"other")).isError,true);
+  assert.equal(calls.length,3);
+  const observed = await f.tool(request.name,args,"lead");
+  assert.equal(observed.evidence[0].head, finalHead);
+  assert.deepEqual(observed.evidence[0].gaps, ["checks"]);
+  assert.equal(calls.filter(c=>c==="/graphql").length,1);
 
   // A final push and immediate merge leave the open-only watcher behind.
   const head = "b".repeat(40);
