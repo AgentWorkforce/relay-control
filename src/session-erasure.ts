@@ -14,6 +14,17 @@ export type ErasureTarget = {
   sessionId: string;
 };
 
+/**
+ * Who the erase is for. An operator (owner/admin or the bootstrap bearer)
+ * erases any session through the pipeline's operator route. A member erases
+ * only a session they own: Control always sends the caller's own user id on the
+ * pipeline's owner-only route, which proves ownership itself and has no
+ * operator fallback (docs/session-erasure.md, "Delete your own session").
+ */
+export type ErasureScope = { kind: "operator" } | { kind: "owner"; userId: string };
+
+export const OPERATOR_SCOPE: ErasureScope = Object.freeze({ kind: "operator" });
+
 const MAX_RECEIPT_BYTES = 16_384;
 /** A 5xx error body is only read to recognise one fixed refusal shape. */
 const MAX_ERROR_BYTES = 4_096;
@@ -37,7 +48,12 @@ const receiptSchema = z.object({
   source: z.string().min(1).max(MAX_IDENTITY),
   sessionId: z.string().min(1).max(MAX_IDENTITY),
   requestId: z.string().min(1).max(MAX_IDENTITY),
-  status: z.enum(["in_progress", "completed", "failed"]),
+  status: z.enum(["in_progress", "completed", "failed", "erased_unverified"]),
+  verificationClass: z.enum(["legacy_unverified", "verified"]).optional(),
+  legacyResidual: z.literal("unverified").nullable().optional(),
+  sweepEndsAt: timestamp.nullable().optional(),
+  sweepExpired: z.boolean().optional(),
+  failedPasses: z.number().int().min(0).max(9).optional(),
   requestedAt: timestamp,
   completedAt: timestamp.nullable(),
   artifacts: z.record(code, z.object({
@@ -67,7 +83,7 @@ export type ErasureResult = ErasureReceipt & { audit: ErasureAudit | null };
 /** Fixed metadata only: never carries upstream bodies or the service secret. */
 export class SessionErasureError extends Error {
   constructor(
-    readonly status: 400 | 404 | 501 | 502 | 503,
+    readonly status: 400 | 403 | 404 | 501 | 502 | 503,
     readonly code: string,
     message: string,
     readonly erasure?: ErasureResult,
@@ -111,6 +127,11 @@ export function requireErasureApi(config: SelfhostConfig): ErasureApi {
   return config.sessionErasureApi;
 }
 
+/** A member's own-session erase on a pipeline that does not offer it. */
+export function ownerEraseUnavailable(): SessionErasureError {
+  return notImplemented();
+}
+
 function notImplemented(): SessionErasureError {
   return new SessionErasureError(501, "not_implemented", "Session erasure is not configured for this installation");
 }
@@ -131,21 +152,38 @@ function unsupportedStorage(): SessionErasureError {
   );
 }
 
+/** Every ownership refusal looks the same: it never says whether the session exists. */
+function notSessionOwner(): SessionErasureError {
+  return new SessionErasureError(403, "not_session_owner", "You can only delete sessions you own");
+}
+
 function invalid(): SessionErasureError {
   return new SessionErasureError(502, "invalid_session_erasure_response", "The session pipeline returned an invalid response");
+}
+
+function erasePath(target: ErasureTarget, scope: ErasureScope = OPERATOR_SCOPE): string {
+  const enc = encodeURIComponent;
+  const path = `/internal/v1/session-erase/organizations/${enc(target.organizationId)}/workspaces/${enc(target.workspaceId)}/sources/${enc(target.source)}/sessions/${enc(target.sessionId)}`;
+  return scope.kind === "owner" ? `${path}/owners/${enc(scope.userId)}` : path;
+}
+
+/** The pipeline's ownership refusal: exactly 403 not_session_owner for session_erase. */
+function isNotSessionOwner(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { error, feature } = value as { error?: unknown; feature?: unknown };
+  return error === "not_session_owner" && feature === "session_erase";
 }
 
 async function callPipeline(
   api: ErasureApi,
   method: "GET" | "POST",
   target: ErasureTarget,
+  scope: ErasureScope,
   body?: unknown,
 ): Promise<{ status: number; value: unknown }> {
-  const enc = encodeURIComponent;
-  const path = `/internal/v1/session-erase/organizations/${enc(target.organizationId)}/workspaces/${enc(target.workspaceId)}/sources/${enc(target.source)}/sessions/${enc(target.sessionId)}`;
   let response: Response;
   try {
-    response = await fetch(new URL(path, api.url), {
+    response = await fetch(new URL(erasePath(target, scope), api.url), {
       method,
       redirect: "error",
       signal: AbortSignal.timeout(30_000),
@@ -171,6 +209,18 @@ async function callPipeline(
     }
     await response.body?.cancel();
     throw unavailable();
+  }
+  if (scope.kind === "owner" && (response.status === 403 || response.status === 404)) {
+    const value = await readJson(response, MAX_ERROR_BYTES).catch(() => null);
+    if (response.status === 403) {
+      // Anything but the exact refusal is untrusted, and still no erase.
+      if (isNotSessionOwner(value)) throw notSessionOwner();
+      throw invalid();
+    }
+    // A pipeline without the owner route answers its unknown-path 404. Never
+    // fall back to the operator route: a member's erase is simply unavailable.
+    if (upstreamError(value) !== "erasure_not_found") throw notImplemented();
+    return { status: 404, value };
   }
   try {
     return { status: response.status, value: await readJson(response, MAX_RECEIPT_BYTES) };
@@ -221,13 +271,24 @@ function parseReceipt(value: unknown, target: ErasureTarget): ErasureReceipt {
     receipt.orgId !== target.organizationId || receipt.workspaceId !== target.workspaceId ||
     receipt.source !== target.source || receipt.sessionId !== target.sessionId
   ) throw invalid();
-  const keys = Object.keys(receipt.artifacts);
-  if (
-    receipt.status === "completed" &&
-    (!receipt.completedAt || !receipt.uploadsFenced || !receipt.unreadable || !receipt.bytesErased ||
-      keys.length !== ARTIFACT_KEYS.length || !ARTIFACT_KEYS.every((key) => keys.includes(key)) ||
-      Object.values(receipt.artifacts).some((artifact) => artifact.state === "pending"))
-  ) throw invalid();
+  const classificationFields = [receipt.legacyResidual, receipt.sweepEndsAt, receipt.sweepExpired, receipt.failedPasses];
+  const classified = receipt.verificationClass !== undefined;
+  if (classificationFields.some(field => (field !== undefined) !== classified) ||
+      (receipt.legacyResidual === "unverified") !== (receipt.status === "erased_unverified") ||
+      (receipt.verificationClass === "legacy_unverified" && receipt.bytesErased)) throw invalid();
+  if (receipt.status === "completed" || receipt.status === "erased_unverified") {
+    const keys = Object.keys(receipt.artifacts);
+    if (!receipt.uploadsFenced || !receipt.unreadable || keys.length !== ARTIFACT_KEYS.length ||
+        !ARTIFACT_KEYS.every((key) => keys.includes(key)) ||
+        Object.values(receipt.artifacts).some((artifact) => artifact.state === "pending")) throw invalid();
+  }
+  if (receipt.status === "completed" &&
+      (!receipt.completedAt || !receipt.bytesErased || receipt.verificationClass === "legacy_unverified" ||
+       receipt.legacyResidual === "unverified")) throw invalid();
+  if (receipt.status === "erased_unverified" &&
+      (receipt.verificationClass !== "legacy_unverified" || receipt.legacyResidual !== "unverified" ||
+       receipt.sweepEndsAt == null || receipt.legacyScope !== "excluded" || !receipt.unreadableAt || receipt.completedAt !== null ||
+       receipt.bytesErased || receipt.bytesErasedAt !== null || receipt.failure !== null)) throw invalid();
   return receipt;
 }
 
@@ -271,14 +332,20 @@ const TARGET_WHERE = "organization_id = $1 AND workspace_id::text = $2 AND sourc
  * it, and returns the ledger's audit view. Safe to call on every read: the
  * `completed_at IS NULL` claim makes concurrent callers race for one insert. A
  * receipt for another request id is not this erase, so it is never audited as one.
+ * A provisional (member, not yet accepted) attribution is never credited: the
+ * completion audit waits until an accepted request confirms who asked.
  */
 async function withAudit(database: Database, target: ErasureTarget, receipt: ErasureReceipt): Promise<ErasureResult> {
   const key = [target.organizationId, target.workspaceId, target.source, target.sessionId];
   const row = await database.transaction(async (tx) => {
+    if (receipt.status === "completed" || receipt.status === "erased_unverified") {
+      await tx.query(`DELETE FROM session_shares
+        WHERE owner_organization_id=$1 AND owner_workspace_id=$2 AND source=$3 AND session_id=$4`, key);
+    }
     if (receipt.status === "completed") {
       const claimed = await tx.query<ErasureRow>(
         `UPDATE session_erasures SET completed_at = now()
-          WHERE ${TARGET_WHERE} AND completed_at IS NULL AND request_id::text = $5
+          WHERE ${TARGET_WHERE} AND completed_at IS NULL AND request_id::text = $5 AND NOT actor_pending
           RETURNING request_id, actor_kind, actor_id, completed_at`,
         [...key, receipt.requestId],
       );
@@ -300,7 +367,25 @@ async function withAudit(database: Database, target: ErasureTarget, receipt: Era
     );
     return existing.rows[0] ?? null;
   });
+  if (receipt.status === "erased_unverified") {
+    if (row && row.request_id !== receipt.requestId) throw invalid();
+    return { ...receipt, audit: null };
+  }
   return { ...receipt, audit: row ? auditFrom(row) : null };
+}
+
+/**
+ * The pipeline just authorized this member on its owner-only route, so the
+ * member owns the session: take over a provisional attribution (which may name
+ * an earlier, refused member). A confirmed one (an operator's) stays. Only an
+ * authorized owner-route answer may call this.
+ */
+async function confirmOwner(database: Database, target: ErasureTarget, userId: string): Promise<void> {
+  await database.query(
+    `UPDATE session_erasures SET actor_kind = 'user', actor_id = $5, actor_pending = false
+      WHERE ${TARGET_WHERE} AND actor_pending AND completed_at IS NULL`,
+    [target.organizationId, target.workspaceId, target.source, target.sessionId, userId],
+  );
 }
 
 /**
@@ -313,17 +398,36 @@ export async function eraseSession(
   api: ErasureApi,
   target: ErasureTarget,
   actor: AuditActor,
+  scope: ErasureScope = OPERATOR_SCOPE,
 ): Promise<ErasureResult> {
   const key = [target.organizationId, target.workspaceId, target.source, target.sessionId];
   const actorId = actor.kind === "user" ? actor.userId : actor.kind === "service" ? actor.subject : null;
+  if (scope.kind === "owner" && (actor.kind !== "user" || actor.userId !== scope.userId)) {
+    // A member's erase is only ever for the member's own sessions.
+    throw notSessionOwner();
+  }
+  const owner = scope.kind === "owner";
+  // One durable request id per target, claimed before any dispatch by member
+  // and operator alike, so concurrent, retried and crash-recovered requests
+  // always correlate. A member's attribution is provisional (actor_pending)
+  // until the pipeline accepts that member's request.
   const requestId = await database.transaction(async (tx) => {
     await tx.query(
       `INSERT INTO session_erasures
-         (organization_id, workspace_id, source, session_id, request_id, actor_kind, actor_id)
-       VALUES ($1, $2::uuid, $3, $4, $5, $6, $7)
+         (organization_id, workspace_id, source, session_id, request_id, actor_kind, actor_id, actor_pending)
+       VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (organization_id, workspace_id, source, session_id) DO NOTHING`,
-      [...key, randomUUID(), actor.kind, actorId],
+      [...key, randomUUID(), actor.kind, actorId, owner],
     );
+    if (!owner) {
+      // An operator asked for this erase outright: it takes over attribution
+      // a member has not yet earned (the member may yet be refused).
+      await tx.query(
+        `UPDATE session_erasures SET actor_kind = $5, actor_id = $6, actor_pending = false
+          WHERE ${TARGET_WHERE} AND actor_pending AND completed_at IS NULL`,
+        [...key, actor.kind, actorId],
+      );
+    }
     const row = await tx.query<{ request_id: string }>(
       `SELECT request_id FROM session_erasures WHERE ${TARGET_WHERE}`,
       key,
@@ -339,13 +443,16 @@ export async function eraseSession(
     return id;
   });
 
-  const { status, value } = await callPipeline(api, "POST", target, {
+  const { status, value } = await callPipeline(api, "POST", target, scope, {
     requestId,
     // The pipeline requires a non-empty actor id; the bootstrap bearer has none.
     actor: { kind: actor.kind, id: actorId ?? "bootstrap" },
   });
   if (status !== 200 && status !== 202) throw invalid();
-  const result = await withAudit(database, target, parseReceipt(value, target));
+  const receipt = parseReceipt(value, target);
+  if (receipt.status === "erased_unverified" && receipt.requestId !== requestId) throw invalid();
+  if (scope.kind === "owner") await confirmOwner(database, target, scope.userId);
+  const result = await withAudit(database, target, receipt);
   if (result.status === "failed") {
     throw new SessionErasureError(502, "session_erasure_failed", "The session could not be fully erased; retry the request", result);
   }
@@ -357,11 +464,170 @@ export async function readSessionErasure(
   database: Database,
   api: ErasureApi,
   target: ErasureTarget,
+  scope: ErasureScope = OPERATOR_SCOPE,
 ): Promise<ErasureResult> {
-  const { status, value } = await callPipeline(api, "GET", target);
+  const { status, value } = await callPipeline(api, "GET", target, scope);
   if (status === 404 && upstreamError(value) === "erasure_not_found") {
     throw new SessionErasureError(404, "erasure_not_found", "No erasure exists for this session");
   }
   if (status !== 200) throw invalid();
-  return withAudit(database, target, parseReceipt(value, target));
+  const receipt = parseReceipt(value, target);
+  // An owner-route receipt is the pipeline's proof that this member owns the session.
+  if (scope.kind === "owner") await confirmOwner(database, target, scope.userId);
+  // While attribution is still provisional (no accepted request confirmed it),
+  // withAudit records no completion: a pending actor is never credited.
+  return withAudit(database, target, receipt);
+}
+
+/**
+ * A key no real session can have: no Control organization id contains a colon.
+ * The pipeline's GET only reads a receipt, so probing it never fences, erases
+ * or records anything.
+ */
+export const ERASE_PROBE_TARGET: Readonly<ErasureTarget> = Object.freeze({
+  organizationId: "relay-control:capability-probe",
+  workspaceId: "relay-control:capability-probe",
+  source: "relay-control:capability-probe",
+  sessionId: "relay-control:capability-probe",
+});
+
+/** The pipeline's non-mutating feature read for the erase service. */
+export const ERASE_CAPABILITIES_PATH = "/internal/v1/session-erase/capabilities";
+
+export type ErasureProbeOptions = {
+  /**
+   * `erase` (default): the operator erase route is live (`session_delete`).
+   * `owner`: the pipeline reports its owner-only erase ready
+   * (`session_delete_own`), from GET {@link ERASE_CAPABILITIES_PATH} answering
+   * 200 `{features:{session_delete_own:true}}`. Nothing else counts; in
+   * particular a 403 on the owner route proves neither the POST nor the
+   * pipeline's ownership safeguards.
+   */
+  feature?: "erase" | "owner";
+  fetch?: typeof fetch;
+  /** Milliseconds since the epoch; tests inject a clock. */
+  now?: () => number;
+  /** How long a live answer is trusted. */
+  liveTtlMs?: number;
+  /** How long a not-live answer is trusted; shorter, so turning erase on shows up quickly. */
+  deadTtlMs?: number;
+  /** Upper bound on one probe, and so on how long a capabilities read can wait. */
+  timeoutMs?: number;
+  /** Called when the verdict changes: the status code or failure kind only, never the URL or secret. */
+  log?: (message: string, fields: Record<string, unknown>) => void;
+};
+
+/**
+ * Whether the pipeline's erase endpoint is live for Control's credential, so
+ * `capabilities.session_delete` is only advertised when a DELETE can succeed.
+ *
+ * The probe is a GET for {@link ERASE_PROBE_TARGET} with the real bearer. Per
+ * the pipeline contract (flag off or secret unset: 501 before auth; flag on:
+ * bearer, then path validation, then the receipt read), only two answers
+ * prove the route is enabled, accepts this secret and has a service bound:
+ * 404 `erasure_not_found` (the expected one) and 200 with a valid receipt for
+ * the sentinel key. Everything
+ * else is not live: 501 (off, or hosted/unbound), 401 (wrong secret, so every
+ * DELETE would fail), 400/404 `not_found`/405 (not the erase route as Control
+ * calls it), 5xx, timeouts and network errors.
+ *
+ * Results are cached (`liveTtlMs`/`deadTtlMs`) and concurrent reads share one
+ * probe. Once any verdict exists, an expired one is served while a refresh
+ * runs in the background, so only reads made before the first verdict wait,
+ * for at most `timeoutMs`.
+ */
+export class SessionErasureProbe {
+  readonly #api: ErasureApi;
+  readonly #feature: "erase" | "owner";
+  readonly #fetch: typeof fetch;
+  readonly #now: () => number;
+  readonly #liveTtlMs: number;
+  readonly #deadTtlMs: number;
+  readonly #timeoutMs: number;
+  readonly #log: (message: string, fields: Record<string, unknown>) => void;
+  #value: boolean | null = null;
+  #expiresAt = 0;
+  #inflight: Promise<boolean> | null = null;
+  /** The last probe's status code, or `timeout`/`unreachable`; logged on a verdict change. */
+  #lastResult: number | "timeout" | "unreachable" | "none" = "none";
+
+  constructor(api: ErasureApi, options: ErasureProbeOptions = {}) {
+    this.#api = api;
+    this.#feature = options.feature ?? "erase";
+    this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
+    this.#now = options.now ?? Date.now;
+    this.#liveTtlMs = options.liveTtlMs ?? 60_000;
+    this.#deadTtlMs = options.deadTtlMs ?? 10_000;
+    this.#timeoutMs = options.timeoutMs ?? 2_000;
+    this.#log = options.log ?? (() => {});
+  }
+
+  /**
+   * The current verdict. With `wait` false (readiness checks) nothing ever
+   * waits: before the first probe finishes the answer is false.
+   */
+  async live(wait = true): Promise<boolean> {
+    if (this.#value !== null && this.#now() < this.#expiresAt) return this.#value;
+    const refresh = this.#refresh();
+    if (this.#value !== null || !wait) return this.#value ?? false;
+    return refresh;
+  }
+
+  #refresh(): Promise<boolean> {
+    this.#inflight ??= this.#probe().then((live) => {
+      if (live !== this.#value) this.#log("session erase probe", { feature: this.#feature, live, result: this.#lastResult });
+      this.#value = live;
+      this.#expiresAt = this.#now() + (live ? this.#liveTtlMs : this.#deadTtlMs);
+      return live;
+    }).finally(() => {
+      this.#inflight = null;
+    });
+    return this.#inflight;
+  }
+
+  /** Never throws: any failure is "not live". */
+  async #probe(): Promise<boolean> {
+    let response: Response;
+    try {
+      const path = this.#feature === "owner" ? ERASE_CAPABILITIES_PATH : erasePath(ERASE_PROBE_TARGET);
+      response = await this.#fetch(new URL(path, this.#api.url), {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.timeout(this.#timeoutMs),
+        headers: { authorization: `Bearer ${this.#api.secret}`, accept: "application/json" },
+      });
+    } catch (error) {
+      this.#lastResult = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError") ? "timeout" : "unreachable";
+      return false;
+    }
+    this.#lastResult = response.status;
+    try {
+      if (this.#feature === "owner") {
+        if (response.status !== 200) {
+          await response.body?.cancel();
+          return false;
+        }
+        const value = await readJson(response, MAX_ERROR_BYTES).catch(() => null);
+        const features = value && typeof value === "object" && !Array.isArray(value)
+          ? (value as { features?: unknown }).features
+          : null;
+        return Boolean(features && typeof features === "object" && !Array.isArray(features) &&
+          (features as { session_delete_own?: unknown }).session_delete_own === true);
+      }
+      if (response.status === 404) {
+        const value = await readJson(response, MAX_ERROR_BYTES).catch(() => null);
+        return upstreamError(value) === "erasure_not_found";
+      }
+      if (response.status === 200) {
+        // Only a valid receipt for the sentinel key, never an HTML or other fallback page.
+        const value = await readJson(response, MAX_RECEIPT_BYTES).catch(() => null);
+        parseReceipt(value, ERASE_PROBE_TARGET);
+        return true;
+      }
+      await response.body?.cancel();
+    } catch {
+      return false;
+    }
+    return false;
+  }
 }

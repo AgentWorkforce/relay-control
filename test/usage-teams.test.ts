@@ -541,6 +541,16 @@ test("usage teams: owner only, both features after the role check, and bad param
   const memberId = await env.addMember(env.a.id, "member@acme.test");
   const admin = await env.tokenFor(adminId, env.alpha);
   const member = await env.tokenFor(memberId, env.alpha);
+  const other = await env.organization("Other tenant", "owner@other.test");
+  for (const prefix of ["", "/cloud"]) {
+    for (const suffix of ["?days=7", "/audit"]) {
+      const route = (id: string) => `${prefix}/api/v1/organizations/${id}/usage/teams${suffix}`;
+      assert.equal((await request(env.origin, route(env.a.id))).status, 401);
+      assert.equal((await request(env.origin, route(other.id), { token: env.owner })).status, 404);
+      assert.equal((await request(env.origin, route(env.a.id), { token: admin })).status, 403);
+    }
+  }
+  assert.equal(await env.auditCount(), 0);
   for (const token of [admin, member, BOOTSTRAP]) {
     for (const path of ["?days=7", "/audit"]) {
       const refused = await env.report(path, token);

@@ -1,0 +1,2 @@
+# The manifest digest is computed over the checked-out section text.
+agent-rules/sections/*.md text eol=lf

@@ -276,6 +276,24 @@ test("gate redeem: OIDC must verify (forged, expired, wrong audience or issuer a
   assert.equal(refused.filter(row => row.reason === "oidc_invalid" || row.reason === "gate_mismatch").length, 0);
 });
 
+test("gate redeem binds release approval to its environment before consumption", async t => {
+  const env = await setup(t);
+  await env.gate();
+  const approvalId = await env.approval([STABLE]);
+  await env.database.query("UPDATE delegation_approvals SET environment = 'staging' WHERE id = $1", [approvalId]);
+  const token = mint(env.github, env.workflowClaims());
+  for (const extra of [{}, { target_environment: "production" }]) {
+    const refused = await env.redeem(token, approvalId, STABLE, extra);
+    assert.equal(refused.status, 403, refused.raw);
+    assert.deepEqual(refused.body, { ok: false, reason: "wrong_environment" });
+  }
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_action_consumptions WHERE approval_id = $1",
+    [approvalId])).rows.length, 0);
+  const allowed = await env.redeem(token, approvalId, STABLE, { target_environment: "staging" });
+  assert.equal(allowed.status, 200, allowed.raw);
+  assert.deepEqual(allowed.body, { ok: true, consumed: true });
+});
+
 test("gate redeem: repository, workflow_ref, ref and event must all match a registered gate", async (t) => {
   const env = await setup(t);
   const approvalId = await env.approval([STABLE]);
