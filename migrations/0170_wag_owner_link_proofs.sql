@@ -2,7 +2,7 @@ CREATE TABLE relay_workload_owner_link_codes (
   id uuid PRIMARY KEY,
   code_hash text NOT NULL UNIQUE,
   registration_id uuid NOT NULL,
-  registration_revision integer NOT NULL CHECK (registration_revision > 0),
+  registration_revision bigint NOT NULL CHECK (registration_revision > 0),
   issuer text NOT NULL,
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   relaycast_workspace_id text NOT NULL,

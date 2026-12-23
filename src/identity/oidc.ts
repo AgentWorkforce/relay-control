@@ -174,7 +174,10 @@ export class OidcClient {
     url.searchParams.set("code_challenge", input.codeChallenge);
     url.searchParams.set("code_challenge_method", "S256");
     if (input.loginHint) url.searchParams.set("login_hint", input.loginHint);
-    if (input.freshAuthentication) url.searchParams.set("max_age", "0");
+    if (input.freshAuthentication) {
+      url.searchParams.set("max_age", "0");
+      url.searchParams.set("claims", JSON.stringify({ id_token: { auth_time: { essential: true } } }));
+    }
     // Google Workspace: preselect the hosted domain when exactly one is allowed.
     // Never for Microsoft (it has no allowed domains anyway).
     if (this.config.kind !== "microsoft" && this.config.allowedDomains.length === 1) url.searchParams.set("hd", this.config.allowedDomains[0]!);

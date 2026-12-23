@@ -19,3 +19,22 @@ Control accepts a browser authentication timestamp at most five minutes old. Ema
 `POST /internal/v1/workloads/owner-link/redeem` accepts the pair’s link bearer and a JSON body containing `registration_id`, `registration_revision`, `challenge` and `code`. Control verifies the exact registered binding and current owner membership, then atomically spends the unexpired code and audits the decision. HTTP 200 returns the pair binding, the echoed challenge, `owner_id` and an opaque `proof_id`. A stale, replayed, unknown or mismatched code returns `invalid_grant` with HTTP 400. Authentication failure returns HTTP 401. Both successful responses use `Cache-Control: no-store`.
 
 The confirmation and redemption responses include `owner_label`, the Control account's email address. Cloud compares the returned label with the account the person confirmed. It also compares the returned `registration_id`, `registration_revision`, `iss`, `workspace`, `relaycast_workspace`, `cloud_origin` and `challenge` with its registration and initiating session before committing the link. Cloud owns the account link and applies its policy to replies and execution. If Control spent the code before the link was created, start again with a fresh challenge.
+
+## Browser sign-in and recovery
+
+Configure any fixed SSO callbacks on one HTTPS Control host registered for
+this installation. Control redirects there before reading the challenge
+fragment. Conflicting callback hosts or a callback outside the configured
+Control sites disable this confirmation page. The challenge remains in
+session storage in the original tab for at most five minutes. Sign-in opens
+a separate tab. Return to the original tab and select **Check sign-in** if
+it does not refresh automatically. The same-origin notification contains
+only a completion signal. The original tab checks the signed-in account
+again and still requires a confirmation click.
+
+For Google Workspace, enable the ID token `auth_time` claim for the OAuth
+client. Control requests it alongside `max_age=0`. Missing or future
+authentication times and old sessions cannot produce a proof. Token
+issuance and refresh times cannot substitute for authentication time.
+The Cloud sign-in bridge passes through the verified authentication time.
+A delegated, provisioned or desktop session cannot satisfy this check.

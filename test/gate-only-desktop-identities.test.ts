@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { request } from "./support/harness.js";
 import {
   copilotDesktopSetup, desktopSecret, identitiesPath, installationId, MCP_PATH, tokensPath, type DesktopGate,
 } from "./support/copilot-desktop.js";
-import { claudeSigner } from "./support/claude-signer.js";
+import { claudeSigner, toolUseId } from "./support/claude-signer.js";
 
 // Gate-only installs (relaygatePublicUrl set): Agent Relay Desktop enrols each
 // chat at relaygate and holds an rg_ token that only relaygate accepts, and
@@ -295,6 +295,64 @@ test("gate-only sync answers 503 upstream_unavailable when relaygate fails or is
     assert.equal((await stored()).length, 1, mode);
     assert.equal((await keys()).length, 1, mode);
   }
+});
+
+test("Claude v2 requires token-bound gate markers on both sides and an unreleased sender", async t => {
+  const { env, parent, signer, sourceId, state, enrol } = await gateDesktop(t);
+  const original = enrol("claude-original");
+  const sender = enrol("claude-current");
+  const first = env.world.agents.get(original.name)!;
+  const active = env.world.agents.get(sender.name)!;
+  first.metadata.renamed_to = sender.name;
+  active.metadata.alias_of = original.name;
+  const sid = randomUUID();
+  const synced = await request(env.origin, identitiesPath(env.workspaceId), {
+    method: "PUT", token: parent.accessToken, body: {
+      source_id: sourceId, claude_attestation_version: 2,
+      attestation_key: { kid: signer.kid, alg: "Ed25519", public_key: signer.publicKey },
+      identities: [{ ...original, native_session: undefined }, { ...sender, native_session: { kind: "claude", id: sid } }],
+    },
+  });
+  assert.equal(synced.body.synced, 2, synced.raw);
+  assert.equal(synced.body.claude_attestation_version, 2);
+  const credential = desktopSecret();
+  const registered = await request(env.origin, tokensPath(env.workspaceId), {
+    method: "POST", token: parent.accessToken, body: { provider: "claude", installationId: installationId(), accessToken: credential },
+  });
+  assert.equal(registered.status, 201, registered.raw);
+  const send = async () => {
+    const tuid = toolUseId();
+    const tool = "send_relay_message";
+    const proof = await signer.sign({ tool, src: sourceId, sid, tuid, extra: {
+      v: 2, workspace_id: env.workspaceId, user_id: env.ownerId, agent_id: sender.agent_id, link_address: original.address,
+      credential_sha256: createHash("sha256").update(tuid).update(Buffer.from([0])).update(sender.token).digest("base64url"),
+    } });
+    return rpc(env.origin, credential, { jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: tool, arguments: { to: "peer", text: "bound", [PROOF]: proof }, _meta: { "claudecode/toolUseId": tuid } } });
+  };
+  assert.equal((await send()).body.result?.structuredContent?.from, sender.name);
+  const writes = env.world.messages.size;
+  const refused = async () => {
+    const result = await send();
+    assert.equal(result.body.result?.isError, true);
+    assert.equal(env.world.messages.size, writes);
+    for (const value of [original.token, sender.token, credential]) assert.ok(!JSON.stringify(result.body).includes(value));
+  };
+  for (const actor of [active, first]) {
+    const stamp = actor.metadata.relaygate;
+    delete actor.metadata.relaygate;
+    await refused();
+    actor.metadata.relaygate = { agent_id: "another-agent" };
+    await refused();
+    actor.metadata.relaygate = stamp;
+  }
+  active.status = "released";
+  await refused();
+  active.status = "online";
+  env.world.failNext("GET", "/v1/agent", 503);
+  await refused();
+  assert.equal((await send()).body.result?.structuredContent?.from, sender.name);
+  assert.deepEqual(state.leaked, []);
 });
 
 test("a signed Cursor call on a gate-only install sends, reads and reports status as the chat's own identity through relaygate", async (t) => {

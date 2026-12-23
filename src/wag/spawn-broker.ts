@@ -50,7 +50,7 @@ export function createWagSpawnBroker(options: {
     if (!policy || !policy.scopes.length) return { status: 403, body: { error: "resource_refused" } };
     const subject = await options.store.admitReadySpawn({
       issuer: policy.issuer.issuer, spawnId, workerId, workspaceId: principal.workspaceId,
-      nodeId: enrolled.relaycastNodeId, permissionTier: policy.permissionTier, scopes: policy.scopes,
+      nodeId: enrolled.relaycastNodeId, nodeTokenId: principal.tokenId, permissionTier: policy.permissionTier, scopes: policy.scopes,
     });
     if (!subject) return { status: 403, body: { error: "workload_refused" } };
     const assertion = await options.authority.issueForWorkload(policy.issuer, subject, options.audience, resource);

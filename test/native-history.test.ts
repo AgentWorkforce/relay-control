@@ -72,6 +72,13 @@ async function startReadApi(t: TestContext) {
         res.end(JSON.stringify({ events: [{ eventId: "event-1", ts: "2026-11-02T18:00:01.000Z", source: "codex", kind: "text", type: "prompt", content: "test event" }], nextCursor: null }));
         return;
       }
+      if (req.method === "GET" && path === "/v1/sessions/titles") {
+        reads.push(`${req.headers.authorization}`);
+        const workspace = new URL(req.url ?? "/", "http://x").searchParams.get("workspace") ?? "";
+        res.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": workspace });
+        res.end(JSON.stringify({ titles: [{ source: "codex", sessionId: "s", title: "Recorded title" }] }));
+        return;
+      }
       if (req.method === "GET" && path === "/v1/sessions/s/summary") {
         reads.push(`${req.headers.authorization}`);
         const workspace = new URL(req.url ?? "/", "http://x").searchParams.get("workspace") ?? "";
@@ -187,8 +194,11 @@ test("native: recorded summary preserves the independent read-token handoff and 
   const path = `/cloud/api/v1/workspaces/${env.workspace}/sessions/s/summary?source=codex&kind=short`;
   const result = await request(env.origin, path, { token: env.token });
   assert.equal(result.status, 200);
-  assert.deepEqual(result.body, env.readApi.summary.body);
+  assert.deepEqual(result.body, { ...env.readApi.summary.body, title: "Recorded title" });
+  // The summary and title reads share one read-token handoff.
   assert.equal(env.readApi.issued.length, 1);
+  assert.equal(env.readApi.reads.length, 2);
+  assert.equal(env.readApi.reads[0], env.readApi.reads[1]);
   assert.equal(env.readApi.issued[0]?.body.workspaceId, env.workspace);
   assert.match(env.readApi.reads[0]!, /^Bearer rth_at_read_/);
   assert.notEqual(env.readApi.reads[0], `Bearer ${env.token}`);

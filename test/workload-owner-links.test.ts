@@ -31,9 +31,9 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
     const id = randomUUID();
     const token = opaqueToken("sh_at_");
     await db.query(`INSERT INTO token_sessions (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
-      access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at, browser_authenticated_at, last_refreshed_at)
+      access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at, browser_authenticated_at, last_refreshed_at, non_personal_sign_in)
       VALUES ($1, $1, $2, $3, $4, 'Example session', $5, $6, $7, now() + interval '1 hour', now() + interval '1 day',
-      CASE $8::text WHEN 'recent' THEN now() WHEN 'expired' THEN now() - interval '10 minutes' END, now())`,
+      CASE $8::text WHEN 'recent' THEN now() WHEN 'expired' THEN now() - interval '10 minutes' END, now(), false)`,
     [id, owner, org, workspaceId, scopes, hashSecret(token), hashSecret(refreshToken), authenticatedAt]);
     return token;
   }
@@ -43,7 +43,7 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   const relaycast = "https://relaycast.example.test";
   const resource = `${relaycast}/v1`;
   const registrationId = randomUUID();
-  const revision = 2;
+  const revision = 2_147_483_649;
   const lookupToken = opaqueToken("relay_wol_");
   const linkToken = opaqueToken("relay_wlc_");
   const key = String(generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }));
@@ -93,6 +93,9 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
     assert.equal(rejection.status, 403);
     assert.deepEqual(rejection.body, { error: "recent_authentication_required" });
   }
+  const delegated = await session(["account"]);
+  await db.query("UPDATE token_sessions SET non_personal_sign_in = true WHERE access_token_hash = $1", [hashSecret(delegated)]);
+  assert.equal((await confirm(proof, { ...browser, cookie: "agent_relay_session=" + delegated })).status, 403);
   const screen = await fetch(local + `/cloud/workload-owner-links/confirm?registration_id=${registrationId}`, {
     headers: { cookie: browser.cookie },
   });
@@ -162,6 +165,9 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   await db.query("UPDATE workspaces SET relaycast_workspace_id = 'rebinding' WHERE id = $1", [workspace]);
   assert.deepEqual((await redeem({ ...outstanding, code: unspent.body.code })).body, { error: "invalid_grant" });
   await db.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [workspace, relayWorkspace]);
+  await db.query("UPDATE organization_memberships SET role = 'guest' WHERE organization_id = $1 AND user_id = $2", [org, owner]);
+  assert.equal((await confirm(fresh())).status, 403);
+  assert.deepEqual((await redeem({ ...outstanding, code: unspent.body.code })).body, { error: "invalid_grant" });
   await db.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [org, owner]);
   assert.deepEqual((await redeem({ ...outstanding, code: unspent.body.code })).body, { error: "invalid_grant" });
 });

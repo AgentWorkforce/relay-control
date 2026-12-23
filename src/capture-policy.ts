@@ -1,4 +1,4 @@
-import type { Database } from "./database.js";
+import type { Database, SqlExecutor } from "./database.js";
 import { recordAudit, type AuditActor } from "./admin/audit.js";
 
 /**
@@ -143,7 +143,7 @@ function withDefaulted(policy: CapturePolicy, stored: CaptureSettings): CaptureP
   return keys.length > 0 ? { ...policy, defaulted: keys } : policy;
 }
 
-/** An organization role as served (`owner`, `admin`, `member`). */
+/** An organization role as served (`owner`, `admin`, `member`, `guest`). */
 type CallerRole = string | null | undefined;
 
 /**
@@ -193,7 +193,7 @@ export function capturePolicyForCaller(
   return { ...policy, settings: { sharing_mode: fallback, ...policy.settings } };
 }
 
-export async function readCapturePolicy(database: Database, organizationId: string): Promise<CapturePolicy> {
+export async function readCapturePolicy(database: SqlExecutor, organizationId: string): Promise<CapturePolicy> {
   const result = await database.query<CapturePolicyRow>(
     "SELECT revision, settings, sharing_mode_since FROM capture_policies WHERE organization_id = $1",
     [organizationId],
