@@ -244,4 +244,7 @@ export const CONTROL_SEQUENCES: readonly string[] = [
 export const OWNER_ONLY_TABLES: readonly string[] = [
   // scripts/cloud-import: the Cloud identity import ledger (0063).
   "cloud_import_ledger",
+  // Inert shepherd ownership rehearsal (0167). No runtime access.
+  "shepherd_writers",
+  "shepherd_effects",
 ];

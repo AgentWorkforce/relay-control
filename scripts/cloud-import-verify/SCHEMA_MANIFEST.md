@@ -380,3 +380,10 @@ triggers, `messaging_policy_sync_deleted` on
 `workspaces` (`relaycast_workspace_id`). No index is built on an existing
 table. The migration is expand only. The disposable PostgreSQL 15 candidate
 preserves all 4,019 prior catalogue entries and 160 migration hashes.
+
+0167 adds the owner-only repository writer and effect tables
+(`shepherd_writers` and `shepherd_effects`). The disposable PostgreSQL 15
+candidate adds 37 catalogue entries across two tables, 17 columns, 14
+constraints and four indexes. It preserves all 4,072 prior catalogue entries
+and 161 migration hashes. Both tables start empty and receive no runtime
+grants. See [the handoff rehearsal](../../docs/shepherd-effect-fence.md).
