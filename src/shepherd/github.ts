@@ -343,6 +343,7 @@ const pullsQuery = `query($id:ID!,$after:String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number state updatedAt headRefName headRefOid baseRefOid isDraft mergeStateStatus mergeable reviewDecision
+        labels(first:50){totalCount pageInfo{hasNextPage} nodes{name}}
         reviewRequests(first:20){pageInfo{hasNextPage} nodes{requestedReviewer {
           ... on User {login} ... on Team {slug} ... on Bot {login} ... on Mannequin {login}
         }}}

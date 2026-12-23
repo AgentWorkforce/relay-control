@@ -54,7 +54,7 @@ async function githubCounts(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
           AND CASE WHEN $4='pulls' THEN ref_key ~ '^pull:[1-9][0-9]*$' AND ref_key='pull:'||(evidence->>'number')
             ELSE ref_key LIKE 'branch:review/%' AND ref_key='branch:'||(evidence->>'branch') END) IS TRUE AS valid,
         evidence->>'ci' AS ci, evidence->'stale' AS stale, evidence->'landed' AS landed,
-        evidence->'unresolved' AS unresolved, evidence->'ready' AS ready, evidence->'requested' AS requested
+        evidence->'mergeHold' AS merge_hold, evidence->'unresolved' AS unresolved, evidence->'ready' AS ready, evidence->'requested' AS requested
       FROM shepherd_observations WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4
     )
     SELECT count(*) FILTER (WHERE historical)::int AS historical,
@@ -70,7 +70,7 @@ async function githubCounts(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
       count(*) FILTER (WHERE NOT historical AND unresolved::text ~ '^[1-9][0-9]*$')::int AS unresolved,
       count(*) FILTER (WHERE NOT historical AND unresolved='0')::int AS resolved,
       count(*) FILTER (WHERE NOT historical AND ready='true' AND stale='false' AND ci='passing'
-        AND CASE WHEN $4='branches' THEN landed='false' ELSE unresolved='0' AND requested='[]' END)::int AS candidates
+        AND CASE WHEN $4='branches' THEN landed='false' ELSE merge_hold='false' AND unresolved='0' AND requested='[]' END)::int AS candidates
     FROM refs`, [b.workspaceId, b.userId, b.repoId, b.workflow, new Date(first), complete])).rows;
   if (!row || row.invalid) return { ...metadata, coverage: "unknown" };
   const { refs, passing, failing, pending, stale, fresh, landed, unlanded, unresolved, resolved, candidates } = row;

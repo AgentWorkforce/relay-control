@@ -354,7 +354,7 @@ export async function recordTriageFailure(tx: SqlExecutor, s: LedgerScope, taskI
   await audit(tx, s, r, now, "ci_failure", failure);
 }
 
-async function resetHead(tx: SqlExecutor, r: Row, head: string) {
+async function resetHead(tx: SqlExecutor, r: Row, head: string | undefined) {
   const d = r.details;
   if (r.pr_url && d.head) d.reviewRequired = true;
   if (head !== d.head) delete d.reviewedBase;
@@ -379,6 +379,8 @@ export function watchReasons(item: StoredWatchItem, workflow: "pulls" | "branche
     // main can be ahead precisely because it contains this exact tip.
     if (item.stale !== false && !(item.stale === true && item.landed === true)) reasons.push("stale_branch");
   } else {
+    if (item.mergeHold === true) reasons.push("merge_hold");
+    if (!item.terminal && typeof item.mergeHold !== "boolean") reasons.push("labels_unverified");
     if (item.unresolved) reasons.push("unresolved_feedback");
     if (item.requested.length || item.reviewDecision === "REVIEW_REQUIRED") reasons.push("review_requested");
     if (item.reviewDecision === "CHANGES_REQUESTED" || item.verdicts?.some(v => v.startsWith("CHANGES_REQUESTED@")))
@@ -397,10 +399,14 @@ async function observed(tx: SqlExecutor, s: LedgerScope, r: Row, workflow: "pull
     [s.workspaceId, s.userId, s.repoId, workflow, key])).rows;
   if (!row) return;
   const item = row.evidence;
-  if (!item || row.fault === "shepherd_repo_denied" || item.key !== key || item.errors.length ||
+  // Partial label evidence is negative only. The rest of the item cannot
+  // establish a clean review, but independent failures must remain reportable.
+  const labelsOnly = workflow === "pulls" && item?.errors.length === 1 &&
+    item.errors[0] === "partial_label_observation" && item.mergeHold !== false;
+  if (!item || row.fault === "shepherd_repo_denied" || item.key !== key || (item.errors.length && !labelsOnly) ||
       !sha.safeParse(item.head).success || !sha.safeParse(item.base).success) fail("verification_blocked");
   if (r.details.branch !== undefined && item.branch !== r.details.branch) {
-    if (item.terminal) fail("verification_blocked");
+    if (item.terminal || (workflow === "pulls" && labelBlocked(item))) fail("verification_blocked");
     return;
   }
   return { ...item, verifiedAt: row.verified_at };
@@ -416,6 +422,12 @@ function stalePull(item: StoredWatchItem & { verifiedAt: Date },
     (item.lastBlockedAt !== undefined && item.lastBlockedAt >= +checkedAt);
 }
 
+// A label follows the PR number across pushes. A terminal receipt alone
+// has no label evidence, but an incomplete reopen can carry a new hold.
+function labelBlocked(item: StoredWatchItem) {
+  return item.mergeHold !== false && (!item.terminal || item.mergeHold !== undefined);
+}
+
 async function verifyWatchedClosure(tx: SqlExecutor, s: LedgerScope, r: Row) {
   const d = r.details;
   if (s.workflow === "pulls" && r.pr_url) {
@@ -429,7 +441,8 @@ async function verifyWatchedClosure(tx: SqlExecutor, s: LedgerScope, r: Row) {
     // PR may have reopened) or an obsolete head. Ties fail closed. An older
     // observation cannot override a later independently verified final push.
     if (stalePull(item, r.pr_state, d.head, r.pr_checked_at)) fail("verification_blocked");
-    if (r.pr_state !== "merged" && r.pr_state !== "closed" && item.head === d.head && watchReasons(item, "pulls").length)
+    if (r.pr_state !== "merged" && r.pr_state !== "closed" &&
+        (labelBlocked(item) || (item.head === d.head && watchReasons(item, "pulls").length)))
       fail("verification_blocked");
   } else if (s.workflow === "branches" && d.branch?.startsWith("review/")) {
     const item = await observed(tx, s, r, "branches", "branch:" + d.branch);
@@ -449,7 +462,9 @@ export async function invalidateWatchedHeads(
   items: readonly WatchItem[],
   startedAt: Date,
   now: Date,
+  evidence: "complete" | "labels_only" = "complete",
 ) {
+  const labelsOnly = evidence === "labels_only" && workflow === "pulls";
   const refs = new Map<string, WatchItem>();
   for (const item of items) {
     if (item.errors.length || !sha.safeParse(item.head).success || !sha.safeParse(item.base).success) continue;
@@ -473,29 +488,36 @@ export async function invalidateWatchedHeads(
     const d = r.details;
     const resource = d.resources.find(key => refs.has(key));
     const item = resource && refs.get(resource);
-    if (!item || (d.branch !== undefined && d.branch !== item.branch)) continue;
+    if (!item || (!labelsOnly && d.branch !== undefined && d.branch !== item.branch)) continue;
     if (workflow === "pulls" && r.pr_url !== `https://github.com/${s.repo}/pull/${item.number}`) continue;
     // Never overwrite a PR snapshot from an independent branch ref, even
     // on a legacy task or after an operator changes the workflow.
     if (workflow === "branches" && (r.pr_url || d.branch !== item.branch)) continue;
-    if (item.terminal && r.pr_state===item.terminal.state && d.head===item.head &&
+    if (!labelsOnly && item.terminal && r.pr_state===item.terminal.state && d.head===item.head &&
         r.pr_checked_at && +r.pr_checked_at>Date.parse(item.terminal.closedAt)) continue;
     const previous = d.head ?? null;
-    const changedHead = previous !== item.head;
-    const reasons = item.terminal ? ["pull_"+item.terminal.state] : watchReasons(item, workflow);
+    // Label evidence applies to the PR regardless of head. Never substitute
+    // a previous observation's head for a newer live review.
+    const nextHead = labelsOnly ? d.head : item.head;
+    const changedHead = previous !== (nextHead ?? null);
+    const reasons = labelsOnly
+      ? [...new Set([...(d.watchBlock?.reasons ?? []), item.mergeHold ? "merge_hold" : "labels_unverified"])]
+      : item.terminal ? ["pull_"+item.terminal.state] : watchReasons(item, workflow);
     if (!changedHead && workflow === "branches" && d.reviewedBase && d.reviewedBase !== item.base)
       reasons.push("base_changed");
     const base = workflow === "branches" ? item.base : undefined;
     if (!changedHead) {
       if (!reasons.length) continue;
-      if (item.ci === "unknown" && d.watchBlock?.reasons.some(reason => reason.startsWith("ci_")))
+      if (!labelsOnly && item.ci === "unknown" && d.watchBlock?.reasons.some(reason => reason.startsWith("ci_")))
         reasons.push("ci_unknown");
       if (d.watchBlock && d.watchBlock.base === base && d.watchBlock.reasons.join() === reasons.join()) continue;
     }
     // Refusal must roll back the batch CAS and observations too. Otherwise
     // the next writer could lose the invalidation or change a pending intent.
     if (s.writerEpoch !== undefined) await requireDispatchWriter(tx, s, r.id);
-    await resetHead(tx, r, item.head);
+    // A label-only block invalidates approval, not the historical review.
+    if (labelsOnly) delete d.approvalRef;
+    else await resetHead(tx, r, nextHead);
     if (reasons.length) d.watchBlock = { reasons, base };
     d.watchRefresh = workflow;
     // Older writers block completion on reviewRequired but ignore watchRefresh.
@@ -506,7 +528,7 @@ export async function invalidateWatchedHeads(
     r.next_check_at = now;
     await save(tx, s, r, now);
     if (changedHead) await audit(tx, s, r, now, "github_head_changed", {ref: item.key, previous, head: item.head});
-    else await audit(tx, s, r, now, "github_readiness_blocked", {ref: item.key, head: item.head, ...d.watchBlock});
+    else await audit(tx, s, r, now, "github_readiness_blocked", {ref: item.key, head: nextHead, ...d.watchBlock});
   }
 }
 
@@ -907,7 +929,7 @@ export async function runLedger(
             d.watchBlock.reasons[0]==="pull_"+item.terminal.state;
           if (d.watchBlock && !closureOnly && (!item || item.head !== review.head || item.ci !== "passing" || item.unresolved !== 0))
             fail("verification_blocked");
-          if (item && item.head === review.head && watchReasons(item, "pulls").length) fail("verification_blocked");
+          if (item && (labelBlocked(item) || (item.head === review.head && watchReasons(item, "pulls").length))) fail("verification_blocked");
         }
       }
       if (!watchedPull || cleanReview) {

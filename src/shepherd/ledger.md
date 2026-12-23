@@ -279,3 +279,14 @@ is the last observed failure, not proof of current CI status. A recorded
 event cannot open another item after closure. No body, branch text, sender, proof or private
 event ID is copied. Wake access grants no general ledger operations, launches,
 assignments or provider writes.
+
+### PR label evidence
+
+For open pull requests, `shepherd_changes` reports `mergeHold`. True means GitHub
+returned the label `merge-train:hold`. False excludes only that label at scan
+time. A null or absent field means unknown. The scanner examines up to 50
+labels and stores no label text. An incomplete page can establish a hold but
+cannot clear one. Held or unknown labels exclude readiness candidates.
+An observed block invalidates readiness for the matching open review. A later
+clear scan cannot restore an earlier acceptance. Check the exact live head,
+other holds, approval scope and required checks separately before landing.
