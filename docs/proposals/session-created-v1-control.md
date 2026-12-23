@@ -391,10 +391,16 @@ reads the current policy and writes over A's result if they differ.
    - Otherwise check eligibility, then resolve the default as of
      `accepted_at` from the history of the workspace setting and team
      membership. The decision holds the creator's membership row `FOR SHARE`.
-     Every team or role change for that person holds the row `FOR UPDATE`,
-     and its history is effective from its own statement's clock, which can
-     fall before `accepted_at`. So a change in flight commits first, and the
-     decision is the one the committed history gives. `single_team` gives the team when the uploader was in
+     Assignment, access-member and role changes lock this row. Intake also
+     holds the workspace audience setting `FOR SHARE` before reading its history.
+     Both history reads use fresh snapshots after waiting for writers. An
+     invisible first setting or missing primary assignment history means private.
+     During a move the assignment windows touch but the history triggers can
+     record different instants. An assignment covering `accepted_at` without a
+     corresponding primary history row vetoes sharing (`primary_history_gap`).
+     This check can only narrow the audience. Team archival uses a separate
+     lock and is outside this ordering guarantee.
+     `single_team` gives the team when the uploader was in
      exactly one, private when in several (teams are never unioned), and
      `workspace` when in none, recorded with reason `no_team`. A guest never
      gets `workspace`, and missing history means private.

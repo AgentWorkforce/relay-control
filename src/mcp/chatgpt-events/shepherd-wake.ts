@@ -142,8 +142,8 @@ export const triageInput = z.strictObject({ eventId: z.string().regex(/^evt_[a-f
 type Operation = { token: string } | { eventId: string; triage?: boolean };
 // ChatGPT may pool the same transport session across automation runs. Never
 // authorize a reply with the journal ID (visible in other clients). Expose a
-// delivery-specific event ID derived from the private proof, usable only in
-// the redeeming session. Keep the journal ID for Relay send deduplication.
+// delivery-specific event ID derived from the private proof, bound to the redeeming session except for the
+// explicitly paired App reply after committed DM triage. Keep the journal ID for Relay send deduplication.
 const wakeEventId = "('evt_' || left(encode(sha256(convert_to('wake-reply-v1:' || c.token_hash,'UTF8')),'hex'),32))";
 async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext, session: string, op: Operation, named?: NamedSession) {
   const { grantId, principal } = context.oauth!.access;
@@ -157,6 +157,9 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
   const secondary = named?.kind === "secondary";
   const claimSession = (secondary ? "v4:secondary:" + named.id + ":" : named ? "v3:primary:" : "v2:") + session;
   const triageSession = "triage:" + claimSession;
+  // Only a primary send may inspect a completed secondary claim. The
+  // original read and triage remain bound to the redeeming session.
+  const pairedSend = named?.kind === "primary" && !claim && !op.triage;
   const rows = await tx.query<Row>(
     `SELECT ${wakeEventId} AS wake_event_id,c.session_hash AS claimed_session,c.expires_at,c.token_hash,c.event_id,c.subscription_id,c.audience_hash,
       s.destination_ciphertext,e.payload,pos.seq,i.id,i.session_hash,i.participant_id,
@@ -185,8 +188,9 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
         WHERE prior.event_id=c.event_id AND prior.replied_at IS NOT NULL)
       AND ${
         claim
-          ? "c.token_hash=$6 AND (c.session_hash IS NULL OR c.session_hash IN ($8,$11))"
-          : `${wakeEventId}=$6 AND c.session_hash IN ($8,$11)`
+          ? "c.token_hash=$6 AND (c.session_hash IS NULL OR c.session_hash IN ($8,$11,'done:' || $11))"
+          : `${wakeEventId}=$6 AND (c.session_hash IN ($8,$11,'done:' || $11)
+              ${pairedSend ? "OR c.session_hash LIKE 'done:triage:v4:secondary:%'" : ""})`
       }
       AND CASE WHEN $9::uuid IS NULL THEN NOT EXISTS(
         SELECT 1 FROM mcp_chat_identities other WHERE other.grant_id=g.id AND other.session_hash=$7)
@@ -229,6 +233,17 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
   const legacy = row.audience_hash !== current;
   if (legacy && (!previous || row.audience_hash !== previous || row.claimed_session === triageSession ||
       (!claim && op.triage))) return;
+  const completed = row.claimed_session?.startsWith("done:") === true;
+  if (completed && (legacy || !triageEnabled(binding) || binding.repoId !== "1455893451" ||
+      !binding.wakeOnlyIdentityId || row.payload.name !== "relay.message")) return;
+  if (completed && !secondary) {
+    if (!pairedSend) return;
+    const live = await tx.query(`SELECT 1 FROM mcp_chat_identities
+      WHERE id=$1 AND grant_id=$2 AND participant_id=$3
+        AND 'done:triage:v4:secondary:' || id::text || ':' || session_hash=$4 FOR SHARE`,
+      [binding.wakeOnlyIdentityId, grantId, row.participant_id, row.claimed_session]);
+    if (!live.rows.length) return;
+  }
   // Secondary routing bypasses ordinary session resolution. Preserve its
   // normal last_seen_at heartbeat so pruning cannot retire an active chat.
   if (claim && secondary) {
@@ -256,7 +271,8 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
     ]);
   // Only an eligible first authenticated read can grant triage. Neither
   // replay nor a later change in sender membership or consent can add it.
-  const subject = !legacy && (row.claimed_session === null || row.claimed_session === triageSession)
+  const subject = !legacy && (row.claimed_session === null || row.claimed_session === triageSession ||
+    (completed && secondary))
     ? triageSubject(binding, event) : undefined;
   if (claim && row.claimed_session === null)
     await tx.query("UPDATE shepherd_wake_claims SET session_hash=$2 WHERE token_hash=$1",
@@ -362,6 +378,13 @@ export async function wakeTool(
         const found = await lookup(tx, service, context, session, {eventId, triage:true}, named);
         if (!found?.subject) throw Error();
         await triageEvent(tx, found.binding, found.subject, found.row.event_id, String(found.row.seq), service.clock());
+        // Mark only this successfully triaged claim, in the same transaction.
+        // Never promote an ordinary read, a GitHub event or a pooled session.
+        if (named?.kind === "secondary" && found.binding.repoId === "1455893451" &&
+            found.event.name === "relay.message" && found.row.claimed_session?.startsWith("triage:")) {
+          await tx.query("UPDATE shepherd_wake_claims SET session_hash='done:' || session_hash WHERE token_hash=$1",
+            [found.row.token_hash]);
+        }
         if (!(found.row.expires_at > service.clock())) throw Error();
       });
       const result = { recorded: true };
@@ -408,6 +431,9 @@ export async function wakeTool(
           service.clock(),
         ]);
         await tx.query("UPDATE mcp_chat_events SET wake_reply_reserved_at=coalesce(wake_reply_reserved_at,$2) WHERE id=$1", [row.event_id, service.clock()]);
+        // Identity locks and consent checks can outlast the claim. Roll
+        // both reservations back before the transport sees an expired proof.
+        if (!(live.row.expires_at > service.clock())) throw Error();
       },
     );
     // Accepted by Relaycast, not proof that the recipient handled it. If this

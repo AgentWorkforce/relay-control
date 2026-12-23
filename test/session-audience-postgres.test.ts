@@ -606,3 +606,42 @@ test("a membership change in flight across accepted_at: the decision waits for i
   }
   seen.report(t, "as-of with the change parked across accepted_at");
 });
+
+for (const scenario of ["primary move", "private setting"] as const) {
+  test(`the default cannot widen during an in-flight ${scenario}`, options, async (t) => {
+    const w = await world(t);
+    const move = scenario === "primary move";
+    // Stop after the old primary history closes but before the new one opens,
+    // or after a private setting is effective but before its update commits.
+    const park = move
+      ? await w.parkAfter("session_audience_team_history", "UPDATE", `NEW.user_id = '${w.dana}'`)
+      : await w.parkAfter("workspace_session_audience_history", "INSERT", `NEW.workspace_id = '${w.ws}'`);
+    const changing = move
+      ? w.teams.assign({ organizationId: w.org, teamId: w.finance.id, userId: w.dana, actor })
+      : setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "private" });
+    await park.reached();
+    await delay(5);
+    const event = w.event();
+    w.gate.create(event.canonical_session_id, w.ws);
+    const intake = w.deliver(event);
+    await until(async () => (await settled(intake)) || (await w.lockWaiter()));
+    const waited = !(await settled(intake));
+    await park.release();
+    const [answer] = await Promise.all([intake, changing]);
+    await park.drop();
+    assert.equal(answer.status, 200);
+    assert.equal(answer.body.decision, "private");
+    assert.equal(waited, true);
+    assert.equal(await assertReproducible(w, event), "private");
+    assert.deepEqual(await w.obligations(w.keyOf(event)), []);
+    assert.deepEqual(w.gateRows(event.canonical_session_id), []);
+    if (move) {
+      // The retained assignment boundaries touch even though the two audience
+      // history triggers used different timestamps. A later event is unambiguous.
+      await delay(5);
+      const later = w.event();
+      await acceptSessionCreated(w.db, later);
+      assert.equal(await assertReproducible(w, later), "finance");
+    }
+  });
+}
