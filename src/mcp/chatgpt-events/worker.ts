@@ -5,12 +5,12 @@ import { EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorks
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { enqueueHistory } from "../../shepherd/history.js";
 import { eventRecord } from "../../shepherd/history-records.js";
-import { messageSteps } from "./replies.js";
+import { messageSteps, reportLike } from "./replies.js";
 import { callbackWasNotSent, postCallback } from "./callback.js";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import { isChannelDelivery, ownerHash, HOSTED_SOURCE } from "../relay-participants.js";
-import { RelaycastCallError, type RelaycastClient } from "../../messaging/relaycast.js";
+import { RelaycastCallError, type RelaycastClient, type WakeConversations } from "../../messaging/relaycast.js";
 import { enrolHostedAtGate, freshAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
 import { deliveryAttemptLimit, isShepherdWake, SHEPHERD_MAX_DELIVERY_ATTEMPTS, deliveryRetryDelay, MAX_EVENT_BODY_BYTES, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
@@ -492,7 +492,9 @@ export class ChatEventsWorker {
     const cursor = pull && !row.chat_grant_id
       ? Number((await database.query<{ last_seq: string | number }>("SELECT last_seq FROM mcp_chat_event_pull_positions WHERE grant_id = $1 AND participant_id = $2", [pull.oauth.access.grantId, row.id])).rows[0]?.last_seq ?? 0)
       : Number(row.chat_event_cursor ?? 0);
-    const messages = await via.readHostedInbox(token, signal, cursor);
+    const pilot = this.events.shepherds.find(b => b.participantId === row.id && b.wakeSubscriptionIds?.length);
+    const wakeConversations: WakeConversations | undefined = pilot ? new WeakMap() : undefined;
+    const messages = await via.readHostedInbox(token, signal, cursor, wakeConversations);
     if (!messages.length) return;
     const channelData = new Map<string, { channel: string; channelId: string; addressed: "mention" | "bot-thread"; senderKind: string | null; replyThreadId: string }>();
     let workspaceKey: string | undefined;
@@ -593,12 +595,20 @@ export class ChatEventsWorker {
           // renewal. Persist this property separately from the public payload.
           const freshForWake = (!sub.connection_wake_after || (Boolean(delivery.created_at) && !Number.isNaN(sourceTime.getTime()) && occurredAt >= new Date(sub.connection_wake_after))) && (!sub.relay_rebound_at || occurredAt >= new Date(sub.relay_rebound_at)) && (!pull || (Boolean(sub.id) && Number(delivery.seq ?? 0) > liveCursor
             && occurredAt.getTime() >= new Date(sub.created_at).getTime() - SOURCE_CLOCK_SKEW_MS));
+          // Pin at ingress, even for a DM queued before the observer becomes a
+          // writer. Leave history-only events, worker reports and threads alone.
+          const senderMatches = !hasOtherSenderFilter(sub.sender_filter, remote.name)
+            || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter));
+          if (freshForWake && senderMatches && sub.id && sub.callback?.can_capture &&
+              pilot?.grantId === sub.grant_id && pilot.wakeSubscriptionIds?.includes(sub.id) && !channel &&
+              !delivery.thread_id && !reportLike(full.data.text)) {
+            full.data.conversationId = wakeConversations?.get(delivery) ?? null;
+          }
           const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, history_only, relay_workspace_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING RETURNING id`,
           [id, sub.grant_id, row.id, remote.name, now, full, !freshForWake, row.relaycast_workspace_id.trim()]);
           if (freshForWake && sub.id && inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
-            && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
-            || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
+            && senderMatches) {
             // The callback and durable capture become visible together. On
             // failure roll back before either callback or Relay acknowledgement.
             const binding = !channel && sub.callback?.can_capture && this.events.shepherds.find(

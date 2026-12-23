@@ -17,7 +17,7 @@ import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
 import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
-import { createRelaycastClient } from "../src/messaging/relaycast.js";
+import { createRelaycastClient, type WakeConversations } from "../src/messaging/relaycast.js";
 import { waitingQuestion } from "./support/draft-request.js";
 import { listen } from "./support/harness.js";
 import {
@@ -470,6 +470,29 @@ test("the shared capability report directs ChatGPT to the enabled Events endpoin
   assert.equal(events?.other_endpoint, chatEventsEndpoint);
   assert.equal(events?.how_to_enable, "Connect from ChatGPT to the Events endpoint with relay:events.");
   assert.ok(events?.tools.includes("release_relay_identity"));
+});
+
+test("hosted inbox keeps envelope IDs while pinned wake evidence uses only unambiguous IDs", async () => {
+  const cases = [
+    ["nested", undefined, "nested"], [undefined, "legacy", "legacy"], ["same", "same", "same"],
+    ["one", "other", null], [undefined, undefined, null], ["", "legacy", null],
+    [" ", undefined, null], ["bad\u0000id", undefined, null], [123, "legacy", null],
+  ] as const;
+  const data = cases.map(([nested, envelope], index) => ({
+    id: "delivery-" + index, seq: index + 1, conversation_id: envelope, reason: "dm", channel_id: "channel",
+    message: { id: "message-" + index, conversation_id: nested, channel_id: "channel", text: "hello" },
+  }));
+  const relay = createRelaycastClient({ internalOrigin: "https://fixture.invalid", fetchImpl: async () =>
+    Response.json({ ok: true, data }) });
+  for (const cursor of [undefined, 0]) {
+    const ordinary = await relay.readHostedInbox("fixture", undefined, cursor);
+    const wake: WakeConversations = new WeakMap();
+    const inbox = await relay.readHostedInbox("fixture", undefined, cursor, wake);
+    assert.deepEqual(inbox, ordinary);
+    assert.deepEqual(inbox.map(row => row.conversation_id), cases.map(([, envelope]) => envelope ?? null));
+    assert.ok(!JSON.stringify(inbox).includes("nested"));
+    assert.deepEqual(inbox.map(row => wake.get(row)), cases.map(([, , expected]) => expected));
+  }
 });
 
 test("cursor inbox reads reject an invalid sequence rather than silently reread the page", async () => {
