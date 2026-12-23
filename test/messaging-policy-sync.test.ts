@@ -1095,12 +1095,19 @@ test("a rebind or a deletion tells the former engine workspace off, once, withou
   assert.equal(retired.generation, acked + 1);
   assert.deepEqual([retired.people, retired.guestGrants, retired.agents], [[], [], []]);
   await waitFor(async () => (await env.retirements()).length === 0);
+  // The retirement is forgotten before it is logged: let the worker finish first.
+  await env.sync!.idle();
   assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.retired" && line.fields.reason === "rebound"));
   // The new binding is verified and pushed on its own.
   await waitFor(() => env.engine.stored.get("rw_acme_new")?.mode === "enforce");
+  // The engine stores the push before Control records the acknowledgement: let the worker finish.
+  await env.sync!.idle();
+  const settled = await env.syncRow(a.workspaceId);
+  assert.equal(settled.relaycast_workspace_id, "rw_acme_new");
+  assert.equal(settled.acked_generation, env.engine.stored.get("rw_acme_new")!.generation);
 
   // Deletion: the workspace is gone at once; its engine workspace is told off after.
-  const ackedNew = (await env.syncRow(a.workspaceId)).acked_generation as number;
+  const ackedNew = settled.acked_generation as number;
   env.engine.state.delayMs = 1_000;
   const started = Date.now();
   const deleted = await env.call(BOOTSTRAP, "DELETE", `/api/v1/organizations/${a.id}/workspaces/${a.workspaceId}`);
