@@ -1,3 +1,4 @@
+import { drainCiFailures,eligibleIntake } from "./ci-intake.js";
 import { scanClosures, type ClosureBatch } from "./closures.js";
 import { pilotOpen } from "./worker-pilot.js";
 import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "../mcp/chatgpt-events/workspace.js";
@@ -114,7 +115,7 @@ export class ShepherdReconciler {
   private readonly controller = new AbortController();
 
   constructor(private readonly database: Database, private readonly bindings: readonly ShepherdBinding[],
-    private readonly github?:TaskGithub | ShepherdGithub, private readonly transport?:FollowUpTransport) {}
+    private readonly github?:TaskGithub | ShepherdGithub, private readonly transport?:FollowUpTransport, private readonly stagingCiIntake?:string) {}
 
   private async poll(b:ShepherdBinding, at:Date, cycleStartedAt:Date): Promise<Result | undefined> {
     const github=typeof this.github === "function" ? this.github(b) : this.github;
@@ -170,7 +171,7 @@ export class ShepherdReconciler {
     // A reminder may become due while scanning GitHub. Both passes must
     // collect and deliver due targets before advancing to another cycle.
     const checkedAt=new Date(Math.max(+at,Date.now()));
-    return this.sweep(b,checkedAt,undefined,{prior,scan,closures,startedAt:at,cycleStartedAt});
+    return this.sweep(b,checkedAt,undefined,{prior,scan,closures,startedAt:at,cycleStartedAt,stagingCiIntake:this.stagingCiIntake});
   }
 
   private async sweep(binding:ShepherdBinding, at:Date, now?:Date, batch?:WatchBatch):Promise<Result> {
@@ -203,6 +204,12 @@ export class ShepherdReconciler {
         if(result.health!=="subscription_unavailable") {
           try {
             const polled=await this.poll(binding,at,cycleStartedAt);
+            if(eligibleIntake(binding,this.stagingCiIntake)) {
+              const current=now??new Date();
+              await this.database.transaction(async tx=>{
+                if(await pinnedSubscription(tx,binding,current))await drainCiFailures(tx,binding,current,this.stagingCiIntake);
+              },AbortSignal.any([this.controller.signal,AbortSignal.timeout(10_000)]));
+            }
             if(polled) {
               result.queued+=polled.queued;
               if(polled.health!=="ok") result.health=polled.health;

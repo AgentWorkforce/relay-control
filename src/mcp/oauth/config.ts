@@ -13,6 +13,7 @@ export type McpOAuthConfig = {
   pumpEnabled: boolean;
   /** Dedicated credential for the verified provider-to-Events publisher. */
   providerEventsToken?: string;
+  stagingCiIntake?: string;
   shepherds?: readonly ShepherdBinding[];
   /**
    * SELFHOST_GROK_ROUTINES_CLOUD_COPY (default off): Grok Bot routines use
@@ -76,6 +77,7 @@ export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|u
   }
   if(publicBaseUrl!==undefined && !mcpOAuthPublicOriginAllowed(publicBaseUrl)) reason="public_url",detail="SELFHOST_PUBLIC_URL must be an HTTPS origin (or loopback HTTP) to serve OAuth";
   return {enabled,unavailable:enabled && reason?{reason,detail}:null,eventsEnabled,pumpEnabled,grokCloudCopy,grokDynamicPrompt,
+    ...(env.SELFHOST_ENVIRONMENT==="staging" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(env.SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE??"") ? {stagingCiIntake:env.SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE} : {}),
     ...(enabled && eventsEnabled && env.SELFHOST_REPO_SHEPHERDS ? {shepherds:parseShepherds(env.SELFHOST_REPO_SHEPHERDS)} : {}),
     ...(providerEventsToken ? {providerEventsToken} : {}),oidc:reason?null:oidc};
 }
