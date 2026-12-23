@@ -1704,6 +1704,35 @@ for (const verified of [false, true]) {
   });
 }
 
+test("a paused worker cannot reuse an acknowledgement after another worker verified a different binding", async t => {
+  const env = await setup(t);
+  const { workspaceId, relaycastId } = env.a;
+  await env.setMode(workspaceId, "audit");
+  await env.sync!.idle();
+  const acked = (await env.syncRow(workspaceId)).acked_generation as number;
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 10 WHERE workspace_id = $1", [workspaceId]);
+  const rebind = async (id: string) => {
+    engineKeyMoves(env, "rk_acme", id);
+    await env.database.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [workspaceId, id]);
+    await env.due(workspaceId);
+  };
+  const result = await syncWorkspaceMessagingPolicy(env.deps, workspaceId, {
+    afterLook: async () => {
+      env.engine.stored.delete(relaycastId);
+      env.engine.state.raceGeneration = acked - 1;
+      assert.equal(await syncWorkspaceMessagingPolicy(env.deps, workspaceId), "failed");
+      const target = "rw_acme_foreign";
+      env.engine.preset(target, 100, "enforce");
+      await rebind(target);
+      assert.equal(await syncWorkspaceMessagingPolicy(env.deps, workspaceId), "failed");
+      await rebind(relaycastId);
+    },
+  });
+  assert.equal(result, "busy");
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, workspaceId), "failed");
+  assert.equal(env.engine.stored.get(relaycastId)!.fingerprint, "racer");
+});
+
 test("a CAS hold protects the raced binding but permits a fresh verified workspace", async t => {
   const env = await setup(t);
   const { workspaceId, relaycastId } = env.a;

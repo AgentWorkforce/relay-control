@@ -804,6 +804,18 @@ export async function syncWorkspaceMessagingPolicy(
       await release();
       return "backing_off";
     }
+    // Another lease can verify a different binding and retire the old
+    // acknowledgement even if the workspace has since switched back.
+    // Discard the entire pre-lease decision and let the next pass read afresh.
+    if ((sync?.verified_relaycast_workspace_id ?? null) !== state.verified_relaycast_workspace_id ||
+        (sync?.relaycast_workspace_id ?? null) !== state.relaycast_workspace_id ||
+        (sync?.acked_generation ?? null) !== state.acked_generation ||
+        (sync?.acked_mode ?? null) !== state.acked_mode ||
+        (sync?.adopt_engine_policy ?? false) !== state.adopt_engine_policy) {
+      await release();
+      memo.delete(workspaceId);
+      return "busy";
+    }
     if (task === "shared") return await fail("shared_binding");
     if (task === "foreign") return await fail("foreign_policy", { status: null });
     if (task === "clear") {
