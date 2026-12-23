@@ -20,7 +20,7 @@ HEX = r"[0-9a-f]{40}"
 PEER = "99f7a2bfbb19e665b17ef7eecd463c5aa21ea395"
 CONTRACT = "contracts/owner-inbox/v1/"
 # Never pass credentials, agent sockets, Git overrides or a remote Docker context.
-ENV = {"PATH": os.environ["PATH"], "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+ENV = {"PATH": os.environ["PATH"], "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "",
        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
 
 

@@ -41,6 +41,13 @@ class ReviewTest(unittest.TestCase):
         self.git("commit", "-q", "-m", "fixture")
         return self.git("rev-parse", "HEAD")
 
+    def test_no_transport_even_without_lazy_fetch_guard(self):
+        # Even a valid local remote must be unreachable to the verifier.
+        with patch.dict(review.ENV):
+            review.ENV.pop("GIT_NO_LAZY_FETCH")
+            with self.assertRaisesRegex(review.Refused, "missing_object_or_git_error"):
+                review.git(self.repo, "ls-remote", self.repo.as_uri())
+
     def test_committed_snapshot_ignores_dirty_files_and_rejects_ref_aliases(self):
         (self.repo / "file").write_text("dirty")
         with tempfile.TemporaryFile() as handle:
