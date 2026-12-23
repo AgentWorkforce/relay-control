@@ -115,11 +115,17 @@ export class ChatEvents {
     readonly providerEventsEnabled = false, transport?: typeof fetch, readonly shepherds: readonly ShepherdBinding[] = [], readonly historyOrigin?: string) { this.verifier = new CallbackVerifier(transport); }
   private readonly verifier: CallbackVerifier;
 
-  async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>, signal?: AbortSignal) {
+  async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>, captureDeadline?: AbortSignal) {
     return this.database.transaction(async tx => {
+      // A server waiting on a lock may not notice a disconnected client.
+      // Limit optional History work on the server before taking any locks.
+      if (captureDeadline) {
+        await tx.exec("SET LOCAL lock_timeout = '250ms'");
+        await tx.exec("SET LOCAL statement_timeout = '500ms'");
+      }
       await oauth.lock(tx);
       return work(tx, oauth.access.grantId, this.clock());
-    }, signal);
+    }, captureDeadline);
   }
 
   async resolveSession(oauth: McpOAuthConnection, session: string, relay: string) {

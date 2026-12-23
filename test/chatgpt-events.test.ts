@@ -3333,8 +3333,13 @@ test("PostgreSQL wake History times out a locked outbox without losing the read 
       delay(5000, undefined, { ref: false }).then(() => assert.fail("read blocked by outbox")),
     ]);
     assert.equal(result.data.text, "read while locked");
-    await tx.exec("SET LOCAL lock_timeout='2s'");
-    await tx.query("SELECT id FROM mcp_oauth_grants WHERE id=$1 FOR UPDATE", [f.binding.grantId]);
+    // A separate connection avoids a deadlock between the lock holder
+    // and the writer, which could otherwise make this pass by accident.
+    await f.database.transaction(async probe => {
+      await probe.exec("SET LOCAL lock_timeout='2s'");
+      const grant = await probe.query("SELECT id FROM mcp_oauth_grants WHERE id=$1 FOR UPDATE", [f.binding.grantId]);
+      assert.equal(grant.rows.length, 1);
+    });
   });
   await f.get(alias, "fresh-wake");
   assert.equal((await f.database.query("SELECT 1 FROM shepherd_history_outbox")).rows.length, 0);
