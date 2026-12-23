@@ -9,6 +9,8 @@ export function truncateEventText(text: string, max: number, suffix = ""): strin
 }
 
 export function jsonbEventFields(fields: Record<string, unknown>): Record<string, unknown> {
-  // Provider detail can contain nested text fields. The event formats use fixed keys.
-  return JSON.parse(JSON.stringify(fields, (_key, value: unknown) => typeof value === "string" ? jsonbText(value) : value));
+  // Provider detail can nest text, and some providers name keys after user content.
+  return JSON.parse(JSON.stringify(fields, (_key, value: unknown) => typeof value === "string" ? jsonbText(value)
+    : value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).map(([key, item]) => [jsonbText(key), item])) : value));
 }

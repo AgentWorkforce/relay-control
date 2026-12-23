@@ -408,6 +408,10 @@ test("workspace policy: admin_senders lists owner/admin Desktop identities only,
   };
   const ownerAddress = await sync(ownerToken, env.ownerId, "lead");
   await sync(memberToken, memberId, "helper");
+  const guestId = await env.addMember("guest@acme.test");
+  const guestToken = await env.deviceLogin(guestId);
+  await sync(guestToken, guestId, "visitor");
+  await env.database.query("UPDATE organization_memberships SET role = 'guest' WHERE user_id = $1", [guestId]);
 
   const policyPath = `/api/v1/organizations/${env.orgId}/workspace-policy`;
   const accessMe = `/api/v1/workspaces/${env.workspaceId}/access/me`;
@@ -439,6 +443,8 @@ test("workspace policy: admin_senders lists owner/admin Desktop identities only,
       locked: { admin_senders: expected, inbound_default: "hold" }, defaults: {},
     });
   }
+
+  assert.equal((await request(env.origin, accessMe, { token: guestToken })).status, 403, "a guest reads no policy");
 
   // A defaults-tier inbound_default serves them too; nothing is stored.
   await request(env.origin, policyPath, {

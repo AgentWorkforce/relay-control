@@ -1,7 +1,6 @@
 // analytics lane: the client gateway (POST /api/v1/analytics/events) on the
 // PGlite app. The port is the real bounded queue behind a recording sink, so
 // nothing leaves the process and the exported envelopes can be inspected.
-import { PGlite } from "@electric-sql/pglite";
 import assert from "node:assert/strict";
 import { createServer, request as httpRequest } from "node:http";
 import test from "node:test";
@@ -18,9 +17,9 @@ import { noneSink } from "../src/analytics/sinks/none.js";
 import type { AnalyticsDestination, AnalyticsEnvelope, AnalyticsSink } from "../src/analytics/types.js";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
-import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
-import { close, listen, PGliteDatabase, request } from "./support/harness.js";
+import { close, listen, request } from "./support/harness.js";
+import { freshMigratedDatabase } from "./support/migrated-database.js";
 
 const BOOTSTRAP = "bootstrap-token-that-is-at-least-32-bytes";
 const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
@@ -58,22 +57,6 @@ function recordingSink(): AnalyticsSink & { sent: AnalyticsEnvelope[] } {
   };
 }
 
-/**
- * The migrated schema, built once per file. Every test still gets its own
- * database, loaded from this image, instead of re-running the migrations.
- */
-let migratedImage: Promise<File | Blob> | undefined;
-function migratedDataDir(): Promise<File | Blob> {
-  migratedImage ??= (async () => {
-    const database = new PGliteDatabase();
-    await migrate(database);
-    const image = await database.client.dumpDataDir("none");
-    await database.close();
-    return image;
-  })();
-  return migratedImage;
-}
-
 async function setup(
   t: test.TestContext,
   options: {
@@ -82,7 +65,7 @@ async function setup(
     rateLimits?: Partial<Record<keyof typeof GATEWAY_RATE_LIMITS, { limit: number; windowMs: number }>>;
   } = {},
 ) {
-  const database = new PGliteDatabase(new PGlite({ loadDataDir: await migratedDataDir() }));
+  const database = await freshMigratedDatabase();
   const control = createServer();
   const origin = await listen(control);
   const config: SelfhostConfig = {
