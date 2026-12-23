@@ -849,6 +849,23 @@ test("writer assignment refuses a worker whose Relay Events automation cannot an
   assert.equal(f.posts().length,1);
 });
 
+test("writer assignment waits for a resumable DM automation when its replacement expires", async t => {
+  const f = await assignmentFixture(t);
+  const older = await f.subscribe("older-worker",{},"peer");
+  f.advance(1000);
+  const latest = await f.subscribe("newer-worker",{},"peer");
+  const status = async () => (await f.database.query<{status:string}>(
+    "SELECT status FROM mcp_chat_event_subscriptions WHERE id=$1",[older.id])).rows[0]!.status;
+  assert.equal(await status(),"superseded");
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET refresh_before=$2 WHERE id=$1",
+    [latest.id,f.clock()]);
+  await f.deny("work","shepherd_assign",f.send);
+  assert.equal(f.posts().length,0);
+  assert.deepEqual(await f.effects(),[]);
+  await f.worker.runOnce();
+  assert.equal(await status(),"active");
+});
+
 test("writer assignment sends once under contention and keeps reminders and progress on the original worker thread", async t => {
   const f = await assignmentFixture(t);
   let committed: Awaited<ReturnType<typeof f.effects>> | undefined;
