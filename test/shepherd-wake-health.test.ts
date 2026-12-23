@@ -108,3 +108,22 @@ test("a failed provider callback and its synthetic wake count as neither accepte
   assert.equal(dm.reconciliation.firstReads, 1);
   assert.equal(pr.accepted, 0);
 });
+
+test("a sender-filtered pin receives matching DMs but cannot run general reconciliation", async t => {
+  const f = await rotatingWakeFixture(t);
+  const filtered = await f.subscribe("shepherd", { from: "test-peer" }, "work");
+  f.binding.wakeSubscriptionIds = [filtered.id];
+  f.advance();
+  await f.dm(f.agent, "unrelated", "other-sender");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 0);
+  const { alias } = await f.deliver("matching dm");
+  await f.get(alias, "pool");
+  const { wakeHealth } = await f.tool("shepherd_status", {}, "work");
+  assert.deepEqual(wakeHealth.subscriptions, [{
+    pin: 1, event: "relay.message", state: "active", accepted: 1, firstReads: 1,
+    stalledUnread: 0, sharedReadTimes: 0, lastStartedAt: f.clock().toISOString(), lastReadAt: f.clock().toISOString(),
+  }]);
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "subscription_unavailable", queued: 0 }]);
+  assert.equal(f.callbacks.length, 1);
+});

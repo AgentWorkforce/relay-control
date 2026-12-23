@@ -1,13 +1,12 @@
 import type { SqlExecutor } from "../database.js";
 import { catalogEvent } from "../mcp/chatgpt-events/event-catalog.js";
-import { hasOtherSenderFilter } from "../mcp/chatgpt-events/protocol.js";
 import { providerAllowed } from "../mcp/chatgpt-events/service.js";
 import { wakeAudiences } from "../mcp/chatgpt-events/shepherd-wake.js";
 import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "../mcp/chatgpt-events/workspace.js";
 import type { ShepherdBinding } from "./bindings.js";
 
 type Subscription = {
-  id: string; event_name: string; arguments: Record<string, unknown>; sender_filter: string | null;
+  id: string; event_name: string; arguments: Record<string, unknown>;
   active: boolean; realm: string; destination_ciphertext: string;
 };
 type Counts = {
@@ -23,7 +22,7 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
   if (!pins?.length) return null;
   const from = new Date(+now - 3_600_000);
   const { rows } = await tx.query<Subscription>(`
-    SELECT s.id,s.event_name,s.arguments,s.sender_filter,s.destination_ciphertext,p.relaycast_workspace_id AS realm,
+    SELECT s.id,s.event_name,s.arguments,s.destination_ciphertext,p.relaycast_workspace_id AS realm,
       (s.status='active' AND NOT s.retired AND s.refresh_before>$9 AND s.relay_left_at IS NULL) AS active
     FROM mcp_chat_event_subscriptions s
     JOIN mcp_oauth_grants g ON g.id=s.grant_id AND g.revoked_at IS NULL AND g.chatgpt_events
@@ -40,8 +39,9 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
     [b.grantId,b.userId,b.workspaceId,b.participantId,b.identityId,b.agentName,b.agentId,pins,now]);
   const scoped = rows.filter(s => (s.event_name === "relay.message" || catalogEvent(s.event_name)) &&
     providerAllowed(b,s.event_name,s.arguments));
-  const active = scoped.filter(s => s.active &&
-    (s.event_name !== "relay.message" || !hasOtherSenderFilter(s.sender_filter,b.agentName)));
+  // Sender filters restrict which DMs the worker queues. Only general
+  // reconciliation requires an unfiltered pin (see pinnedSubscription).
+  const active = scoped.filter(s => s.active);
   const sources = active.map(s => ({
     id:s.id, event:s.event_name, realm:s.realm, channel:s.arguments.channel,
     audiences:wakeAudiences(b,s.realm,s.destination_ciphertext),
@@ -91,7 +91,7 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
     const sub = scoped.find(s => s.id===id);
     if (!sub) return {pin,state:"missing"};
     const event = sub.event_name;
-    if (!active.includes(sub)) return {pin,event,state:"inactive"};
+    if (!sub.active) return {pin,event,state:"inactive"};
     const totals: Record<string,Counts> = {};
     for (const {id:source,kind,...values} of counts) if (source===id) totals[kind]=values;
     return {pin,event,state:"active",...(totals.primary ?? empty),

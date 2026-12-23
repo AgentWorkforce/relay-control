@@ -142,8 +142,10 @@ not poll GitHub, contact agents or update tasks.
   When several subscriptions read one event, its single read timestamp
   cannot be attributed to one subscription. Each gets a read count and
   a `sharedReadTimes` count, and that timestamp is excluded from `lastReadAt`.
-  Relay message totals cover DMs. Channel messages and reconciliation
-  reminders appear separately under `channel` and `reconciliation` when present.
+  Relay message totals cover DMs. A sender-filtered pin remains active
+  for matching DMs. General reconciliation requires an unfiltered pin.
+  Channel messages and reconciliation reminders appear separately under
+  `channel` and `reconciliation` when present.
   If a PR pin has stalled callbacks while workflow reads continue, check
   the PR automation and reconcile open PRs against GitHub. An accepted
   callback alone gives no evidence of triage or a reply.
