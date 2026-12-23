@@ -36,7 +36,10 @@ identify each actual change. A merged branch contributes one entry.
 The report compares the two committed `openapi.yaml` documents. It lists
 added, removed and changed method/path pairs and shared components separately.
 Path-level parameters, servers and references are included in operation
-comparisons. Changes to a referenced schema appear under components.
+comparisons. A standalone Path Item reference resolves one JSON Pointer in
+the same commit, within the root or a repository-local YAML file. Missing,
+remote, chained and mixed references stop the report. Component changes
+are compared in the root document only. Inspect external schema files separately.
 Review shared settings, documentation-only edits and compatibility manually.
 Implementation areas, MCP and migration numbers are hints from changed
 paths. They do not establish a breaking change or runtime behavior.

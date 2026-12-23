@@ -35,15 +35,38 @@ function staging(path, range) {
 function contract(sha) {
   const operations = new Map(), components = new Map();
   if (!git("ls-tree", sha, "--", "openapi.yaml")) return { operations, components, shared:null };
-  const document = parseDocument(git("cat-file","blob",sha+":openapi.yaml"), {logLevel:"silent"});
-  if (document.errors.length || document.warnings.length) throw Error();
-  const api = document.toJS({maxAliasCount:100});
+  const files = new Map();
+  function read(file) {
+    if (!files.has(file)) {
+      if (files.size >= 32) throw Error();
+      const document = parseDocument(git("cat-file","blob",sha+":"+file), {logLevel:"silent"});
+      if (document.errors.length || document.warnings.length) throw Error();
+      files.set(file, document.toJS({maxAliasCount:100}));
+    }
+    return files.get(file);
+  }
+  const api = read("openapi.yaml");
+  function pathItem(raw) {
+    if (!Object.hasOwn(raw,"$ref")) return raw;
+    const match = /^(?:[.]\/)?((?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.-]+[.]ya?ml)?#(\/[^#%]+)$/.exec(raw.$ref);
+    if (!match || Object.keys(raw).length !== 1) throw Error();
+    let target = read(match[1] ?? "openapi.yaml");
+    for (const part of match[2].slice(1).split("/")) {
+      if (/~(?![01])/.test(part)) throw Error();
+      const key = part.replaceAll("~1","/").replaceAll("~0","~");
+      if (!Object.hasOwn(target,key)) throw Error();
+      target = target[key];
+    }
+    if (!target || typeof target !== "object" || Array.isArray(target) || Object.hasOwn(target,"$ref")) throw Error();
+    return target;
+  }
   if (!api?.openapi || !api.paths || typeof api.paths !== "object" || Array.isArray(api.paths)) throw Error();
-  for (const [path,item] of Object.entries(api.paths)) {
+  for (const [path,raw] of Object.entries(api.paths)) {
     if (!path.startsWith("/")) continue;
+    const item = pathItem(raw);
     for (const method of ["get","head","post","put","patch","delete","options","trace"]) {
       if (Object.hasOwn(item, method)) operations.set(method.toUpperCase()+" "+path,
-        [item[method],item.parameters,item.servers,item.$ref]);
+        [item[method],item.parameters,item.servers,raw.$ref]);
     }
   }
   for (const [group,values] of Object.entries(api.components ?? {})) {

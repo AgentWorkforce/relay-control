@@ -87,4 +87,26 @@ components: {schemas: {Product: {type: number}}}
     assert.equal(result.stdout,"");
   }
   assert.equal(git("rev-parse","HEAD"),after);
+
+  const route = "/cloud/api/v1/workspaces/{workspaceId}/directory/groups";
+  const pointer = "#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups";
+  const pathRef = (file:string) => write("openapi.yaml",
+    `openapi: 3.1.0\npaths:\n  ${route}:\n    $ref: "${file}${pointer}"\n`);
+  const file = "docs/directory-groups-openapi.yaml";
+  mkdirSync(join(cwd,"docs"));
+  pathRef("./"+file);
+  const group = (summary:string) => write(file,
+    `paths:\n  /api/v1/workspaces/{workspaceId}/directory/groups:\n    get: {summary: ${summary}}\n`);
+  group("original");
+  const original = commit("group route",after);
+  group("new");
+  const revised = commit("group change",original);
+  const compare = (end:string) => run("--before",original,"--after",end,"--format","json");
+  assert.deepEqual(JSON.parse(compare(revised).stdout).openapi.operations.changed,["GET "+route]);
+  write("openapi.yaml","openapi: 3.1.0\npaths: {}\n");
+  assert.deepEqual(JSON.parse(compare(commit("remove",original)).stdout).openapi.operations.removed,["GET "+route]);
+  for (const unsafe of ["../outside.yaml","https://example.invalid/group.yaml","./missing.yaml"]) {
+    pathRef(unsafe);
+    assert.notEqual(compare(commit("invalid",original)).status,0);
+  }
 });
