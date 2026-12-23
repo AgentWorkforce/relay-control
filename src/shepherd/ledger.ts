@@ -1,3 +1,4 @@
+import { triageEvidence } from "./triage-evidence.js";
 import { dispatchWriterActive, requireDispatchWriter } from "./effect-fence.js";
 import { pilotDenied, pilotKeys, pilotOpen, pilotStamp, pilotText, requirePilotWorker, reserved, type PilotScope } from "./worker-pilot.js";
 import { ownerEvidence } from "./owner-inbox.js";
@@ -701,11 +702,15 @@ export async function runLedger(
       [...params(s), input.includeClosed ?? false, offset],
     );
     const evidence = await ownerEvidence(tx, s, rows.rows, now);
-    return offsetPage(rows.rows.map(r => ({ ...r, ownerInbox: evidence(r).view })), offset);
+    const github = await triageEvidence(tx,s,rows.rows,now);
+    return offsetPage(rows.rows.map(r => ({ ...r, ownerInbox: evidence(r).view,
+      ...(github.has(r.id) ? {lastGitHubObservation:github.get(r.id)} : {}) })), offset);
   }
   if (input.action === "get") {
     const r = await load(tx, s, input.taskId);
-    return { task: { ...r, ownerInbox: (await ownerEvidence(tx, s, [r], now))(r).view } };
+    const github = await triageEvidence(tx,s,[r],now);
+    return { task: { ...r, ownerInbox: (await ownerEvidence(tx, s, [r], now))(r).view,
+      ...(github.has(r.id) ? {lastGitHubObservation:github.get(r.id)} : {}) } };
   }
   if (input.action === "history") {
     const r = await load(tx, s, input.taskId);

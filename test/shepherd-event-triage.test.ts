@@ -226,6 +226,37 @@ test("wake triage and verified CI share one task for " + (app ? "App" : "Control
   const current = await f.database.query(`SELECT s.state,s.details->'latestCiFailure'->>'head' AS head,t.next_step
     FROM shepherd_tasks s JOIN relay_tasks t ON t.id=s.task_id WHERE t.id=$1`,[task.id]);
   assert.deepEqual(current.rows,[{state:"active",head:"4".repeat(40),next_step:"Review evidence"}]);
+  const get = async () => (await f.tool("shepherd_ledger",{action:"get",taskId:task.id},"work")).task;
+  const before = await get();
+  assert.equal(before.lastGitHubObservation.head,"4".repeat(40));
+  assert.equal(before.lastGitHubObservation.ci,"failing");
+  assert.doesNotMatch(JSON.stringify(before.lastGitHubObservation),/untrusted/);
+  const key = branches ? "branch:"+branch(7) : "pull:7";
+  const update = async (patch:object) => f.database.query(`UPDATE shepherd_observations
+    SET evidence=evidence || $1::jsonb WHERE ref_key=$2`,[JSON.stringify(patch),key]);
+  await update(branches ? {landed:true} : {terminal:{state:"merged",mergeCommit:"a".repeat(40)}});
+  const listed = await f.tool("shepherd_ledger",{action:"list"},"work");
+  assert.equal(listed.items.find((row:{id:string})=>row.id!==task.id).lastGitHubObservation.ci,"failing");
+  const observed = listed.items.find((row:{id:string})=>row.id===task.id).lastGitHubObservation;
+  assert.equal(observed.disposition,branches?"landed":"merged");
+  if (!branches) assert.equal(observed.mergeCommit,"a".repeat(40));
+  const after = await get();
+  assert.deepEqual(after.lastGitHubObservation,observed);
+  assert.equal(after.state,before.state);
+  assert.equal(after.revision,before.revision);
+  await f.database.query("UPDATE shepherd_watch SET fault='shepherd_repo_denied'");
+  assert.equal((await get()).lastGitHubObservation,undefined);
+  await f.database.query("UPDATE shepherd_watch SET fault=NULL");
+  if (!branches) {
+    await update({terminal:{state:"merged",mergeCommit:"unverified"}});
+    assert.equal((await get()).lastGitHubObservation,undefined);
+    await update({terminal:{state:"closed",mergeCommit:null}});
+    assert.equal((await get()).lastGitHubObservation.disposition,"closed");
+    await update({terminal:null});
+    assert.equal((await get()).lastGitHubObservation,undefined);
+  }
+  await update({errors:["untrusted"]});
+  assert.equal((await get()).lastGitHubObservation,undefined);
   const input={name:"github.workflow_run",eventId:"",timestamp:"",cursor:"",trustedSender:false,replyMode:"never",data:{repo,agent:f.agent}};
   assert.equal(triageSubject(f.b,input),undefined);
   assert.equal(triageSubject(f.b,{...input,name:"github.issue",data:{...input.data,issueNumber:4}})?.ref,"issue:4");
