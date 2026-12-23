@@ -1304,3 +1304,53 @@ test("workflow_run pinned Work shepherd redeems its callback as observation only
   assert.ok(reply.error?.code === -32003 || reply.result?.isError === true, "workflow callback never grants automatic reply authority");
   assert.equal(f.world.messages.size, before, "the refused automatic reply sends no message");
 });
+
+test("only the assigned branch chat can bind a snapshot to its live review head and selected base", async t => {
+  const calls: string[] = [];
+  const head = "a".repeat(40), snapshot = "b".repeat(40), tree = "c".repeat(40), base = "d".repeat(40);
+  const repo = { id: 12, node_id: "R_12", full_name: "example/repo" };
+  const allowlist: { workspaceId: string; repoId: string; repo: string }[] = [];
+  const f = await fixture(t, undefined, async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path === "/app/installations/42/access_tokens") {
+      const body = JSON.parse(String(init?.body));
+      assert.deepEqual(body.repository_ids, [12]);
+      assert.equal(body.permissions.actions, "read");
+      return Response.json({ permissions: body.permissions, token: "test-installation-credential",
+        expires_at: new Date(Date.now() + 1800000).toISOString() }, { status: 201 });
+    }
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-installation-credential");
+    if (path === "/installation/repositories") return Response.json({ total_count: 1, repositories: [{ id: 12 }] });
+    if (path === "/repositories/12") return Response.json(repo);
+    if (path === "/repositories/12/actions/runs/123") return Response.json({
+      id: 123, head_sha: snapshot, head_commit: { id: snapshot, tree_id: tree, message: "CI snapshot (flows/ci.flow.ts)" },
+      head_branch: "ci/" + snapshot.slice(0,12), repository: repo, head_repository: repo, event: "workflow_dispatch",
+      name: "Desktop CI", path: ".github/workflows/desktop-ci.yml", workflow_id: 401,
+      run_attempt: 1, status: "queued", conclusion: null,
+    });
+    assert.equal(path, "/graphql");
+    const prefix = "refs/heads/";
+    assert.deepEqual(JSON.parse(String(init?.body)).variables, {id:repo.node_id, branch:prefix+"review/app", base:prefix+"main", snapshot});
+    return Response.json({data:{node:{
+      id:repo.node_id, nameWithOwner:repo.full_name,
+      base:{prefix, name:"main", target:{oid:base}},
+      source:{prefix, name:"review/app", target:{oid:head,tree:{oid:tree}},
+        compare:{aheadBy:2,behindBy:1,headTarget:{oid:base},baseTarget:{oid:head}}},
+      snapshot:{oid:snapshot,tree:{oid:tree},parents:{totalCount:1,nodes:[{oid:head}]}},
+    }}});
+  }, {appId:"24", installationId:"42", allowlist, optionalReads:["actions"],
+    privateKey:generateKeyPairSync("rsa", {modulusLength:2048}).privateKey});
+  await f.name("lead", "gpt-repo-example");
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  const pin = {workspaceId:f.owner.workspaceId, repo:repo.full_name, repoId:"12"};
+  allowlist.push(pin);
+  f.shepherds.push(...parseShepherds(JSON.stringify([{...enrollment,...pin,workflow:"branches"}])));
+  const request = {name:"shepherd_github", arguments:{action:"review_snapshot",number:123,sha:head,branch:"review/app",baseBranch:"main"}};
+  assert.equal((await f.rpc("tools/call", request, "other")).isError, true);
+  assert.deepEqual(calls, []);
+  const {evidence} = await f.tool(request.name, request.arguments, "lead");
+  assert.equal(evidence.commitsBehind, 2);
+  assert.equal(evidence.status, "queued");
+  assert.equal(evidence.snapshot, snapshot);
+});
