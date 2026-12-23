@@ -57,5 +57,7 @@ a stable `task.dedupe_key` for this decision, and the same
    every direct-owner gate. If a request cannot be issued or authority
    cannot be verified, keep the action blocked and escalate to the lead.
 4. Record the outcome after verification, then clear `ownerRequestId`
-   with null. A denied, cancelled or expired request cannot authorize
+   with null. The ledger checks live requester-scoped evidence and retains
+   a hold until a separate review. Resolve any unverified link with the
+   lead. A denied, cancelled or expired request cannot authorize
    the requested work.

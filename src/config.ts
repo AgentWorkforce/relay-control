@@ -1,3 +1,4 @@
+import { loadShepherdReadApp, type ShepherdReadApp } from "./shepherd/read-app.js";
 import { MemoryPolicyError, parseMemoryPolicy, type MemoryPolicy } from "@agent-relay/spawn-placement";
 import { loadMcpOAuthConfig, type McpOAuthConfig } from "./mcp/oauth/config.js";
 import { loadCursorCloudConfig, type CursorCloudConfig } from "./mcp/cursor-cloud.js";
@@ -22,6 +23,7 @@ import { issuingApprovalEnvironment } from "./delegation/scope.js";
 export type ExtraSite = { dashboardOrigin: string; apiOrigin: string };
 
 export type SelfhostConfig = {
+  shepherdReadApp?: ShepherdReadApp | null;
   githubApp?: GithubAppConfig | null;
   databaseUrl: string;
   publicBaseUrl: string;
@@ -136,6 +138,8 @@ export type SelfhostConfig = {
    * relayfile pods only). loadConfig requires it. Unset or null turns the endpoint off (404).
    */
   introspectSecret?: string | null;
+  shepherdHistoryRequiresMTLS?: boolean;
+  shepherdHistorySecrets?: { gate: string; ingest: string };
   /**
    * General service origins accepted as the introspection `aud`, from
    * SELFHOST_INTROSPECT_AUDIENCES. Defaults to []; History is separate.
@@ -250,6 +254,21 @@ export type SelfhostConfig = {
    * mint and the list/revoke routes are unchanged either way. Absent means true.
    */
   enrollmentSelfRenewal?: boolean;
+  /**
+   * SELFHOST_MESSAGING_POLICY_SYNC (docs/messaging-scope.md, "Sync to the
+   * engine"): push each workspace's messaging policy to the Relaycast engine.
+   * Default false: nothing is pushed. `true` needs RELAYCAST_INTERNAL_SECRET.
+   * Absent means false.
+   */
+  messagingPolicySync?: boolean;
+  /**
+   * SELFHOST_TEAM_SYNC_BACKFILL (docs/team-scoped-sessions.md, "Backfilling
+   * existing workspaces"): turn team sync on, at startup and every 10 minutes,
+   * for each workspace that never chose a session-audience setting (no row).
+   * A workspace with a row, explicit off included, is never changed. Runs only
+   * where per-session access is configured. Default false. Absent means false.
+   */
+  teamSyncBackfill?: boolean;
   /**
    * SELFHOST_IMAGE_VERSION: the image tag, set by the image (Dockerfile).
    * Null when run from source. Shown by GET /cloud/api/health and telemetry.
@@ -644,6 +663,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
   }
   const introspection = { ...loadedIntrospection, introspectAudiences };
   assertHistoryIntrospection(introspection, relayhistoryAudiences, sessionReadApi.publicUrl);
+  const mcpOAuth = loadMcpOAuthConfig(env, name => readSecret(env, name), serviceUrl(env, "SELFHOST_PUBLIC_URL"));
   return {
     databaseUrl: loadDatabaseUrl(env),
     publicBaseUrl: serviceUrl(env, "SELFHOST_PUBLIC_URL"),
@@ -667,13 +687,17 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
     ...introspection,
+    shepherdHistoryRequiresMTLS: env.RELAYCONTROL_INTROSPECTION_CLIENT_CA_FILE !== undefined,
+    shepherdHistorySecrets: mcpOAuth?.shepherds?.some(binding => binding.historySync)
+      ? loadShepherdHistorySecrets(env, introspection.introspectSecret) : undefined,
     relayhistoryAudiences,
     acquisitionIssuer: loadAcquisitionIssuerConfig(env, introspection),
     bootstrapToken,
     encryptionKeyring: loadEncryptionKeyring(env),
     ...loadAdminConfig(env, serviceUrl(env, "SELFHOST_PUBLIC_URL")),
     factory: loadFactoryConfig(env, introspection),
-    mcpOAuth: loadMcpOAuthConfig(env, name => readSecret(env, name), serviceUrl(env, "SELFHOST_PUBLIC_URL")),
+    mcpOAuth,
+    shepherdReadApp: mcpOAuth.enabled && mcpOAuth.eventsEnabled ? loadShepherdReadApp(env, mcpOAuth.shepherds) : null,
     cursorCloud: loadCursorCloudConfig(env),
     historyUpload: loadHistoryUploadConfig(env),
     capturePolicyUploads: loadCapturePolicyUploads(env),
@@ -686,6 +710,8 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     relayNodeSelfMint: loadRelayNodeSelfMint(env),
     spawnMemoryPolicy: loadSpawnMemoryPolicy(env),
     enrollmentSelfRenewal: loadEnrollmentSelfRenewal(env),
+    messagingPolicySync: loadMessagingPolicySync(env),
+    teamSyncBackfill: loadTeamSyncBackfill(env),
     imageVersion: env.SELFHOST_IMAGE_VERSION?.trim() || null,
     port: boundedPort(env.PORT),
     host: env.HOST?.trim() || "0.0.0.0",
@@ -1617,6 +1643,32 @@ export function loadEnrollmentSelfRenewal(env: Env = process.env): boolean {
   throw new Error("SELFHOST_ENROLLMENT_SELF_RENEWAL must be true or false");
 }
 
+/**
+ * SELFHOST_MESSAGING_POLICY_SYNC: unset, blank or `false`: false (nothing is
+ * pushed); `true`: the sync worker runs, and RELAYCAST_INTERNAL_SECRET must be
+ * set. Anything else refuses startup.
+ */
+export function loadMessagingPolicySync(env: Env = process.env): boolean {
+  const value = env.SELFHOST_MESSAGING_POLICY_SYNC?.trim();
+  if (!value || value === "false") return false;
+  if (value !== "true") throw new Error("SELFHOST_MESSAGING_POLICY_SYNC must be true or false");
+  if (!readSecret(env, "RELAYCAST_INTERNAL_SECRET")) {
+    throw new Error("SELFHOST_MESSAGING_POLICY_SYNC=true needs RELAYCAST_INTERNAL_SECRET");
+  }
+  return true;
+}
+
+/**
+ * SELFHOST_TEAM_SYNC_BACKFILL: unset, blank or `false`: false (nothing is
+ * backfilled); `true`: the backfill runs. Anything else refuses startup.
+ */
+export function loadTeamSyncBackfill(env: Env = process.env): boolean {
+  const value = env.SELFHOST_TEAM_SYNC_BACKFILL?.trim();
+  if (!value || value === "false") return false;
+  if (value !== "true") throw new Error("SELFHOST_TEAM_SYNC_BACKFILL must be true or false");
+  return true;
+}
+
 export function loadEventsShimRelayOrigins(env: Env = process.env): string[] | null {
   return loadHttpsOrigins(env, "SELFHOST_EVENTS_SHIM_RELAY_ORIGINS");
 }
@@ -1808,4 +1860,14 @@ export function configFingerprint(config: SelfhostConfig): string {
     ].join("\n"))
     .digest("hex")
     .slice(0, 12);
+}
+
+export function loadShepherdHistorySecrets(env: Env, general: string | null) {
+  const gate = readSecret(env, "RELAYGATE_SHEPHERD_HISTORY_SECRET");
+  const ingest = readSecret(env, "RELAYHISTORY_SELFHOST_SHEPHERD_SECRET");
+  if (!gate || !ingest || !/^[!-~]{32,}$/.test(gate) || !/^[!-~]{32,}$/.test(ingest) ||
+      gate === ingest || gate === general || ingest === general) {
+    throw new Error("Shepherd History requires separate gate and ingest credentials distinct from general introspection");
+  }
+  return { gate, ingest };
 }

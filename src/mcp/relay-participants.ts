@@ -11,14 +11,17 @@ import { recordAudit } from "../admin/audit.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import { decryptSecret, encryptSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
-import { RelaycastCallError, WorkspaceLeaderIdentityMismatchError, type RosterAgent } from "../messaging/relaycast.js";
+import { addressAgentNames, addressNamesAgent, RelaycastCallError, WorkspaceLeaderIdentityMismatchError, type RosterAgent } from "../messaging/relaycast.js";
 import {
   bindDesktopSession, CanonicalDesktopIdentityChanged, codexMissingSenderReason, DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES, findDesktopIdentityByAddress,
   findDesktopIdentityByName, findDesktopIdentityBySession, linkedDesktopIdentity, unbindDesktopSession, verifyDesktopIdentity,
   type DesktopIdentityRow, type LinkedDesktopIdentity,
 } from "../messaging/desktop-identities.js";
 import type { McpContext, McpMember } from "./context.js";
-import { isListedRelayAgent, rosterAgent, ROSTER_TIMEOUT_MS, withinRelayRead } from "./team-activity.js";
+import {
+  isListedRelayAgent, metadataSessionKind, rankTeamAgents, readableSessionBindings, rosterAgent, ROSTER_TIMEOUT_MS,
+  withinRelayRead,
+} from "./team-activity.js";
 import { buildAgentCard, cardMetadata, cardSummary, recipientCard, type SetCardInput } from "./relay-agent-cards.js";
 import { loadRelayAgentOwners, relayAgentOwnerTarget } from "./relay-agent-owners.js";
 import { McpOAuthAccessRefused, McpOAuthActorRefused } from "./oauth/admission.js";
@@ -118,6 +121,8 @@ const relayStatusAddressEnrichmentFailed = (error: unknown) => {
     operation: "relay_status", error: error instanceof Error ? error.name : "unknown",
   });
 };
+/** Total time for list_relay_agents' session readability probes; an id unproven by then is hidden. */
+export const ROSTER_SESSION_PROBE_MS = 5_000;
 const sessionEnrichmentFailed = (error: unknown) => {
   console.warn("[selfhost-mcp] session enrichment failed", {
     operation: "list_relay_agents", error: error instanceof Error ? error.name : "unknown",
@@ -516,6 +521,8 @@ export async function hasActiveLaunches(executor: SqlExecutor, workspaceId: stri
   return result.rows.length > 0;
 }
 
+/** Most `agent@machine` readings one address may have; an address with more is refused unread. */
+const ADDRESS_READINGS_MAX = 8;
 const UNKNOWN_CARD_AGENT = "Unknown agent name or stale machine address in this workspace. Use list_relay_agents.";
 const CARD_NEEDS_IDENTITY = "This MCP session has no relay identity to publish a card for. Call join_relay with desktop_address (from GET /whoami on the relay socket) to publish your Agent Relay Desktop identity's card, or join_relay to use a hosted participant, then retry.";
 const CARD_IDENTITY_CHANGED = "Your relay identity is no longer available or changed. Call relay_status, join_relay again if needed, then retry.";
@@ -1171,17 +1178,51 @@ function createRelayService(context: McpContext) {
     ]);
     return listed
       .map(agent => {
-        const row = rosterAgent(agent, people, userId, workspaceId, owners?.get(agent.id));
-        const session = row.session_attribution ? null : synced.sessions.get(agent.id);
-        const unavailableReason = row.session_attribution || session ? null
-          : synced.failed ? "enrichment_failed" as const
-            : synced.ambiguous.has(agent.id) ? "ambiguous_sync" as const : null;
-        return { ...row,
-          ...(session ? { session_id: session.sessionId, session_kind: session.sessionKind, session_attribution: "synced" as const } : {}),
-          session_unavailable_reason: unavailableReason,
-          ...cardSummary(agent.metadata, agent) };
+        const base = rosterAgent(agent, people, userId, workspaceId, owners?.get(agent.id));
+        const session = base.session_attribution ? null : synced.sessions.get(agent.id);
+        const card = cardSummary(agent.metadata, agent);
+        const build = (binding: {
+          session_id: string | null; session_kind: string | null; session_attribution: "declared" | "synced" | null;
+          session_unavailable_reason: "enrichment_failed" | "ambiguous_sync" | null;
+        }) => ({ ...base, ...binding, ...card });
+        // The row this agent gets with no session binding at all. A binding
+        // the caller may not read is replaced by exactly this row, so a
+        // hidden session looks the same as no session.
+        const sessionless = build({
+          session_id: null, session_kind: metadataSessionKind(agent.metadata), session_attribution: null,
+          session_unavailable_reason: synced.failed ? "enrichment_failed" : synced.ambiguous.has(agent.id) ? "ambiguous_sync" : null,
+        });
+        const row = session
+          ? build({ session_id: session.sessionId, session_kind: session.sessionKind, session_attribution: "synced", session_unavailable_reason: null })
+          : base.session_attribution
+            ? build({ session_id: base.session_id, session_kind: base.session_kind, session_attribution: base.session_attribution,
+              session_unavailable_reason: null })
+            : sessionless;
+        return { row, sessionless };
       })
-      .filter(agent => status === "all" || (status === "live" ? agent.online : !agent.online));
+      .filter(({ row: agent }) => status === "all" || (status === "live" ? agent.online : !agent.online));
+  }
+
+  type RosterEntry = Awaited<ReturnType<typeof roster>>[number];
+  /**
+   * A roster row's session binding (declared, or synced from Desktop) is
+   * shown only for the caller's own agent or a session the caller may read,
+   * by list_team_activity's rule (readableSessionBindings). Otherwise the row
+   * is the agent's sessionless row, exactly as the same agent would be listed
+   * with no session (its metadata session kind and the Desktop enrichment
+   * outcome included), so nothing says a session was hidden. The readability
+   * probes are bounded and run concurrently over the returned page only; a
+   * failed or unavailable check hides the binding.
+   */
+  async function withReadableSessions(entries: RosterEntry[]) {
+    const rows = entries.map(({ row }) => row);
+    const others = rankTeamAgents(rows.filter(row => row.session_id && !row.is_mine)).map(row => row.session_id!);
+    if (!others.length) return rows;
+    const readable = await readableSessionBindings(context, others, Date.now() + ROSTER_SESSION_PROBE_MS)
+      .catch(() => new Set<string>());
+    if (!readable) return rows;
+    return entries.map(({ row, sessionless }) => row.session_id && !row.is_mine && !readable.has(row.session_id)
+      ? sessionless : row);
   }
 
   async function addressFor(name: string, bestEffort = false, dir: Directory = directory()): Promise<string | null> {
@@ -1195,13 +1236,37 @@ function createRelayService(context: McpContext) {
     }
   }
 
-  /** A name or `name@machine` address, resolved by name without listing the roster. */
+  /**
+   * A name or `name@machine` address, resolved by name without listing the
+   * roster. An address must name the agent's current machine, except that a
+   * person agent's address matches on any machine (its sent messages carry
+   * `<person>@<device id>` or `<person>@direct`), as the engine resolves it.
+   * Names may contain `@`, so every reading of the address is looked up in one
+   * bounded lookup; an address that names more than one agent is refused, as
+   * the engine refuses it (`ambiguous_address`), never resolved to one of them.
+   */
   async function explicitAgent(target: string, dir: Directory = directory()): Promise<RosterAgent | null> {
-    const separator = target.lastIndexOf("@");
-    const name = separator < 0 ? target : target.slice(0, separator);
-    if (!name) return null;
-    const agent = await dir.via.findAgentByName(dir.credential, name) ?? await dir.via.getRosterAgent(dir.credential, name);
-    return agent?.name === name && (separator < 0 || agent.address === target) ? agent : null;
+    if (!target.includes("@")) {
+      if (!target) return null;
+      const agent = await dir.via.findAgentByName(dir.credential, target) ?? await dir.via.getRosterAgent(dir.credential, target);
+      return agent?.name === target ? agent : null;
+    }
+    const names = addressAgentNames(target);
+    if (!names.length || names.length > ADDRESS_READINGS_MAX) return null;
+    const found = new Map<string, RosterAgent[]>();
+    for (const row of await dir.via.findAgentsByNames(dir.credential, names)) {
+      if (names.includes(row.name)) found.set(row.name, [...found.get(row.name) ?? [], row]);
+    }
+    // Several rows with one name is a broken answer and fails closed (findAgentByName).
+    if ([...found.values()].some(rows => rows.length > 1)) throw new RelaycastCallError(502, "", true);
+    // The last separator's reading falls back to the single-agent read, as a lone name does.
+    const last = names.at(-1)!;
+    if (!found.has(last)) {
+      const agent = await dir.via.getRosterAgent(dir.credential, last);
+      if (agent?.name === last) found.set(last, [agent]);
+    }
+    const matches = [...found.values()].flat().filter(agent => addressNamesAgent(agent, target));
+    return matches.length === 1 ? matches[0]! : null;
   }
 
   async function recipient(to: string, people: readonly McpMember[], dir: Directory = directory()) {
@@ -2209,7 +2274,8 @@ function createRelayService(context: McpContext) {
   }
 
   async function nameChat(sessionHash: string, name: string, now: Date,
-    moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>) {
+    moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>,
+    wakeOnlyIds: readonly string[] = []) {
     if (!oauth || oauth.chatIdentity) throw new RelayToolError("This connection cannot name a chat.");
     const grant = oauth.access.grantId;
     const objective = "Hosted ChatGPT inbox";
@@ -2274,7 +2340,7 @@ function createRelayService(context: McpContext) {
             participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at RETURNING id`,
           [randomUUID(), grant, sessionHash, participantId, now])).rows[0]!;
         if (previous && previous.agent_name !== name) await moveSubscriptions(tx, grant, identity.id, { id: participantId, name }, now);
-        await pruneChatSessions(tx, grant, participantId, sessionHash, now);
+        await pruneChatSessions(tx, grant, participantId, sessionHash, now, wakeOnlyIds);
         return { name, previous: previous?.agent_name, own: true };
       });
       if (named === needsDefaultInbox) {
@@ -2295,18 +2361,18 @@ function createRelayService(context: McpContext) {
       const query = input.query?.toLowerCase();
       const person = input.person?.toLowerCase();
       const agents = await roster(input.status, await context.members(), input.include_stale, await callerDirectory(input.as));
-      const matching = agents.filter(agent =>
+      const matching = agents.filter(({ row: agent }) =>
         (!person || (person === "me" ? agent.is_mine
           : agent.owner?.user_id.toLowerCase() === person || agent.owner?.name.toLowerCase().includes(person))) &&
         (!query || [agent.name, agent.address, agent.description, agent.where].some(value => value?.toLowerCase().includes(query))));
-      const listed = matching.slice(0, input.limit ?? 100);
+      const listed = await withReadableSessions(matching.slice(0, input.limit ?? 100));
       return { workspace_id: workspaceId, agents: listed, total_matching: matching.length,
         truncated: matching.length > listed.length };
     },
 
     join,
 
-    /** get_relay_agent_card: any listed agent in this workspace, by name or exact machine address. Read-only. */
+    /** get_relay_agent_card: any listed agent in this workspace, by name or machine address (explicitAgent). Read-only. */
     async getCard(input: { agent: string; as?: string }) {
       const agent = await explicitAgent(input.agent.trim(), await callerDirectory(input.as));
       if (!agent || agent.status === "released" || !isListedRelayAgent(agent)) throw new RelayToolError(UNKNOWN_CARD_AGENT);
@@ -2954,7 +3020,8 @@ function createRelayService(context: McpContext) {
 
     async send(input: { to: string; text: string; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string;
       expected_sender_mode?: "verified_native";
-      owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID()) {
+      owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID(),
+      authorizeWake?: (tx: SqlExecutor, peerId: string) => Promise<void>) {
       if (input.expected_sender_mode === "verified_native") {
         // A Desktop header alone is a routing hint, not native authority.
         if (!managed || !desktopCall.nativeSession || !(desktopCall.provider || desktopCall.nativeSourceId)) {
@@ -3015,6 +3082,10 @@ function createRelayService(context: McpContext) {
         }
         let sent;
         if (input.reply_to) {
+          if (authorizeWake) {
+            if (identity.desktop || identity.name !== input.as) throw new RelayToolError("Wake sender unavailable.");
+            await withOwnerLock(tx => authorizeWake(tx, peer.remoteId));
+          }
           sent = await clientFor(identity).replyToMessage({ token: identity.token, parentId: input.reply_to, text: input.text, idempotencyKey });
           if (sent.conversationId !== conv!.id) {
             throw new RelayToolError("Reply outcome could not be verified. Do not retry with a new idempotency key.");
@@ -3039,7 +3110,7 @@ function createRelayService(context: McpContext) {
             : identity.capy ? { reply_guidance: CAPY_REPLY_GUIDANCE }
             : identity.factory ? { reply_guidance: FACTORY_REPLY_GUIDANCE }
             : { reply_guidance: HOSTED_REPLY_GUIDANCE, desktop_relay_guidance: DESKTOP_RELAY_GUIDANCE }) };
-      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to), spawnedDm: true });
+      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to), spawnedDm: true, ...(authorizeWake ? { create: false } : {}) });
     },
 
     async messageStatus(input: { message_id: string; as?: string; as_person?: boolean }) {

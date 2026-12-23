@@ -1,3 +1,4 @@
+import { shepherdGithub } from "../shepherd/read-app.js";
 import { ChatEvents } from "./chatgpt-events/service.js";
 import { iosNativeSession } from "../auth/ios-native-proof.js";
 import { CHATGPT_EVENTS_PATH } from "./chatgpt-events/protocol.js";
@@ -281,7 +282,7 @@ export function createMcpHandler(input: {
   const oauthSessions = mcpOAuthActive(config) ? input.oauthSessions : undefined;
   const oauthProtocol = oauthSessions?.options.protocol;
   const chatEvents = oauthProtocol?.mcpOAuthResourceAvailable(CHATGPT_EVENTS_PATH)
-    ? new ChatEvents(store.database, config.encryptionKeyring, input.now, Boolean(config.mcpOAuth?.providerEventsToken), input.fetchImpl, config.mcpOAuth?.shepherds) : null;
+    ? new ChatEvents(store.database, config.encryptionKeyring, input.now, Boolean(config.mcpOAuth?.providerEventsToken), input.fetchImpl, config.mcpOAuth?.shepherds, config.relayhistoryPublicUrl) : null;
   const matches = (path: string) => path === MCP_FACADE.path
     || Boolean(oauthSessions && (path === "/mcp" || path === "/cloud/mcp"))
     || Boolean(chatEvents && (path === CHATGPT_EVENTS_PATH || path === "/cloud" + CHATGPT_EVENTS_PATH));
@@ -725,9 +726,10 @@ export function createMcpHandler(input: {
       }
       // Observation does not require launch. The tool resolves the pinned
       // identity under the live grant lock before touching GitHub.
-      if (personOnly && input.taskGithub && chatEvents.shepherds.some(binding =>
+      if (personOnly && chatEvents.shepherds.some(binding =>
         binding.workspaceId === workspace.id && binding.userId === principal.userId && binding.grantId === oauth.access.grantId)) {
-        context.taskGithub = input.taskGithub;
+        if (config.shepherdReadApp) context.shepherdGithub = shepherdGithub(config.shepherdReadApp, input.taskGithub?.fetchImpl ?? globalThis.fetch);
+        else context.taskGithub = input.taskGithub;
       }
       const result = await handleChatEventsRpc(headers, body, context, chatEvents);
       const out: Record<string, string> = {};

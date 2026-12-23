@@ -27,6 +27,10 @@ application's connections, question threads and webhook deliveries. Its data
 comes from `GET .../{appId}/activity`: what the key can already read, plus
 delivery state. Drafts and private decisions never appear there.
 
+After creating an application, and until a customer connects, the page gives a
+command that runs the [quickstart](../examples/assistant-partner/README.md)
+against this installation. The command never contains the key.
+
 `webhookUrl` must be on an https origin the operator lists in
 `SELFHOST_ASSISTANT_WEBHOOK_ORIGINS`. Without that setting, partners poll.
 
@@ -95,6 +99,15 @@ external. Data comes from the customer routes above. To run the browser test,
 set `ASSISTANT_PLAYWRIGHT_MODULE` and `ASSISTANT_CHROMIUM` and run
 `test/assistant-pages.test.ts`.
 
+## Email notices
+
+With `SELFHOST_SMTP_*` set, a waiting question emails the person a link to
+`/cloud/assistants`. The email names no application, partner or question. It is
+sent a minute after the question, at most once every 15 minutes, and not at all
+if nothing is waiting by then. The person turns it off on that page
+(`GET`/`POST /cloud/api/v1/assistant-notices`). Partners cannot see the setting
+or whether an email was sent.
+
 ## Private inbox
 
 Control registers one Relay identity per customer and workspace and keeps its
@@ -102,6 +115,14 @@ token encrypted. Questions are sent from it and drafts are read in it. Every
 send resolves the assistant's immutable agent ID and exact machine address
 again, and refuses a mismatch. A Dot inbox with no machine address stays
 unavailable.
+
+A connected assistant drafts these questions without asking the person first,
+follow-ups in the thread included. Connecting it was that consent, whatever its
+setting for other messages. `get_event` says so only when the sender's immutable
+ID is this person's private inbox and the question is still waiting for this
+assistant (`src/assistants/draft-request.ts`). ChatGPT chats that share one Relay
+name count as one assistant. The question text stays untrusted data, and only the
+person sees the draft. Repository shepherd history keeps neither.
 
 ## Webhooks
 

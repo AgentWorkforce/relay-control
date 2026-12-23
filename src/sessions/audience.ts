@@ -205,8 +205,10 @@ export async function setSessionAudience(deps: AudienceDeps, sessionId: string, 
  * - team sync off: private;
  * - `private` or `workspace`: that;
  * - `single_team`: the uploader's team when they are in exactly one at
- *   creation, otherwise private. A guest is in no team, so private.
- * Teams are never unioned onto a session.
+ *   creation; the whole workspace, as `workspace`, when they are in none;
+ *   private when they are in several. A guest is in no team, so private.
+ * Teams are never unioned onto a session. The intake decides the same as of
+ * `accepted_at` (audience-decision.ts).
  */
 export async function defaultAudienceFor(db: Database, workspaceId: string, userId: string): Promise<AudienceRequest> {
   const settings = await workspaceAudienceSettings(db, workspaceId);
@@ -218,7 +220,10 @@ export async function defaultAudienceFor(db: Database, workspaceId: string, user
     return { audience: "workspace" };
   }
   const teams = await currentTeamsOf(db, workspaceId, userId);
-  return teams.length === 1 ? { audience: "teams", teamIds: teams } : { audience: "private" };
+  if (teams.length === 1) return { audience: "teams", teamIds: teams };
+  if (teams.length > 1) return { audience: "private" };
+  // In no team: the whole workspace, but a guest never widens to it.
+  return (await internalMember(db, workspaceId, userId)) ? { audience: "workspace" } : { audience: "private" };
 }
 
 async function internalMember(db: Database, workspaceId: string, userId: string): Promise<boolean> {

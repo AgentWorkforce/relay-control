@@ -2560,3 +2560,43 @@ test("signup source: an OIDC sign-in returning to MCP OAuth consent records mcp"
   assert.equal((await ctx.database.query<{ signup_source: string | null }>(
     "SELECT signup_source FROM users WHERE email = 'plain@elsewhere.test'")).rows[0]!.signup_source, null);
 });
+
+test("multi: the self-serve and personal-organization paths pass the new-workspace option through", async (t) => {
+  const ctx = await setup(t, { multi: true });
+  for (const [options, want] of [[undefined, false], [{ teamSync: true }, true]] as const) {
+    let n = 0;
+    const provisioner: RelaycastProvisioner = {
+      async create() { n += 1; return { id: `rw_nw_${want}_${n}`, apiKey: `rk_nw_${want}_${n}` }; },
+      async remove() {},
+    };
+    const store = new IdentityStore(ctx.database, KEYRING, {
+      inviteTtlMs: ctx.identityConfig.inviteTtlMs,
+      autoJoinDomains: [],
+      tenancy: ctx.identityConfig.tenancy,
+      provisioner,
+      issueSession: (tx, session) => ctx.store.issueBrowserSession(tx, session),
+      ...(options ? { newWorkspace: options } : {}),
+    });
+    const teamSync = async (workspaceId: string) =>
+      (await ctx.database.query<{ team_sync: boolean }>(
+        "SELECT team_sync FROM workspace_session_audience WHERE workspace_id = $1",
+        [workspaceId],
+      )).rows[0]?.team_sync ?? false;
+    // Personal organization at first sign-in.
+    const email = `personal-${want}@elsewhere.test`;
+    const signedIn = await store.signIn({ email, name: "Personal", inviteTokenHash: null, method: "email" });
+    assert(signedIn);
+    const personal = await ctx.database.query<{ id: string; user_id: string }>(
+      `SELECT w.id, u.id AS user_id FROM workspaces w
+         JOIN organization_memberships m ON m.organization_id = w.organization_id
+         JOIN users u ON u.id = m.user_id
+        WHERE u.email = $1`,
+      [email],
+    );
+    assert.equal(personal.rows.length, 1);
+    assert.equal(await teamSync(personal.rows[0]!.id), want);
+    // Self-serve organization.
+    const created = await store.createOrganizationForUser({ userId: personal.rows[0]!.user_id, email, name: `Made ${want}` });
+    assert.equal(await teamSync(created.workspace.id), want);
+  }
+});

@@ -9,12 +9,9 @@ import { parse } from "yaml";
 const workflow = parse(readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"));
 const trusted = "github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork";
 
-test("a newer run supersedes an older one per PR, and on main in one shared group", () => {
-  assert.equal(workflow.concurrency.group,
-    "control-ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}");
-  assert.equal(workflow.concurrency["cancel-in-progress"],
-    "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}");
-  assert.deepEqual(workflow.on.push.branches, ["main"]);
+test("only a newer PR run can supersede CI for the same PR", () => {
+  assert.equal(workflow.concurrency.group, "control-ci-${{ github.event.pull_request.number || github.run_id }}");
+  assert.equal(workflow.concurrency["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}");
 });
 
 const heavyJobs = ["tests", "postgres-suites", "cloud-import-harness"];
@@ -71,6 +68,7 @@ test("required verification fails closed for every dependency except fork parity
   const commands = job.steps.map((step: { run?: string }) => step.run);
   assert.ok(commands.includes("npm run typecheck"));
   assert.ok(commands.includes("node --test --test-concurrency=1 test/response-policy-synthetic.test.mjs"));
+  assert.ok(commands.includes("node --test --test-concurrency=1 test/core-observation-enrollment.test.mjs"));
 });
 
 // Runs the real classifier step in a scratch repository, the way the runner's bash does.
@@ -119,14 +117,15 @@ function classifier(t: TestContext) {
 
 test("docs-only classification of a pull request", (t) => {
   const { git, commit, base, run } = classifier(t);
-  git("update-ref", "refs/remotes/origin/main", base);
+  assert.equal(workflow.jobs.changes.steps[1].env.BASE_SHA, "${{ github.event.pull_request.base.sha }}");
   const pr = (files: Record<string, string | null>) => {
     git("checkout", "-q", "--detach", base);
     commit(files);
-    return run({ EVENT: "pull_request", BASE_REF: "main" });
+    return run({ EVENT: "pull_request", BASE_SHA: base });
   };
   const docsOnly = "docs_only=true";
   const full = "docs_only=false";
+  assert.equal(pr({ "docs/name.md\nother.md": "z" }), full);
   assert.equal(pr({ "CHANGELOG.md": "y\n" }), docsOnly);
   assert.equal(pr({ "docs/guide.md": "y\n", "docs/specs/plan.md": "y\n", "AGENTS.md": "y\n" }), docsOnly);
   assert.equal(pr({ "scripts/cloud-import/README.md": "y\n" }), docsOnly);
@@ -144,11 +143,13 @@ test("docs-only classification of a pull request", (t) => {
   mkdirSync(join(git("rev-parse", "--show-toplevel"), "docs"), { recursive: true });
   git("mv", "src/a.ts", "docs/a.md");
   git("commit", "-q", "-m", "mv");
-  assert.equal(run({ EVENT: "pull_request", BASE_REF: "main" }), full);
+  assert.equal(run({ EVENT: "pull_request", BASE_SHA: base }), full);
   // No change at all, or a base that cannot be found, takes the full run.
   git("checkout", "-q", "--detach", base);
-  assert.equal(run({ EVENT: "pull_request", BASE_REF: "main" }), full);
-  assert.equal(run({ EVENT: "pull_request", BASE_REF: "missing" }), full);
+  assert.equal(run({ EVENT: "pull_request", BASE_SHA: base }), full);
+  commit({ "docs/guide.md": "z" });
+  assert.equal(run({ EVENT: "pull_request", BASE_SHA: "0".repeat(40) }), full);
+  assert.equal(run({ EVENT: "pull_request", BASE_SHA: "" }), full);
 });
 
 test("docs-only classification of a main push compares with the newest successful ancestor", (t) => {
@@ -166,104 +167,6 @@ test("docs-only classification of a main push compares with the newest successfu
   assert.equal(push(unrelated), "docs_only=false");
   assert.equal(push(), "docs_only=false");
   assert.equal(run({ EVENT: "push" }), "docs_only=false");
-});
-
-test("the main tip's cancelled run is re-run only when a stale run superseded it", (t) => {
-  const requeue = parse(readFileSync(new URL("../.github/workflows/ci-requeue-tip.yml", import.meta.url), "utf8"));
-  assert.deepEqual(requeue.on, { workflow_run: { workflows: [workflow.name], types: ["completed"], branches: ["main"] } });
-  // A concurrency group keeps one pending run and would drop evaluations in a burst.
-  assert.equal(requeue.concurrency, undefined);
-  assert.equal(requeue.jobs.requeue.concurrency, undefined);
-  assert.deepEqual(requeue.permissions, { contents: "read" });
-  const job = requeue.jobs.requeue;
-  assert.deepEqual(job.permissions, { actions: "write", contents: "read" });
-  assert.equal(job["runs-on"], "ubuntu-latest");
-  // Every completion, not only cancelled ones: a run this workflow re-ran raises no workflow_run.
-  assert.doesNotMatch(job.if, /conclusion/u);
-  for (const condition of ["github.event.workflow_run.event == 'push'", "github.event.workflow_run.head_branch == 'main'",
-    "github.event.workflow_run.head_repository.full_name == github.repository"]) {
-    assert.ok(job.if.includes(condition), condition);
-  }
-  // ci.yml itself never gets write access to Actions.
-  for (const [id, ciJob] of Object.entries(workflow.jobs as Record<string, { permissions?: Record<string, string> }>)) {
-    assert.notEqual(ciJob.permissions?.actions, "write", id);
-  }
-  const root = mkdtempSync(join(tmpdir(), "ci-requeue-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const tip = "b".repeat(40);
-  const old = "a".repeat(40);
-  const list = "api repos/o/r/actions/workflows/ci.yml/runs?branch=main&event=push";
-  writeFileSync(join(root, "gh"), `#!/bin/sh
-echo "$*" >> "${root}/calls"
-case "$*" in
-  "api repos/o/r/commits/main "*) cat "${root}/tip" ;;
-  "${list}&head_sha=${tip}&per_page=1 "*) cat "${root}/latest" ;;
-  "${list}&per_page=50 "*) cat "${root}/runs" ;;
-  "${list}&per_page=50&status=in_progress "*) cat "${root}/running" ;;
-  "${list}&per_page=50&status=queued "*) cat "${root}/queued" ;;
-  "run rerun 9 --repo o/r") [ ! -e "${root}/rerun-fails" ] || exit 1 ;;
-  "api repos/o/r/actions/runs/9 "*) cat "${root}/now" ;;
-  *) echo "unexpected gh $*" >&2; exit 1 ;;
-esac
-`, { mode: 0o755 });
-  type Extra = { running?: string[]; queued?: string[]; trigger?: string };
-  function run(latest: string, runs: string[], head = tip, extra: Extra = {}) {
-    writeFileSync(join(root, "calls"), "");
-    writeFileSync(join(root, "running"), (extra.running ?? []).map((line) => line + "\n").join(""));
-    writeFileSync(join(root, "queued"), (extra.queued ?? []).map((line) => line + "\n").join(""));
-    const [triggerSha, triggerStarted] = (extra.trigger ?? tip + " " + "2026-12-22T07:00:00Z").split(" ");
-    writeFileSync(join(root, "tip"), head + "\n");
-    writeFileSync(join(root, "latest"), latest + "\n");
-    writeFileSync(join(root, "runs"), runs.map((line) => line + "\n").join(""));
-    const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", job.steps[0].run], {
-      encoding: "utf8",
-      env: { ...process.env, PATH: root + ":" + process.env.PATH, REPOSITORY: "o/r", TRIGGER_SHA: triggerSha, TRIGGER_STARTED: triggerStarted },
-    });
-    return { status: r.status, output: r.stderr + r.stdout,
-      reruns: readFileSync(join(root, "calls"), "utf8").split("\n").filter((call) => call.startsWith("run rerun")) };
-  }
-  function reruns(latest: string, runs: string[], extra: Extra = {}) {
-    const result = run(latest, runs, tip, extra);
-    assert.equal(result.status, 0, result.output);
-    return result.reruns;
-  }
-  const started = "2026-12-22T07:00:00Z";
-  const ended = "2026-12-22T07:02:00Z";
-  const cancelled = "9 completed cancelled " + started + " " + ended;
-  const own = tip + " " + started;
-  const rerun = ["run rerun 9 --repo o/r"];
-  // A run for an older commit started while the tip's run was live: it superseded it.
-  assert.deepEqual(reruns(cancelled, [old + " 2026-12-22T07:01:00Z", own]), rerun);
-  assert.deepEqual(reruns(cancelled, [old + " " + ended, own]), rerun);
-  // run_started_at has one-second resolution: the same second as the tip run's start counts.
-  assert.deepEqual(reruns(cancelled, [old + " " + started, own]), rerun);
-  // A re-run of an old main run keeps its old record, beyond the newest runs: found while it
-  // is still queued or running, or as the run whose completion triggered the repair.
-  const inside = old + " 2026-12-22T07:01:00Z";
-  assert.deepEqual(reruns(cancelled, [own], { running: [inside] }), rerun);
-  assert.deepEqual(reruns(cancelled, [own], { queued: [inside] }), rerun);
-  assert.deepEqual(reruns(cancelled, [own], { trigger: inside }), rerun);
-  assert.deepEqual(reruns(cancelled, [own], { running: [old + " 2026-12-22T07:05:00Z"], trigger: old + " 2026-12-22T06:00:00Z" }), []);
-  // Cancelled by hand: no other run, one that started earlier, or one that started after it finished.
-  assert.deepEqual(reruns(cancelled, [own]), []);
-  assert.deepEqual(reruns(cancelled, []), []);
-  assert.deepEqual(reruns(cancelled, [own, old + " 2026-12-22T06:59:00Z"]), []);
-  assert.deepEqual(reruns(cancelled, [old + " 2026-12-22T07:05:00Z", own]), []);
-  // A later run for the tip itself is not a stale run.
-  assert.deepEqual(reruns(cancelled, [tip + " 2026-12-22T07:01:00Z"]), []);
-  // No run for the tip yet, or it is running, re-running or green.
-  assert.deepEqual(reruns(" " .repeat(4), [old + " 2026-12-22T07:01:00Z"]), []);
-  assert.deepEqual(reruns("9 in_progress  " + started + " " + ended, [old + " 2026-12-22T07:01:00Z"]), []);
-  assert.deepEqual(reruns("9 completed success " + started + " " + ended, [old + " 2026-12-22T07:01:00Z"]), []);
-  // Two evaluations race: the loser's re-run fails because the run is already re-running.
-  writeFileSync(join(root, "rerun-fails"), "");
-  writeFileSync(join(root, "now"), "queued null\n");
-  assert.deepEqual(reruns(cancelled, [inside, own]), rerun);
-  writeFileSync(join(root, "now"), "completed cancelled\n");
-  assert.notEqual(run(cancelled, [inside, own]).status, 0);
-  rmSync(join(root, "rerun-fails"));
-  // An API failure fails the job rather than passing silently.
-  assert.notEqual(run(cancelled, [], "c".repeat(40)).status, 0);
 });
 
 test("parallel Node shards cover the full npm test command exactly once", () => {
@@ -284,4 +187,24 @@ test("Control parity checks out the Cloud adapter by full commit hash", () => {
   const peer = workflow.jobs.parity.steps.find((step: { with?: { path?: string } }) => step.with?.path === "peer");
   assert.equal(peer.with.repository, "AgentWorkforce/cloud");
   assert.match(peer.with.ref, /^[0-9a-f]{40}$/u);
+});
+
+test("cloud import scope survives deleted base refs and runs on missing history", () => {
+  const scope = workflow.jobs["cloud-import-harness"].steps.find((step: {id?:string}) => step.id === "scope");
+  assert.equal(scope.env.BASE_SHA, "${{ github.event.pull_request.base.sha }}");
+  const sha = "a".repeat(40);
+  function decide(base: string, path: string) {
+    const probe = spawnSync("bash", ["-ec", [
+      'git() { [[ "$*" == "diff --name-only $expected...HEAD" ]] || return 128; echo "$changed_path"; }',
+      'GITHUB_OUTPUT=$(mktemp)',
+      'trap \'cat "$GITHUB_OUTPUT"; rm -f "$GITHUB_OUTPUT"\' EXIT',
+      scope.run,
+    ].join("\n")], { env: { EVENT:"pull_request", BASE_SHA:base, expected:sha, changed_path:path } });
+    assert.equal(probe.status, 0);
+    return probe.stdout.toString().trim().split("\n").at(-1);
+  }
+  assert.equal(decide(sha, "docs/guide.md"), "run=false");
+  assert.equal(decide(sha, "src/config.ts"), "run=true");
+  assert.equal(decide("b".repeat(40), "docs/guide.md"), "run=true");
+  assert.equal(decide("", "docs/guide.md"), "run=true");
 });

@@ -370,6 +370,18 @@ Surfaces:
 | `get_session_access_history` | `GET .../access/history?after=&limit=` | `GET /v1/sessions/{id}/access/history` |
 |  | `GET`, `POST` and `DELETE .../access/groups` | the current ACL, after publishing the workspace directory |
 
+The card (`get_session_access` and `GET .../access`) also carries `viewer`,
+the caller's own powers on it, from relaygate's card `actor` (relaygate #78):
+`admin` (change, reset and read history), `owner` (narrow, and share by read
+with workspace groups and people) or `narrower` (a workspace owner or admin:
+only remove or reduce grants). It is null when relaygate does not say, or
+names anything else; a client then keeps its earlier behaviour. Write answers
+do not carry it. It is not a history row's `actor`, the person who made a
+change. Over MCP only `admin` can change access: `set_session_access` names no
+workspace directory, so relaygate refuses an owner's change, and relaygate
+grants the narrower power only to a desktop or browser sign-in, never to
+reader kind `mcp`. An owner shares from the dashboard or desktop.
+
 ### Share a session with a workspace group
 
 `GET`, `POST` and `DELETE /api/v1/workspaces/{ws}/sessions/{id}/access/groups`
@@ -555,6 +567,19 @@ a 404, a timeout, an error, an id past the bound) is treated as unreadable.
   deadline. A connection that does not read with a person's read token gets
   no session ids. This applies to owners and admins too: a claim is the
   agent's own declaration, never verified ownership, so no agent is exempt.
+- MCP `list_relay_agents`: every agent stays listed. An agent's
+  `session_id` (declared in its metadata, or synced from Desktop's
+  `native_session_id`) is shown for the caller's own agents (`is_mine`), and
+  for any other agent only when the same check as `list_team_activity` proves
+  the caller can read that session. Otherwise the agent is listed exactly as
+  it would be with no session: `session_id` and `session_attribution` are
+  null, `session_kind` is the kind its metadata records (or null), and
+  `session_unavailable_reason` is what a sessionless agent gets (null, or
+  `enrichment_failed` / `ambiguous_sync` from the Desktop lookup), so nothing
+  says a session was hidden. Only the returned page is checked: at most 40 ids, 4 at a
+  time, within 5 seconds. A connection that does not read with a person's read
+  token gets no session ids for other people's agents, and a failed check
+  hides the id.
 - Read audit export ([shared-session-read-audit.md](shared-session-read-audit.md#per-session-access)):
   an exporter that is not a session access administrator gets session ids and
   owners only for sessions it can read.

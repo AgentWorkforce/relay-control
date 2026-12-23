@@ -127,6 +127,8 @@ export type IdentityRouteHelpers = {
   bearer: (request: IncomingMessage) => string | null;
   /** The configured origin (dashboard or public API) the request arrived on. */
   siteBaseUrl: (request: IncomingMessage) => string;
+  /** The dashboard URL for the request's configured site. */
+  dashboardUrl: (request: IncomingMessage) => string;
   browserOrigins: readonly string[];
 };
 
@@ -304,10 +306,10 @@ export function createIdentityModule(input: {
    * person was going. A `next` under /api/v1 moves to /cloud/api/v1, the only
    * mount a separate dashboard host routes to this service.
    */
-  function passwordPageLinks(next: string, invite: string | null): { forgot: string; register: string } {
+  function passwordPageLinks(request: IncomingMessage, helpers: IdentityRouteHelpers, next: string, invite: string | null): { forgot: string; register: string } {
     const query = new URLSearchParams({ next: cloudPathForNext(next) });
     if (invite) query.set("invite", invite);
-    const dashboard = new URL(input.dashboardUrl);
+    const dashboard = new URL(helpers.dashboardUrl(request));
     const base = `${dashboard.origin}${dashboard.pathname.replace(/\/+$/, "")}`;
     return { forgot: `${base}/#/forgot-password?${query}`, register: `${base}/#/register?${query}` };
   }
@@ -821,7 +823,7 @@ export function createIdentityModule(input: {
         microsoftHandoff,
         emailLogin,
         password: passwordRoutes !== null,
-        passwordLinks: passwordRoutes?.selfService ? passwordPageLinks(next, invite) : null,
+        passwordLinks: passwordRoutes?.selfService ? passwordPageLinks(request, helpers, next, invite) : null,
         setupKey: passwordRoutes ? await passwordRoutes.setupKeyOffered() : false,
         // Only a password or setup-key form can produce these redirects.
         notice: passwordRoutes === null

@@ -3,7 +3,7 @@ import type { Database, SqlExecutor } from "../database.js";
 import { encryptSecret, hashSecret, opaqueToken, type EncryptionKeyring } from "../crypto.js";
 import { recordAudit, type AuditActor } from "../admin/audit.js";
 import type { IssuedTokens } from "../store.js";
-import { insertWorkspace } from "../workspace-create.js";
+import { insertWorkspace, type NewWorkspaceOptions } from "../workspace-create.js";
 import { asciiDomain, emailDomain, normalizeEmailAddress, type BootstrapConfig } from "./config.js";
 import {
   lockIdentity,
@@ -245,6 +245,8 @@ export class IdentityStore {
        * organization when it has none, the rest admin, once each.
        */
       adminEmails?: string[];
+      /** How a workspace this store creates starts (src/workspace-create.ts). */
+      newWorkspace?: NewWorkspaceOptions;
     },
   ) {}
 
@@ -391,7 +393,7 @@ export class IdentityStore {
           name: "Default",
           relaycastWorkspaceId: relaycast.id,
           relaycastApiKeyCiphertext: encryptSecret(relaycast.apiKey, this.keyring.active),
-        });
+        }, this.options.newWorkspace);
         await recordAudit(tx, {
           organizationId: id,
           actor: { kind: "user", userId: input.userId },
@@ -676,7 +678,7 @@ export class IdentityStore {
         name: input.name,
         relaycastWorkspaceId: input.relaycastWorkspaceId,
         relaycastApiKeyCiphertext: encryptSecret(input.relaycastApiKey, this.keyring.active),
-      });
+      }, this.options.newWorkspace);
       await tx.query(
         "UPDATE installation_bootstrap SET workspace_id = $1, updated_at = now() WHERE installation_slot = 1",
         [id],
@@ -992,7 +994,7 @@ export class IdentityStore {
           name: "Default",
           relaycastWorkspaceId: relaycast.id,
           relaycastApiKeyCiphertext: encryptSecret(relaycast.apiKey, this.keyring.active),
-        });
+        }, this.options.newWorkspace);
         inserted = true;
         context.roles.set(organizationId, "owner");
         context.joined = { role: "owner", via: "personal" };

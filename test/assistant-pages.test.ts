@@ -131,6 +131,16 @@ test("a customer connects, reviews, keeps private, shares and disconnects in a b
     await first.getByText("Shared", { exact: true }).waitFor();
     assert.equal((await call(`${base}/requests/${one.id}`, { token: app.apiKey })).answer.text, "No booking");
 
+    const email = page.getByRole("checkbox", { name: "Email me when an app asks a question" });
+    assert.ok(await email.isChecked());
+    const saved = page.waitForResponse((answer: { url(): string; request(): { method(): string } }) =>
+      answer.url().endsWith("/assistant-notices") && answer.request().method() === "POST");
+    await email.click();
+    await saved;
+    assert.equal((await call("/assistant-notices", { cookie })).email, false);
+    await page.reload();
+    await email.waitFor();
+    assert.ok(!(await email.isChecked()), "the choice is saved");
     await page.getByRole("button", { name: "Disconnect" }).click();
     await shot("5-disconnect");
     await page.getByRole("button", { name: "Disconnect now" }).click();
@@ -144,6 +154,12 @@ test("a customer connects, reviews, keeps private, shares and disconnects in a b
     assert.equal(await page.getByRole("radio").count(), 1);
     await shot("6-blocked");
     assert.ok(dot.bindingId);
+    // With nothing ready, the page says how to get an assistant ready.
+    await env.database.query("UPDATE mcp_oauth_grants SET chatgpt_events=false WHERE id=$1", [dot.grantId]);
+    await page.getByRole("button", { name: "Check again" }).click();
+    await page.getByText("No assistant is ready to connect").waitFor();
+    await page.getByText("Connect this chat to Agent Relay and watch for messages.").waitFor();
+    await shot("6b-none-ready");
 
     // The partner's own page: create an application, see its secrets once, then its activity.
     await page.goto(`${env.origin}/cloud/assistants/apps`);
@@ -152,8 +168,12 @@ test("a customer connects, reviews, keeps private, shares and disconnects in a b
     const key = await page.locator(".secret").first().innerText();
     assert.match(key, /^ar_assistant_test_/);
     assert.deepEqual(await call(`${base}/connections`, { token: key }), { connections: [] });
+    const command = await page.locator("ol .secret").innerText();
+    assert.ok(command.includes(`RELAY_URL=${env.origin} node quickstart.mjs`) && !command.includes(key), "the command never carries the key");
+    await shot("7a-next-steps");
     await page.getByRole("button", { name: "I saved them" }).click();
     await page.getByText("No customer has connected yet.").waitFor();
+    await page.getByRole("heading", { name: "Try it" }).waitFor();
     assert.ok(!(await page.content()).includes(key));
     await page.getByRole("button", { name: "All applications" }).click();
     await page.getByRole("button", { name: "Open" }).first().click();

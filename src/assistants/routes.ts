@@ -6,7 +6,9 @@ import type { Principal } from "../store.js";
 import { AssistantHostError } from "./errors.js";
 import type { HostedAssistants } from "./hosted.js";
 import { assistantApi, type Access } from "./http.js";
+import type { Database } from "../database.js";
 import type { Owner } from "./inbox.js";
+import { noticeSetting, setNotice } from "./notices.js";
 
 export type AssistantHelpers = {
   /** The signed-in person, or null for any other credential. */
@@ -28,10 +30,11 @@ const REVOKE = new RegExp(`^/users/${EXTERNAL}/connections/${ID}$`);
 const CLAIM = new RegExp(`^/api/v1/assistant-connect/${ID}/claim$`);
 const OWNER = new RegExp(`^/api/v1/assistant-(connect|links)/${ID}(/v1/me(?:/.*)?)$`);
 const LINKS = "/api/v1/assistant-links";
+const NOTICES = "/api/v1/assistant-notices";
 
 /** Every route this module owns, on the normalized (/cloud-stripped) path. */
 export function isAssistantPath(path: string): boolean {
-  return path === LINKS || path.startsWith("/api/v1/assistants/") || path.startsWith("/api/v1/assistant-connect/") ||
+  return path === LINKS || path === NOTICES || path.startsWith("/api/v1/assistants/") || path.startsWith("/api/v1/assistant-connect/") ||
     path.startsWith(LINKS + "/") || /^\/api\/v1\/workspaces\/[^/]+\/assistant-apps(?:\/|$)/.test(path);
 }
 
@@ -51,7 +54,7 @@ function parseJson(text: string): unknown {
 }
 
 /** Hosted personal assistant API routes (docs/assistant-partner-api.md). */
-export function createAssistantRoutes(input: { hosted: HostedAssistants; browserOrigins: string[] }) {
+export function createAssistantRoutes(input: { hosted: HostedAssistants; browserOrigins: string[]; database: Database; email: boolean }) {
   const { hosted } = input;
 
   /** A person's own full sign-in. Partner keys, agents and handoffs never act as the customer. */
@@ -124,6 +127,15 @@ export function createAssistantRoutes(input: { hosted: HostedAssistants; browser
       return { status: 200, body: await hosted.claim(actor, claim[1]!, parsed.data.secret) };
     }
     if (path === LINKS && method === "GET") return { status: 200, body: await hosted.links(await owner(request, method, helpers)) };
+    if (path === NOTICES && (method === "GET" || method === "POST")) {
+      const actor = await owner(request, method, helpers);
+      if (method === "POST") {
+        const parsed = z.object({ email: z.boolean() }).strict().safeParse(parseJson((await body())!));
+        if (!parsed.success) throw new AssistantHostError(400, "invalid_request");
+        await setNotice(input.database, actor, parsed.data.email);
+      }
+      return { status: 200, body: { available: input.email, email: await noticeSetting(input.database, actor) } };
+    }
     const mine = OWNER.exec(path);
     if (mine) {
       const actor = await owner(request, method, helpers);

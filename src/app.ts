@@ -1,3 +1,4 @@
+import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
@@ -124,6 +125,12 @@ import { isUuid, type FlowsStore } from "./flows/store.js";
 import { OrganizationTeams, TeamsError, teamName } from "./teams/store.js";
 import { setWorkspaceAudienceSettings, syncTeamDirectory, workspaceAudienceSettings, type DefaultAudience } from "./teams/directory-sync.js";
 import {
+  effectiveScope, grantMessagingGuest, isMessagingUuid, listMessagingGuestGrants, MESSAGING_DEFAULT_SCOPES, MESSAGING_MODES,
+  messagingPolicy, MessagingScopeError, messagingWorkspace, parseMessagingScopeInput, personMessagingScope, revokeMessagingGuest,
+  setPersonMessagingScope, updateMessagingPolicy, type MessagingDefaultScope, type MessagingMode, type MessagingScope,
+} from "./messaging/messaging-scope.js";
+import { adoptEngineMessagingPolicy, messagingPolicySyncStatus, type MessagingPolicySync } from "./messaging/messaging-policy-sync.js";
+import {
   grantJson,
   parseMintRequest,
   StaffReadGrantError,
@@ -173,6 +180,7 @@ import {
   UUID,
 } from "./auth/desktop-mcp-credentials.js";
 import { handleDesktopIdentityRoutes } from "./messaging/desktop-identities.js";
+import { DesktopSeatClaim, verifyDesktopSeatOwner } from "./connect/desktop-seat.js";
 import { handleChiefRoutes, type ChiefBackend } from "./chief/routes.js";
 import { handleProviderRoutes } from "./providers/routes.js";
 import { RemoteAgentConnections, RemoteAgentError } from "./remote-agents/connections.js";
@@ -538,6 +546,8 @@ export function createApp(input: {
   };
   /** Person messaging. Tests pass fetchImpl; the server uses global fetch. */
   messagingFetch?: typeof fetch;
+  /** SMTP is configured, so people can be emailed about assistant questions (src/assistants/notices.ts). */
+  assistantEmail?: boolean;
   /** Test hook: fetch for release-gate OIDC discovery and JWKS (docs/owner-delegates.md). */
   delegationOidcFetch?: typeof fetch;
   /** GitHub's REST API, for resolving a gate's repository ids at registration (tests inject it). */
@@ -546,6 +556,11 @@ export function createApp(input: {
   taskGithubFetch?: typeof fetch;
   /** RELAYCAST_INTERNAL_SECRET: lets webhook inboxes issue temporary Agent Relay workspaces. */
   relaycastInternalSecret?: string | null;
+  /**
+   * The messaging policy sync worker (SELFHOST_MESSAGING_POLICY_SYNC; docs/messaging-scope.md).
+   * Settings writes kick it; it never runs on the request path. Null or absent: sync is off.
+   */
+  messagingPolicySync?: Pick<MessagingPolicySync, "kick" | "retireSoon"> | null;
   /** Factory sessions (dormant unless SELFHOST_FACTORY_ENABLED). The server passes its module so it can run the worker. */
   factory?: FactoryModule;
   /** Internal dormant Capy send resolver; server wiring requires a complete runtime. */
@@ -1009,7 +1024,9 @@ export function createApp(input: {
     } : null,
   });
   // Personal assistant partner API (docs/assistant-partner-api.md): off unless the assistants feature is selected.
-  const assistants = features.assistants ? createAssistantRoutes({ browserOrigins,
+  // Kicked after each messaging settings write (docs/messaging-scope.md, "Sync to the engine").
+  const messagingPolicySync = input.messagingPolicySync ?? null;
+  const assistants = features.assistants ? createAssistantRoutes({ browserOrigins, database: store.database, email: input.assistantEmail === true,
     hosted: createHostedAssistants(store, config, { relaycast: input.messagingFetch }) }) : null;
   const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx), store.tenancy);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
@@ -1461,6 +1478,41 @@ export function createApp(input: {
       throw new HttpError(403, "forbidden", "Workspace admin role required");
     }
     return { principal: auth.principal, workspace, token: auth.token };
+  }
+
+  /**
+   * workspaceAccess, or the installation-wide operator (bootstrap) bearer,
+   * which is bound to no workspace. In multi mode the operator leaves a trail
+   * in the organization, as organizationAccess does.
+   */
+  async function workspaceOrOperatorAccess(request: IncomingMessage, workspaceId: string): Promise<
+    | { kind: "operator"; workspace: { id: string; organizationId: string } }
+    | { kind: "user"; principal: Principal; workspace: { id: string; organizationId: string; role: Principal["role"] } }
+  > {
+    const auth = await authenticate(request, true);
+    if (auth.kind === "bootstrap") {
+      const workspace = isMessagingUuid(workspaceId) ? await messagingWorkspace(store.database, workspaceId) : null;
+      if (!workspace) throw new HttpError(404, "workspace_not_found", "Workspace not found");
+      if (store.tenancy === "multi") {
+        await recordAudit(store.database, {
+          organizationId: workspace.organizationId,
+          workspaceId: workspace.id,
+          actor: { kind: "bootstrap" },
+          action: "bootstrap.access",
+          target: `${request.method ?? "GET"} ${safeRequestTarget(request.url, config.publicBaseUrl)}`,
+        });
+      }
+      return { kind: "operator", workspace };
+    }
+    if (workspaceId !== auth.principal.workspaceId) {
+      throw new HttpError(404, "workspace_not_found", "Workspace not found");
+    }
+    const workspace = await store.workspaceForUser(workspaceId, auth.principal.userId);
+    if (!workspace) throw new HttpError(404, "workspace_not_found", "Workspace not found");
+    if (auth.principal.pendingHandoff) {
+      throw new HttpError(403, "handoff_not_exchanged", "Exchange the sign-in handoff first");
+    }
+    return { kind: "user", principal: auth.principal, workspace };
   }
 
   // The audit exporter's own session access, asked with its own read token.
@@ -1991,8 +2043,30 @@ export function createApp(input: {
     const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|messages|acknowledge|leave|remove-guest|extend|end|opt-out)$/.exec(publicPath);
     const saved = /^\/cloud\/api\/v1\/connect\/saved(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/(claim|opt-out))?)?$/.exec(publicPath);
     const browserRooms = /^\/cloud\/api\/v1\/connect\/rooms(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(own-agent-code|remove-guest|end))?$/.exec(publicPath);
-    if (connect && (createConnect || invite || live || saved || browserRooms)) {
+    const desktopSeats = publicPath === "/cloud/api/v1/connect/desktop-seats";
+    if (connect && (createConnect || invite || live || saved || browserRooms || desktopSeats)) {
       try {
+        if (desktopSeats) {
+          // Agent Relay Desktop only: its exchanged cli:auth bearer, never a cookie.
+          if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
+          response.setHeader("cache-control", "no-store");
+          if (!bearer(request)) return json(response, 401, { error: "unauthorized" }, true);
+          const auth = await authenticate(request);
+          if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
+          const principal = auth.principal;
+          if (principal.pendingHandoff || principal.handoff || principal.provisionedByTokenId ||
+            !principal.scopes.includes("cli:auth"))
+            throw new HttpError(403, "insufficient_scope", "The Agent Relay Desktop sign-in is required");
+          const parsed = DesktopSeatClaim.safeParse(await requestObject(request, 2048));
+          if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+          await connect.admitPublic("claim", parsed.data.connect_id, limiterKey(clientIp(request)));
+          const { noticeSenderId } = await verifyDesktopSeatOwner(store, messagingDeps, { workspaceId: principal.workspaceId,
+            userId: principal.userId, address: parsed.data.address, sourceId: parsed.data.source_id });
+          const seat = await connect.claimForDesktop(parsed.data.connect_id, { userId: principal.userId,
+            workspaceId: principal.workspaceId, address: parsed.data.address });
+          return json(response, 200, { ...seat, protocol: "control-room-v1", notice_sender_id: noticeSenderId,
+            link: `${new URL(dashboardUrlFor(request)).origin}/connect/${seat.connect_id}` }, true);
+        }
         if (browserRooms) {
           if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
           if (bearer(request) || !controlSessionToken(request.headers.cookie))
@@ -2361,9 +2435,7 @@ export function createApp(input: {
         return json(response, 401, { error: "unauthorized" }, true);
       }
       const result = await acceptProviderEnvelope(store.database, await bodyText(request), input.now?.() ?? new Date(), config.mcpOAuth.shepherds);
-      return result === null
-        ? json(response, 400, { error: "invalid_request" }, true)
-        : json(response, 202, result, true);
+      return json(response, result.status, result.body, true);
     }
 
     if (request.url === enrollmentPath || request.url === verifierPath) {
@@ -2436,6 +2508,11 @@ export function createApp(input: {
 
     // The sessions pipeline and relayfile verify relaycontrol access tokens here.
     // Internal only: never reachable through the /cloud alias.
+    if (method === "POST" && publicPath === HISTORY_CHECK) {
+      const outcome = await checkHistoryToken(store.database, config, request);
+      json(response, outcome.status, outcome.body, true);
+      return;
+    }
     if (method === "POST" && publicPath === INTROSPECT_PATH) {
       const outcome = await handleIntrospection(
         config, store, request, undefined, admin?.apiTokens, flowRelayfileCredentials, relayLaunchCredentialStore, introspectionHold,
@@ -2571,6 +2648,7 @@ export function createApp(input: {
       requestObject,
       bearer,
       siteBaseUrl,
+      dashboardUrl: dashboardUrlFor,
       browserOrigins,
     })) {
       return;
@@ -3912,6 +3990,11 @@ finally {button.disabled=false}
         throw error;
       });
       if (!updated) throw new HttpError(404, "workspace_not_found", "Workspace not found");
+      // A rebind leaves the former Relaycast workspace a retirement (migration 0166's trigger): push it now.
+      if (body.relaycastWorkspaceId !== undefined) {
+        messagingPolicySync?.retireSoon();
+        messagingPolicySync?.kick(workspaceId);
+      }
       json(response, 200, updated);
       return;
     }
@@ -3945,6 +4028,8 @@ finally {button.disabled=false}
       if (outcome === "in_use") {
         throw new HttpError(409, "workspace_in_use", "Disconnect workspace integrations and finish their cleanup first");
       }
+      // The engine workspace it pushed is told off (best effort; the deletion never waits on it).
+      messagingPolicySync?.retireSoon();
       response.writeHead(204);
       response.end();
       return;
@@ -4174,6 +4259,156 @@ finally {button.disabled=false}
       // renewal publishes the result to the gate within one interval.
       if (body.teamSync !== undefined) await syncTeamDirectory(store.database, workspace.id);
       json(response, 200, settings, true);
+      return;
+    }
+
+    // Who may message my agents (docs/messaging-scope.md). Settings only;
+    // nothing enforces them yet. Guests are refused (guestRouteAllowed).
+    const messagingScopeMe = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/messaging-scope\/me$/);
+    if (messagingScopeMe && (method === "GET" || method === "PUT")) {
+      const { principal, workspace } = await workspaceAccess(request, messagingScopeMe[0]!);
+      if (principal.pendingHandoff) {
+        throw new HttpError(403, "handoff_not_exchanged", "Exchange the sign-in handoff first");
+      }
+      const answer = async (own: { scope: MessagingScope; allow: string[]; updatedAt: string | null }) => {
+        const policy = await messagingPolicy(store.database, workspace.id);
+        return {
+          scope: own.scope,
+          allow: own.allow,
+          effectiveScope: effectiveScope(own.scope, policy.defaultScope),
+          defaultScope: policy.defaultScope,
+          updatedAt: own.updatedAt,
+        };
+      };
+      if (method === "GET") {
+        json(response, 200, await answer(await personMessagingScope(store.database, workspace.id, principal.userId)), true);
+        return;
+      }
+      if (!bearer(request) && !cookieRequestAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      try {
+        const input = parseMessagingScopeInput(await requestObject(request), principal.userId);
+        const stored = await setPersonMessagingScope(store.database, {
+          workspaceId: workspace.id, organizationId: workspace.organizationId, userId: principal.userId, ...input,
+        });
+        if (stored.changed) messagingPolicySync?.kick(workspace.id);
+        json(response, 200, await answer(stored), true);
+      } catch (error) {
+        if (error instanceof MessagingScopeError) throw new HttpError(error.status, error.code, error.message);
+        throw error;
+      }
+      return;
+    }
+
+    // The workspace's messaging policy: any member reads; owner/admin (or the
+    // operator) sets defaultScope; only the operator bearer sets mode.
+    const messagingPolicyRoute = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/messaging-policy$/);
+    if (messagingPolicyRoute && (method === "GET" || method === "PATCH")) {
+      const access = await workspaceOrOperatorAccess(request, messagingPolicyRoute[0]!);
+      const { workspace } = access;
+      // The sync state is the operator's and the workspace owners' and admins' only.
+      const seesSync = access.kind === "operator" || access.workspace.role === "owner" || access.workspace.role === "admin";
+      const withSync = async (policy: Awaited<ReturnType<typeof messagingPolicy>>) => seesSync
+        ? { ...policy, sync: await messagingPolicySyncStatus(store.database, workspace.id, messagingPolicySync !== null) }
+        : policy;
+      if (method === "GET") {
+        json(response, 200, await withSync(await messagingPolicy(store.database, workspace.id)), true);
+        return;
+      }
+      if (!bearer(request) && !cookieRequestAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      const body = await requestObject(request);
+      const unknown = Object.keys(body).find((key) => key !== "mode" && key !== "defaultScope");
+      if (unknown) throw new HttpError(400, "invalid_request", `Unknown field: ${unknown}`);
+      if (body.mode === undefined && body.defaultScope === undefined) {
+        throw new HttpError(400, "invalid_request", "Send defaultScope or mode");
+      }
+      if (access.kind === "user") {
+        if (access.workspace.role !== "owner" && access.workspace.role !== "admin") {
+          throw new HttpError(403, "forbidden", "Workspace admin role required");
+        }
+        if (body.mode !== undefined) {
+          throw new HttpError(403, "operator_only", "Only the installation operator can change the messaging policy mode");
+        }
+      }
+      if (body.mode !== undefined && !MESSAGING_MODES.includes(body.mode as MessagingMode)) {
+        throw new HttpError(400, "invalid_request", "mode must be off, audit or enforce");
+      }
+      if (body.defaultScope !== undefined && !MESSAGING_DEFAULT_SCOPES.includes(body.defaultScope as MessagingDefaultScope)) {
+        throw new HttpError(400, "invalid_request", "defaultScope must be everyone or teams");
+      }
+      const updated = await updateMessagingPolicy(store.database, {
+        workspaceId: workspace.id,
+        organizationId: workspace.organizationId,
+        actor: access.kind === "user" ? { kind: "user", userId: access.principal.userId } : { kind: "bootstrap" },
+        ...(body.mode === undefined ? {} : { mode: body.mode as MessagingMode }),
+        ...(body.defaultScope === undefined ? {} : { defaultScope: body.defaultScope as MessagingDefaultScope }),
+      });
+      messagingPolicySync?.kick(workspace.id);
+      json(response, 200, await withSync(updated), true);
+      return;
+    }
+
+    // The operator lets the next push move past a policy the engine holds that
+    // this Control did not write (sync lastError foreign_policy).
+    const messagingPolicyAdopt = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/messaging-policy\/sync\/adopt$/);
+    if (messagingPolicyAdopt && method === "POST") {
+      const access = await workspaceOrOperatorAccess(request, messagingPolicyAdopt[0]!);
+      if (access.kind !== "operator") {
+        throw new HttpError(403, "operator_only", "Only the installation operator can adopt the engine's messaging policy");
+      }
+      await adoptEngineMessagingPolicy(store.database, { workspaceId: access.workspace.id, organizationId: access.workspace.organizationId });
+      messagingPolicySync?.kick(access.workspace.id);
+      json(response, 200, {
+        ...await messagingPolicy(store.database, access.workspace.id),
+        sync: await messagingPolicySyncStatus(store.database, access.workspace.id, messagingPolicySync !== null),
+      }, true);
+      return;
+    }
+
+    // Guest grants: owner/admin lets a guest message one person's agents.
+    const guestGrants = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/messaging-policy\/guest-grants$/);
+    const guestGrant = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/messaging-policy\/guest-grants\/([^/]+)\/([^/]+)$/);
+    const guestGrantRoute = guestGrants && method === "GET" ? guestGrants
+      : guestGrant && (method === "PUT" || method === "DELETE") ? guestGrant
+      : undefined;
+    if (guestGrantRoute) {
+      const { principal, workspace } = await workspaceAccess(request, guestGrantRoute[0]!, true);
+      if (principal.pendingHandoff) {
+        throw new HttpError(403, "handoff_not_exchanged", "Exchange the sign-in handoff first");
+      }
+      if (guestGrants) {
+        json(response, 200, { grants: await listMessagingGuestGrants(store.database, workspace.id) }, true);
+        return;
+      }
+      // Bodiless PUT and DELETE: an allowed Origin, or same-origin fetch metadata.
+      if (!bearer(request) && !cookieDeleteAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      const [, guestId, personId] = guestGrant as [string, string, string];
+      if (!isMessagingUuid(guestId) || !isMessagingUuid(personId)) {
+        throw new HttpError(400, "invalid_request", "guestId and personId must be user ids");
+      }
+      const grantInput = {
+        workspaceId: workspace.id, organizationId: workspace.organizationId, guestId, personId,
+        actor: { kind: "user" as const, userId: principal.userId },
+      };
+      try {
+        if (method === "PUT") {
+          const granted = await grantMessagingGuest(store.database, grantInput);
+          if (granted.created) messagingPolicySync?.kick(workspace.id);
+          json(response, 200, granted, true);
+        } else {
+          const revoked = await revokeMessagingGuest(store.database, grantInput);
+          if (revoked) messagingPolicySync?.kick(workspace.id);
+          json(response, 200, { revoked }, true);
+        }
+      } catch (error) {
+        if (error instanceof MessagingScopeError) throw new HttpError(error.status, error.code, error.message);
+        throw error;
+      }
       return;
     }
 

@@ -65,7 +65,7 @@ function table(id: string): string {
   if (!INBOX_REQUEST_ID.test(id)) throw new InboxError("not_found", 404);
   return id.startsWith("apq_") ? "delegation_approval_requests" : "human_inbox_questions";
 }
-export function inboxRequestStatus(row: InboxRow, now: Date): string {
+export function inboxRequestStatus(row: Pick<InboxRow, "cancelled_at" | "expires_at"> & { answer?: unknown; status?: unknown }, now: Date): string {
   if (row.cancelled_at) return "cancelled";
   if (row.answer != null) return "answered";
   if (row.status && row.status !== "pending") return String(row.status);
