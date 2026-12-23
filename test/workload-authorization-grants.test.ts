@@ -185,7 +185,7 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   let ceiling = admit.scopes;
   const lookupToken = opaqueToken("relay_wol_");
   const anotherPairToken = opaqueToken("relay_wol_");
-  const lookupPair = { registration_id: randomUUID(), registration_revision: 3, relaycast_workspace: "relay-workspace" };
+  const lookupPair = { registration_id: randomUUID(), registration_revision: 2_147_483_648, relaycast_workspace: "relay-workspace" };
   const lookupRegistration = { ...lookupPair, resource, issuer: issuerUrl, workspaceId: workspace, credential_sha256: hashSecret(lookupToken) };
   const anotherLookupRegistration = {
     ...lookupRegistration, registration_id: randomUUID(), workspaceId: randomUUID(), credential_sha256: hashSecret(anotherPairToken),
@@ -547,7 +547,7 @@ test("explicit runtime file enables the normal discovery composition with isolat
     assert.equal(runtime?.workloadOwnerLookup, undefined);
     assert(await loadWorkloadRuntime("fixture.json", { ...config, relaycastPublicUrl: "" }, unusedDb, readText([workspaceEntry])));
     const lookupToken = opaqueToken("relay_wol_");
-    const ownerLookup = { registration_id: randomUUID(), registration_revision: 1, relaycast_workspace: "relay-workspace",
+    const ownerLookup = { registration_id: randomUUID(), registration_revision: 2_147_483_648, relaycast_workspace: "relay-workspace",
       resource, credential_sha256: hashSecret(lookupToken) };
     const paired = await loadWorkloadRuntime("fixture.json", config, unusedDb, readText([{ ...workspaceEntry, owner_lookup: ownerLookup }]));
     assert.equal(paired?.workloadOwnerLookup?.(lookupToken)?.registrationId, ownerLookup.registration_id);

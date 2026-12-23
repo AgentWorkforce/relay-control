@@ -398,3 +398,9 @@ catalogue entries and 162 migration hashes. Neither table stores raw tokens.
 present at reservation. The disposable PostgreSQL 15 candidate adds three
 columns and preserves all 4,141 prior catalogue entries and 163 migration
 hashes. No old rows are backfilled or made eligible for a grant.
+
+0170 adds `relay_workload_owner_link_codes` and two supporting indexes.
+The proof stores hashes and binds a workspace registration revision using
+bigint so existing positive safe integer revisions continue to work.
+The disposable PostgreSQL 15 candidate adds 23 objects and preserves all
+4,144 prior catalogue entries and 164 migration hashes.

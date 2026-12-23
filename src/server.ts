@@ -333,6 +333,7 @@ const app = createApp({
   sessionAudienceEngine: audienceEngine,
   workloadOAuth: workloadRuntime?.workloadOAuth,
   workloadOwnerLookup: workloadRuntime?.workloadOwnerLookup,
+  workloadOwnerLinks: workloadRuntime?.workloadOwnerLinks,
   workloadIntrospectionCredentials: workloadRuntime?.workloadIntrospectionCredentials,
   workloadSpawnBroker: workloadRuntime?.workloadSpawnBroker,
   revokeWorkloadSpawn: workloadRuntime?.revokeWorkloadSpawn,

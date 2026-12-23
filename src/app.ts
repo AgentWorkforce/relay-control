@@ -1,6 +1,7 @@
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
+import { WORKLOAD_OWNER_LINK_REDEEM_PATH, type WagOwnerLinks } from "./wag/owner-links.js";
 import { WORKLOAD_OWNER_LOOKUP_PATH, type WagOwnerLookup } from "./wag/owner-lookup.js";
 import type { WagIntrospectionCredentials } from "./wag/introspection-credentials.js";
 import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
@@ -389,6 +390,19 @@ async function requestObject(request: IncomingMessage, maxBytes?: number): Promi
   return parsed as JsonObject;
 }
 
+async function workloadLinkBody(request: IncomingMessage): Promise<unknown> {
+  if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    request.resume();
+    throw new HttpError(415, "unsupported_media_type", "Expected a JSON body");
+  }
+  const raw = await bodyText(request, 4096);
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new HttpError(400, "invalid_request", "Body must be valid JSON");
+  }
+}
+
 function stringField(body: JsonObject, name: string, required = true): string | undefined {
   const value = body[name];
   if (value === undefined && !required) return undefined;
@@ -500,6 +514,7 @@ export function createApp(input: {
   sessionAudienceEngine?: AudienceEngine | null;
   workloadOAuth?: WagOAuth;
   workloadOwnerLookup?: WagOwnerLookup;
+  workloadOwnerLinks?: WagOwnerLinks;
   workloadIntrospectionCredentials?: WagIntrospectionCredentials;
   workloadSpawnBroker?: WagSpawnBroker;
   revokeWorkloadSpawn?: (input: WorkloadRevocation) => Promise<boolean>;
@@ -1072,6 +1087,7 @@ export function createApp(input: {
     },
   }) : null;
   const DESKTOP_MCP_RATE = { limit: 30, windowMs: 60_000 };
+  const WORKLOAD_LINK_RATE = { limit: 60, windowMs: 60_000 };
   const WORKLOAD_REVOKE_RATE = { limit: 60, windowMs: 60_000 };
   const AGENT_NAMES_RATE = { limit: 60, windowMs: 60_000 };
   function rateLimit(
@@ -2566,6 +2582,48 @@ export function createApp(input: {
         const outcome = await caller.resolve(body);
         return json(response, outcome.status, outcome.body, true);
       } catch {
+        return json(response, 503, { error: "temporarily_unavailable" }, true);
+      }
+    }
+
+    const workloadOwnerLinks = input.workloadOwnerLinks;
+    if (method === "POST" && publicPath === WORKLOAD_OWNER_LINK_REDEEM_PATH && workloadOwnerLinks) {
+      const caller = workloadOwnerLinks.authenticate(bearer(request));
+      if (!caller) {
+        request.resume();
+        return json(response, 401, { error: "unauthorized" }, true);
+      }
+      rateLimit(response, `workload-owner-link-redeem:${caller.registrationId}`, WORKLOAD_LINK_RATE,
+        "rate_limited", "Workload owner link redemption rate limited");
+      const body = await workloadLinkBody(request);
+      try {
+        const outcome = await caller.redeem(body);
+        return json(response, outcome.status, outcome.body, true);
+      } catch (error) {
+        console.warn("[selfhost-api] workload link unavailable", error instanceof TypeError ? "TypeError" : "Error");
+        return json(response, 503, { error: "temporarily_unavailable" }, true);
+      }
+    }
+
+    const ownerLinkConfirm = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/workload-owner-links\/confirm$/);
+    if (ownerLinkConfirm && method === "POST" && workloadOwnerLinks) {
+      const principal = await accountSession(request, publicPath);
+      const token = controlSessionToken(request.headers.cookie);
+      if (!principal || !token || principal.provisionedByTokenId || principal.nonPersonalSignIn !== false) {
+        request.resume();
+        return json(response, 401, { error: "unauthorized" }, true);
+      }
+      if (!cookieRequestAllowed(request, browserOrigins)) throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      if (principal.workspaceId !== ownerLinkConfirm[0]) throw new HttpError(404, "workspace_not_found", "Workspace not found");
+      rateLimit(response, `workload-owner-link-confirm:${principal.workspaceId}:${principal.userId}`, WORKLOAD_LINK_RATE,
+        "rate_limited", "Workload owner link confirmation rate limited");
+      const body = await workloadLinkBody(request);
+      try {
+        const { sessionId, userId, workspaceId, organizationId } = principal;
+        const outcome = await workloadOwnerLinks.confirm({ sessionId, userId, workspaceId, organizationId, accessHash: hashSecret(token) }, body);
+        return json(response, outcome.status, outcome.body, true);
+      } catch (error) {
+        console.warn("[selfhost-api] workload link unavailable", error instanceof TypeError ? "TypeError" : "Error");
         return json(response, 503, { error: "temporarily_unavailable" }, true);
       }
     }
