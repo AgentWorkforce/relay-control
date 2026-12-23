@@ -42,7 +42,13 @@ test("effect fence refuses stale identities, changed intents and uncertain trans
   const e = operation();
   await assert.rejects(reserve(e), /writer_fenced/);
   await assert.rejects(installWriter(db, { ...b, mode: "observe" }), /writer_ineligible/);
-  await installWriter(db, b);
+  const mixed = { ...b, workspaceId: b.workspaceId.toUpperCase(), userId: b.userId.toUpperCase(),
+    grantId: b.grantId.toUpperCase(), participantId: b.participantId.toUpperCase(), identityId: b.identityId.toUpperCase() };
+  await installWriter(db, mixed);
+  for (const key of ["agentId", "agentName", "repo"] as const) {
+    const changed = { ...b, [key]: b[key].toUpperCase() };
+    await assert.rejects(reserve(e, { ...w, binding: changed }), /writer_fenced/);
+  }
   await assert.rejects(installWriter(db, b), /writer_exists/);
   await assert.rejects(advanceWriter(db, w, b), /writer_fenced/);
   for (const key of ["userId", "grantId", "participantId", "identityId", "workspaceId", "agentId", "agentName"]) {
@@ -69,7 +75,7 @@ test("effect fence refuses stale identities, changed intents and uncertain trans
   await assert.rejects(reserve(operation()), /writer_fenced/);
   await assert.rejects(beginEffect(db, w, waiting, authorized), /writer_fenced/);
   await assert.rejects(advanceWriter(db, w, { ...b, repoId: "456" }), /wrong_lane/);
-  const next = { ...b, identityId: randomUUID() };
+  const next = { ...mixed, identityId: randomUUID() };
   await assert.rejects(advanceWriter(db, w, next), /unresolved_effect/);
   await assert.rejects(settle(e, "root-1", { binding: next, epoch: "1" }), /writer_fenced/);
   await settle(e, "root-1");

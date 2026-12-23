@@ -11,7 +11,8 @@ import type { ShepherdBinding } from "./bindings.js";
 type Lane = Pick<ShepherdBinding, "workspaceId" | "repoId">;
 type Transaction = SqlExecutor & { transaction?: never };
 export type Writer = { binding: ShepherdBinding; epoch: string };
-const uuid = z.string().uuid();
+// Match PostgreSQL UUID equality while preserving opaque Relay identifiers verbatim.
+const uuid = z.string().uuid().toLowerCase();
 const effect = z.strictObject({
   id: uuid, // permanent server-generated operation ID, never a per-call nonce
   taskId: uuid,
@@ -72,7 +73,7 @@ export async function freezeWriter(db: Database, writer: Writer) {
 // returning to the identical identity. No timeout can waive an unresolved send.
 export async function advanceWriter(db: Database, writer: Writer, next: ShepherdBinding): Promise<string> {
   const scope = params(writer);
-  if (next.workspaceId !== scope[0] || next.repoId !== scope[1]) throw Error("wrong_lane");
+  if (uuid.parse(next.workspaceId) !== scope[0] || next.repoId !== scope[1]) throw Error("wrong_lane");
   const nextPin = pin(next);
   return db.transaction(async tx => {
     await lock(tx, scope, true);
