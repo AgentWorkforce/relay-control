@@ -74,6 +74,8 @@ async function startHistory(t: TestContext) {
     body?: unknown;
     /** A null value removes the header (for example, the workspace attestation). */
     headers?: Record<string, string | null>;
+    /** Answers with this stream, kept open until it ends or the caller leaves. */
+    stream?: (write: (frame: string) => void, closed: Promise<void>) => Promise<void>;
   } | undefined>();
   /** Handoff request bodies, in order. */
   const handoffs: Array<Record<string, any>> = [];
@@ -150,6 +152,13 @@ async function startHistory(t: TestContext) {
       for (const [name, value] of Object.entries(override.headers ?? {})) {
         if (value === null) response.removeHeader(name);
         else response.setHeader(name, value);
+      }
+      if (override.stream) {
+        response.flushHeaders();
+        const closed = new Promise<void>((resolve) => response.on("close", () => resolve()));
+        await override.stream((frame) => void response.write(frame), closed);
+        response.end();
+        return;
       }
       send(override.status ?? 200, override.body ?? {});
       return;
@@ -516,37 +525,6 @@ test("an unattested or mis-attested History response is never returned", async (
   assert(!JSON.stringify(unattested.body).includes("Beta secret"));
 });
 
-test("per-session events and turns with a missing or different attestation give 502 without the upstream body", async (t) => {
-  const env = await setup(t);
-  const token = await env.login(env.ownerId, env.alpha);
-  const bodies = {
-    events: { sessionId: "alpha-1", events: [{ eventId: "x", ts: "2026-11-02T18:00:00.000Z", kind: "assistant", content: "Beta secret" }], nextCursor: null },
-    turns: { sessionId: "alpha-1", turns: [{ id: "t1", role: "user", content: "Beta secret", ts: "2026-11-02T18:00:00.000Z", metadata: {} }] },
-  };
-  for (const resource of ["events", "turns"] as const) {
-    for (const attestation of [null, "", env.beta]) {
-      env.history.overrides.set(`/v1/sessions/alpha-1/${resource}`, () => ({
-        headers: { "x-relayhistory-workspace-id": attestation },
-        body: bodies[resource],
-      }));
-      const before = env.history.requests.length;
-      const response = await call(
-        env.origin,
-        `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1/${resource}?source=codex`,
-        { token },
-      );
-      const label = `${resource} attested ${JSON.stringify(attestation)}`;
-      assert.equal(response.status, 502, label);
-      assert(!JSON.stringify(response.body).includes("Beta secret"), label);
-      // One upstream read, scoped to the path workspace, and no retry elsewhere.
-      const forwarded = env.history.requests.slice(before).filter((entry) => entry.path.startsWith("/v1/"));
-      assert.deepEqual(forwarded.map((entry) => [entry.path, entry.workspaceParams]),
-        [[`/v1/sessions/alpha-1/${resource}`, [env.alpha]]], label);
-    }
-    env.history.overrides.delete(`/v1/sessions/alpha-1/${resource}`);
-  }
-});
-
 const PER_SESSION_RESOURCES = ["events", "turns", "summary", "timing", "catalog"] as const;
 
 test("per-session reads: an upstream 503 stays a retryable 503 and passes a numeric Retry-After through", async (t) => {
@@ -561,7 +539,9 @@ test("per-session reads: an upstream 503 stays a retryable 503 and passes a nume
       // Only delta-seconds pass; a date or junk is dropped, never guessed at.
       ["Wed, 21 Oct 2026 07:28:00 GMT", null],
       ["-1", null],
-      ["99999", null],
+      ["0", "0"],
+      ["999999", "999999"],
+      ["9999999", null],
     ] as const) {
       env.history.overrides.set(upstream, () => ({
         status: 503,
@@ -578,6 +558,7 @@ test("per-session reads: an upstream 503 stays a retryable 503 and passes a nume
         error: "relayhistory_session_failed",
         stage: "read",
         upstreamStatus: 503,
+        reason: "buffered_fenced",
       }, label);
       // One upstream read: a 503 is never retried inside the request.
       assert.deepEqual(env.history.requests.slice(before).filter((entry) => entry.path.startsWith("/v1/"))
@@ -620,9 +601,15 @@ test("per-session reads: an upstream read timeout is a retryable 503; other tran
   assert.equal((await call(env.origin, `/cloud/api/v1/workspaces/${env.alpha}/sessions`, { token })).status, 200);
   const realFetch = globalThis.fetch;
   let failure: Error | null = null;
+  let afterHeaders = false;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
-    if (failure && url.origin === env.history.origin && url.pathname.startsWith("/v1/sessions/alpha-1/")) throw failure;
+    if (failure && url.origin === env.history.origin && url.pathname.startsWith("/v1/sessions/alpha-1/")) {
+      if (!afterHeaders) throw failure;
+      return new Response(new ReadableStream({ start(controller) { controller.error(failure); } }), {
+        headers: { "x-relayhistory-workspace-id": env.alpha, "retry-after": "9" },
+      });
+    }
     return realFetch(input, init);
   }) as typeof fetch;
   t.after(() => { globalThis.fetch = realFetch; });
@@ -635,6 +622,15 @@ test("per-session reads: an upstream read timeout is a retryable 503; other tran
     assert.equal(timedOut.headers.get("retry-after"), null, `${resource} timeout`);
     assert.deepEqual(timedOut.body, { error: "relayhistory_session_failed", stage: "read", upstreamStatus: null });
 
+    afterHeaders = true;
+    const delayedBody = await call(env.origin, `${base}/${resource}?source=codex`, { token });
+    assert.equal(delayedBody.status, 503, `${resource} body timeout`);
+    assert.deepEqual(delayedBody.body, timedOut.body);
+    assert.equal(delayedBody.headers.get("retry-after"), null);
+    failure = new DOMException("Cancelled", "AbortError");
+    const cancelled = await call(env.origin, `${base}/${resource}?source=codex`, { token });
+    assert.equal(cancelled.status, 502, `${resource} other abort`);
+    afterHeaders = false;
     failure = new TypeError("fetch failed");
     const unreachable = await call(env.origin, `${base}/${resource}?source=codex`, { token });
     assert.equal(unreachable.status, 502, `${resource} network failure`);
@@ -660,6 +656,37 @@ test("per-session reads: a cursor the read API cannot continue answers 410 curso
       error: "cursor_expired",
       message: "This session cursor has expired. Restart from the first page.",
     }, resource);
+    env.history.overrides.delete(`/v1/sessions/alpha-1/${resource}`);
+  }
+});
+
+test("per-session events and turns with a missing or different attestation give 502 without the upstream body", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const bodies = {
+    events: { sessionId: "alpha-1", events: [{ eventId: "x", ts: "2026-11-02T18:00:00.000Z", kind: "assistant", content: "Beta secret" }], nextCursor: null },
+    turns: { sessionId: "alpha-1", turns: [{ id: "t1", role: "user", content: "Beta secret", ts: "2026-11-02T18:00:00.000Z", metadata: {} }] },
+  };
+  for (const resource of ["events", "turns"] as const) {
+    for (const attestation of [null, "", env.beta]) {
+      env.history.overrides.set(`/v1/sessions/alpha-1/${resource}`, () => ({
+        headers: { "x-relayhistory-workspace-id": attestation },
+        body: bodies[resource],
+      }));
+      const before = env.history.requests.length;
+      const response = await call(
+        env.origin,
+        `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1/${resource}?source=codex`,
+        { token },
+      );
+      const label = `${resource} attested ${JSON.stringify(attestation)}`;
+      assert.equal(response.status, 502, label);
+      assert(!JSON.stringify(response.body).includes("Beta secret"), label);
+      // One upstream read, scoped to the path workspace, and no retry elsewhere.
+      const forwarded = env.history.requests.slice(before).filter((entry) => entry.path.startsWith("/v1/"));
+      assert.deepEqual(forwarded.map((entry) => [entry.path, entry.workspaceParams]),
+        [[`/v1/sessions/alpha-1/${resource}`, [env.alpha]]], label);
+    }
     env.history.overrides.delete(`/v1/sessions/alpha-1/${resource}`);
   }
 });
@@ -717,6 +744,75 @@ test("relaygate group labels reach the dashboard on the list and the catalog, an
   }
 });
 
+test("dashboard Updated filters use directory bounds and keep their cursor and workspace", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const base = `/cloud/api/v1/workspaces/${env.alpha}/sessions`;
+  const rows = [
+    { sessionId: "before", lastTs: "2026-10-01T23:59:59.999Z" },
+    { sessionId: "start", lastTs: "2026-10-02T00:00:00.000Z" },
+    { sessionId: "end", lastTs: "2026-10-02T23:59:59.999Z" },
+    { sessionId: "after", lastTs: "2026-10-03T00:00:00.000Z" },
+  ];
+  env.history.overrides.set("/v1/sessions", (_request, url) => {
+    // The native directory explicitly refuses the event API's date names.
+    for (const name of ["since", "until"]) if (url.searchParams.has(name))
+      return { status: 501, body: { error: "unsupported_by_backend", reason: `param_${name}` } };
+    const after = url.searchParams.get("lastTsAfter");
+    const before = url.searchParams.get("lastTsBefore");
+    const selected = rows.filter(row => (!after || row.lastTs >= after) && (!before || row.lastTs < before));
+    return { body: {
+      sessions: selected.map(row => ({ ...row, source: "codex", firstTs: "2026-09-01T00:00:00.000Z" })),
+      nextCursor: "date-page-2",
+    } };
+  });
+  for (const cursor of [undefined, "date-page-2"]) {
+    const query = new URLSearchParams({ since: "2026-10-02", until: "2026-10-02T23:59:59.999Z", source: "codex" });
+    if (cursor) query.set("cursor", cursor);
+    const result = await call(env.origin, `${base}?${query}`, { token });
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.items.map((row: any) => row.sessionId), ["start", "end"]);
+    assert.equal(result.body.nextCursor, "date-page-2");
+    const read = lastRequest(env.history.requests, entry => entry.path === "/v1/sessions")!;
+    assert.deepEqual(read.workspaceParams, [env.alpha]);
+    assert.equal(read.query.source, "codex");
+    assert.equal(read.query.cursor, cursor);
+  }
+});
+
+test("dashboard project picks preserve exact IDs and continue past substring-only pages", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const base = `/cloud/api/v1/workspaces/${env.alpha}/sessions`;
+  env.history.overrides.set("/v1/sessions", (_request, url) => {
+    if (url.searchParams.has("project")) return { status: 501, body: { reason: "param_project" } };
+    assert.equal(url.searchParams.get("projectContains"), "relay");
+    const continued = url.searchParams.get("cursor") === "substring-page";
+    return { body: {
+      sessions: [{ sessionId: continued ? "exact" : "substring", source: "claude", projectId: continued ? "relay" : "relay-web" }],
+      nextCursor: continued ? null : "substring-page",
+      incomplete: { reason: "session_partial" },
+    } };
+  });
+  const first = await call(env.origin, `${base}?project=relay`, { token });
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.items, []);
+  assert.equal(first.body.nextCursor, "substring-page");
+  assert.deepEqual(first.body.incomplete, { reason: "session_partial" });
+  const next = await call(env.origin, `${base}?project=relay&cursor=substring-page`, { token });
+  assert.equal(next.status, 200);
+  assert.deepEqual(next.body.items.map((row: any) => row.sessionId), ["exact"]);
+  assert.equal(next.body.nextCursor, null);
+  const reads = env.history.requests.length;
+  const tooLong = await call(env.origin, `${base}?project=${"x".repeat(201)}`, { token });
+  assert.equal(tooLong.status, 501);
+  assert.equal(tooLong.body.reason, "param_project");
+  assert.equal(env.history.requests.length, reads);
+  const otherWorkspace = await call(env.origin, `/cloud/api/v1/workspaces/${env.beta}/sessions?project=relay`, { token });
+  assert.equal(otherWorkspace.status, 404);
+  assert.equal(env.history.requests.length, reads);
+});
+
 test("list, search, transcript, timing, and subagent catalog for the dashboard", async (t) => {
   const env = await setup(t);
   const token = await env.login(env.ownerId, env.alpha);
@@ -741,9 +837,9 @@ test("list, search, transcript, timing, and subagent catalog for the dashboard",
     limit: "50",
     q: "work",
     source: "codex",
-    project: "relay",
-    since: "2026-10-01T00:00:00.000Z",
-    until: "2026-11-02T23:59:59.000Z",
+    projectContains: "relay",
+    lastTsAfter: "2026-10-01T00:00:00.000Z",
+    lastTsBefore: "2026-11-02T23:59:59.001Z",
     cursor: "c1",
   });
 
@@ -784,6 +880,18 @@ test("list, search, transcript, timing, and subagent catalog for the dashboard",
     includeMessageId: "true",
     cursor: "p2",
   });
+
+  assert.equal("incomplete" in events.body, false);
+  env.history.overrides.set("/v1/sessions/alpha-1/events", () => ({
+    status: 200,
+    headers: { "x-sessions-read-incomplete": "session_partial" },
+    body: { events: [], nextCursor: null },
+  }));
+  const partial = await call(env.origin, `${base}/sessions/alpha-1/events?source=codex`, { token });
+  assert.equal(partial.status, 200);
+  assert.equal(partial.headers.get("x-sessions-read-incomplete"), "session_partial");
+  assert.deepEqual(partial.body.incomplete, { reason: "session_partial" });
+  env.history.overrides.delete("/v1/sessions/alpha-1/events");
 
   const turns = await call(env.origin, `${base}/sessions/alpha-1/turns?source=codex`, { token });
   assert.equal(turns.status, 200);
@@ -990,6 +1098,90 @@ test("reflex session events: other workspaces stay isolated and unattested pages
     }));
     const refused = await call(env.origin, reflexEvents(env.alpha, "alpha-1/events"), { token });
     assert.equal(refused.status, 502, `attestation=${attestation}`);
+    assert(!JSON.stringify(refused.body).includes("Beta secret"));
+  }
+});
+
+test("live session stream: frames reach the caller as they are sent, for the authorized workspace only", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const sse = { "content-type": "text/event-stream; charset=utf-8" };
+  for (const path of [
+    `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1/live`,
+    reflexEvents(env.alpha, "alpha-1/live"),
+  ]) {
+    let send = (_frame: string) => {};
+    let upstreamClosed = false;
+    const opened = new Promise<void>((resolve) => {
+      env.history.overrides.set("/v1/sessions/alpha-1/live", () => ({
+        headers: sse,
+        stream: async (write, closed) => {
+          send = write;
+          resolve();
+          await closed;
+          upstreamClosed = true;
+        },
+      }));
+    });
+    const leave = new AbortController();
+    const response = await fetch(`${env.origin}${path}?source=codex&cursor=b96l1%3Aabc&workspace=spoof`, {
+      headers: { authorization: `Bearer ${token}` }, signal: leave.signal,
+    });
+    await opened;
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "text/event-stream; charset=utf-8");
+    assert.equal(response.headers.get("x-accel-buffering"), "no");
+    assert.deepEqual(lastRequest(env.history.requests, (entry) => entry.path.endsWith("/live"))?.query,
+      { workspace: env.alpha, source: "codex", cursor: "b96l1:abc", maxContent: "100000" });
+    const reader = response.body!.getReader();
+    for (const frame of ["event: ready\ndata: {}\n\n", "event: events\ndata: {\"events\":[]}\n\n"]) {
+      // Read before the next is sent: nothing may wait for the stream to end.
+      send(frame);
+      assert.equal(new TextDecoder().decode((await reader.read()).value), frame);
+    }
+    // The caller leaving ends the upstream read too.
+    leave.abort();
+    await reader.read().catch(() => {});
+    for (let i = 0; i < 200 && !upstreamClosed; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(upstreamClosed, true);
+  }
+});
+
+test("live session stream: refusals keep their status and code, and an unattested stream is never relayed", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const live = `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1/live`;
+  const before = env.history.requests.length;
+  assert.equal((await call(env.origin, live, { token })).status, 400);
+  assert.equal((await call(env.origin, `${live}?source=codex&limit=1`, { token })).status, 400);
+  assert.equal((await call(env.origin, `${live}?source=codex`)).status, 401);
+  assert.equal((await call(env.origin, `/cloud/api/v1/workspaces/${env.beta}/sessions/beta-1/live?source=claude`, { token })).status, 404);
+  assert.equal(env.history.requests.length, before);
+
+  for (const [status, code, expected] of [
+    [404, "not_found", "not_found"], [409, "cursor_superseded", "cursor_superseded"], [503, "live_busy", "live_busy"],
+    [501, "live_not_configured", "live_not_configured"], [503, "Beta secret text", "unavailable"],
+  ] as const) {
+    env.history.overrides.set("/v1/sessions/alpha-1/live", () => ({
+      status, headers: { "retry-after": "5" }, body: { error: { code, message: "Beta secret" } },
+    }));
+    const refused = await call(env.origin, `${live}?source=codex`, { token });
+    assert.equal(refused.status, status);
+    assert.equal(refused.body.reason, expected);
+    assert.equal(refused.headers.get("retry-after"), "5");
+    assert(!JSON.stringify(refused.body).includes("Beta secret"));
+  }
+
+  for (const headers of [
+    { "content-type": "text/event-stream", "x-relayhistory-workspace-id": env.beta },
+    { "content-type": "text/event-stream", "x-relayhistory-workspace-id": null },
+    { "content-type": "text/html" },
+  ] as Array<Record<string, string | null>>) {
+    env.history.overrides.set("/v1/sessions/alpha-1/live", () => ({
+      headers, stream: async (write) => write("event: events\ndata: Beta secret\n\n"),
+    }));
+    const refused = await call(env.origin, `${live}?source=codex`, { token });
+    assert.equal(refused.status, 502);
     assert(!JSON.stringify(refused.body).includes("Beta secret"));
   }
 });
@@ -1208,6 +1400,51 @@ test("read API: nested reader refusal reasons survive without forwarding upstrea
   assert.equal(env.history.mints, 1);
 });
 
+test("session events: a session still indexing (503 session_partial) keeps its code and Retry-After, nothing else", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const path = reflexEvents(env.alpha, "alpha-1/events?source=claude");
+  const upstream = "/v1/sessions/alpha-1/events";
+  env.history.overrides.set(upstream, () => ({
+    status: 503,
+    headers: { "retry-after": "60" },
+    body: { error: { code: "backend_unavailable", message: "Beta secret", reason: "session_partial" } },
+  }));
+  const indexing = await call(env.origin, path, { token });
+  assert.equal(indexing.status, 503);
+  assert.equal(indexing.headers.get("retry-after"), "60");
+  assert.deepEqual(indexing.body, {
+    error: "relayhistory_session_failed",
+    reason: "session_partial",
+    stage: "read",
+    upstreamStatus: 503,
+  });
+  assert(!JSON.stringify(indexing.body).includes("Beta secret"));
+
+  // A code that is not a plain token and a Retry-After that is not whole seconds are dropped.
+  env.history.overrides.set(upstream, () => ({
+    status: 503,
+    headers: { "retry-after": "Wed, 21 Oct 2026 07:28:00 GMT" },
+    body: { error: { code: "backend_unavailable", reason: "Beta secret <b>" } },
+  }));
+  const unsafe = await call(env.origin, path, { token });
+  assert.equal(unsafe.status, 503);
+  assert.equal(unsafe.headers.get("retry-after"), null);
+  assert.equal(unsafe.body.reason, undefined);
+  assert(!JSON.stringify(unsafe.body).includes("Beta secret"));
+
+  // Other failures still carry only their status.
+  env.history.overrides.set(upstream, () => ({
+    status: 500,
+    headers: { "retry-after": "5" },
+    body: { error: { code: "internal_error", reason: "session_partial" } },
+  }));
+  const failed = await call(env.origin, path, { token });
+  assert.equal(failed.status, 502);
+  assert.equal(failed.headers.get("retry-after"), null);
+  assert.deepEqual(failed.body, { error: "relayhistory_session_failed", stage: "read", upstreamStatus: 500 });
+});
+
 test("read API: a dormant read API (503) is a retryable upstream failure and keeps the cached token", async (t) => {
   const env = await setup(t);
   const token = await env.login(env.ownerId, env.alpha);
@@ -1221,9 +1458,11 @@ test("read API: a dormant read API (503) is a retryable upstream failure and kee
   assert.equal(dormant.status, 503);
   assert.deepEqual(dormant.body, {
     error: "relayhistory_session_failed",
+    reason: "not_configured",
     stage: "read",
     upstreamStatus: 503,
   });
+  assert.equal(dormant.headers.get("retry-after"), null);
   // Exactly one upstream read, no retry and no new handoff.
   assert.deepEqual(env.history.requests.slice(before).map((entry) => entry.path), ["/v1/sessions"]);
 

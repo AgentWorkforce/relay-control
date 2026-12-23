@@ -10,8 +10,10 @@ export class UpstreamError extends Error {
     readonly status?: number,
     message = `Session read API ${stage} failed`,
     readonly retryable = false,
-    /** A retryable upstream refusal's own numeric `Retry-After`, passed through to the caller. */
-    readonly retryAfterSeconds?: number,
+    /** A 503's code from the read API (`session_partial`: still indexing), checked to be a plain code token. */
+    readonly reason: string | null = null,
+    /** A 503's Retry-After, in whole seconds only. */
+    readonly retryAfter: string | null = null,
   ) {
     super(message);
   }

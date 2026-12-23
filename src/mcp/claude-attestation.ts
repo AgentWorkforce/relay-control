@@ -491,8 +491,10 @@ export type ClaudeHandoffOptions = {
  * CLAUDE_ASYNC_HANDOFF_BACKOFF_MS between takes, for up to
  * CLAUDE_ASYNC_HANDOFF_WAIT_MS since the first miss, store reads included
  * (a read still pending at the deadline is abandoned); still nothing is no
- * attestation (`miss_after_wait`). Other misses never wait. `onWait` tells
- * the caller the call waited, so it re-checks its credential.
+ * attestation (`miss_after_wait`). An actor call without a declaration
+ * takes once more without sleeping to catch a deposit during the declaration
+ * read. `onWait` requests credential revalidation after waiting or recovering
+ * a handoff on the recheck.
  */
 export async function claudeAttestationFor(body: unknown, headers: Headers, auth: {
   workspaceId: string;
@@ -529,6 +531,7 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
       return undefined;
     }
     const key = { workspaceId: auth.workspaceId, userId: auth.userId, tokenFamilyId };
+    const take = () => handoff.store.take({ ...key, toolUseId });
     let proof: string | null;
     let waited = false;
     const startWaiting = () => {
@@ -537,7 +540,7 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
       handoff.onWait?.();
     };
     try {
-      proof = await handoff.store.take({ ...key, toolUseId });
+      proof = await take();
       // Wait only for a tool Desktop signs or marks, and only for a family
       // that declared it deposits in the background (old Desktops never do).
       if (proof === null && toolName !== null && !CLAUDE_IDENTITY_FREE_TOOLS.has(toolName)) {
@@ -567,10 +570,15 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
             if (remaining <= 0) break;
             const delay = CLAUDE_ASYNC_HANDOFF_BACKOFF_MS[Math.min(attempt, CLAUDE_ASYNC_HANDOFF_BACKOFF_MS.length - 1)]!;
             await sleep(Math.min(delay, remaining));
-            const taken = await bounded(handoff.store.take({ ...key, toolUseId }));
+            const taken = await bounded(take());
             if (taken === TIMED_OUT) break;
             proof = taken;
           }
+        } else if (now() < deadline) {
+          // A deposit can commit during the declaration read. Await the atomic
+          // take so the call sees any proof that the recheck consumes.
+          proof = await take();
+          if (proof !== null) startWaiting();
         }
       }
     } catch (error) {

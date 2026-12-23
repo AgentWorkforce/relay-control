@@ -12,7 +12,7 @@ durable deliveries and history uploads. No route here forwards to Cloud.
 | Amp | Webapp card, connect, discover threads, bind/unbind, inspect deliveries, disconnect | Existing `src/amp`, gated by `SELFHOST_AMP_ENABLED` and the Amp process transport | Existing scheduler/parser, **inactive** without a push-only sessions-pipeline credential issuer; see `amp.md` |
 | Capy | Validate projects access, encrypted workspace key, masked summary, replace/disconnect | Not ported: thread bindings, subscriptions, injection and spawn | Not ported |
 | Replicas | Validate organization identity, encrypted workspace key, masked summary, replace/disconnect | `src/replicas`, gated by `SELFHOST_REPLICAS_ENABLED`: durable launches, recover/bind/release, scoped MCP + helper capability, signed delivery; see `replicas.md` | Not ported |
-| Devin | Validate org/session read and management permission, encrypted workspace key, masked summary, replace/disconnect | Not ported: session message adapter | Not ported |
+| Devin | Validate organization session-list access with a v3 PAT or service-user key, encrypted workspace key, masked summary, replace/disconnect | Not ported: session message adapter | Not ported |
 | Cursor Cloud | Validate key identity, encrypted workspace key, masked summary, replace/disconnect | Not ported: principal-bound agent bindings, launch and cleanup | Not ported |
 
 Slashy (an OAuth MCP assistant, not a stored-key provider) has runtime parity
@@ -64,12 +64,19 @@ explicit disconnect first. Credentials use the Control encryption keyring.
 Migration `0038_remote_agent_connections.sql` must run before the new API
 image; 0037 is reserved by the existing Factory enrollment PR.
 
-Validation calls preserve Cloud's source contract at `8865fe718`: Capy
+Validation uses the documented provider read endpoints: Capy
 `GET /api/v1/projects`; Replicas versioned `GET /v1/whoami`; Cursor
-`GET /v1/me`; Devin `GET /v3/organizations/{org}/sessions?first=1`, then the
-zero-session management-scope probe documented in Cloud's
-`packages/web/lib/devin/connection.ts`. The probe does not target a real
-customer session. Requests and response-body reads share a 15-second signal.
+`GET /v1/me`; Devin `GET /v3/organizations/{org}/sessions?first=1` only.
+Devin requires a current `cog_` PAT (Settings → Devin API → PATs) or service-user
+key, never a legacy `apk_` / `apk_user_` key. A PAT acts with its creator's
+permissions and memberships; `orgId` selects the organization for this connection,
+not a token-level scope. Copy it from the top of Devin API settings.
+Validation establishes `ViewOrgSessions` access, not `ManageOrgSessions`; the
+latter must be enforced on a real send when that runtime is implemented. Never
+infer write permission by posting to a nonexistent session: Devin does not
+document authorization versus resource-lookup ordering. See the
+[PAT reference](https://docs.devin.ai/api-reference/personal-access-tokens) and
+[setup guide](https://agentrelay.com/docs/guides/devin). Requests and response-body reads share a 15-second signal.
 Decoded JSON response bytes are capped at 64 KiB; oversized bodies are cancelled
 and refused without replacing the stored key.
 
