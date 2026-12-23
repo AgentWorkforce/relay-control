@@ -52,8 +52,8 @@ or removal of the flag. Drain every previous writer before changing it.
   and native spawn, status and release. The Events endpoint does not install
   the generic worker launch or task tools. Fenced primary chats have an
   explicit tool allowlist at call time. Generic sends, channel posts, identity
-  changes, owner actions and automatic wake replies are disabled. Pooled
-  wakes retain event reads only. The epoch changes the wake audience. Drain
+  changes and owner actions are disabled. Wake replies default off, including
+  for pooled wakes. See the staging exception below. The epoch changes the wake audience. Drain
   prior claims before activation, rotation or rollback.
 - Enroll named peers before opting in. A missing or unknown session on the
   same grant cannot use generic writes or create a new identity. Existing
@@ -124,6 +124,37 @@ There is no direct-table fallback.
 | `record_verified` | The reservation arguments and a verified `relay-reply:<decimal message ID>` text receipt |
 | `reserve_assignment` | Task UUID, effect UUID, generation integer, intent hash text and worker ID text |
 | `record_assignment` | The assignment arguments and a verified `relay-reply:<decimal message ID>` text receipt |
+| `reserve_wake_reply` | Canonical event ID text and intent hash text |
+| `record_wake_reply` | The wake arguments and an independently verified `relay-reply:<decimal message ID>` text receipt |
+
+## Optional staging DM replies
+
+Only in staging, set `SELFHOST_SHEPHERD_WRITER_REPLY_WORKSPACE` to the same
+reviewed workspace UUID as `SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE`. Only the
+Control and Relay App pilot repo IDs, names, workflows and lead names qualify.
+This is a runtime setting. Never add it to binding JSON. Use the resolved
+binding from `loadMcpOAuthConfig` for operator installation or transfer.
+The setting changes both the writer digest and the callback audience.
+Drain all claims and transfer to a fresh epoch before changing it in either
+direction. Verify a pre-change proof fails and a fresh test DM succeeds.
+
+The redeeming session alone may answer one verified original DM with
+existing consent. Do not answer worker reports, threaded DMs, private
+draft requests, approvals or sensitive questions. An active writer and
+the original proof are checked under lock before the single send. Confirm
+the DM pair, parent and immutable sender before sending. Afterward Control
+reads back the reply ID, sender, conversation, thread and exact text
+before committing both receipts. This does not establish recipient action.
+
+The optional installer creates a private `shepherd_dispatch.wake_replies`
+journal and a guard on writer changes. A null receipt blocks transfer,
+even after callback expiry. Freeze the writer and reconcile using independent
+Relay evidence. Do not resend or delete the reservation. Only an exact
+verified receipt for that event, intent and writer may settle during freeze.
+If independent evidence is unavailable, keep the hold. There is no automatic
+negative settlement. Grant the two wake functions separately from worker
+assignment functions. Never grant runtime table access or trigger ownership.
+Older installations need a reviewed upgrade before using this path.
 
 ## Optional database installation
 

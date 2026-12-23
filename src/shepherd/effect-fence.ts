@@ -37,6 +37,7 @@ function pin(b: LedgerScope) {
     uuid.parse(b.grantId), uuid.parse(b.participantId), uuid.parse(b.identityId),
     z.string().min(1).parse(b.agentId), z.string().min(1).parse(b.agentName),
     ...(workers?.length ? [workers] : []),
+    ...(b.stagingWriterReplies ? ["verified-wake-reply:v1"] : []),
     ...(b.wakeOnlyIdentityId ? ["wake-only:v1", uuid.parse(b.wakeOnlyIdentityId)] : [])]));
 }
 function params(w: { binding: LedgerScope; epoch: string }) {
@@ -83,6 +84,21 @@ export async function dispatchWriterActive(tx: Transaction, b: LedgerScope, task
 
 export async function requireDispatchWriter(tx: Transaction, b: LedgerScope, taskId?: string) {
   if (!await dispatchWriterActive(tx, b, taskId)) throw Error("writer_fenced");
+}
+
+// Only the callback handler supplies these arguments. Use the same writer
+// fingerprint for admission and settlement, including during a freeze.
+export async function fenceWakeReply(tx: Transaction, b: ShepherdBinding, event: string, intentHash: string,
+  verifiedMessageId?: string) {
+  if (!b.stagingWriterReplies || !b.writerEpoch || b.mode !== "lead") throw Error("writer_fenced");
+  const args = [...runtimeParams({ binding: b, epoch: b.writerEpoch }), event, intentHash];
+  const result = verifiedMessageId === undefined
+    ? await tx.query<{allowed: unknown}>(`SELECT shepherd_dispatch.reserve_wake_reply(
+        $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::text,$8::text) AS allowed`, args)
+    : await tx.query<{allowed: unknown}>(`SELECT shepherd_dispatch.record_wake_reply(
+        $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::text,$8::text,$9::text) AS allowed`,
+        [...args, "relay-reply:" + z.string().regex(/^[1-9][0-9]{0,19}$/).parse(verifiedMessageId)]);
+  requireTrue(result.rows, "writer_fenced");
 }
 
 // First installation only. Never upsert, reset, or reopen a previous epoch.

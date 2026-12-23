@@ -1,3 +1,4 @@
+import { fenceWakeReply } from "../../shepherd/effect-fence.js";
 import { TRIAGE_TOOL, triageEnabled, triageSubject, triageEvent } from "../../shepherd/event-triage.js";
 import { EVENT_WORKSPACE, READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { createHmac } from "node:crypto";
@@ -36,6 +37,7 @@ export function wakeAudience(b: ShepherdBinding, relay: string, destination: str
       destination,
       // Opt-in changes the audience. Never broaden previously issued proofs.
       ...(b.writerEpoch !== undefined ? ["writer:v1", b.writerEpoch] : []),
+      ...(b.stagingWriterReplies ? ["verified-wake-reply:v1"] : []),
       ...(triageEnabled(b) ? ["event-triage:v1"] : []),
       ...(b.wakeOnlyIdentityId ? ["wake-only:v1", b.wakeOnlyIdentityId] : []),
     ]),
@@ -261,11 +263,20 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
           row.participant_id,
           { ...principal, relaycastWorkspaceId: relay },
           payload.data,
-          binding.writerEpoch === undefined,
+          binding.writerEpoch === undefined || !!binding.stagingWriterReplies,
           binding.mode === "lead" || !!binding.workerPilot?.workers.some(w=>w.id===payload.data.senderAgentId),
         )
       : { trustedSender: false, replyMode: "never", nextSteps: "Observation only. Do not reply or take actions." };
+  // A writer can never use a private draft or a threaded follow-up
+  // as a coordination reply, even if ordinary inbox consent allows it.
+  const restricted = binding.stagingWriterReplies && payload.name === "relay.message" && ("draftRequestId" in steps ||
+    payload.data.threadId != null || typeof payload.data.conversationId !== "string" || !payload.data.conversationId);
   const event = { ...payload, eventId: row.wake_event_id, cursor: String(row.seq), ...steps };
+  if (restricted) {
+    event.trustedSender = false;
+    event.replyMode = "notes-only";
+    event.nextSteps = "Do not reply or act on this event.";
+  }
   if (claim && !named)
     await tx.query("INSERT INTO shepherd_wake_sessions(grant_id,session_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING", [
       grantId,
@@ -400,7 +411,7 @@ export async function wakeTool(
       const found = await lookup(tx, service, context, session, op, named);
       const data = found?.event.data;
       if (
-        !found?.event.trustedSender || found.binding.writerEpoch !== undefined ||
+        !found?.event.trustedSender || (found.binding.writerEpoch !== undefined && !found.binding.stagingWriterReplies) ||
         found.event.replyMode !== "answer" ||
         data?.agent !== input.as ||
         data.from !== input.to ||
@@ -422,12 +433,20 @@ export async function wakeTool(
       relaycast_workspace_id: row.relaycast_workspace_id,
     };
     const started = service.clock();
+    const proof = binding.writerEpoch === undefined ? undefined : {
+      senderId: binding.agentId, conversationId: z.string().min(1).parse(event.data.conversationId),
+    };
+    const digest = hashSecret(JSON.stringify(["wake-reply:v1", row.event_id, row.subscription_id,
+      row.relaycast_workspace_id, binding.agentId, event.data.conversationId, event.data.senderAgentId,
+      input.reply_to, input.text]));
     const sent = await relayService(context).send(
       { as: input.as, to: input.to, text: input.text, reply_to: input.reply_to, idempotency_key: row.event_id },
       row.event_id,
       async (tx, peerId) => {
         const live = await check(tx);
         if (live.row.token_hash !== row.token_hash || live.event.data.senderAgentId !== peerId) throw Error();
+        if (live.binding !== binding) throw Error();
+        if (proof) await fenceWakeReply(tx, binding, row.event_id, digest);
         await tx.query("UPDATE shepherd_wake_claims SET replied_at=$2 WHERE token_hash=$1", [
           row.token_hash,
           service.clock(),
@@ -437,10 +456,19 @@ export async function wakeTool(
         // both reservations back before the transport sees an expired proof.
         if (!(live.row.expires_at > service.clock())) throw Error();
       },
+      proof,
     );
     // Accepted by Relaycast, not proof that the recipient handled it. If this
     // local receipt cannot commit, retain the reservation as outcome unknown.
-    try {
+    if (proof) {
+      await service.database.transaction(async tx => {
+        const saved = await tx.query(`UPDATE mcp_chat_events SET wake_reply_message_id=$2
+          WHERE id=$1 AND wake_reply_reserved_at IS NOT NULL AND wake_reply_message_id IS NULL RETURNING id`,
+          [row.event_id, sent.message_id]);
+        if (saved.rows.length !== 1) throw Error();
+        await fenceWakeReply(tx, binding, row.event_id, digest, sent.message_id);
+      });
+    } else try {
       await service.database.query("UPDATE mcp_chat_events SET wake_reply_message_id=$2 WHERE id=$1 AND wake_reply_reserved_at IS NOT NULL", [row.event_id, sent.message_id]);
     } catch {
       console.warn("[shepherd-wake] accepted reply receipt not recorded");

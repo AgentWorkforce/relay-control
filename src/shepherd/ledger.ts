@@ -16,6 +16,7 @@ export type LedgerScope = PilotScope & {
   writerEpoch?: string;
   assignmentWorkers?: readonly {id:string;name:string}[];
   wakeOnlyIdentityId?: string;
+  stagingWriterReplies?: true;
   workspaceId: string;
   userId: string;
   repo: string;

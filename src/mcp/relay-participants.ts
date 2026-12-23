@@ -1284,6 +1284,42 @@ function createRelayService(context: McpContext) {
       .find(item => item.participants.length === 2 && item.participants.includes(name) && item.participants.includes(peer));
   }
 
+  // A writer may reply only in the exact incoming DM. The conversation
+  // endpoint proves the pair, getMessage the immutable sender and thread,
+  // and the conversation page proves membership of this specific message.
+  async function wakeParent(actor: Identity, peer: { name: string; remoteId: string }, parentId: string,
+    expected: { senderId: string; conversationId: string }) {
+    if (!oauth?.chatIdentity || oauth.chatIdentity.agent_remote_id !== expected.senderId ||
+        actor.desktop || actor.factory || actor.capy || actor.spawned || peer.remoteId === expected.senderId ||
+        !expected.conversationId || !/^[1-9]\d{0,19}$/.test(parentId)) return;
+    const via = clientFor(actor);
+    const [self, pair, parent, page] = await Promise.all([
+      via.authenticatedAgent(actor.token),
+      via.listConversations(actor.token, [{ id: expected.senderId, name: actor.name }, { id: peer.remoteId, name: peer.name }]),
+      via.getMessage(actor.token, parentId),
+      via.listMessages(actor.token, expected.conversationId, { limit: 1, before: String(BigInt(parentId) + 1n) }),
+    ]);
+    if (self.id !== expected.senderId || self.name !== actor.name || self.workspaceId !== relayWorkspaceId ||
+        self.status === "released" || self.metadata.chat_grant_id !== oauth.access.grantId || !ownsRemote(self) ||
+        pair.length !== 1 || pair[0]?.id !== expected.conversationId ||
+        parent?.id !== parentId || parent.agentId !== peer.remoteId || parent.threadId !== null ||
+        !page.messages.some(m => m.id === parentId && m.sender === peer.name)) return;
+    return pair[0];
+  }
+
+  async function verifyWakeReceipt(actor: Identity, expected: { senderId: string; conversationId: string },
+    id: string, parentId: string, text: string) {
+    const unavailable = () => new RelayToolError("Wake reply outcome unknown. Do not resend.");
+    if (!/^[1-9]\d{0,19}$/.test(id) || id === parentId) throw unavailable();
+    const via = clientFor(actor);
+    const [reply, page] = await Promise.all([
+      via.getMessage(actor.token, id),
+      via.listMessages(actor.token, expected.conversationId, { limit: 1, before: String(BigInt(id) + 1n) }),
+    ]);
+    if (reply?.id !== id || reply.agentId !== expected.senderId || reply.threadId !== parentId ||
+        !page.messages.some(m => m.id === id && m.sender === actor.name && m.text === text)) throw unavailable();
+  }
+
   /**
    * A person's (or an OAuth grant's) participant may not take a name a
    * workspace agent identity holds, in any letter case. The owner's internal
@@ -3023,7 +3059,10 @@ function createRelayService(context: McpContext) {
     async send(input: { to: string; text: string; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string;
       expected_sender_mode?: "verified_native";
       owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID(),
-      authorizeWake?: (tx: SqlExecutor, peerId: string) => Promise<void>) {
+      authorizeWake?: (tx: SqlExecutor, peerId: string) => Promise<void>,
+      verifyWakeReply?: { senderId: string; conversationId: string }) {
+      if (verifyWakeReply && (!authorizeWake || !input.as || !input.reply_to || input.owner_approval))
+        throw new RelayToolError("Wake reply requires an authorized DM.");
       if (input.expected_sender_mode === "verified_native") {
         // A Desktop header alone is a routing hint, not native authority.
         if (!managed || !desktopCall.nativeSession || !(desktopCall.provider || desktopCall.nativeSourceId)) {
@@ -3045,6 +3084,7 @@ function createRelayService(context: McpContext) {
         if (identity.spawned && input.owner_approval) throw new RelayToolError("A spawned Desktop identity cannot relay owner approvals.");
         const peer = early ?? await recipient(input.to, people, directory(identity));
         const findParent = async (actor: Identity) => {
+          if (verifyWakeReply) return wakeParent(actor, peer, input.reply_to!, verifyWakeReply);
           const found = await conversation(actor.token, actor.name, peer.name, clientFor(actor));
           const page = found ? await clientFor(actor).listMessages(actor.token, found.id,
             { limit: 1, before: String(BigInt(input.reply_to!) + 1n) }) : null;
@@ -3092,6 +3132,7 @@ function createRelayService(context: McpContext) {
           if (sent.conversationId !== conv!.id) {
             throw new RelayToolError("Reply outcome could not be verified. Do not retry with a new idempotency key.");
           }
+          if (verifyWakeReply) await verifyWakeReceipt(identity, verifyWakeReply, sent.message.id, input.reply_to, input.text);
           await recordRoutineReply(identity, input.reply_to, sent.message.id);
         } else {
           sent = await clientFor(identity).sendDirectMessage({ recipientId: peer.remoteId, token: identity.token, to: peer.name,

@@ -23,6 +23,9 @@ export async function writerFunctions(tx: SqlExecutor, b: ShepherdBinding, owner
     await tx.exec(`REASSIGN OWNED BY ${role} TO CURRENT_USER;
       DROP OWNED BY ${role}; DROP ROLE ${role};
       ALTER FUNCTION shepherd_dispatch.check_writer SECURITY INVOKER;
+      ALTER FUNCTION shepherd_dispatch.guard_pending_replies SECURITY INVOKER;
+      ALTER FUNCTION shepherd_dispatch.reserve_wake_reply SECURITY INVOKER;
+      ALTER FUNCTION shepherd_dispatch.record_wake_reply SECURITY INVOKER;
       ALTER FUNCTION shepherd_dispatch.reserve_reminder SECURITY INVOKER;
       ALTER FUNCTION shepherd_dispatch.record_verified SECURITY INVOKER;
       ALTER FUNCTION shepherd_dispatch.reserve_assignment SECURITY INVOKER;
