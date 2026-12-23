@@ -288,7 +288,7 @@ The read API serves the recall contract that `src/sessions/routes.ts`
 proxies: `GET /v1/sessions`, `/v1/sessions/activity`,
 `/v1/sessions/:id/events`, `/v1/sessions/:id/live` (server-sent events),
 `/v1/events?session=&q=`, `/v1/sessions/:id/turns`,
-`/timing`, `/metadata`, `/catalog`, `/v1/sessions/titles`,
+`/timing`, `/metadata`, `/catalog`, `/summary`, `/v1/sessions/titles`,
 `/v1/delivery/records`. Every read is a GET with the read token as `Bearer`
 and `workspace=` set to the authorized workspace; the response must attest the
 workspace through `X-Relayhistory-Workspace-Id`.
@@ -322,20 +322,51 @@ routes (`/cloud/api/v1/workspaces/{ws}/sessions...`):
 | 400 on an agent-filter read | A nested `error.code` beginning with `agent_` is preserved as a 400 refusal; its explanatory reason and message are not forwarded. Other 400s remain upstream failures. |
 | 404 on catalog (unknown session) | 200 empty catalog `{catalog:null,parents:[],children:[],commitLinks:[],truncated:false}` |
 | 404 on timing | 200 `{timing:null}` |
+| 404 on summary | 200 `{summary:{status:"empty",kind:"short",state:null}, title}` |
+| 501 or 404 on the summary route's titles read | the summary as without it, with `title: null` |
 | 401 | cached token dropped, one new handoff and retry |
 | 410 | `410 {"error":"cursor_expired"}`: the client restarts from the first page |
-| 503 (dormant or refusing) | `503 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":503}`, retryable; the cached token is kept |
-| other failures | `502 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":<status>}`; no retry, no upstream body |
+| 503 (dormant or refusing, for example a fenced or buffered session) | `503 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":503}`, retryable. A validated upstream error code can also appear as `reason`. The cached token is kept. A numeric (delta-seconds, at most 6 digits) upstream `Retry-After` is passed through. All other forms are dropped. |
+| read timed out before headers or while reading a body (including 501, agent-filter 400 and 503 errors) | `503 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":null}`, retryable, without `Retry-After` |
+| missing or different workspace attestation | `502 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":<status>}`. No upstream body or `Retry-After` |
+| other failures (including an unreachable read API) | `502 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":<status or null>}`. No retry, upstream body or `Retry-After` |
+
+The six-digit limit applies to dashboard reads. Live stream refusals retain
+their separate four-digit limit.
+
+### Summary title
+
+`GET .../sessions/{id}/summary?source&kind=short` answers
+`{summary, title}`. `summary` is unchanged. `title` is the session's cached
+brief title from `/v1/sessions/titles?key=<source>:<id>` (read API
+`READ_API_BRIEF_TITLES_WORKSPACES`, migration 20261105043000), read at the
+same time as the summary on the same read token. The read API serves the latest stored
+title whatever the brief's status or freshness, so it can come with an
+`empty` summary, it is not guaranteed to reflect the latest revisions, and it
+may be a migrated legacy title; no generation time comes with it. It is
+`null` when there is none, when the titles read answers 501 (including a
+workspace off the titles allowlist) or 404, or when `source` is not a harness
+name. The summary's own outcome is decided first. A malformed or unattested
+titles page is a 502, and other titles failures answer as the summary's
+would (503 retryable, otherwise 502). The MCP `get_session_summary` tool is
+unchanged.
 
 Handoff failures report `stage: "exchange"` the same way. Redirects are
 refused and never followed. The MCP shared-sessions tools report a 501 as an
 unsupported view, a 410 as an explicit restart instruction, and any other
 non-200 read as their usual "unavailable" tool error.
 
+There is one session reader here, so Control has no "empty within this
+workspace" marker. Every read is already scoped to the authorized workspace
+and an empty page is answered as an empty page.
+
 `SESSION_READ_API_MCP_READS=true` additionally gives MCP its own per-user read
-pair through Control (see the README); without it MCP reads use the same
-dashboard path above. Both paths use the read API, so cursors stay valid
-whichever one is selected.
+pair through Control for native user sessions (see the README). By default
+MCP reads use the same dashboard path above. Both paths use the read API, so cursors stay valid
+whichever one is selected. `SESSION_READ_API_POINT_SUMMARY_WORKSPACE`, when set
+to one workspace UUID, selects the per-user pair for that workspace's native
+MCP point summaries only. Staff, Desktop and OAuth grants always use the
+workspace reader (see [Authority and failures](session-summaries.md#authority-and-failures)).
 
 ## Session access
 

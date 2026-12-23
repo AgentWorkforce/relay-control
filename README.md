@@ -6,6 +6,8 @@ The self-hosted control service manages who can sign in to Agent Relay and which
 
 Start with the [Agent Relay getting-started guide](https://agentrelay.com/docs/getting-started). See the [repository guide](docs/repository-guide.md) for self-hosted setup, service boundaries, configuration and operation.
 
+Compare two release source commits with the [offline Control API changelog](docs/control-changelog.md).
+
 ### Operator commands
 
 The image puts each operator command on `PATH`, to run with `kubectl exec` or as a Job with the API's environment:
