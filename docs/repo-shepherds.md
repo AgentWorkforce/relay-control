@@ -147,6 +147,19 @@ not poll GitHub, contact agents or update tasks.
   When several subscriptions read one event, its single read timestamp
   cannot be attributed to one subscription. Each gets a read count and
   a `sharedReadTimes` count, and that timestamp is excluded from `lastReadAt`.
+  Each active group reports `timingMs` for accepted first attempts without
+  recovery. Each stage has its own sample count and discrete p50 and p95
+  in milliseconds. Null percentiles mean no eligible observations.
+  `journalToSend` measures journal creation to callback send start.
+  After a subscription handoff, a queued message retains its original
+  creation time. This interval includes time waiting under the earlier pin.
+  `sendToRead` measures send start to the first recorded proof read.
+  `readToReservation` measures that read to the claim's reply reservation,
+  including reservations with an uncertain transport outcome. This ends
+  before transport and does not establish delivery. The last two stages
+  exclude shared read timestamps. Each stage excludes reversed timestamps.
+  These are Control clock intervals. They cannot distinguish model time
+  from network or host scheduling. Never add percentiles across stages.
   Relay message totals cover DMs. A sender-filtered pin remains active
   for matching DMs. General reconciliation requires an unfiltered pin.
   Channel messages and reconciliation reminders appear separately under

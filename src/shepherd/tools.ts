@@ -83,7 +83,7 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     return bound(async tx => projectTasks(tx,b,output));
   })));
   server.registerTool("shepherd_status",{
-    description:"Check this chat's pinned repo, mode, execution targets, open ledger counts, stored GitHub scan coverage and one-hour wake health by subscription. Accepted callbacks may be unread. Relay message counts cover DMs separately from channel and reconciliation wakes. No targets means no launch. Verify live evidence separately.",
+    description:"Check this chat's pinned repo, mode, execution targets, open ledger counts, stored GitHub scan coverage and one-hour wake health by subscription. Accepted callbacks may be unread. First-attempt timingMs separates journal, callback send, read and reply reservation. Reservation does not prove delivery. Relay message counts cover DMs separately from channel and reconciliation wakes. No targets means no launch. Verify live evidence separately.",
     inputSchema:{},annotations:{readOnlyHint:true},
   },async()=>result(()=>bound(async (tx,b,now)=>({
     ...(await readinessBrief(tx,b,now)),

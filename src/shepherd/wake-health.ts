@@ -9,11 +9,25 @@ type Subscription = {
   id: string; event_name: string; arguments: Record<string, unknown>;
   active: boolean; realm: string; destination_ciphertext: string;
 };
+// Fixed SQL column names only. Keep sample counts beside discrete percentiles
+// so a single measured wake cannot look like a representative distribution.
+function timing(column: "journal_ms" | "read_ms" | "reserve_ms") {
+  return `jsonb_build_object('samples',count(${column}),
+    'p50',percentile_disc(0.5) WITHIN GROUP (ORDER BY ${column}),
+    'p95',percentile_disc(0.95) WITHIN GROUP (ORDER BY ${column}))`;
+}
+
+type Distribution = { samples: number; p50: number | null; p95: number | null };
 type Counts = {
+  timingMs: { journalToSend: Distribution; sendToRead: Distribution; readToReservation: Distribution };
   accepted: number; firstReads: number; stalledUnread: number; sharedReadTimes: number;
   lastStartedAt: Date | null; lastReadAt: Date | null;
 };
-const empty: Counts = { accepted: 0, firstReads: 0, stalledUnread: 0, sharedReadTimes: 0, lastStartedAt: null, lastReadAt: null };
+const none = { samples: 0, p50: null, p95: null };
+const empty: Counts = {
+  timingMs: { journalToSend: none, sendToRead: none, readToReservation: none },
+  accepted: 0, firstReads: 0, stalledUnread: 0, sharedReadTimes: 0, lastStartedAt: null, lastReadAt: null,
+};
 
 // Called under the grant lock. An absent, moved or foreign subscription must
 // not reveal whether its ID exists elsewhere. Only display a 1-based pin index.
@@ -52,7 +66,8 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
   // timestamp. Never attribute a sibling's read or timestamp to this pin.
   const counts = sources.length ? (await tx.query<Counts & { id:string; kind:string }>(`
     WITH accepted AS (
-      SELECT pin.id,d.send_started_at,c.expires_at,
+      SELECT pin.id,d.send_started_at,c.expires_at,e.created_at,c.replied_at,
+        d.attempts=1 AND c.recovery_attempted_at IS NULL AS initial,
         CASE WHEN e.payload->>'name'='relay.channel_message' THEN 'channel'
              WHEN pin.event='relay.message' AND e.payload#>'{data,shepherdWake}'='true'::jsonb THEN 'reconciliation'
              ELSE 'primary' END AS kind,
@@ -78,13 +93,25 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
                WHEN pin.event LIKE 'slack.%' THEN upper(e.payload#>>'{data,channel}')=upper(pin.channel)
                ELSE false END
         END
+    ), measured AS (
+      SELECT *,
+        CASE WHEN initial AND created_at<=send_started_at
+          THEN round(extract(epoch FROM (send_started_at-created_at))*1000) END AS journal_ms,
+        CASE WHEN initial AND claimed AND NOT shared AND wake_read_at>=send_started_at
+          THEN round(extract(epoch FROM (wake_read_at-send_started_at))*1000) END AS read_ms,
+        CASE WHEN initial AND claimed AND NOT shared AND wake_read_at>=send_started_at
+          AND replied_at BETWEEN wake_read_at AND $7
+          THEN round(extract(epoch FROM (replied_at-wake_read_at))*1000) END AS reserve_ms
+      FROM accepted
     )
     SELECT id,kind,count(*)::int AS accepted,count(*) FILTER (WHERE claimed)::int AS "firstReads",
       count(*) FILTER (WHERE NOT claimed AND expires_at<=$7)::int AS "stalledUnread",
       count(*) FILTER (WHERE claimed AND shared)::int AS "sharedReadTimes",
       max(send_started_at) AS "lastStartedAt",
-      max(wake_read_at) FILTER (WHERE claimed AND NOT shared AND wake_read_at>=send_started_at) AS "lastReadAt"
-    FROM accepted GROUP BY id,kind`,
+      max(wake_read_at) FILTER (WHERE claimed AND NOT shared AND wake_read_at>=send_started_at) AS "lastReadAt",
+      jsonb_build_object('journalToSend',${timing("journal_ms")},
+          'sendToRead',${timing("read_ms")},'readToReservation',${timing("reserve_ms")}) AS "timingMs"
+    FROM measured GROUP BY id,kind`,
     [JSON.stringify(sources),b.grantId,b.participantId,b.agentName,b.repoId,from,now,b.repo])).rows : [];
   const subscriptions = pins.map((id,index) => {
     const pin = index+1;
