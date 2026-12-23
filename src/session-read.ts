@@ -79,7 +79,7 @@ export function readerKindOf(request: IncomingMessage, marker?: string): ReaderK
  * this request with (the membership row `workspaceForUser` reads).
  */
 export type ReadIdentity = {
-  userId: string; orgId: string; workspaceId: string; role: Principal["role"]; readerKind: ReaderKind;
+  userId: string; orgId: string; workspaceId: string; role: Principal["role"]; readerKind?: ReaderKind | "share";
 };
 
 /**
@@ -99,6 +99,7 @@ export function readSessionBody(
   options: { includeRole?: boolean } = {},
 ): Record<string, unknown> {
   const { role, readerKind, ...ids } = identity;
+  if (config.mintReaderKind && !readerKind) throw new SessionReadError(502, "session_read_unavailable");
   return {
     ...ids,
     ...(options.includeRole ? { role } : {}),
@@ -107,12 +108,44 @@ export function readSessionBody(
   };
 }
 
+/** Read only the upstream error code, never its details or an unbounded body. Consumes the body. */
+export async function readSessionRefusalCode(response: Response): Promise<string | undefined> {
+  try {
+    const reader = response.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (reader) {
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          size += chunk.value.byteLength;
+          if (size > 4096) break;
+          chunks.push(chunk.value);
+        }
+      } finally { await reader.cancel(); }
+    }
+    if (size > 4096) return undefined;
+    const text = Buffer.concat(chunks).toString("utf8").trim();
+    let parsed: unknown;
+    try { parsed = JSON.parse(text); }
+    catch { return /^[a-z][a-z0-9_]{0,127}$/.test(text) ? text : undefined; }
+    if (typeof parsed === "string") return parsed;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const error = (parsed as { error?: unknown }).error;
+    if (typeof error === "string") return error;
+    if (!error || typeof error !== "object" || Array.isArray(error)) return undefined;
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  } catch { return undefined; }
+}
+
 /** The read API is the issuer. Control authorizes a single identity and validates its reply. */
 export async function requestReadSession(
   config: NonNullable<SelfhostConfig["sessionReadApi"]>,
   identity: ReadIdentity,
   input: { label?: string } | { refreshToken: string },
-  options: { includeRole?: boolean } = {},
+  options: { includeRole?: boolean; signal?: AbortSignal; shareCheck?: boolean } = {},
 ) {
   const refreshing = "refreshToken" in input;
   const path = refreshing ? "/internal/v1/session-read/sessions/refresh" : "/internal/v1/session-read/sessions";
@@ -122,11 +155,18 @@ export async function requestReadSession(
     response = await fetch(new URL(path, config.url), {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(10_000),
+      signal: options.signal ?? AbortSignal.timeout(10_000),
       headers: { authorization: `Bearer ${config.secret}`, "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(readSessionBody(config, identity, input, options)),
     });
     if (!response.ok) {
+      if (options.shareCheck && (response.status === 403 || response.status === 404)) {
+        const code = await readSessionRefusalCode(response);
+        if ((response.status === 403 && code === "relaygate_denied") ||
+            (response.status === 404 && code === "relaygate_route_not_proxied")) {
+          throw new SessionReadError(502, String(code));
+        }
+      }
       await response.body?.cancel();
       throw new SessionReadError(
         refreshing && response.status === 401 ? 401 : response.status === 503 ? 503 : 502,

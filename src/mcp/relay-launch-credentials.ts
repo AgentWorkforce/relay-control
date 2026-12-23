@@ -73,7 +73,9 @@ export function relayLaunchCredentials(database: Database, keyring: EncryptionKe
   async function peek(token: string): Promise<RelayLaunchCredentialLookup> {
     if (!token.startsWith(RELAY_LAUNCH_CREDENTIAL_PREFIX)) return { state: "unknown" };
     const result = await database.query(
-      `SELECT ${COLUMNS}, redeemed_at, expires_at <= now() AS expired
+      `SELECT ${COLUMNS}, redeemed_at, expires_at <= now() AS expired,
+              EXISTS (SELECT 1 FROM organization_memberships m
+                       WHERE m.organization_id = relay_launch_credentials.organization_id AND m.user_id = relay_launch_credentials.user_id AND m.role <> 'guest') AS member
          FROM relay_launch_credentials WHERE token_hash = $1`,
       [hashSecret(token)],
     );
@@ -81,6 +83,8 @@ export function relayLaunchCredentials(database: Database, keyring: EncryptionKe
     if (!row) return { state: "unknown" };
     if (row.redeemed_at) return { state: "redeemed" };
     if (row.expired === true) return { state: "expired" };
+    // Its person was removed or made a guest: it never works again.
+    if (row.member !== true) return { state: "unknown" };
     return { state: "active", credential: rowFrom(row) };
   }
 
@@ -125,9 +129,15 @@ export function relayLaunchCredentials(database: Database, keyring: EncryptionKe
     async redeem(token: string): Promise<RelayLaunchCredentialLookup> {
       if (!token.startsWith(RELAY_LAUNCH_CREDENTIAL_PREFIX)) return { state: "unknown" };
       const burned = await database.transaction(async (tx) => {
+        // The organization before the credential, as a membership removal locks them.
+        await tx.query(
+          `SELECT 1 FROM organizations WHERE id = (SELECT organization_id FROM relay_launch_credentials WHERE token_hash = $1) FOR KEY SHARE`,
+          [hashSecret(token)]);
         const result = await tx.query(
           `UPDATE relay_launch_credentials SET redeemed_at = now(), token_ciphertext = NULL
             WHERE token_hash = $1 AND redeemed_at IS NULL AND expires_at > now()
+              AND EXISTS (SELECT 1 FROM organization_memberships m
+                           WHERE m.organization_id = relay_launch_credentials.organization_id AND m.user_id = relay_launch_credentials.user_id AND m.role <> 'guest')
             RETURNING ${COLUMNS}`,
           [hashSecret(token)],
         );
@@ -163,7 +173,9 @@ export function relayLaunchCredentials(database: Database, keyring: EncryptionKe
     async sealedFor(spawnId: string): Promise<string | null> {
       const result = await database.query<{ token_ciphertext: string | null }>(
         `SELECT token_ciphertext FROM relay_launch_credentials
-          WHERE spawn_id = $1 AND redeemed_at IS NULL AND expires_at > now()`,
+          WHERE spawn_id = $1 AND redeemed_at IS NULL AND expires_at > now()
+            AND EXISTS (SELECT 1 FROM organization_memberships m
+                         WHERE m.organization_id = relay_launch_credentials.organization_id AND m.user_id = relay_launch_credentials.user_id AND m.role <> 'guest')`,
         [spawnId],
       );
       const sealed = result.rows[0]?.token_ciphertext;

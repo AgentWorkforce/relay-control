@@ -498,7 +498,7 @@ test("readyz lists exactly the audiences introspection accepts, never the secret
       outageHoldMs: 0,
     },
     // No features wired: core only.
-    capabilities: { flows: false, relayfile: false, chief: false, usage: false, launch: false, usage_people: false, events_shim: false, teams: false, session_delete: false, session_access: false, enrollment_keys: true, enrollment_self_mint: true },
+    capabilities: { flows: false, relayfile: false, chief: false, usage: false, launch: false, usage_people: false, events_shim: false, teams: false, connect: false, assistants: false, session_delete: false, session_delete_own: false, session_access: false, session_shares: false, session_share_link_origins: [], session_share_preview: false, enrollment_keys: true, enrollment_self_mint: true },
   });
   assert.equal(JSON.stringify(ready.body).includes(INTROSPECT_SECRET), false);
   const { accessToken } = await env.login(env.alpha);
@@ -849,6 +849,15 @@ test("introspection reports the live organization role, for add-on admin decisio
   );
   const promoted = await env.introspect({ token: ownerToken, aud: HISTORY_PUBLIC });
   assert.equal(promoted.body.role, "admin");
+
+  await env.database.query(
+    "UPDATE organization_memberships SET role = 'guest' WHERE user_id = $1",
+    [memberId],
+  );
+  const guest = await env.introspect({ token: ownerToken, aud: HISTORY_PUBLIC });
+  assert.equal(guest.body.active, true);
+  assert.equal(guest.body.role, "guest");
+  assert.deepEqual(guest.body.scopes, []);
 });
 
 test("introspection carries the organization's served capture policy, read live", async (t) => {
@@ -865,8 +874,11 @@ test("introspection carries the organization's served capture policy, read live"
   });
   assert.equal(set.status, 200);
   const enforced = await env.introspect({ token: accessToken, aud: HISTORY_PUBLIC });
-  // The served projection, as GET .../capture-policy answers it (the default oops window included).
-  assert.deepEqual(enforced.body.capture_policy, (await request(env.origin, policyPath, { token: BOOTSTRAP })).body);
+  // The served projection, as GET .../capture-policy answers it (the default oops window included),
+  // without the organization route's `defaulted` list.
+  const { defaulted, ...served } = (await request(env.origin, policyPath, { token: BOOTSTRAP })).body;
+  assert.deepEqual(defaulted, ["oops_window_seconds"]);
+  assert.deepEqual(enforced.body.capture_policy, served);
   assert.deepEqual(enforced.body.capture_policy, {
     version: 1,
     revision: 2,

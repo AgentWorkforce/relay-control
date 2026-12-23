@@ -5,17 +5,65 @@ on:
   push:
     branches: [main]
 
+# Only supersede older builds of the same PR. Every main commit keeps its run.
+concurrency:
+  group: control-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Typecheck and test
+  owner-inbox-parity:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
+    uses: ./.github/workflows/owner-inbox-parity.yml
+    secrets: inherit
+  tests:
+    name: Node tests (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/11', '2/11', '3/11', '4/11', '5/11', '6/11', '7/11', '8/11', '9/11', '10/11', '11/11']
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    # The suite takes 13 to 17 minutes on a typical runner and has grown close to the old
-    # 20-minute limit, so a slower runner was cut off mid-suite with no failing test.
     timeout-minutes: 30
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Test
+        run: node --import tsx --test --test-concurrency=2 --test-shard=${{ matrix.shard }} test/*.test.ts
+
+  # Keep the required status stable. A failed or skipped dependency must
+  # fail this check, not cause GitHub to treat a skipped check as passing.
+  verify:
+    name: Typecheck and test
+    needs: [owner-inbox-parity, tests, postgres-suites, cloud-import-harness]
+    if: always()
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - name: Require paired inbox validation and all test jobs
+        env:
+          REQUIRE_PARITY: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
+          PARITY_RESULT: ${{ needs.owner-inbox-parity.result }}
+          TEST_RESULT: ${{ needs.tests.result }}
+          POSTGRES_RESULT: ${{ needs.postgres-suites.result }}
+          IMPORT_RESULT: ${{ needs.cloud-import-harness.result }}
+        run: |
+          set -e
+          test "$REQUIRE_PARITY" = false || test "$PARITY_RESULT" = success
+          test "$TEST_RESULT" = success
+          test "$POSTGRES_RESULT" = success
+          test "$IMPORT_RESULT" = success
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -31,8 +79,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Test
-        run: npm test
+      - name: Test synthetic response-policy ledger
+        run: node --test --test-concurrency=1 test/response-policy-synthetic.test.mjs
+
       - name: Test Core observation enrollment contract
         run: node --test --test-concurrency=1 test/core-observation-enrollment.test.mjs
 
@@ -48,7 +97,8 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:15
+        # The official image from its public ECR copy: Docker Hub rate-limits GitHub-hosted runners.
+        image: public.ecr.aws/docker/library/postgres:15
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -98,12 +148,16 @@ jobs:
         id: scope
         env:
           EVENT: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "$EVENT" != "pull_request" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          changed=$(git diff --name-only "origin/$BASE_REF...HEAD")
+          # A stacked PR's base branch can disappear while a runner is queued.
+          # Use the immutable base of the tested merge. Missing history runs the full verifier.
+          if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! changed=$(git diff --name-only "$BASE_SHA...HEAD"); then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           if echo "$changed" | grep -Eq '^(src/|scripts/|migrations/|test/cloud-import|package(-lock)?\.json$|\.github/workflows/ci\.yml$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else

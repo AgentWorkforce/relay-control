@@ -1,11 +1,15 @@
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_CLIENT_NAME, IOS_NATIVE_DEVICE_CLIENT_NAME, IOS_NATIVE_INBOX_SCOPE, iosInboxOnlySession, matchesIosDeviceVerifier, validIosDeviceChallenge } from "./auth/ios-native-proof.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { recordAudit, type AuditActor } from "./admin/audit.js";
 import { ProvisionError, type RelaycastProvisioner } from "./identity/bootstrap.js";
 import { removeCompletedWorkspaceCapyInTx, retireCapyBindingsInTx } from "./capy/lifecycle.js";
 import { capturePolicyFromRow, type CapturePolicy } from "./capture-policy.js";
-import { consentAttemptKey, type ConsentAttempt } from "./auth/desktop-login.js";
+import { consentAttemptKey, DESKTOP_CHALLENGE_PATTERN, type ConsentAttempt } from "./auth/desktop-login.js";
+import { desktopDeviceProofMatches, type DesktopDeviceProof } from "./auth/desktop-device-proof.js";
+import { sanitizeDesktopHostName } from "./auth/device-approval.js";
 import type { Database, SqlExecutor } from "./database.js";
 import { revokeMcpOAuthGrantRows } from "./mcp/oauth/store.js";
+import { retireChatCallbacks } from "./mcp/chatgpt-events/retire.js";
 import {
   approveDeviceForWebSession,
   contestPendingForWebSession,
@@ -14,7 +18,9 @@ import {
   type WebSessionApprovalResult,
 } from "./auth/web-session-approval.js";
 import { closeOpenTeamAssignmentInTx } from "./teams/store.js";
+import { removeFromOrganizationDirectoriesInTx } from "./group-directory/store.js";
 import { lockRelaycastWorkspace } from "./relaycast-workspace-lock.js";
+import { insertWorkspace, type NewWorkspaceOptions } from "./workspace-create.js";
 import { retireWorkspaceIdentitiesInTx } from "./replicas/service.js";
 import { DASHBOARD_DEVICE_CLIENT, isDeviceReservedClientName } from "./reserved-client-names.js";
 import {
@@ -64,8 +70,34 @@ export const DESKTOP_WORKSPACES_SCOPE = "desktop:workspaces";
 export { DASHBOARD_DEVICE_CLIENT };
 /** Browser sign-in sessions: no rth:acquire, plus "account". */
 const ACCOUNT_SCOPES = [...BROWSER_SESSION_SCOPES, ACCOUNT_SCOPE];
+
+/**
+ * A token_sessions row (unaliased) that a browser sign-in issued, for
+ * browser sign-out ($3 = ACCOUNT_SCOPES). There is no kind column, so this
+ * needs both a first-party browser label and no device marker:
+ * - label: "relay-dashboard" (GET /login, a reserved device client name) or
+ *   "Browser sign-in (...)" (OIDC, Microsoft, password, email link, Cloud
+ *   bridge); a workspace switch keeps the label;
+ * - scopes within the browser set (cli:auth rth:read rth:sync, plus account
+ *   once issued after DG-001), so a pre-account browser session still counts
+ *   but no CLI or Desktop token (rth:acquire, desktop:workspaces), MCP or iOS
+ *   credential does;
+ * - no Desktop handoff, enrollment key or Desktop client telemetry.
+ */
+const BROWSER_SESSION_SQL = `(label = '${DASHBOARD_DEVICE_CLIENT}' OR label LIKE 'Browser sign-in (%')
+            AND scopes <@ $3::text[]
+            AND desktop_exchange_challenge IS NULL
+            AND provisioned_by_token_id IS NULL
+            AND client_version IS NULL AND client_platform IS NULL`;
 /** Desktop sessions: device scopes (with rth:acquire) plus "desktop:workspaces". */
 const DESKTOP_SCOPES = [...DEVICE_SCOPES, DESKTOP_WORKSPACES_SCOPE];
+/**
+ * Consented, S256-verified ios_native device grants: the ordinary device
+ * scopes (workspace, messaging, sessions, work groups, tasks, push), plus the
+ * Owner Inbox marker the native Inbox adapter requires alongside its exact
+ * live proof (src/delegation/routes.ts iosNativeVerified).
+ */
+const IOS_NATIVE_SCOPES = [...DEVICE_SCOPES, IOS_NATIVE_INBOX_SCOPE];
 /**
  * Control's own short-lived token for relaygate's POST /v1/check on a gate-only
  * launch: no scopes at all (relaygate's check needs none, so the token is
@@ -80,9 +112,17 @@ const DESKTOP_HANDOFF_TTL_MS = 15 * 60 * 1_000;
 const RELAYCAST_BINDING_CLAIM_TTL_SQL = "interval '6 minutes'";
 
 class RelaycastBindingMoved extends Error {}
+export class NamedChatBindingInUse extends Error {}
 /** The Desktop consent screen's single-use token lives as long as the screen. */
 const DESKTOP_CONSENT_TOKEN_TTL_MS = 10 * 60 * 1_000;
 const DESKTOP_SESSION_LABEL = "Agent Relay Desktop";
+/**
+ * A guest is not told which workspaces an organization has: they are listed
+ * only its first one, which a sign-in binds their session to.
+ */
+const GUEST_WORKSPACE = `(m.role <> 'guest' OR w.id = (
+          SELECT first.id FROM workspaces first WHERE first.organization_id = m.organization_id
+           ORDER BY first.created_at, first.id LIMIT 1))`;
 
 export type Principal = {
   sessionId: string;
@@ -94,7 +134,7 @@ export type Principal = {
   organizationName: string;
   workspaceId: string;
   workspaceName: string;
-  role: "owner" | "admin" | "member";
+  role: "owner" | "admin" | "member" | "guest";
   scopes: string[];
   /**
    * A Desktop browser handoff whose PKCE verifier exchange has not happened
@@ -113,6 +153,10 @@ export type Principal = {
    * `provisioning`); absent for every other session.
    */
   provisionedByTokenId?: string;
+  /** Origin of this native session and its derived credentials. */
+  nonPersonalSignIn?: boolean;
+  /** OAuth only: the grant was consented from the person's own sign-in. */
+  personalSignIn?: boolean;
   /**
    * The Desktop host name on the session row: set for an Agent Relay Desktop
    * sign-in with host consent (PKCE handoff and its redeemed pair) and for a
@@ -149,6 +193,12 @@ export type EncryptionRotationStatus = {
 export class MembershipConflictError extends Error {}
 export class OrganizationConflictError extends Error {}
 export class OrganizationBoundaryError extends Error {}
+/**
+ * The session a derived session is issued from ended before issuance
+ * committed (for example, joining another organization ended a confined
+ * password and every session; migration 0112).
+ */
+export class SourceSessionEnded extends Error {}
 /** An imported workspace is unbound and this installation cannot provision it yet. */
 export class RelaycastBindingUnavailableError extends Error {
   readonly status = 503;
@@ -233,6 +283,7 @@ type TokenContextRow = {
   pending_handoff: boolean;
   handoff: boolean;
   provisioned_by_token_id: string | null;
+  non_personal_sign_in: boolean;
   desktop_host_name: string | null;
 };
 
@@ -270,15 +321,63 @@ export class ControlPlaneStore {
     readonly database: Database,
     private readonly encryptionKeyring: EncryptionKeyring,
     private readonly devicePollIntervalSeconds = 5,
-    options: { tenancy?: TenancyMode; relaycastProvisioner?: RelaycastProvisioner | null } = {},
+    options: {
+      tenancy?: TenancyMode;
+      relaycastProvisioner?: RelaycastProvisioner | null;
+      originNow?: () => number;
+      /** How a workspace this store creates starts (src/workspace-create.ts). */
+      newWorkspace?: NewWorkspaceOptions;
+    } = {},
   ) {
     this.tenancy = options.tenancy ?? "single";
     this.relaycastProvisioner = options.relaycastProvisioner ?? null;
+    this.newWorkspace = options.newWorkspace ?? {};
+    this.originNow = options.originNow ?? Date.now;
   }
 
   /** SELFHOST_TENANCY: the request-time gate that replaced the schema singleton (0014). */
   readonly tenancy: TenancyMode;
   private readonly relaycastProvisioner: RelaycastProvisioner | null;
+  private readonly newWorkspace: NewWorkspaceOptions;
+  private readonly originNow: () => number;
+  private sharePersonalOriginRequired = false;
+  private originColumnsPresent = false;
+  private originCheckedAt = 0;
+  private originProbe: Promise<boolean> | null = null;
+  /** Selection requires schema proof for Share creation and readiness. */
+  enableSharePersonalOrigin(): void { this.sharePersonalOriginRequired = true; }
+  /** Positive schema detection is sticky; a negative result is retried after 30 seconds. */
+  async sharePersonalOriginAvailable(executor: Pick<SqlExecutor, "query"> = this.database): Promise<boolean> {
+    if (this.originColumnsPresent) return true;
+    if (this.originCheckedAt && this.originNow() - this.originCheckedAt < 30_000) return false;
+    // A transaction asks on its own connection. Waiting there for another
+    // caller's query can deadlock the pool: that query may need a connection
+    // which only the waiting transactions can give back.
+    if (executor !== this.database) return this.probeOriginColumns(executor);
+    this.originProbe ??= this.probeOriginColumns(executor).finally(() => { this.originProbe = null; });
+    return this.originProbe;
+  }
+  private async probeOriginColumns(executor: Pick<SqlExecutor, "query">): Promise<boolean> {
+    const found = await executor.query<{ present: boolean }>(`SELECT count(*) = 4 AS present
+      FROM information_schema.columns WHERE table_schema = 'public' AND (
+        (table_name = 'token_sessions' AND column_name = 'non_personal_sign_in') OR
+        (table_name = 'device_authorizations' AND column_name = 'approved_by_personal_sign_in') OR
+        (table_name = 'mcp_oauth_authorization_codes' AND column_name = 'personal_sign_in') OR
+        (table_name = 'mcp_oauth_sessions' AND column_name = 'personal_sign_in'))`);
+    if (found.rows[0]?.present === true) this.originColumnsPresent = true;
+    this.originCheckedAt = this.originNow();
+    return this.originColumnsPresent;
+  }
+
+  private sharePreviewColumn = false;
+  /** Every share query names this column (migration 0129), so Share is not ready without it. */
+  private async sharePreviewColumnPresent(): Promise<boolean> {
+    if (this.sharePreviewColumn) return true;
+    const found = await this.database.query(`SELECT 1 FROM information_schema.columns
+      WHERE table_schema='public' AND table_name='session_shares' AND column_name='preview'`);
+    this.sharePreviewColumn = found.rows.length === 1;
+    return this.sharePreviewColumn;
+  }
 
   async ready(): Promise<boolean> {
     return (await this.readiness()).ready;
@@ -316,6 +415,12 @@ export class ControlPlaneStore {
       if (row?.present !== true) {
         return { ready: false, reason: "schema", message: "Database migrations are not applied" };
       }
+      if (this.sharePersonalOriginRequired && !await this.sharePersonalOriginAvailable()) {
+        return { ready: false, reason: "schema", message: "Share sign-in migration is not applied" };
+      }
+      if (this.sharePersonalOriginRequired && !await this.sharePreviewColumnPresent()) {
+        return { ready: false, reason: "schema", message: "Share preview migration is not applied" };
+      }
       if (this.tenancy === "single" && row.organizations > 1) {
         return {
           ready: false,
@@ -347,9 +452,13 @@ export class ControlPlaneStore {
     const name = cleanName(input.name, "name");
     const ownerEmail = normalizeEmail(input.ownerEmail);
     return this.database.transaction(async (tx) => {
-      // Lock order (src/tenancy.ts): the owner's email lock and user row
-      // first, the organization-creation lock last.
+      // Lock order (src/tenancy.ts): the owner's email lock, then an
+      // existing owner's user lock before upsertUser row-locks the users row
+      // (paths that hold only the user lock may wait on that row), the
+      // organization-creation lock last.
       await lockIdentity(tx, ownerEmail);
+      const known = await tx.query<{ id: string }>("SELECT id FROM users WHERE email = $1", [ownerEmail]);
+      if (known.rows[0]) await lockUser(tx, known.rows[0].id);
       const owner = await this.upsertUser(tx, ownerEmail, input.ownerName);
       await lockUser(tx, owner.id);
       if (this.tenancy === "single") {
@@ -432,18 +541,13 @@ export class ControlPlaneStore {
           throw new Error("relaycastApiKey does not match the existing Relaycast workspace binding");
         }
       }
-      await tx.query(
-        `INSERT INTO workspaces
-          (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [
-          id,
-          input.organizationId,
-          name,
-          relaycastWorkspaceId,
-          encryptSecret(apiKey, this.encryptionKeyring.active),
-        ],
-      );
+      await insertWorkspace(tx, {
+        id,
+        organizationId: input.organizationId,
+        name,
+        relaycastWorkspaceId,
+        relaycastApiKeyCiphertext: encryptSecret(apiKey, this.encryptionKeyring.active),
+      }, this.newWorkspace);
     });
     return { id, organizationId: input.organizationId, name, relaycastWorkspaceId };
   }
@@ -558,6 +662,11 @@ export class ControlPlaneStore {
           if (!locked) return null;
           if (locked.relaycast_workspace_id !== before.relaycast_workspace_id) throw new RelaycastBindingMoved();
 
+          if (targetRelaycastWorkspaceId !== locked.relaycast_workspace_id) {
+            const held = await tx.query(`SELECT 1 FROM hosted_relay_participants
+              WHERE workspace_id = $1 AND chat_grant_id IS NOT NULL LIMIT 1`, [input.workspaceId]);
+            if (held.rows.length) throw new NamedChatBindingInUse("Release this workspace's named chat identities before changing its Relaycast binding.");
+          }
           const effectiveKey = apiKey ?? decryptSecret(locked.ciphertext, this.encryptionKeyring);
           // A same-binding key replacement that waited behind rekey must not
           // put its stale input back after rotation. A deliberate reset made
@@ -648,6 +757,8 @@ export class ControlPlaneStore {
           WHERE organization_id=$1 AND workspace_id=$2 AND revoked_at IS NULL
           UNION ALL SELECT 1 FROM mcp_oauth_revocations
           WHERE organization_id=$1 AND workspace_id=$2 AND completed_at IS NULL
+          UNION ALL SELECT 1 FROM hosted_relay_participants
+          WHERE workspace_id=$2 AND chat_grant_id IS NOT NULL
           LIMIT 1`, [input.organizationId,input.workspaceId]);
         if (oauth.rows.length) return "in_use";
         if (!await removeCompletedWorkspaceCapyInTx(tx,input.organizationId,input.workspaceId)) return "in_use";
@@ -734,15 +845,21 @@ export class ControlPlaneStore {
           SET completed_at = now(), outcome = 'operator_abandoned'
           WHERE organization_id = $1 AND workspace_id = $2 AND completed_at IS NULL RETURNING id`,
         [input.organizationId, input.workspaceId]);
+        const abandonedChats = await tx.query<{ id: string; chat_grant_id: string }>(`DELETE FROM hosted_relay_participants p USING mcp_oauth_grants g
+          WHERE p.chat_grant_id = g.id AND g.organization_id = $1 AND g.workspace_id = $2 AND g.revoked_at IS NOT NULL
+          RETURNING p.id, p.chat_grant_id`, [input.organizationId, input.workspaceId]);
+        for (const chat of abandonedChats.rows) await retireChatCallbacks(tx, chat.chat_grant_id, chat.id);
+        const abandonedCount = abandoned.rows.length;
+        const counts = [`${abandonedCount} pending`];
+        if (input.revokeLive) counts.push(`${revoked} live revoked`);
+        if (abandonedChats.rows.length) counts.push(`${abandonedChats.rows.length} named actors abandoned`);
         await recordAudit(tx, {
           organizationId: input.organizationId,
           actor: input.actor,
           action: "mcp_oauth.cleanup_abandoned",
-          target: input.revokeLive
-            ? `${input.workspaceId} (${abandoned.rows.length} pending, ${revoked} live revoked)`
-            : `${input.workspaceId} (${abandoned.rows.length} pending)`,
+          target: `${input.workspaceId} (${counts.join(", ")})`,
         });
-        return { abandoned: abandoned.rows.length, revoked };
+        return { abandoned: abandonedCount, revoked };
       });
       if (result !== "retry") return result;
       if (attempt >= 4) throw new Error("MCP OAuth grants kept changing during operator cleanup; retry");
@@ -803,6 +920,10 @@ export class ControlPlaneStore {
     }));
   }
 
+  /**
+   * `onGuest` runs in the transaction when an existing member is made (or kept)
+   * a guest: the same credential cleanup as deleteMembership's `beforeCommit`.
+   */
   async putMembership(input: {
     organizationId: string;
     email: string;
@@ -810,13 +931,18 @@ export class ControlPlaneStore {
     role: Principal["role"];
     /** The installation operator (bootstrap bearer) may add existing people directly. */
     operator?: boolean;
-  }): Promise<Record<string, unknown>> {
-    if (!["owner", "admin", "member"].includes(input.role)) {
+  }, onGuest?: (tx: SqlExecutor, member: { organizationId: string; userId: string }) => Promise<void>): Promise<Record<string, unknown>> {
+    if (!["owner", "admin", "member", "guest"].includes(input.role)) {
       throw new Error("role is invalid");
     }
     const email = normalizeEmail(input.email);
     return this.database.transaction(async (tx) => {
       await lockIdentity(tx, email);
+      if (input.role === "guest") {
+        // onGuest revokes the person's grants, which takes the user lock before the organization's.
+        const known = await tx.query<{ id: string }>("SELECT id FROM users WHERE email = $1", [email]);
+        if (known.rows[0]) await lockUser(tx, known.rows[0].id);
+      }
       await lockOrganization(tx, input.organizationId);
       await this.requireOrganization(tx, input.organizationId);
       if (this.tenancy === "multi" && !input.operator) {
@@ -836,8 +962,8 @@ export class ControlPlaneStore {
         }
       }
       const user = await this.upsertUser(tx, email, input.name);
-      const existing = await tx.query<{ role: Principal["role"] }>(
-        `SELECT role FROM organization_memberships
+      const existing = await tx.query<{ role: Principal["role"]; created_at: Date | string }>(
+        `SELECT role, created_at FROM organization_memberships
           WHERE organization_id = $1 AND user_id = $2`,
         [input.organizationId, user.id],
       );
@@ -851,13 +977,51 @@ export class ControlPlaneStore {
           throw new MembershipConflictError("The last owner cannot be demoted");
         }
       }
-      if (input.role === "member") await retireCapyBindingsInTx(tx,{organizationId:input.organizationId,userId:user.id},"capy_member_demoted");
+      if (input.role !== "owner" && input.role !== "admin") await retireCapyBindingsInTx(tx,{organizationId:input.organizationId,userId:user.id},"capy_member_demoted");
+      const was = existing.rows[0];
+      if (was && (input.role === "guest" || was.role === "guest")) {
+        // Guests are never directory members. Becoming one leaves every group of
+        // every workspace (explicitly, not only through the row replaced below),
+        // and a guest made a member again starts with none: they are re-added.
+        await removeFromOrganizationDirectoriesInTx(tx, { organizationId: input.organizationId, userId: user.id });
+      }
+      if (input.role === "guest" && was) {
+        // Making someone a guest is a removal that keeps the person on the list:
+        // deleting the row ends everything that cascades from membership (their
+        // sign-ins, device approvals, Desktop identities, nodes, directory rows),
+        // and refuses a request still waiting to lock it. Shares they received
+        // stay: those were given to them explicitly.
+        if (was.role !== "guest") {
+          await tx.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [input.organizationId, user.id]);
+        }
+        await closeOpenTeamAssignmentInTx(tx, { organizationId: input.organizationId, userId: user.id });
+        await tx.query("DELETE FROM session_shares WHERE owner_organization_id=$1 AND owner_user_id=$2", [input.organizationId, user.id]);
+        if (was.role !== "guest") {
+          // Received shares are listed per workspace, and a guest signs in only to
+          // the first one: move those saved in another workspace there. Only on
+          // becoming a guest, so a share they remove later stays removed.
+          await tx.query(
+            `WITH home AS (SELECT id FROM workspaces WHERE organization_id = $1 ORDER BY created_at, id LIMIT 1),
+                  moved AS (
+                    DELETE FROM session_share_receipts r USING home
+                     WHERE r.recipient_organization_id = $1 AND r.recipient_user_id = $2 AND r.recipient_workspace_id <> home.id
+                    RETURNING r.share_id, r.saved_at
+                  )
+             INSERT INTO session_share_receipts (share_id, recipient_user_id, recipient_organization_id, recipient_workspace_id, saved_at)
+             SELECT moved.share_id, $2, $1, home.id, min(moved.saved_at) FROM moved CROSS JOIN home
+              GROUP BY moved.share_id, home.id
+             ON CONFLICT (share_id, recipient_user_id, recipient_workspace_id) DO NOTHING`,
+            [input.organizationId, user.id],
+          );
+        }
+        await onGuest?.(tx, { organizationId: input.organizationId, userId: user.id });
+      }
       await tx.query(
-        `INSERT INTO organization_memberships (organization_id, user_id, role)
-         VALUES ($1, $2, $3)
+        `INSERT INTO organization_memberships (organization_id, user_id, role, created_at)
+         VALUES ($1, $2, $3, COALESCE($4::timestamptz, now()))
          ON CONFLICT (organization_id, user_id) DO UPDATE
            SET role = EXCLUDED.role, updated_at = now()`,
-        [input.organizationId, user.id, input.role],
+        [input.organizationId, user.id, input.role, was?.created_at ?? null],
       );
       return { userId: user.id, ...user, role: input.role };
     });
@@ -898,19 +1062,28 @@ export class ControlPlaneStore {
         await retireCapyBindingsInTx(tx,{organizationId,userId},"capy_member_removed");
         // Teams: the open window closes with the membership, feature on or off.
         await closeOpenTeamAssignmentInTx(tx, { organizationId, userId });
+        await tx.query("DELETE FROM session_shares WHERE owner_organization_id=$1 AND owner_user_id=$2", [organizationId, userId]);
+        await tx.query("DELETE FROM session_share_receipts WHERE recipient_organization_id=$1 AND recipient_user_id=$2", [organizationId, userId]);
         await beforeCommit?.(tx, { organizationId, userId });
       }
       return deleted;
     });
   }
 
-  async memberRole(organizationId: string, userId: string): Promise<Principal["role"] | null> {
-    const result = await this.database.query<{ role: Principal["role"] }>(
-      `SELECT role FROM organization_memberships
-        WHERE organization_id = $1 AND user_id = $2`,
-      [organizationId, userId],
-    );
-    return result.rows[0]?.role ?? null;
+  async memberRole(organizationId: string, userId: string, signal?: AbortSignal): Promise<Principal["role"] | null> {
+    const lookup = async (db: SqlExecutor): Promise<Principal["role"] | null> => {
+      const result = await db.query<{ role: Principal["role"] }>(
+        `SELECT role FROM organization_memberships
+          WHERE organization_id = $1 AND user_id = $2`,
+        [organizationId, userId],
+      );
+      return result.rows[0]?.role ?? null;
+    };
+    if (!signal) return lookup(this.database);
+    return this.database.transaction(async tx => {
+      await tx.query("SELECT set_config('lock_timeout', '2s', true), set_config('statement_timeout', '2s', true)");
+      return lookup(tx);
+    }, signal);
   }
 
   async memberRoleByEmail(organizationId: string, email: string): Promise<Principal["role"] | null> {
@@ -929,7 +1102,7 @@ export class ControlPlaneStore {
       `SELECT count(*)::int AS n
          FROM organization_memberships m
          JOIN workspaces w ON w.organization_id = m.organization_id
-        WHERE m.user_id = $1`,
+        WHERE m.user_id = $1 AND ${GUEST_WORKSPACE}`,
       [userId],
     );
     return result.rows[0]?.n ?? 0;
@@ -954,7 +1127,7 @@ export class ControlPlaneStore {
          FROM organization_memberships m
          JOIN organizations o ON o.id = m.organization_id
          JOIN workspaces w ON w.organization_id = m.organization_id
-        WHERE m.user_id = $1
+        WHERE m.user_id = $1 AND ${GUEST_WORKSPACE}
         ORDER BY o.created_at, o.id, w.created_at, w.id`,
       [userId],
     );
@@ -967,7 +1140,7 @@ export class ControlPlaneStore {
     }));
   }
 
-  /** Membership metadata that never provisions or reads a Relaycast binding. */
+  /** Membership metadata that never provisions or reads a Relaycast binding. Null for a guest. */
   async workspaceMembershipForUser(
     workspaceId: string,
     userId: string,
@@ -987,7 +1160,7 @@ export class ControlPlaneStore {
          FROM workspaces w
          JOIN organization_memberships m
            ON m.organization_id = w.organization_id AND m.user_id = $2
-        WHERE w.id = $1`,
+        WHERE w.id = $1 AND m.role <> 'guest'`,
       [workspaceId, userId],
     );
     const row = result.rows[0];
@@ -1303,9 +1476,11 @@ export class ControlPlaneStore {
     }
   }
 
+  /** Null for a guest unless the caller, serving only what is shared with them, passes `allowGuest`. */
   async workspaceForUser(
     workspaceId: string,
     userId: string,
+    options: { allowGuest?: boolean } = {},
   ): Promise<{
     id: string;
     organizationId: string;
@@ -1335,8 +1510,8 @@ export class ControlPlaneStore {
          FROM workspaces w
          JOIN organization_memberships m
            ON m.organization_id = w.organization_id AND m.user_id = $2
-        WHERE w.id = $1`,
-      [workspaceId, userId],
+        WHERE w.id = $1 AND ($3 OR m.role <> 'guest')`,
+      [workspaceId, userId, options.allowGuest ?? false],
     );
     const row = result.rows[0];
     if (!row) return null;
@@ -1389,9 +1564,12 @@ export class ControlPlaneStore {
    */
   async startDeviceAuthorization(clientName?: string, desktopHostName?: string | null, options: {
     reserved?: boolean;
+    /** Validated S256 binding; never inferred from a client name or host alone. */
+    desktopProof?: DesktopDeviceProof;
+    iosChallenge?: string;
     /** The claude.ai/code session this device runs in (validated by the route), for approve_relay_device. */
     webSessionId?: string | null;
-    /** The workspace the device asks to join; only approve_relay_device reads it. */
+    /** Requested workspace, honored by MCP and proof-bound Desktop approval. */
     requestedWorkspaceId?: string | null;
     /** The caller's IP, only hashed into the contest log line. */
     clientIp?: string | null;
@@ -1401,9 +1579,18 @@ export class ControlPlaneStore {
     expiresAt: string;
     intervalSeconds: number;
   }> {
+    const desktop = options.desktopProof;
+    if (desktop && (!DESKTOP_CHALLENGE_PATTERN.test(desktop.challenge) ||
+        desktop.hostName !== sanitizeDesktopHostName(desktop.hostName) || desktop.hostName !== desktopHostName)) {
+      throw new Error("Invalid Desktop device proof");
+    }
+    if (options.iosChallenge !== undefined &&
+        (!validIosDeviceChallenge(options.iosChallenge) || desktopHostName || desktop || options.webSessionId || options.reserved)) {
+      throw new Error("Invalid iOS device proof");
+    }
     const deviceCode = opaqueToken("sh_dc_");
     const expiresAt = new Date(Date.now() + DEVICE_CODE_TTL_MS);
-    const client = clientName ? cleanName(clientName, "clientName") : null;
+    const client = options.iosChallenge ? IOS_NATIVE_CLIENT_NAME : clientName ? cleanName(clientName, "clientName") : null;
     if (client !== null && isDeviceReservedClientName(client) && !options.reserved) {
       throw new ReservedClientNameError("client_name is reserved");
     }
@@ -1418,8 +1605,9 @@ export class ControlPlaneStore {
           await tx.query(
             `INSERT INTO device_authorizations
               (id, device_code_hash, user_code, client_name, interval_seconds, expires_at,
-               desktop_host_name, web_session_id, requested_workspace_id, web_session_contested_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10::boolean THEN now() END)`,
+               desktop_host_name, web_session_id, requested_workspace_id, web_session_contested_at,
+               desktop_proof_required, desktop_code_challenge, client_kind, ios_code_challenge)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10::boolean THEN now() END, $11, $12, $13, $14)`,
             [
               randomUUID(),
               hashSecret(deviceCode),
@@ -1431,6 +1619,10 @@ export class ControlPlaneStore {
               webSessionId,
               options.requestedWorkspaceId ?? null,
               collided > 0,
+              Boolean(desktop),
+              desktop?.challenge ?? null,
+              options.iosChallenge ? IOS_NATIVE_CLIENT : null,
+              options.iosChallenge ?? null,
             ],
           );
           return collided;
@@ -1463,6 +1655,7 @@ export class ControlPlaneStore {
     userCode: string;
     clientName: string | null;
     desktopHostName: string | null;
+    clientKind: string | null;
     /** A second request was started for the same Claude Code on the web session while this one was pending. */
     contested: boolean;
     status: "pending" | "approved" | "denied" | "expired" | "consumed";
@@ -1474,11 +1667,12 @@ export class ControlPlaneStore {
       user_code: string;
       client_name: string | null;
       desktop_host_name: string | null;
+      client_kind: string | null;
       status: "pending" | "approved" | "denied" | "expired" | "consumed";
       expires_at: Date | string;
       web_session_contested_at: Date | string | null;
     }>(
-      `SELECT user_code, client_name, desktop_host_name, status, expires_at, web_session_contested_at
+      `SELECT user_code, client_name, desktop_host_name, status, expires_at, web_session_contested_at, client_kind
          FROM device_authorizations WHERE user_code = $1`,
       [userCode],
     );
@@ -1491,6 +1685,7 @@ export class ControlPlaneStore {
       userCode: row.user_code,
       clientName: row.client_name,
       desktopHostName: row.desktop_host_name,
+      clientKind: row.client_kind,
       contested: !lapsed && row.status === "pending" && Boolean(row.web_session_contested_at),
       status: lapsed ? "expired" : row.status,
       expiresAt: expiresAt.toISOString(),
@@ -1509,46 +1704,148 @@ export class ControlPlaneStore {
     organizationId: string;
     workspaceId: string;
     oauthGrantId: string;
+    approverPersonalSignIn?: boolean;
     fence?: (tx: SqlExecutor) => Promise<void>;
   }): Promise<WebSessionApprovalResult> {
-    return approveDeviceForWebSession(this.database, { ...input, signedInWindowMs: REFRESH_TOKEN_TTL_MS });
+    return approveDeviceForWebSession(this.database, { ...input, signedInWindowMs: REFRESH_TOKEN_TTL_MS,
+      sharePersonalOriginAvailable: tx => this.sharePersonalOriginAvailable(tx) });
   }
 
+  /**
+   * `sessionId` is the approving session (absent for the bootstrap bearer).
+   * The decision runs under the approver's identity lock, which every
+   * membership addition takes before its insert, and rechecks that session
+   * is still live: a join that ends a confined password (migration 0112)
+   * either commits first, so the approval sees its session revoked
+   * (session_revoked), or after, so its trigger expires the approval.
+   */
   async decideDeviceAuthorization(input: {
     userCode: string;
     approve: boolean;
     userId: string;
     workspaceId: string;
-  }): Promise<"approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member"> {
+    sessionId?: string;
+    /** Only the HTTP browser-cookie path may supply this capability. */
+    desktopBrowser?: boolean;
+    /** Digest of the cookie authenticated by the route, never a replacement credential. */
+    desktopBrowserCredentialHash?: string;
+    desktopConsentHost?: string | null;
+    iosBrowserAccessToken?: string;
+    /** The submission came from the page that disclosed device access (IOS_NATIVE_DEVICE_CONSENT). */
+    iosDeviceConsent?: boolean;
+  }): Promise<"native_consent_required" | "wrong_client_kind" | "workspace_mismatch" | "approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member" | "session_revoked"> {
     const userCode = normalizeUserCode(input.userCode);
     if (!userCode) return "not_found";
-    const found = await this.database.query<{ status: string; expires_at: Date | string }>(
-      "SELECT status, expires_at FROM device_authorizations WHERE user_code = $1",
+    const found = await this.database.query<{ status: string; expires_at: Date | string;
+      client_kind: string | null; requested_workspace_id: string | null }>(
+      "SELECT status, expires_at, client_kind, requested_workspace_id FROM device_authorizations WHERE user_code = $1",
       [userCode],
     );
     const current = found.rows[0];
     if (!current) return "not_found";
     if (new Date(current.expires_at).getTime() <= Date.now()) return "expired";
     if (current.status !== "pending") return "already_decided";
+    if (input.iosBrowserAccessToken && current.client_kind !== IOS_NATIVE_CLIENT) return "wrong_client_kind";
+    const nativeApproval = input.approve && current.client_kind === IOS_NATIVE_CLIENT;
+    if (nativeApproval) {
+      if (!input.iosBrowserAccessToken || !input.sessionId) return "native_consent_required";
+      if (current.requested_workspace_id && current.requested_workspace_id !== input.workspaceId) return "workspace_mismatch";
+    }
 
-    const workspace = await this.workspaceMembershipForUser(input.workspaceId, input.userId);
-    if (!workspace) return "not_member";
-    const result = await this.database.query<{ id: string }>(
-      `UPDATE device_authorizations
-          SET status = $2, approved_at = now(), approved_by_user_id = $3,
-              organization_id = $4, workspace_id = $5, updated_at = now()
-        WHERE user_code = $1 AND status = 'pending' AND expires_at > now()
-        RETURNING id`,
-      [
-        userCode,
-        input.approve ? "approved" : "denied",
-        input.userId,
-        workspace.organizationId,
-        workspace.id,
-      ],
-    );
-    if (!result.rows[0]) return "already_decided";
-    return input.approve ? "approved" : "denied";
+    return this.database.transaction(async (tx) => {
+      const personalColumns = await this.sharePersonalOriginAvailable(tx);
+      const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [input.userId]);
+      if (!person.rows[0]) return "not_member";
+      await lockIdentity(tx, person.rows[0].email);
+      await lockUser(tx, input.userId);
+      // Parents before the membership share lock and the authorization's
+      // foreign keys (lock order: src/tenancy.ts), so a concurrent removal or
+      // workspace deletion waits here instead of deadlocking.
+      const target = (await tx.query<{ organization_id: string }>(
+        "SELECT organization_id FROM workspaces WHERE id = $1", [input.workspaceId])).rows[0];
+      if (!target) return "not_member";
+      await this.lockSessionParents(tx, [target.organization_id], [input.workspaceId]);
+      const membership = await tx.query<{ id: string; organization_id: string }>(
+        `SELECT w.id, w.organization_id
+           FROM workspaces w
+           JOIN organization_memberships m
+             ON m.organization_id = w.organization_id AND m.user_id = $2
+          WHERE w.id = $1
+          FOR SHARE OF m`,
+        [input.workspaceId, input.userId],
+      );
+      const workspace = membership.rows[0];
+      if (!workspace) return "not_member";
+      let sessionExpiresAt: number | undefined;
+      // A direct server-operator approval is an explicit personal source.
+      let approverPersonal = input.sessionId === undefined;
+      if (input.sessionId !== undefined) {
+        const live = await tx.query<{ scopes: string[]; access_token_expires_at: Date | string;
+          desktop_exchange_challenge: string | null; access_token_hash: string; personal_source: boolean }>(
+          `SELECT scopes, access_token_expires_at, desktop_exchange_challenge, access_token_hash,
+            NOT (${personalColumns ? "non_personal_sign_in OR" : ""}
+              provisioned_by_token_id IS NOT NULL OR desktop_exchange_challenge IS NOT NULL) AS personal_source
+            FROM token_sessions
+            WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR SHARE`,
+          [input.sessionId, input.userId],
+        );
+        const session = live.rows[0];
+        approverPersonal = personalColumns && session?.personal_source === true;
+        sessionExpiresAt = session ? new Date(session.access_token_expires_at).getTime() : undefined;
+        if (!session || new Date(session.access_token_expires_at).getTime() <= Date.now() ||
+            (input.desktopBrowser && (!session.scopes.includes(ACCOUNT_SCOPE) ||
+              session.desktop_exchange_challenge !== null || !input.desktopBrowserCredentialHash ||
+              !secureEqual(session.access_token_hash, input.desktopBrowserCredentialHash)))) return "session_revoked";
+      }
+      if (input.desktopBrowser && !input.sessionId) return "session_revoked";
+      // Lock and re-read after all waits: a stale browser lookup is not consent
+      // to a changed grant, expired request, or another requested workspace.
+      const grant = (await tx.query<{ desktop_proof_required: boolean; desktop_host_name: string | null;
+        requested_workspace_id: string | null; expires_at: Date | string; status: string }>(
+        `SELECT desktop_proof_required, desktop_host_name, requested_workspace_id, expires_at, status
+         FROM device_authorizations WHERE user_code = $1 FOR UPDATE`, [userCode])).rows[0];
+      if (sessionExpiresAt !== undefined && sessionExpiresAt <= Date.now()) return "session_revoked";
+      if (!grant) return "not_found";
+      if (new Date(grant.expires_at).getTime() <= Date.now()) return "expired";
+      if (grant.status !== "pending") return "already_decided";
+      if (grant.desktop_proof_required && grant.requested_workspace_id &&
+          grant.requested_workspace_id !== workspace.id) return "not_member";
+      const desktopHost = input.approve && input.desktopBrowser && grant.desktop_proof_required &&
+        input.desktopConsentHost === grant.desktop_host_name ? grant.desktop_host_name : null;
+      const result = await tx.query<{ id: string }>(
+        `UPDATE device_authorizations
+            SET status = $2, approved_at = now(), approved_by_user_id = $3,
+                organization_id = $4, workspace_id = $5, updated_at = now(),
+                desktop_host_name = CASE WHEN desktop_proof_required THEN $6 ELSE desktop_host_name END,
+                desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
+                ios_consented_at = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved' THEN clock_timestamp() END,
+                -- Records that the person approved the device-access consent
+                -- page (NULL for an Inbox-only submission: the start name stays).
+                client_name = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved' AND $8::text IS NOT NULL
+                  THEN $8::text ELSE client_name END
+                ${personalColumns ? ", approved_by_personal_sign_in = $9" : ""}
+          WHERE user_code = $1 AND status = 'pending' AND expires_at > clock_timestamp()
+            AND (client_kind IS DISTINCT FROM 'ios_native' OR $2 = 'denied' OR
+              ($7::boolean AND (requested_workspace_id IS NULL OR requested_workspace_id = $5)))
+          RETURNING id`,
+        [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id,
+          desktopHost, nativeApproval, nativeApproval && input.iosDeviceConsent ? IOS_NATIVE_DEVICE_CLIENT_NAME : null,
+          ...(personalColumns ? [approverPersonal] : [])],
+      );
+      if (!result.rows[0]) return "already_decided";
+      if (nativeApproval) {
+        const liveBrowser = await tx.query(`SELECT id FROM token_sessions
+          WHERE id=$1 AND user_id=$2 AND access_token_hash=$3 AND revoked_at IS NULL
+            AND access_token_expires_at > clock_timestamp() AND $4=ANY(scopes)
+            AND desktop_exchange_challenge IS NULL`,
+        [input.sessionId, input.userId, hashSecret(input.iosBrowserAccessToken!), ACCOUNT_SCOPE]);
+        if (liveBrowser.rows.length !== 1) throw new SourceSessionEnded("iOS consent browser session ended");
+      }
+      return input.approve ? "approved" : "denied";
+    }).catch(error => {
+      if (error instanceof SourceSessionEnded) return "session_revoked" as const;
+      throw error;
+    });
   }
 
   /**
@@ -1557,11 +1854,21 @@ export class ControlPlaneStore {
    * attempt was started by GET /login (DASHBOARD_DEVICE_CLIENT), otherwise
    * BROWSER_SESSION_SCOPES. Neither browser case carries rth:acquire.
    */
-  async pollDeviceAuthorization(deviceCode: string, client: "device" | "browser" = "device"): Promise<
-    | { kind: "issued"; tokens: IssuedTokens }
+  async pollDeviceAuthorization(deviceCode: string, client: "device" | "browser" = "device", desktopCodeVerifier?: unknown, iosVerifier?: unknown): Promise<
+    | { kind: "issued"; tokens: IssuedTokens; iosWorkspaceId?: string }
     | { kind: "error"; error: string; intervalSeconds: number }
   > {
     return this.database.transaction(async (tx) => {
+      const personalColumns = await this.sharePersonalOriginAvailable(tx);
+      const proofOwner = (await tx.query<{ user_id: string; email: string; organization_id: string; workspace_id: string }>(
+        `SELECT d.approved_by_user_id AS user_id, u.email, d.organization_id, d.workspace_id
+         FROM device_authorizations d JOIN users u ON u.id = d.approved_by_user_id
+         WHERE d.device_code_hash = $1 AND (d.desktop_proof_required OR d.client_kind = 'ios_native')`, [hashSecret(deviceCode)])).rows[0];
+      if (proofOwner) {
+        await lockIdentity(tx, proofOwner.email);
+        await lockUser(tx, proofOwner.user_id);
+        await this.lockSessionParents(tx, [proofOwner.organization_id], [proofOwner.workspace_id]);
+      }
       // Lock order is grant, then device row, as connector revocation takes
       // them (revokeMcpOAuthGrantRows locks the grant, then updates device
       // rows). Read which grant approved this request without a lock, share-
@@ -1584,9 +1891,20 @@ export class ControlPlaneStore {
         organization_id: string | null;
         workspace_id: string | null;
         approved_by_oauth_grant_id: string | null;
+        desktop_proof_required: boolean;
+        desktop_code_challenge: string | null;
+        desktop_consent_checked_at: Date | string | null;
+        desktop_host_name: string | null;
+        client_kind: string | null;
+        ios_code_challenge: string | null;
+        ios_consented_at: Date | string | null;
+        approved_by_personal_sign_in: boolean | null;
       }>(
         `SELECT id, status, client_name, interval_seconds, last_polled_at, expires_at,
-                approved_by_user_id, organization_id, workspace_id, approved_by_oauth_grant_id
+                approved_by_user_id, organization_id, workspace_id, approved_by_oauth_grant_id,
+                desktop_proof_required, desktop_code_challenge, desktop_consent_checked_at, desktop_host_name,
+                client_kind, ios_code_challenge, ios_consented_at,
+                ${personalColumns ? "approved_by_personal_sign_in" : "false AS approved_by_personal_sign_in"}
            FROM device_authorizations
           WHERE device_code_hash = $1 FOR UPDATE`,
         [hashSecret(deviceCode)],
@@ -1595,6 +1913,21 @@ export class ControlPlaneStore {
       if (!row) return { kind: "error", error: "invalid_grant", intervalSeconds: 5 };
       const fail = (error: string, intervalSeconds = row.interval_seconds) =>
         ({ kind: "error" as const, error, intervalSeconds });
+      if (desktopCodeVerifier !== undefined && iosVerifier !== undefined) return fail("invalid_grant");
+      if (row.desktop_proof_required) {
+        if (client !== "device" || !row.desktop_code_challenge ||
+            !desktopDeviceProofMatches(row.desktop_code_challenge, desktopCodeVerifier)) return fail("invalid_grant");
+      } else if (desktopCodeVerifier !== undefined) {
+        // Never downgrade a proof-bearing exchange to an unbound grant.
+        return fail("invalid_grant");
+      }
+      const iosNative = row.client_kind === IOS_NATIVE_CLIENT;
+      // A proof-bearing exchange must not collect an unbound request written
+      // by an older start handler that ignored the native binding.
+      if (!iosNative && iosVerifier !== undefined) return fail("invalid_grant");
+      if (iosNative && (row.desktop_proof_required || client !== "device" || !matchesIosDeviceVerifier(row.ios_code_challenge, iosVerifier))) {
+        return fail("invalid_grant");
+      }
       if (row.status === "consumed") return fail("invalid_grant");
       if (row.status === "denied") return fail("access_denied");
       if (row.status === "expired" || new Date(row.expires_at).getTime() <= Date.now()) {
@@ -1625,10 +1958,22 @@ export class ControlPlaneStore {
       if (!row.approved_by_user_id || !row.organization_id || !row.workspace_id) {
         return fail("invalid_grant");
       }
+      if (row.desktop_proof_required && !row.desktop_consent_checked_at) return fail("invalid_grant");
+      if ((row.desktop_proof_required || iosNative) && (!proofOwner ||
+          proofOwner.user_id !== row.approved_by_user_id || proofOwner.organization_id !== row.organization_id ||
+          proofOwner.workspace_id !== row.workspace_id)) return fail("authorization_pending");
+      if (row.desktop_proof_required || iosNative) {
+        const member = await tx.query(
+          `SELECT 1 FROM organization_memberships m JOIN workspaces w ON w.organization_id=m.organization_id
+           WHERE m.user_id=$1 AND m.organization_id=$2 AND w.id=$3`,
+          [row.approved_by_user_id, row.organization_id, row.workspace_id]);
+        if (!member.rows[0]) return fail("access_denied");
+      }
       // A device approve_relay_device approved is collected only while its
       // connector is live, serialized with that connector's revocation. An
       // approval that landed between the unlocked read and the row lock has a
       // grant this transaction did not lock: refuse rather than mint past it.
+      if (iosNative && (!row.ios_consented_at || row.approved_by_oauth_grant_id)) return fail("invalid_grant");
       if (row.approved_by_oauth_grant_id !== linkedGrant) return fail("authorization_pending");
       if (row.approved_by_oauth_grant_id && !grantLive) {
         await tx.query("UPDATE device_authorizations SET status = 'denied', updated_at = now() WHERE id = $1 AND status = 'approved'", [row.id]);
@@ -1642,15 +1987,24 @@ export class ControlPlaneStore {
       }, {
         scopes: client === "browser"
           ? (row.client_name === DASHBOARD_DEVICE_CLIENT ? ACCOUNT_SCOPES : BROWSER_SESSION_SCOPES)
-          : DEVICE_SCOPES,
+          : iosNative
+            // Only a grant approved on the page that disclosed device access
+            // gets it; one approved under the Inbox-only page stays Inbox-only.
+            ? (row.client_name === IOS_NATIVE_DEVICE_CLIENT_NAME ? IOS_NATIVE_SCOPES : [IOS_NATIVE_INBOX_SCOPE])
+            : DEVICE_SCOPES,
+        ...(row.desktop_proof_required && row.desktop_host_name
+          ? { desktopHostName: row.desktop_host_name, desktopVerified: true } : {}),
+        nonPersonalSignIn: row.approved_by_personal_sign_in !== true,
       });
       await tx.query(
         `UPDATE device_authorizations
-            SET status = 'consumed', api_token_session_id = $2, updated_at = now()
+            SET status = 'consumed', api_token_session_id = $2, updated_at = now(),
+                desktop_proof_verified_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
+                ios_verified_at = CASE WHEN $3::boolean THEN clock_timestamp() END
           WHERE id = $1 AND status = 'approved'`,
-        [row.id, tokens.sessionId],
+        [row.id, tokens.sessionId, iosNative],
       );
-      return { kind: "issued", tokens };
+      return { kind: "issued", tokens, ...(iosNative ? { iosWorkspaceId: row.workspace_id } : {}) };
     });
   }
 
@@ -1668,8 +2022,21 @@ export class ControlPlaneStore {
     }
   }
 
-  async authenticateAccessToken(token: string): Promise<Principal | null> {
+  async authenticateAccessToken(
+    token: string,
+    options: { allowIosNative?: boolean; allowGuest?: boolean } = {},
+  ): Promise<Principal | null> {
     const principal = await this.lookupAccessToken(token);
+    // Guests are denied by default: a caller that passes allowGuest must
+    // confine them itself (src/auth/guest-access.ts).
+    if (principal?.role === "guest" && !options.allowGuest) return null;
+    // Inbox-only credentials (issued under the Inbox-only consent) must opt
+    // into a matching authority adapter. Legacy person routes otherwise treat
+    // every authenticated owner/admin as an account-capable session, even
+    // when no CLI scope was issued. A native session issued under the device
+    // consent carries the device scopes and authenticates like one; Owner
+    // Inbox admission stays with the native adapter's exact live proof.
+    if (principal && iosInboxOnlySession(principal.scopes) && !options.allowIosNative) return null;
     if (principal) this.notifyAuthenticated(principal);
     return principal;
   }
@@ -1679,13 +2046,15 @@ export class ControlPlaneStore {
     // MCP facade and at introspection; every person-session gate refuses it
     // by shape (docs/staff-read-grants.md).
     if (token.startsWith("sh_sr_")) return null;
+    const personalColumns = await this.sharePersonalOriginAvailable();
     const result = await this.database.query<TokenContextRow>(
       `SELECT s.id AS session_id, s.token_family_id, s.user_id, u.email,
               u.name AS user_name, s.organization_id, o.name AS organization_name,
               s.workspace_id, w.name AS workspace_name, m.role, s.scopes,
               (s.desktop_exchange_challenge IS NOT NULL AND s.desktop_exchanged_at IS NULL) AS pending_handoff,
               (s.desktop_exchange_challenge IS NOT NULL) AS handoff,
-              s.provisioned_by_token_id, s.desktop_host_name
+              s.provisioned_by_token_id, s.desktop_host_name,
+              ${personalColumns ? "s.non_personal_sign_in" : "false AS non_personal_sign_in"}
          FROM token_sessions s
          JOIN users u ON u.id = s.user_id
          JOIN organizations o ON o.id = s.organization_id
@@ -1717,6 +2086,8 @@ export class ControlPlaneStore {
       pendingHandoff: row.pending_handoff === true,
       handoff: row.handoff === true,
       ...(row.provisioned_by_token_id ? { provisionedByTokenId: row.provisioned_by_token_id } : {}),
+      ...(personalColumns ? { nonPersonalSignIn: row.non_personal_sign_in }
+        : this.sharePersonalOriginRequired ? { nonPersonalSignIn: true } : {}),
       ...(row.desktop_host_name ? { desktopHostName: row.desktop_host_name } : {}),
     };
   }
@@ -1871,9 +2242,13 @@ export class ControlPlaneStore {
     workspaceId: string;
     codeChallenge: string;
     consentedHostName?: string;
+    /** The browser session the handoff is issued from; rechecked under the identity lock. */
+    sourceSessionId?: string;
   }): Promise<IssuedTokens> {
-    return this.database.transaction((tx) =>
-      this.issueTokens(tx, {
+    return this.database.transaction(async (tx) => {
+      const nonPersonal = input.sourceSessionId !== undefined
+        ? await this.fenceSourceSession(tx, input.userId, input.sourceSessionId, input) : false;
+      return this.issueTokens(tx, {
         userId: input.userId,
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
@@ -1884,7 +2259,66 @@ export class ControlPlaneStore {
         desktopExchangeChallenge: input.codeChallenge,
         scopes: DESKTOP_SCOPES,
         desktopHostName: input.consentedHostName,
-      }));
+        nonPersonalSignIn: nonPersonal,
+      });
+    });
+  }
+
+  /**
+   * Takes the person's identity lock, which every membership addition takes
+   * before its insert, then requires the source session to be live
+   * (SourceSessionEnded otherwise). A session derived from it then either
+   * commits before a join whose trigger revokes every session of the person
+   * (migration 0112), so the trigger revokes it too, or sees the source
+   * session revoked.
+   *
+   * The source row is then locked FOR UPDATE: a revocation that takes no
+   * identity lock (store.revoke, a sign-out) either commits first, and this
+   * re-read finds the row revoked, or waits until the derived session has
+   * been issued from a source that was still live. Lock order: identity
+   * advisory lock, then this one session row; no key row is taken, so it
+   * cannot invert #438's key-before-session order.
+   */
+  private async fenceSourceSession(
+    tx: SqlExecutor,
+    userId: string,
+    sessionId: string,
+    target: { organizationId: string; workspaceId: string },
+  ): Promise<boolean> {
+    const personalColumns = await this.sharePersonalOriginAvailable(tx);
+    const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [userId]);
+    if (!person.rows[0]) throw new SourceSessionEnded("source session ended");
+    await lockIdentity(tx, person.rows[0].email);
+    // Parents before the session row (lock order: src/tenancy.ts): a removal
+    // of the source or target membership, or a deletion of either workspace,
+    // either finishes first or waits for this issuance; it never holds a
+    // parent this transaction then needs while waiting on the source row.
+    const source = (await tx.query<{ organization_id: string; workspace_id: string }>(
+      "SELECT organization_id, workspace_id FROM token_sessions WHERE id = $1 AND user_id = $2", [sessionId, userId])).rows[0];
+    if (!source) throw new SourceSessionEnded("source session ended");
+    await this.lockSessionParents(tx, [source.organization_id, target.organizationId], [source.workspace_id, target.workspaceId]);
+    const live = await tx.query<{ non_personal_sign_in: boolean }>(
+      `SELECT (${personalColumns ? "non_personal_sign_in OR" : ""}
+          provisioned_by_token_id IS NOT NULL OR desktop_exchange_challenge IS NOT NULL) AS non_personal_sign_in
+        FROM token_sessions
+        WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND access_token_expires_at > now()
+        FOR UPDATE`,
+      [sessionId, userId],
+    );
+    if (!live.rows[0]) throw new SourceSessionEnded("source session ended");
+    return !personalColumns || live.rows[0].non_personal_sign_in === true;
+  }
+
+  /**
+   * Steps 3 and 5 of the lock order (src/tenancy.ts) for a transaction that
+   * locks or writes a session: the organization advisory locks in id order,
+   * then share locks on the workspace rows in id order. Removal and
+   * membership writers take the organization lock before that organization's
+   * rows; workspace deletion locks its workspace rows FOR UPDATE.
+   */
+  private async lockSessionParents(tx: SqlExecutor, organizationIds: string[], workspaceIds: string[]): Promise<void> {
+    for (const organizationId of [...new Set(organizationIds)].sort()) await lockOrganization(tx, organizationId);
+    await tx.query("SELECT id FROM workspaces WHERE id = ANY($1::uuid[]) ORDER BY id FOR SHARE", [[...new Set(workspaceIds)]]);
   }
 
   /**
@@ -1933,6 +2367,7 @@ export class ControlPlaneStore {
     challengeMatches: (challenge: string) => boolean,
   ): Promise<IssuedTokens | null> {
     return this.database.transaction(async (tx) => {
+      const personalColumns = await this.sharePersonalOriginAvailable(tx);
       const found = await tx.query<{
         id: string;
         user_id: string;
@@ -1942,9 +2377,12 @@ export class ControlPlaneStore {
         desktop_exchange_challenge: string | null;
         scopes: string[];
         desktop_host_name: string | null;
+        non_personal_sign_in: boolean;
       }>(
         `SELECT id, user_id, organization_id, workspace_id, token_family_id,
-                desktop_exchange_challenge, scopes, desktop_host_name
+                desktop_exchange_challenge, scopes, desktop_host_name,
+                (${personalColumns ? "non_personal_sign_in OR" : ""}
+                  provisioned_by_token_id IS NOT NULL) AS non_personal_sign_in
            FROM token_sessions
           WHERE access_token_hash = $1 AND revoked_at IS NULL
             AND desktop_exchanged_at IS NULL AND desktop_exchange_challenge IS NOT NULL
@@ -1976,6 +2414,7 @@ export class ControlPlaneStore {
         scopes: row.scopes,
         // Proven: consented host on the handoff plus the S256 verifier now.
         ...(row.desktop_host_name ? { desktopHostName: row.desktop_host_name, desktopVerified: true } : {}),
+        nonPersonalSignIn: !personalColumns || row.non_personal_sign_in,
       });
     });
   }
@@ -2056,6 +2495,7 @@ export class ControlPlaneStore {
           desktopHostName: input.desktopHostName,
           desktopVerified: row.mcp_consent === "admin",
           provisionedByTokenId: row.id,
+          nonPersonalSignIn: true,
         });
       } catch (error) {
         if (error instanceof OrganizationBoundaryError) return { ok: false as const, keyId: row.id };
@@ -2106,14 +2546,19 @@ export class ControlPlaneStore {
     organizationId: string;
     workspaceId: string;
     tokenFamilyId: string;
+    /** The presenting Desktop session; rechecked under the identity lock. */
+    sourceSessionId?: string;
   }): Promise<IssuedTokens> {
-    return this.database.transaction((tx) =>
-      this.issueTokens(tx, {
+    return this.database.transaction(async (tx) => {
+      const nonPersonal = input.sourceSessionId !== undefined
+        ? await this.fenceSourceSession(tx, input.userId, input.sourceSessionId, input) : false;
+      return this.issueTokens(tx, {
         userId: input.userId,
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
         label: DESKTOP_SESSION_LABEL,
-      }, { tokenFamilyId: input.tokenFamilyId, scopes: DESKTOP_SCOPES }));
+      }, { tokenFamilyId: input.tokenFamilyId, scopes: DESKTOP_SCOPES, nonPersonalSignIn: nonPersonal });
+    });
   }
 
   /**
@@ -2127,31 +2572,51 @@ export class ControlPlaneStore {
     workspaceId: string;
   }): Promise<IssuedTokens | null> {
     return this.database.transaction(async (tx) => {
-      const current = await tx.query<{ label: string | null; token_family_id: string }>(
-        `SELECT label, token_family_id FROM token_sessions
+      const personalColumns = await this.sharePersonalOriginAvailable(tx);
+      // The person's identity lock first, as every membership addition takes
+      // it before its insert: a join whose trigger revokes this person's
+      // sessions (migration 0112) then never waits on this session row while
+      // this switch waits on the users row that join already locked.
+      const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [input.userId]);
+      if (!person.rows[0]) return null;
+      await lockIdentity(tx, person.rows[0].email);
+      // Parents before the session row (lock order: src/tenancy.ts).
+      const parents = (await tx.query<{ source_org: string; source_ws: string; target_org: string | null }>(
+        `SELECT s.organization_id AS source_org, s.workspace_id AS source_ws,
+                (SELECT organization_id FROM workspaces WHERE id = $3) AS target_org
+           FROM token_sessions s WHERE s.id = $1 AND s.user_id = $2`,
+        [input.sessionId, input.userId, input.workspaceId])).rows[0];
+      if (!parents?.target_org) return null;
+      await this.lockSessionParents(tx, [parents.source_org, parents.target_org], [parents.source_ws, input.workspaceId]);
+      // The target membership (step 5) before the source session (step 7).
+      const target = await tx.query<{ organization_id: string }>(
+        `SELECT w.organization_id
+           FROM workspaces w
+           JOIN organization_memberships m
+             ON m.organization_id = w.organization_id AND m.user_id = $2
+          WHERE w.id = $1 AND ${GUEST_WORKSPACE}
+          FOR SHARE OF m`,
+        [input.workspaceId, input.userId],
+      );
+      const organizationId = target.rows[0]?.organization_id;
+      if (!organizationId) return null;
+      const current = await tx.query<{ label: string | null; token_family_id: string; non_personal_sign_in: boolean }>(
+        `SELECT label, token_family_id,
+          (${personalColumns ? "non_personal_sign_in OR" : ""}
+            provisioned_by_token_id IS NOT NULL OR desktop_exchange_challenge IS NOT NULL) AS non_personal_sign_in
+          FROM token_sessions
           WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND $3 = ANY(scopes)
           FOR UPDATE`,
         [input.sessionId, input.userId, ACCOUNT_SCOPE],
       );
       const session = current.rows[0];
       if (!session) return null;
-      const target = await tx.query<{ organization_id: string }>(
-        `SELECT w.organization_id
-           FROM workspaces w
-           JOIN organization_memberships m
-             ON m.organization_id = w.organization_id AND m.user_id = $2
-          WHERE w.id = $1
-          FOR SHARE OF m`,
-        [input.workspaceId, input.userId],
-      );
-      const organizationId = target.rows[0]?.organization_id;
-      if (!organizationId) return null;
       const tokens = await this.issueTokens(tx, {
         userId: input.userId,
         organizationId,
         workspaceId: input.workspaceId,
         label: session.label,
-      }, { scopes: ACCOUNT_SCOPES });
+      }, { scopes: ACCOUNT_SCOPES, nonPersonalSignIn: !personalColumns || session.non_personal_sign_in });
       await tx.query(
         `UPDATE token_sessions
             SET revoked_at = now(), revoked_reason = 'workspace_switch', updated_at = now()
@@ -2186,7 +2651,7 @@ export class ControlPlaneStore {
           WHERE organization_id = $1 AND user_id = $2 FOR SHARE`,
         [input.organizationId, input.userId],
       );
-      if (!member.rows[0]) {
+      if (!member.rows[0] || member.rows[0].role === "guest") {
         throw new NodeClaimError(403, "Only an active member of this workspace's organization can claim its nodes.");
       }
       const existing = await tx.query<{ workspace_id: string; user_id: string; relaycast_workspace_id: string }>(
@@ -2207,8 +2672,8 @@ export class ControlPlaneStore {
       }
       await tx.query(
         `INSERT INTO fleet_node_owners
-          (id, workspace_id, organization_id, relaycast_workspace_id, node_id, node_name, user_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          (id, workspace_id, organization_id, relaycast_workspace_id, node_id, node_name, user_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())`,
         [randomUUID(), input.workspaceId, input.organizationId, input.relaycastWorkspaceId,
           input.nodeId, input.nodeName, input.userId],
       );
@@ -2274,6 +2739,65 @@ export class ControlPlaneStore {
   }
 
   /**
+   * POST /cloud/api/auth/logout: ends the one browser session whose access
+   * token the cookie carries. The row holds both the access and the refresh
+   * hash, so both die together; the person's other sessions (other browsers,
+   * CLI, Desktop, MCP grants) are untouched.
+   *
+   * Only a browser session is revoked (BROWSER_SESSION_SQL). A CLI, Desktop,
+   * enrollment or other token presented as the cookie is left alone, so a
+   * page cannot end a person's other devices by planting their token.
+   *
+   * The person's user lock is taken before the revoke, the lock the Cloud
+   * bridge sign-in holds while it reads the signed-out fence: a bridge
+   * sign-in either commits before this sign-out or sees its fence.
+   *
+   * Returns null when the token names no live browser session (already
+   * signed out, unknown, forged, or not a browser session).
+   */
+  async revokeBrowserSession(accessToken: string): Promise<{
+    sessionId: string;
+    userId: string;
+    organizationId: string;
+    workspaceId: string;
+  } | null> {
+    const hash = hashSecret(accessToken);
+    return this.database.transaction(async (tx) => {
+      const owner = await tx.query<{ user_id: string }>(
+        "SELECT user_id FROM token_sessions WHERE access_token_hash = $1 AND revoked_at IS NULL",
+        [hash],
+      );
+      const userId = owner.rows[0]?.user_id;
+      if (!userId) return null;
+      await lockUser(tx, userId);
+      const result = await tx.query<{ id: string; user_id: string; organization_id: string; workspace_id: string }>(
+        `UPDATE token_sessions
+            SET revoked_at = now(), revoked_reason = 'signed_out', updated_at = now()
+          WHERE access_token_hash = $1 AND user_id = $2 AND revoked_at IS NULL
+            AND ${BROWSER_SESSION_SQL}
+          RETURNING id, user_id, organization_id, workspace_id`,
+        [hash, userId, ACCOUNT_SCOPES],
+      );
+      const row = result.rows[0];
+      if (!row) return null;
+      await revokeSessionDeviceCredentials(tx, [row.id]);
+      await recordAudit(tx, {
+        organizationId: row.organization_id,
+        workspaceId: row.workspace_id,
+        actor: { kind: "user", userId: row.user_id },
+        action: "session.signed_out",
+        target: `session=${row.id}`,
+      });
+      return {
+        sessionId: row.id,
+        userId: row.user_id,
+        organizationId: row.organization_id,
+        workspaceId: row.workspace_id,
+      };
+    });
+  }
+
+  /**
    * Revokes every live session of a person (browser, CLI and Desktop token
    * sessions, and MCP OAuth grants) and deletes the Desktop relay identity
    * tokens they synced, e.g. after a password reset. Workspace API keys
@@ -2285,6 +2809,8 @@ export class ControlPlaneStore {
     executor: SqlExecutor,
     userId: string,
     reason: string,
+    /** One sign-in (token family) to leave signed in: the one that changed the password. */
+    keepTokenFamilyId: string | null = null,
   ): Promise<{ sessions: number; mcpGrants: number; desktopRelayIdentities: number }> {
     // The user lock comes first, before any row is changed: it is the lock
     // order (identity, user, organizations in id order) every writer of
@@ -2295,8 +2821,9 @@ export class ControlPlaneStore {
       `UPDATE token_sessions
           SET revoked_at = now(), revoked_reason = $2, updated_at = now()
         WHERE user_id = $1 AND revoked_at IS NULL
+          AND ($3::uuid IS NULL OR token_family_id <> $3::uuid)
         RETURNING id`,
-      [userId, reason],
+      [userId, reason, keepTokenFamilyId],
     );
     await revokeSessionDeviceCredentials(executor, sessions.rows.map((row) => row.id));
     // The web device is shared by all of the person's browser sessions, so it
@@ -2314,6 +2841,14 @@ export class ControlPlaneStore {
     // revoked at Relaycast (no revocation path exists for them here).
     const desktopRelayIdentities = await executor.query<{ id: string }>(
       "DELETE FROM desktop_relay_identities WHERE user_id = $1 RETURNING id",
+      [userId],
+    );
+    const spawnedClaudeActors = await executor.query<{ agent_id: string }>(
+      "DELETE FROM spawned_claude_actors WHERE user_id = $1 RETURNING agent_id",
+      [userId],
+    );
+    const spawnedDesktopActors = await executor.query<{ agent_id: string }>(
+      "DELETE FROM spawned_desktop_actors WHERE user_id = $1 RETURNING agent_id",
       [userId],
     );
     // MCP OAuth grants go through the MCP store's revoker so each grant's
@@ -2335,7 +2870,7 @@ export class ControlPlaneStore {
     for (const { id } of grants.rows) {
       if (await revokeMcpOAuthGrantRows(executor, id, reason, now)) mcpGrants += 1;
     }
-    return { sessions: sessions.rows.length, mcpGrants, desktopRelayIdentities: desktopRelayIdentities.rows.length };
+    return { sessions: sessions.rows.length, mcpGrants, desktopRelayIdentities: desktopRelayIdentities.rows.length + spawnedDesktopActors.rows.length + spawnedClaudeActors.rows.length };
   }
 
   /**
@@ -2363,6 +2898,62 @@ export class ControlPlaneStore {
       [userId],
     );
     return { deviceAuthorizations: devices.rows.length, mcpCodes: codes.rows.length };
+  }
+
+  /**
+   * A credential change (the person changed their own password): ends every
+   * session, MCP grant and pending authorization of the person except the
+   * calling sign-in (keepTokenFamilyId), including one a concurrent device
+   * poll, Desktop handoff exchange or enrollment-key exchange is issuing at
+   * this moment. It also revokes every unrevoked Desktop enrollment key bound
+   * to the person (self- or admin-minted), so none can mint a session later.
+   * Workspace tokens of other purposes are not bound to a person and stay.
+   *
+   * Such an issuer holds a row lock (the device_authorizations row, or the
+   * handoff token_sessions row, or the workspace_api_tokens key row) while it
+   * inserts its new session. Keys are revoked first (waiting on a key
+   * exchange in flight), then the first pass cannot see an uncommitted poll or
+   * handoff insert; voiding the approvals waits on those row locks, so by the
+   * time it returns every racing issuer has either committed (its session is
+   * visible) or will find the approval expired, the handoff revoked or the key
+   * revoked once it gets the lock. The second
+   * pass, a new statement, revokes whatever the racers committed. The lock
+   * order is key rows, then sessions and grants, then device rows: the same
+   * key-before-session order as an explicit key revocation
+   * (ApiTokenStore.revokeIn), and no conflict with a poll (grant, then device
+   * row) or a key exchange (key row only; the user and identity locks are
+   * advisory and neither takes them).
+   */
+  async revokeForCredentialChange(
+    tx: SqlExecutor,
+    userId: string,
+    reason: string,
+    keepTokenFamilyId: string | null,
+  ): Promise<{ sessions: number; mcpGrants: number; desktopRelayIdentities: number; deviceAuthorizations: number; mcpCodes: number; enrollmentKeys: number }> {
+    // The user lock before any row (lock order: src/tenancy.ts): membership
+    // removal holds it while its hook revokes this person's enrollment keys,
+    // so taking a key row first and the user lock second (inside
+    // revokeAllForUser) would deadlock against a removal.
+    await lockUser(tx, userId);
+    // Keys first: ApiTokenStore.revokeIn locks a key row, then the sessions it
+    // provisioned. Taking sessions before keys here would deadlock against it.
+    const keys = await tx.query<{ id: string }>(
+      `UPDATE workspace_api_tokens
+          SET revoked_at = now(), revoked_by_user_id = $1
+        WHERE user_id = $1 AND purpose = 'desktop-enrollment' AND revoked_at IS NULL
+        RETURNING id`,
+      [userId],
+    );
+    const first = await this.revokeAllForUser(tx, userId, reason, keepTokenFamilyId);
+    const pending = await this.voidPendingAuthorizationsForUser(tx, userId);
+    const second = await this.revokeAllForUser(tx, userId, reason, keepTokenFamilyId);
+    return {
+      sessions: first.sessions + second.sessions,
+      mcpGrants: first.mcpGrants + second.mcpGrants,
+      desktopRelayIdentities: first.desktopRelayIdentities + second.desktopRelayIdentities,
+      ...pending,
+      enrollmentKeys: keys.rows.length,
+    };
   }
 
   private async upsertUser(
@@ -2452,8 +3043,10 @@ export class ControlPlaneStore {
       desktopVerified?: boolean;
       /** A desktop-enrollment key's id (token_sessions.provisioned_by_token_id). */
       provisionedByTokenId?: string;
+      nonPersonalSignIn?: boolean;
     },
   ): Promise<IssuedTokens> {
+    const personalColumns = await this.sharePersonalOriginAvailable(tx);
     const context = await tx.query<{ valid: boolean }>(
       `SELECT true AS valid
          FROM organizations o
@@ -2479,9 +3072,9 @@ export class ControlPlaneStore {
         (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
          access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at,
          desktop_exchange_challenge, desktop_host_name, desktop_verified_at,
-         provisioned_by_token_id)
+         provisioned_by_token_id${personalColumns ? ", non_personal_sign_in" : ""})
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-               CASE WHEN $14::boolean THEN now() ELSE NULL END, $15)`,
+               CASE WHEN $14::boolean THEN now() ELSE NULL END, $15${personalColumns ? ", $16" : ""})`,
       [
         sessionId,
         options.tokenFamilyId ?? randomUUID(),
@@ -2498,6 +3091,7 @@ export class ControlPlaneStore {
         options.desktopHostName ?? null,
         options.desktopVerified === true,
         options.provisionedByTokenId ?? null,
+        ...(personalColumns ? [options.nonPersonalSignIn === true] : []),
       ],
     );
     return {

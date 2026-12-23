@@ -1,15 +1,19 @@
+import { claudeSigner, toolUseId } from "./support/claude-signer.js";
 import assert from "node:assert/strict";
+import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
+import { hashSecret } from "../src/crypto.js";
 import { createHash, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { SqlExecutor } from "../src/database.js";
 import { desktopCallContext } from "../src/mcp/desktop-call.js";
 import { bindDesktopSession } from "../src/messaging/desktop-identities.js";
 import { copilotDesktopSetup, desktopSecret, identitiesPath, installationId, MCP_PATH, tokensPath } from "./support/copilot-desktop.js";
 import { request } from "./support/harness.js";
 
-async function fixture(t: TestContext, provider = false, withSender = true) {
-  const env = await copilotDesktopSetup(t);
+async function fixture(t: TestContext, provider = false, withSender = true, approvalsPageEnabled = false, multi = false) {
+  const env = await copilotDesktopSetup(t, {}, undefined, { approvalsPageEnabled }, undefined, multi ? "multi" : "single");
   const parent = await env.desktopSignIn({ hostName: "sf-mini" });
   const sourceId = randomUUID();
   const sid = randomUUID();
@@ -30,6 +34,9 @@ async function fixture(t: TestContext, provider = false, withSender = true) {
   const synced = await sync(withSender ? undefined : [identity(original, "codex")]);
   assert.equal(synced.status, 200, synced.raw);
   assert.equal(synced.body.synced, withSender ? 2 : 1);
+  if (multi) {
+    await env.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Second tenant')", [randomUUID()]);
+  }
   let bearer = parent.accessToken;
   if (provider) {
     bearer = desktopSecret();
@@ -61,6 +68,220 @@ function error(result: Record<string, any>): string {
   assert.equal(result.isError, true, JSON.stringify(result));
   return result.content[0].text;
 }
+
+async function spawnedFixture(t: TestContext, provider=true) {
+  const f = await fixture(t, provider, false, true);
+  const node = "node_worker";
+  const worker = f.env.world.addAgent("spawned-worker");
+  const thread = randomUUID();
+  const scoped = { ...f.identity(worker, "codex", thread), spawn_node_id: node };
+  let tokenProofs = 0;
+  const handle = f.env.world.handle;
+  f.env.world.handle = async (...args) => {
+    const [method, path, , token] = args;
+    const result = await handle(...args);
+    if (method !== "GET" || !result || result.status !== 200) return result;
+    const body = result.body as { ok: boolean; data: Record<string, unknown> };
+    if (path === "/v1/agent" && token === worker.token) {
+      tokenProofs++;
+      return { ...result, body: { ...body, data: { ...body.data, workspace_id: "rw_primary" } } };
+    }
+    if (path === `/v1/agents/${worker.name}`) {
+      return { ...result, body: { ...body, data: { ...body.data, origin_node_id: node } } };
+    }
+    return result;
+  };
+  const ordinary = f.identity(f.original, "codex");
+  const unclaimed = await f.sync([ordinary, scoped]);
+  assert.equal(unclaimed.body.synced, 1);
+  assert.deepEqual(unclaimed.body.skipped, [{ agent_id: worker.id, reason: "not_owned" }]);
+  const claimId = randomUUID();
+  await f.env.database.query(`INSERT INTO fleet_node_owners
+    (id, workspace_id, organization_id, relaycast_workspace_id, node_id, node_name, user_id)
+    SELECT $1, id, organization_id, relaycast_workspace_id, $2, 'test-node', $3 FROM workspaces WHERE id=$4`,
+  [claimId, node, f.env.ownerId, f.env.workspaceId]);
+  assert.equal((await f.sync([ordinary, scoped])).body.synced, 2);
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_identities WHERE agent_remote_id=$1", [worker.id])).rows.length, 0);
+
+  return { ...f, worker, thread, claimId, scoped, ordinary, tokenProofs: () => tokenProofs };
+}
+
+test("a revoked Desktop sign-in cannot restore a worker after remote verification", async t => {
+  const f = await spawnedFixture(t);
+  const handle = f.env.world.handle;
+  let revoked = false;
+  f.env.world.handle = async (...params) => {
+    const response = await handle(...params);
+    if (!revoked && params[1] === "/v1/agent" && params[3] === f.worker.token) {
+      revoked = true;
+      await f.env.database.query("UPDATE token_sessions SET revoked_at=now() WHERE user_id=$1", [f.env.ownerId]);
+      await f.env.database.query("DELETE FROM spawned_desktop_actors WHERE node_claim_id=$1", [f.claimId]);
+    }
+    return response;
+  };
+  const result = await f.sync([f.ordinary, f.scoped]);
+  assert.equal(revoked, true);
+  assert.equal(result.status, 401, result.raw);
+  assert.deepEqual((await f.env.database.query("SELECT agent_id FROM spawned_desktop_actors")).rows, []);
+});
+
+const args = { question: "Which branch?", severity: "blocking", idempotency_key: "spawned-branch" };
+
+test("losing the node claim during the quota wait prevents a worker question", async t => {
+  const f = await spawnedFixture(t);
+  const db = f.env.database;
+  const transaction = db.transaction.bind(db);
+  let released = false;
+  db.transaction = <T>(run: (tx: SqlExecutor) => Promise<T>) => transaction(tx => run({
+    exec: sql => tx.exec(sql),
+    query: async <R extends Record<string, unknown>>(sql: string, parameters?: unknown[]) => {
+      const result = await tx.query<R>(sql, parameters);
+      if (!released && sql.includes("SELECT workspace_id FROM human_inbox_quota_locks")) {
+        released = true;
+        await tx.query("DELETE FROM fleet_node_owners WHERE id=$1", [f.claimId]);
+      }
+      return result;
+    },
+  }));
+  try {
+    const response = await f.call("ask_owner_question", args, f.thread);
+    assert.equal(released, true);
+    assert.match(error(response), /No current workspace owner/);
+    assert.deepEqual((await db.query("SELECT id FROM human_inbox_questions")).rows, []);
+  } finally {
+    db.transaction = transaction;
+  }
+});
+
+test("a native spawned Codex agent can ask and reply only while its node claim is live", async t => {
+  const f = await spawnedFixture(t);
+  const { worker, thread, claimId } = f;
+  const question = value(await f.call("ask_owner_question", args, thread));
+  assert.equal(question.requester.agent_id, worker.id);
+  assert.equal(question.severity, "blocking");
+  assert.equal(value(await f.call("get_owner_question", { request_id: question.request_id }, thread)).request_id, question.request_id);
+  assert.match(error(await f.call("ask_owner_question", args, randomUUID())), /not synced/);
+  assert.match(error(await f.call("set_relay_agent_card", { skills: [], description: "refuse" }, thread)), /not synced/);
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "refuse",
+    owner_approval: { actions: [{ class: "merge", target: "acme/repo#1" }] } }, thread)), /cannot relay owner approvals/);
+  const parent = f.env.world.sendAs("peer", worker.name, "Ready?");
+  const sent = value(await f.call("send_relay_message", { to: "peer", text: "Ready", reply_to: parent.message.id }, thread));
+  assert.equal(sent.from, worker.name);
+  assert.equal(sent.conversation_id, parent.conversation_id);
+  await f.env.database.query("DELETE FROM fleet_node_owners WHERE id=$1", [claimId]);
+  assert.match(error(await f.call("ask_owner_question", args, thread)), /not synced/);
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "refuse" }, thread)), /not synced/);
+});
+
+test("a spawned Codex agent can cancel only its own pending questions while its claim is live", async t => {
+  const f = await spawnedFixture(t);
+  const request = async (key: string, thread = f.thread) => value(await f.call("ask_owner_question", {
+    ...args, idempotency_key: key,
+  }, thread)).request_id as string;
+  const ownQuestion = await request("cancel-own");
+  const otherQuestion = await request("cancel-other", f.sid);
+  const cancel = (request_id: string) => f.call("cancel_owner_request", { request_id }, f.thread);
+  assert.match(error(await cancel(otherQuestion)), /not_found/);
+  assert.equal(value(await cancel(ownQuestion)).status, "cancelled");
+  assert.equal(value(await f.call("get_owner_question", { request_id: ownQuestion }, f.thread)).status, "cancelled");
+  const proofs = f.tokenProofs();
+  assert.match(error(await cancel("apq_1234ABCD")), /not_found/);
+  assert.equal(f.tokenProofs(), proofs+1, "approval lookup proves the worker once before its transaction");
+
+  const pending = await request("cancel-after-release");
+  await f.env.database.query("DELETE FROM fleet_node_owners WHERE id=$1", [f.claimId]);
+  assert.match(error(await cancel(pending)), /Request not found/);
+  const state = await f.env.database.query("SELECT cancelled_at FROM human_inbox_questions WHERE id=$1", [pending]);
+  assert.deepEqual(state.rows, [{ cancelled_at: null }]);
+});
+
+test("a scoped Codex worker joins, requests, polls and cancels only its own approvals", async t => {
+  const f=await spawnedFixture(t);
+  await f.env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true) ON CONFLICT(workspace_id) DO UPDATE SET delegation_enabled=true",[f.env.workspaceId]);
+  const actions=[{class:"config_change",target:`${f.worker.id}:approval_demo=noop`}];
+  const ask=(key:string,thread=f.thread)=>f.call("request_owner_approval",{actions,note:"TEST ONLY: no action will be taken",idempotency_key:key},thread);
+  const joined=value(await f.call("join_relay",{},f.thread));
+  assert.equal(joined.name,f.worker.name); assert.equal(joined.linked,"desktop");
+  assert.equal(value(await f.call("relay_status",{},f.thread)).address,joined.address);
+  const own=value(await ask("own-approval"));
+  assert.equal(own.requester.agent_id,f.worker.id); assert.equal(own.status,"pending"); assert.equal(own.approval_id,null);
+  assert.equal(JSON.stringify(own).includes(f.worker.token),false);
+  for (const as of [f.original.name,f.worker.name]) {
+    assert.match(error(await f.call("request_owner_approval",{actions,as},f.thread)),/not synced/);
+  }
+  assert.equal(value(await ask("own-approval")).request_id,own.request_id);
+  // Main also supports self-redemption for ordinary clients. A scoped
+  // worker must be rejected before even reading its own pending request.
+  assert.match(error(await f.call("redeem_owner_approval", {
+    request_id: own.request_id, action: actions[0],
+  }, f.thread)), /No approval request/);
+  const foreign=value(await ask("ordinary-approval",f.sid));
+  assert.match(error(await f.call("get_owner_approval_request",{request_id:foreign.request_id},f.thread)),/No approval request/);
+  assert.match(error(await f.call("cancel_owner_request",{request_id:foreign.request_id},f.thread)),/not_found/);
+  assert.equal(value(await f.call("get_owner_approval_request",{request_id:own.request_id},f.thread)).status,"pending");
+  assert.equal(value(await f.call("cancel_owner_request",{request_id:own.request_id},f.thread)).status,"cancelled");
+  assert.equal(value(await f.call("get_owner_approval_request",{request_id:own.request_id},f.thread)).status,"cancelled");
+  assert.match(error(await f.call("cancel_owner_request",{request_id:own.request_id},f.thread)),/already_decided/);
+  const pending=value(await ask("released-approval"));
+  await f.env.database.query("DELETE FROM fleet_node_owners WHERE id=$1",[f.claimId]);
+  assert.match(error(await ask("released-approval")),/not synced/);
+  assert.match(error(await f.call("get_owner_approval_request",{request_id:pending.request_id},f.thread)),/No approval request/);
+  assert.match(error(await f.call("cancel_owner_request",{request_id:pending.request_id},f.thread)),/Request not found/);
+  assert.deepEqual((await f.env.database.query("SELECT cancelled_at FROM delegation_approval_requests WHERE id=$1",[pending.request_id])).rows,[{cancelled_at:null}]);
+  assert.deepEqual((await f.env.database.query("SELECT id FROM delegation_approvals")).rows,[]);
+});
+
+for(const change of ["claim","source","credential","journal"] as const) test(`a changed ${change} after quota acquisition prevents a scoped approval insert`,async t=>{
+  const f=await spawnedFixture(t);
+  await f.env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true) ON CONFLICT(workspace_id) DO UPDATE SET delegation_enabled=true",[f.env.workspaceId]);
+  const database=f.env.database, transaction=database.transaction.bind(database);
+  let changed=false;
+  database.transaction=<T>(run:(tx:SqlExecutor)=>Promise<T>)=>transaction(tx=>run({exec:sql=>tx.exec(sql),query:async <R extends Record<string,unknown>>(sql:string,parameters?:unknown[])=>{
+    const result=await tx.query<R>(sql,parameters);
+    if(!changed && sql.includes("SELECT workspace_id FROM human_inbox_quota_locks")) {
+      changed=true;
+      if(change==="journal") await recordWorkerLaunch(tx, f, "codex", randomUUID());
+      if(change==="claim") await tx.query("DELETE FROM fleet_node_owners WHERE id=$1",[f.claimId]);
+      if(change==="source") await tx.query("UPDATE spawned_desktop_actors SET source_id=$2 WHERE node_claim_id=$1",[f.claimId,randomUUID()]);
+      if(change==="credential") await tx.query("UPDATE token_sessions SET access_token_hash=$2 WHERE workspace_id=$1 AND id IN (SELECT token_session_id FROM desktop_mcp_credentials WHERE provider='codex')",[f.env.workspaceId,hashSecret("rotated-fixture-token")]);
+    }
+    return result;
+  }}));
+  try {
+    const response=await f.call("request_owner_approval",{actions:[{class:"merge",target:"acme/repo#1"}],idempotency_key:"changed-custody"},f.thread);
+    assert.equal(changed,true); assert.match(error(response),/requester_unavailable/);
+    assert.deepEqual((await database.query("SELECT id FROM delegation_approval_requests")).rows,[]);
+  } finally {database.transaction=transaction;}
+});
+
+test("a spawned Codex owner question refuses explicit sender selection", async t => {
+  const f = await spawnedFixture(t);
+  const proofs = f.tokenProofs();
+  for (const as of [f.original.name, f.worker.name]) {
+    assert.match(error(await f.call("ask_owner_question", { ...args, as }, f.thread)), /not synced/);
+  }
+  assert.equal(f.tokenProofs(), proofs);
+  assert.deepEqual((await f.env.database.query("SELECT id FROM human_inbox_questions")).rows, []);
+  assert.equal(value(await f.call("ask_owner_question", args, f.thread)).requester.agent_id, f.worker.id);
+});
+
+test("credential changes clear spawned Codex bindings in a retained sign-in", async t => {
+  const f = await spawnedFixture(t);
+  const principal = await f.env.store.authenticateAccessToken(f.parent.accessToken);
+  assert.ok(principal);
+  assert.equal(value(await f.call("ask_owner_question", args, f.thread)).requester.agent_id, f.worker.id);
+  const revoked = await f.env.database.transaction(tx =>
+    f.env.store.revokeForCredentialChange(tx, f.env.ownerId, "password_changed", principal.tokenFamilyId));
+  assert.equal(revoked.desktopRelayIdentities, 2, "ordinary and spawned Desktop bindings are counted");
+  assert.ok(await f.env.store.authenticateAccessToken(f.parent.accessToken), "the sign-in was retained");
+  assert.deepEqual((await f.env.database.query("SELECT id FROM fleet_node_owners WHERE id=$1", [f.claimId])).rows,
+    [{ id: f.claimId }]);
+  assert.deepEqual((await f.env.database.query("SELECT agent_id FROM spawned_desktop_actors WHERE user_id=$1", [f.env.ownerId])).rows, []);
+  assert.match(error(await f.call("ask_owner_question", args, f.thread)), /not synced/);
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "refuse" }, f.thread)), /not synced/);
+  assert.equal((await f.sync([f.ordinary, f.scoped])).body.synced, 2);
+  assert.equal(value(await f.call("ask_owner_question", args, f.thread)).requester.agent_id, f.worker.id);
+});
 
 async function ordinaryClient(t: TestContext, f: Awaited<ReturnType<typeof fixture>>) {
   const accessToken = await f.env.deviceLogin();
@@ -666,4 +887,267 @@ test("rotating current sender preserves the registration row and legacy session 
   assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.current.id])).rows.length, 0);
   delete f.original.metadata.renamed_to;
   assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "renamed back" })).from, f.original.name);
+});
+
+
+for (const provider of [false, true]) {
+  test(`workspace leadership uses the current verified Codex DM sender (provider=${provider})`, async t => {
+    enableWorkspaceLeaderSelf(t);
+    const f = await fixture(t, provider);
+    f.original.status = "released";
+    Object.assign(f.original, { workspaceKey: "rk_primary" });
+    Object.assign(f.current, { workspaceKey: "rk_primary" });
+    for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
+      const receipt = value(await f.call(tool));
+      assert.equal(receipt.agent_id, f.current.id);
+      assert.notEqual(receipt.agent_id, f.original.id);
+    }
+    assert.ok(f.env.world.leaderAudit.every(event => event.agent_id === f.current.id));
+    await f.sync([f.identity(f.original, "codex")]);
+    const warning = t.mock.method(console, "warn", () => {});
+    for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
+      assert.match(error(await f.call(tool)), /sender|sync/i);
+      const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+      assert.equal(event.refusal_reason, "sender_unavailable");
+      assert.equal(event.agent_id, f.original.id);
+      assert.equal(event.agent_name, f.original.name);
+      assert.equal(event.mutation_attempted, false);
+    }
+    assert.equal(f.env.world.leaderAudit.length, 2);
+  });
+}
+
+
+for (const provider of [false, true]) {
+  test(`workspace leader audit retains the native stored actor on initial refusal (provider=${provider})`, async t => {
+    enableWorkspaceLeaderSelf(t);
+    const f = await fixture(t, provider);
+    Object.assign(f.original, { workspaceKey: "rk_primary" });
+    Object.assign(f.current, { workspaceKey: "rk_primary" });
+    const original = f.env.world.handle;
+    let reason: "identity_changed" | "released" = "identity_changed";
+    let actingSender = false;
+    t.mock.method(f.env.world, "handle", async (...args: Parameters<typeof original>) => {
+      const result = await original(...args);
+      if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== (actingSender ? f.current.token : f.original.token) || !result) return result;
+      const body = result.body as { ok: boolean; data: Record<string, unknown> };
+      return { ...result, body: { ...body, data: { ...body.data,
+        ...(reason === "released" ? { status: "released" } : { id: "replacement", name: "UNTRUSTED_OBSERVED_NAME" }),
+      } } };
+    });
+    const warning = t.mock.method(console, "warn", () => {});
+    for (const value of ["identity_changed", "released"] as const) {
+      reason = value;
+      actingSender = value === "released";
+      for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
+        assert.match(error(await f.call(tool)), /Nothing was sent/);
+        const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+        assert.equal(event.refusal_reason, reason);
+        assert.equal(event.agent_id, actingSender ? f.current.id : f.original.id);
+        assert.equal(event.agent_name, actingSender ? f.current.name : f.original.name);
+        assert.equal(event.mutation_attempted, false);
+      }
+    }
+    assert.equal(f.env.world.leaderAudit.length, 0);
+    assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);
+  });
+}
+
+for (const provider of [false, true]) {
+  test(`leadership keeps typed drift from the current Codex sender proof (provider=${provider})`, async t => {
+    enableWorkspaceLeaderSelf(t);
+    const f = await fixture(t, provider);
+    const handle = f.env.world.handle;
+    t.mock.method(f.env.world, "handle", async (...args: Parameters<typeof handle>) => {
+      const result = await handle(...args);
+      if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== f.current.token || !result) return result;
+      const body = result.body as { ok: boolean; data: Record<string, unknown> };
+      return { ...result, body: { ...body, data: { ...body.data, id: "replacement", name: "UNTRUSTED_OBSERVED_NAME" } } };
+    });
+    const warning = t.mock.method(console, "warn", () => {});
+    for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
+      assert.match(error(await f.call(tool)), /Nothing was sent/);
+      const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+      assert.equal(event.refusal_reason, "identity_changed");
+      assert.equal(event.agent_id, f.current.id);
+      assert.equal(event.agent_name, f.current.name);
+      assert.equal(event.mutation_attempted, false);
+    }
+    assert.equal(f.env.world.leaderAudit.length, 0);
+    assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);
+  });
+}
+
+test("verified_native sends from the correct Codex chat with multiple organizations", async t => {
+  const f = await fixture(t, true, true, false, true);
+  const args = { to: "peer", text: "native", expected_sender_mode: "verified_native" };
+  const sent = value(await f.call("send_relay_message", args));
+  assert.equal(sent.from_address, f.identity(f.current, "codex_sender").address);
+  error(await f.call("send_relay_message", args, randomUUID()));
+  assert.equal(f.env.world.bodies.filter(r => r.path === "/v1/dm" && r.method === "POST").length, 1);
+});
+
+test("verified_native accepts a verified Codex sender with its own as and refuses another actor", async t => {
+  const f = await fixture(t, true);
+  const args = { to: "peer", text: "native", expected_sender_mode: "verified_native" };
+  const sent = value(await f.call("send_relay_message", { ...args, as: f.original.name }));
+  assert.equal(sent.from, f.current.name);
+  assert.match(error(await f.call("send_relay_message", { ...args, as: "peer" })), /Nothing was sent/);
+  error(await f.call("send_relay_message", args, randomUUID()));
+  assert.equal(f.env.world.bodies.filter(r => r.path === "/v1/dm" && r.method === "POST").length, 1);
+});
+
+test("verified_native is advertised and refuses ordinary and header-only calls before provisioning", async t => {
+  const f = await fixture(t);
+  const { client } = await ordinaryClient(t, f);
+  const tool = (await client.listTools()).tools.find(entry => entry.name === "send_relay_message");
+  assert.ok(tool?.inputSchema.properties?.expected_sender_mode);
+  assert.match(tool.description ?? "", /OAuth connectors must omit expected_sender_mode/);
+  const args = { to: "peer", text: "guarded", expected_sender_mode: "verified_native" };
+  assert.match(error(await client.callTool({ name: "send_relay_message", arguments: args })), /no verified native/);
+  assert.match(error(await f.call("send_relay_message", args)), /Providers > Codex.*Reinstall.*restart the chat/);
+  assert.equal((await f.env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
+  assert.equal(f.env.world.bodies.some(r => r.path === "/v1/dm" && r.method === "POST"), false);
+  assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "legacy" })).from, f.current.name);
+});
+async function recordWorkerLaunch(db: SqlExecutor, f: Awaited<ReturnType<typeof spawnedFixture>>,
+  cli: "codex" | "claude", invocation: string) {
+  const { env, worker, scoped } = f;
+  await db.query(`INSERT INTO relay_spawns
+    (id,workspace_id,user_id,authority_hash,relaycast_workspace_id,actor_id,idempotency_hash,
+      request_hash,agent_name,cli,node_id,state,invocation_id,worker_id,worker_address,audit)
+    VALUES ($1,$2,$3,'private','rw_primary','launcher',$4,'request',$5,$6,$7,'ready',$8,$9,$10,'[]')`,
+    [randomUUID(),env.workspaceId,env.ownerId,randomUUID(),worker.name,cli,scoped.spawn_node_id,
+      invocation,worker.id,scoped.address]);
+}
+
+test("only the verified launch and attested Claude session can use a scoped worker", async t => {
+  const f = await spawnedFixture(t);
+  const { env, parent, sourceId, worker, scoped, thread } = f;
+  const invocation = randomUUID();
+  const node = scoped.spawn_node_id;
+  const url = identitiesPath(env.workspaceId);
+  const receipts = async () => (await request(env.origin, url + `?source_id=${sourceId}&spawn_node_id=${node}`,
+    { method: "GET", token: parent.accessToken })).body.spawn_receipts;
+  assert.deepEqual(await receipts(), []);
+  await recordWorkerLaunch(env.database, f, "claude", invocation);
+  assert.deepEqual(await receipts(), [{ relay_workspace_id: "rw_primary", invocation_id: invocation, node_id: node, agent_id: worker.id,
+    name: worker.name, address: scoped.address, kind: "claude" }]);
+  // Older live workers remain discoverable and verifiable after the recent list fills.
+  await env.database.query(`INSERT INTO relay_spawns
+    (id,workspace_id,user_id,authority_hash,relaycast_workspace_id,actor_id,idempotency_hash,
+      request_hash,agent_name,cli,node_id,state,invocation_id,worker_id,worker_address,audit,created_at)
+    SELECT gen_random_uuid(),$1,$2,'private','rw_primary','launcher','new-'||i,'request','other-'||i,
+      'codex',$3,'ready','launch-'||i,'agent-'||i,'other-'||i||'@node','[]',now()+interval '1 second'
+    FROM generate_series(1,513) i`, [env.workspaceId,env.ownerId,node]);
+  assert.equal((await receipts()).length, 512);
+  const exact = async () => (await request(env.origin,
+    url + `?source_id=${sourceId}&spawn_node_id=${node}&spawn_invocation_id=${invocation}&spawn_invocation_id=missing`,
+    { method: "GET", token: parent.accessToken })).body.spawn_receipts;
+  assert.deepEqual((await exact()).map((r: { invocation_id: string }) => r.invocation_id), [invocation]);
+  const signer = await claudeSigner();
+  const identity = { ...scoped, native_session: { kind: "claude", id: thread }, spawn_invocation_id: invocation };
+  const syncWorker = (item: object) => request(env.origin, url, { method: "PUT", token: parent.accessToken,
+    body: { source_id: sourceId, identities: [item],
+      attestation_key: { kid: signer.kid, alg: "Ed25519", public_key: signer.publicKey } } });
+  assert.equal((await syncWorker({ ...identity, spawn_invocation_id: undefined })).status, 400);
+  assert.equal((await syncWorker({ ...identity, spawn_invocation_id: randomUUID() })).body.synced, 0);
+  assert.equal((await syncWorker({ ...scoped, spawn_invocation_id: invocation })).body.synced, 0);
+  assert.equal((await syncWorker(scoped)).body.synced, 0);
+  assert.equal((await syncWorker(identity)).body.synced, 1);
+  assert.match(error(await f.call("relay_status", {}, thread)), /not synced/);
+  const bearer = desktopSecret();
+  const registered = await request(env.origin, tokensPath(env.workspaceId), {
+    method: "POST", token: parent.accessToken,
+    body: { provider: "claude", installationId: installationId(), accessToken: bearer },
+  });
+  assert.equal(registered.status, 201, registered.raw);
+  const call = async (name: string, args: object = {}) => {
+    const tuid = toolUseId();
+    const proof = await signer.sign({ tool: name, sid: thread, src: sourceId, tuid });
+    const response = await fetch(env.origin + MCP_PATH, {
+      method: "POST", headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json",
+        accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name, arguments: { ...args, _agent_relay_attestation: proof }, _meta: { "claudecode/toolUseId": tuid } } }),
+    });
+    const result = await response.json() as Record<string, any>;
+    assert.equal(response.status, 200, JSON.stringify(result));
+    return result.result;
+  };
+  assert.equal(value(await call("join_relay")).address, scoped.address);
+  assert.equal(value(await call("relay_status")).name, worker.name);
+  await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true) ON CONFLICT(workspace_id) DO UPDATE SET delegation_enabled=true",[env.workspaceId]);
+  const action = { class: "config_change", target: `${worker.id}:approval_demo=noop` };
+  const own = value(await call("request_owner_approval", { actions: [action], note: "Test only", idempotency_key: "claude-worker" }));
+  assert.equal(own.requester.agent_id, worker.id);
+  const id = { request_id: own.request_id };
+  assert.equal(value(await call("get_owner_approval_request", id)).status, "pending");
+  assert.match(error(await call("redeem_owner_approval", { ...id, action })), /No approval request/);
+  assert.equal(value(await call("cancel_owner_request", id)).status, "cancelled");
+  await env.database.query("UPDATE relay_spawns SET state='released' WHERE invocation_id=$1", [invocation]);
+  assert.deepEqual(await exact(), []);
+  assert.match(error(await call("relay_status")), /not synced/);
+  assert.equal((await syncWorker(identity)).body.synced, 0);
+  assert.deepEqual((await env.database.query("SELECT agent_id FROM spawned_claude_actors WHERE agent_id=$1", [worker.id])).rows, []);
+});
+
+
+test("a Codex launch needs its original claim and cannot inherit a replacement", async t => {
+  const f = await spawnedFixture(t);
+  const { env, scoped, thread } = f;
+  const invocation = randomUUID();
+  const identity = { ...scoped, spawn_invocation_id: invocation };
+  // Pre-migration Codex bindings have a NULL spawn_id. The appearance of
+  // a journal row must invalidate that binding without waiting for a PUT.
+  assert.equal(value(await f.call("relay_status", {}, thread)).address, scoped.address);
+  await recordWorkerLaunch(env.database, f, "codex", invocation);
+  assert.match(error(await f.call("relay_status", {}, thread)), /not synced/);
+  const sync = () => request(env.origin, identitiesPath(env.workspaceId), { method: "PUT", token: f.parent.accessToken,
+    body: { source_id: f.sourceId, identities: [identity] } });
+  assert.equal((await sync()).body.synced, 1);
+  assert.equal(value(await f.call("join_relay", {}, thread)).address, scoped.address);
+  await env.database.query("UPDATE relay_spawns SET state='releasing' WHERE invocation_id=$1", [invocation]);
+  assert.match(error(await f.call("relay_status", {}, thread)), /not synced/);
+  await env.database.query("UPDATE relay_spawns SET state='ready' WHERE invocation_id=$1", [invocation]);
+  await env.database.query("DELETE FROM fleet_node_owners WHERE id=$1", [f.claimId]);
+  await env.database.query(`INSERT INTO fleet_node_owners
+    (id, workspace_id, organization_id, relaycast_workspace_id, node_id, node_name, user_id)
+    SELECT $1, id, organization_id, relaycast_workspace_id, $2, 'new-node', $3 FROM workspaces WHERE id=$4`,
+    [randomUUID(),scoped.spawn_node_id,env.ownerId,env.workspaceId]);
+  assert.equal((await sync()).body.synced, 0);
+  assert.match(error(await f.call("relay_status", {}, thread)), /not synced/);
+});
+
+test("the same native UUID in a different provider does not suppress a scoped Codex worker", async t => {
+  const f = await spawnedFixture(t);
+  const other = { ...f.ordinary, native_session: { kind: "claude", id: f.thread } };
+  const result = await request(f.env.origin, identitiesPath(f.env.workspaceId), { method: "PUT",
+    token: f.parent.accessToken, body: { source_id: f.sourceId, identities: [other, f.scoped] } });
+  assert.equal(result.body.synced, 2, result.raw);
+  assert.equal(value(await f.call("relay_status", {}, f.thread)).address, f.scoped.address);
+});
+
+test("a replacement claim cannot inherit a launch recorded while its transaction was waiting", async t => {
+  const f = await spawnedFixture(t);
+  const { env, scoped } = f;
+  const db = env.database, transaction = db.transaction.bind(db);
+  const invocation = randomUUID();
+  await db.query("DELETE FROM fleet_node_owners WHERE id=$1", [f.claimId]);
+  // Put the journal timestamp between transaction start and claim insertion.
+  // The previous now() default would make this claim look as old as the launch.
+  db.transaction = run => transaction(async tx => {
+    await recordWorkerLaunch(tx, f, "codex", invocation);
+    await tx.query("SELECT pg_sleep(0.01)");
+    return run(tx);
+  });
+  try {
+    await env.store.claimNode({ workspaceId: env.workspaceId, organizationId: env.orgId,
+      relaycastWorkspaceId: "rw_primary", userId: env.ownerId, nodeId: scoped.spawn_node_id, nodeName: "replacement" });
+  } finally {
+    db.transaction = transaction;
+  }
+  const result = await request(env.origin, identitiesPath(env.workspaceId), { method: "PUT",
+    token: f.parent.accessToken, body: { source_id: f.sourceId, identities: [{ ...scoped, spawn_invocation_id: invocation }] } });
+  assert.equal(result.body.synced, 0, result.raw);
 });

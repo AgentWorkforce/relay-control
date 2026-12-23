@@ -1,3 +1,4 @@
+import { admissionConnectorKind } from "./connector-kind.js";
 import { revokeMcpOAuthGrantRows, revokeOrganizationMcpOAuthGrants } from "./revocations.js";
 /**
  * Cloud 1776499a mcp-oauth-store.ts: SQL/tenant-lock/token-class adaptation.
@@ -11,13 +12,14 @@ import { lockOrganization, lockUser, type TenancyMode } from "../../tenancy.js";
 import { isValidCodeVerifier, pkceS256, oidcSectorIdentifierForRedirectUri, usesGoogleConnectedAppsPersistentRefresh,
   type AuthorizationRequest, type ClientRegistrationInput, type McpAuthorizationScope,
   type OAuthErrorBody, type createMcpOAuthProtocol } from "./protocol.js";
-import { McpOAuthSessions, MCP_OAUTH_REFRESH_PREFIX, type McpOAuthIssuedPair, type McpOAuthSessionOwner } from "./sessions.js";
+import { McpOAuthSessions, MCP_OAUTH_REFRESH_PREFIX, personalSignInColumnAvailable,
+  type PersonalSignInColumn, type McpOAuthIssuedPair, type McpOAuthSessionOwner } from "./sessions.js";
 
 const CODE_TTL_SECONDS = 120;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type McpOAuthOwner = { userId: string; organizationId: string; workspaceId: string };
-export type McpOAuthConsentPrincipal = McpOAuthOwner & { agentName: string };
+export type McpOAuthConsentPrincipal = McpOAuthOwner & { agentName: string; personalSignIn?: boolean };
 export type McpOAuthClient = { clientId: string; clientName: string | null; redirectUris: string[]; createdAt: Date };
 export type McpOAuthGrant = McpOAuthOwner & { id:string;clientId:string;clientName:string|null;agentName:string;
   agentRemoteId:string|null;scopes:string[];resource:string;setupHandoffId:string|null;tokenFamilyId:string;
@@ -32,13 +34,13 @@ type GrantRow = {
   id: string; client_id: string; client_name: string | null; user_id: string; organization_id: string; workspace_id: string;
   agent_name: string; agent_remote_id: string | null; scopes: string[]; resource: string; token_family_id: string;
   setup_handoff_id: string | null; continued_at: Date | string | null; created_at: Date | string;
-  revoked_at: Date | string | null; revoked_reason: string | null;
+  revoked_at: Date | string | null; revoked_reason: string | null; chatgpt_events: boolean;
 };
 type CodeRow = {
   code_hash: string; client_id: string; user_id: string; organization_id: string; workspace_id: string;
   agent_name: string; redirect_uri: string; redirect_uri_required: boolean; code_challenge: string; scopes: string[]; resource: string;
   oidc_nonce: string | null; grant_id: string | null; issued_session_id: string | null;
-  expires_at: Date | string; consumed_at: Date | string | null;
+  expires_at: Date | string; consumed_at: Date | string | null; personal_sign_in: boolean;
 };
 export type McpOAuthTokenResponse = { access_token: string; token_type: "Bearer"; expires_in: number;
   refresh_token: string; scope: string; id_token?: string };
@@ -96,6 +98,8 @@ export class McpOAuthStore {
     issueIdToken?(input: { issuer:string; clientId:string; sectorIdentifier:string; userId:string;
       accessToken:string; nonce:string|null; now:Date }): string;
     now?: () => Date;
+    /** Probe the additive sign-in migration independently of the Share switch. */
+    personalSignInColumn?: PersonalSignInColumn;
     /** Refresh outcome sink; defaults to console info/warn. */
     logRefresh?(entry: McpOAuthRefreshLog): void;
   }) { this.sessions=new McpOAuthSessions(database,options); }
@@ -121,7 +125,7 @@ export class McpOAuthStore {
     await lockUser(tx, owner.userId);
     await lockOrganization(tx, owner.organizationId);
     const result = await tx.query(`SELECT w.id FROM workspaces w
-      JOIN organization_memberships m ON m.organization_id=w.organization_id AND m.user_id=$1
+      JOIN organization_memberships m ON m.organization_id=w.organization_id AND m.user_id=$1 AND m.role <> 'guest'
       WHERE w.id=$2 AND w.organization_id=$3
         AND ($4::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>$3)) FOR KEY SHARE OF m,w`,
     [owner.userId, owner.workspaceId, owner.organizationId, this.options.tenancyMode]);
@@ -172,13 +176,15 @@ export class McpOAuthStore {
         throw new McpOAuthContinuationError("Select the existing connection to retain its wake subscriptions and settings.");
       }
       const createdAt = this.now();
+      const personalColumn = await personalSignInColumnAvailable(this.options.personalSignInColumn, tx);
       await tx.query(`INSERT INTO mcp_oauth_authorization_codes
         (code_hash,client_id,user_id,organization_id,workspace_id,agent_name,redirect_uri,code_challenge,
-         scopes,resource,oidc_nonce,grant_id,expires_at,created_at,redirect_uri_required)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+         scopes,resource,oidc_nonce,grant_id,expires_at,created_at,redirect_uri_required${personalColumn ? ",personal_sign_in" : ""})
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15${personalColumn ? ",$16" : ""})`,
       [hashSecret(code), request.clientId, principal.userId, principal.organizationId, principal.workspaceId,
         principal.agentName, request.redirectUri, request.codeChallenge, request.scopes, request.resource,
-        request.oidcNonce, continuationGrantId ?? null, new Date(createdAt.getTime() + CODE_TTL_SECONDS * 1000), createdAt, request.redirectUriRequired ?? true]);
+        request.oidcNonce, continuationGrantId ?? null, new Date(createdAt.getTime() + CODE_TTL_SECONDS * 1000), createdAt, request.redirectUriRequired ?? true,
+        ...(personalColumn ? [principal.personalSignIn === true] : [])]);
     });
     return code;
   }
@@ -260,18 +266,24 @@ export class McpOAuthStore {
       if(!row.grant_id && continuation && matches.length) return invalidGrant("An existing connection appeared. Repeat consent and select it to retain its wake subscriptions and settings.");
       if(row.scopes.includes("openid") && !this.options.issueIdToken) throw new Error("MCP OIDC signing is not configured");
       const previous=row.grant_id?await this.grant(tx,row.grant_id):null;
+      const chatgptEvents=resourcePath==="/api/v1/mcp/relay-events"
+        && admissionConnectorKind(client,[row.redirect_uri])==="chatgpt";
+      if (previous && previous.chatgpt_events !== chatgptEvents) {
+        return invalidGrant("The continuation must use the original connector's callback.");
+      }
       const grantId=previous?.id??randomUUID(),tokenFamilyId=previous?.token_family_id??randomUUID();
       if(previous) {
         await tx.query(`UPDATE mcp_oauth_grants SET scopes=$2,setup_handoff_id=$3,continued_at=COALESCE(continued_at,$4) WHERE id=$1`,
           [grantId,row.scopes,setupHandoff(input.code),now]);
       } else {
         await tx.query(`INSERT INTO mcp_oauth_grants
-          (id,client_id,client_name,user_id,organization_id,workspace_id,agent_name,scopes,resource,setup_handoff_id,token_family_id,created_at)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          (id,client_id,client_name,user_id,organization_id,workspace_id,agent_name,scopes,resource,setup_handoff_id,token_family_id,created_at,chatgpt_events)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
         [grantId,row.client_id,client.clientName,row.user_id,row.organization_id,row.workspace_id,row.agent_name,row.scopes,row.resource,
-          setupHandoff(input.code),tokenFamilyId,now]);
+          setupHandoff(input.code),tokenFamilyId,now,chatgptEvents]);
       }
-      const tokens=await this.sessions.issue(tx,{ ...context,grantId,tokenFamilyId,scopes:row.scopes });
+      const tokens=await this.sessions.issue(tx,{ ...context,grantId,tokenFamilyId,scopes:row.scopes,
+        personalSignIn:row.personal_sign_in === true });
       await tx.query(`UPDATE mcp_oauth_authorization_codes SET consumed_at=$2,grant_id=$3,issued_session_id=$4 WHERE code_hash=$1`,
         [codeHash,now,grantId,tokens.sessionId]);
       const idToken=row.scopes.includes("openid")?this.options.issueIdToken!({ issuer:this.options.protocol.mcpOAuthIssuer(),

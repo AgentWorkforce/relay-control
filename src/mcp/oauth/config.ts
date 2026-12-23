@@ -1,3 +1,4 @@
+import {parseShepherds, type ShepherdBinding} from "../../shepherd/bindings.js";
 import { createMcpOidcIssuer, type McpOidcConfiguration } from "./oidc.js";
 import { mcpOAuthPublicOriginAllowed } from "./protocol.js";
 
@@ -10,6 +11,10 @@ export type McpOAuthConfig = {
   unavailable: null | {reason: McpOAuthUnavailableReason; detail: string};
   eventsEnabled: boolean;
   pumpEnabled: boolean;
+  /** Dedicated credential for the verified provider-to-Events publisher. */
+  providerEventsToken?: string;
+  stagingCiIntake?: string;
+  shepherds?: readonly ShepherdBinding[];
   /**
    * SELFHOST_GROK_ROUTINES_CLOUD_COPY (default off): Grok Bot routines use
    * Cloud's copied prompt, polling mode, event log and per-message wakes
@@ -45,13 +50,22 @@ class OidcUnavailable extends Error {}
 /**
  * Loads operator inputs only; it does not mount routes or start a scheduler.
  * Missing or invalid inputs do not fail start-up: they mark the flow unavailable.
- * Flag typos and the pump-without-events combination still throw.
+ * Flag typos, the pump-without-events combination and an invalid dedicated
+ * publisher credential when MCP Events is enabled still throw.
  */
 export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|undefined, publicBaseUrl?: string): McpOAuthConfig {
   const enabled=flag(env,"SELFHOST_MCP_OAUTH",true);
   const eventsEnabled=flag(env,"SELFHOST_MCP_EVENTS",false);
   const pumpEnabled=flag(env,"SELFHOST_MCP_EVENTS_PUMP",false);
   if(pumpEnabled && !eventsEnabled) throw new Error("SELFHOST_MCP_EVENTS_PUMP requires SELFHOST_MCP_EVENTS=on");
+  const providerEventsToken=enabled && eventsEnabled ? readSecret("SELFHOST_MCP_PROVIDER_EVENTS_TOKEN") : undefined;
+  if(providerEventsToken && (Buffer.byteLength(providerEventsToken)<32 || [
+    "SELFHOST_INTERNAL_TOKEN", "SELFHOST_BOOTSTRAP_TOKEN", "RELAYCONTROL_INTROSPECT_SECRET",
+    "RELAYFILE_CONTROL_BROKER_SECRET", "RELAYFILE_CONTROL_WORKSPACE_DELETE_SECRET", "RELAYCHIEF_CONTROL_RELAY_SECRET",
+    "SESSION_ERASE_API_SECRET", "SESSION_READ_API_SECRET", "SELFHOST_CUSTOMER_SUPPORT_TOKEN",
+  ].some(name=>readSecret(name)===providerEventsToken))) {
+    throw new Error("SELFHOST_MCP_PROVIDER_EVENTS_TOKEN must be a dedicated credential of at least 32 bytes");
+  }
   const grokCloudCopy=flag(env,"SELFHOST_GROK_ROUTINES_CLOUD_COPY",false);
   const grokDynamicPrompt=flag(env,"SELFHOST_GROK_DYNAMIC_PROMPT",false);
   if(grokDynamicPrompt && !grokCloudCopy) throw new Error("SELFHOST_GROK_DYNAMIC_PROMPT requires SELFHOST_GROK_ROUTINES_CLOUD_COPY=on");
@@ -62,7 +76,10 @@ export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|u
     reason="oidc_signing_key";detail=error.message;
   }
   if(publicBaseUrl!==undefined && !mcpOAuthPublicOriginAllowed(publicBaseUrl)) reason="public_url",detail="SELFHOST_PUBLIC_URL must be an HTTPS origin (or loopback HTTP) to serve OAuth";
-  return {enabled,unavailable:enabled && reason?{reason,detail}:null,eventsEnabled,pumpEnabled,grokCloudCopy,grokDynamicPrompt,oidc:reason?null:oidc};
+  return {enabled,unavailable:enabled && reason?{reason,detail}:null,eventsEnabled,pumpEnabled,grokCloudCopy,grokDynamicPrompt,
+    ...(env.SELFHOST_ENVIRONMENT==="staging" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(env.SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE??"") ? {stagingCiIntake:env.SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE} : {}),
+    ...(enabled && eventsEnabled && env.SELFHOST_REPO_SHEPHERDS ? {shepherds:parseShepherds(env.SELFHOST_REPO_SHEPHERDS)} : {}),
+    ...(providerEventsToken ? {providerEventsToken} : {}),oidc:reason?null:oidc};
 }
 
 function loadOidc(env: Env, readSecret: (name:string)=>string|undefined): McpOidcConfiguration|null {

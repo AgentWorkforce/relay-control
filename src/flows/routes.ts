@@ -3,6 +3,7 @@ import type { Principal } from "../store.js";
 import { MAX_OBJECT_BYTES, validateObjectKey } from "./objects.js";
 import {
   cleanTags,
+  enrollmentTokenResponse,
   FlowsError,
   TERMINAL_RUN_STATUSES,
   type FlowsStore,
@@ -476,17 +477,7 @@ function createInitializedFlowsHandler(deps: {
           tags: cleanTags(body.tags),
           ttlMs: typeof expiresInMinutes === "number" ? expiresInMinutes * 60_000 : undefined,
         });
-        const workerName = name ?? "<worker-name>";
-        send(response, 200, {
-          id: created.id,
-          token: created.token,
-          expiresAt: created.expiresAt,
-          createdAt: created.createdAt,
-          cloudUrl: publicBaseUrl,
-          registerCommand:
-            `agent-relay cloud worker register --token ${created.token} --name ${workerName} --base-url ${publicBaseUrl}`,
-          startCommand: `agent-relay cloud worker start --name ${workerName} --base-url ${publicBaseUrl}`,
-        });
+        send(response, 200, enrollmentTokenResponse(created, publicBaseUrl, name));
         return true;
       }
     }

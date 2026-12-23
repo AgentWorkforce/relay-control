@@ -9,6 +9,7 @@ import { APP_BASE_PATH,createMcpOAuthProtocol,mcpOAuthPublicOriginAllowed,type M
 import type { McpOAuthUnavailableReason } from "./config.js";
 import { createMcpOidcIssuer } from "./oidc.js";
 import { createMcpOAuthPublicHandlers,type McpOAuthPublicStore } from "./public-handlers.js";
+import { browserOriginsFor } from "../../site-origins.js";
 import { createMcpOAuthConsentHandlers,grokConsentName,resolveMcpConsentAccount,type McpConsentPrincipal,
   type McpConsentSession,type McpOAuthConsentStore,type AgentNameAvailability } from "./consent.js";
 
@@ -108,7 +109,7 @@ export function createMcpOAuthHttpModule<Store extends OAuthHttpStore>(deps:{
   }});
   const consent=createMcpOAuthConsentHandlers({protocol,store,resolveSession:deps.resolveSession,
     workspaceAccess:deps.workspaceAccess,checkAgentNameAvailability:deps.checkAgentNameAvailability,
-    now:()=>now().getTime()});
+    browserOrigins:browserOriginsFor(deps.config),now:()=>now().getTime()});
   const metadata=new Map(resources.flatMap(resource=>{
     const primary=new URL(protocol.protectedResourceMetadataUrl(resource)).pathname;
     const standard="/.well-known/oauth-protected-resource"+new URL(protocol.mcpResourceUrl(resource)).pathname;

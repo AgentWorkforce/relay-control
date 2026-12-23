@@ -13,6 +13,7 @@ type WakeRow = {
   event_id: string | null;
   notified_at: Date | string | null;
   wake_sent_at: Date | string | null;
+  withheld_after_move_at: Date | string | null;
   wake_attempts: number | null;
   answered_at: Date | string | null;
   last_error: string | null;
@@ -39,7 +40,7 @@ export async function routineWakeStatus(executor: SqlExecutor, input: {
 }): Promise<RoutineWakeReceipt | null> {
   const recipientIds = [...new Set(input.recipientAgentIds)];
   if (!recipientIds.length) return null;
-  const rows = (await executor.query<WakeRow>(`SELECT e.event_id,e.notified_at,e.wake_sent_at,e.wake_attempts,
+  const rows = (await executor.query<WakeRow>(`SELECT e.event_id,e.notified_at,e.wake_sent_at,e.wake_attempts,e.withheld_after_move_at,
         COALESCE(e.answered_at,a.answered_at) AS answered_at,
         r.last_error,r.next_attempt_at
       FROM mcp_oauth_grants g JOIN grok_bot_routines r ON r.grant_id=g.id
@@ -53,13 +54,14 @@ export async function routineWakeStatus(executor: SqlExecutor, input: {
   // A from-filtered or otherwise non-waking event is retained for polling but
   // must not look like a wake that is still queued.
   const eligible = rows.filter(row => row.event_id === null || row.notified_at === null
-    || row.wake_sent_at !== null || row.answered_at !== null);
+    || row.wake_sent_at !== null || row.answered_at !== null || row.withheld_after_move_at != null);
   if (!eligible.length) return null;
   const repliedAt = latest(eligible.map(row => row.answered_at));
   const wakeSentAt = latest(eligible.map(row => row.wake_sent_at));
   const retrying = eligible.filter(row => row.event_id !== null && row.notified_at === null && row.last_error !== null);
   const state: RoutineWakeReceipt["state"] = repliedAt ? "replied"
     : wakeSentAt ? "wake_sent"
+      : eligible.some(row => row.withheld_after_move_at != null) ? "failed"
       : retrying.length ? "backoff"
         : "queued";
   const nextAttemptAt = state === "backoff"
