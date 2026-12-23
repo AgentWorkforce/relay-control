@@ -84,7 +84,17 @@ async function fixture(t: test.TestContext) {
   const depart = () => store.deleteMembership(person.organizationId, person.userId,
     (tx, member) => revokeOrganizationMcpOAuthGrants(tx, member, new Date()));
   const pauseRevoker = () => pauseAt("mcp_oauth_grants", "UPDATE OF revoked_at", `OLD.id = '${grantId}'::uuid`);
-  return { store, approve, start, status, liveSessions, revoke, depart, pauseAt, pauseRevoker };
+  async function rejoin() {
+    await database.query("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES ($1,$2,'member')",
+      [person.organizationId, person.userId]);
+    const freshGrant = randomUUID();
+    await database.query(`INSERT INTO mcp_oauth_grants(id,client_id,user_id,organization_id,workspace_id,agent_name,scopes,resource,token_family_id)
+      VALUES ($1,$2,$3,$4,$5,'claude-web-rejoined',$6,$7,$8)`,
+    [freshGrant, clientId, person.userId, person.organizationId, person.workspaceId, ["relay:mcp"], `${ORIGIN}${SHARED}`, randomUUID()]);
+    return (userCode: string, webSessionId: string) => approveDeviceForWebSession(database,
+      { userCode, webSessionId, ...person, oauthGrantId: freshGrant, signedInWindowMs: REFRESH_TOKEN_TTL_MS });
+  }
+  return { database, person, store, approve, start, status, liveSessions, revoke, depart, rejoin, pauseAt, pauseRevoker };
 }
 
 /** Whether a promise settles within the window; a statement waiting on a lock does not. */
@@ -185,13 +195,13 @@ test("a poll arriving while the person leaves the organization waits and mints n
   const pause = await e.pauseRevoker();
   const departing = e.depart();
   await delay(200);
-  const polling = e.store.pollDeviceAuthorization(started.deviceCode).then(value => ({ value }), error => ({ error }));
+  const polling = e.store.pollDeviceAuthorization(started.deviceCode);
   assert.equal(await settlesWithin(polling), false);
   await pause.release();
   assert.equal(await departing, true);
   const polled = await polling;
-  assert.ok(!("error" in polled) || !/deadlock/i.test(String((polled as { error: unknown }).error)), "no deadlock");
-  assert.ok("error" in polled || (polled.value.kind === "error"), "nothing is issued");
+  assert.equal(polled.kind, "error");
+  assert.equal(polled.error, "invalid_grant");
   assert.equal(await e.liveSessions(), 0);
 });
 
@@ -208,4 +218,55 @@ test("a poll in flight when the person leaves the organization mints first, and 
   assert.equal((await polling).kind, "issued");
   assert.equal(await departing, true);
   assert.equal(await e.liveSessions(), 0);
+});
+
+test("approval rechecks expiry after the device row lock wait", options, async t => {
+  const e = await fixture(t);
+  const session = "cse_01EXPIRESWHILEWAITING";
+  const started = await e.start(session);
+  let approval!: ReturnType<typeof e.approve>;
+  await e.database.transaction(async tx => {
+    const lock = await tx.query<{ pid: number }>("SELECT pg_backend_pid() AS pid FROM device_authorizations WHERE user_code = $1 FOR UPDATE", [started.userCode]);
+    approval = e.approve(started.userCode, session);
+    const end = Date.now() + 10_000;
+    for (;;) {
+      const waits = await e.database.query("SELECT 1 FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid))", [lock.rows[0]!.pid]);
+      if (waits.rows.length) break;
+      assert.ok(Date.now() < end, "approval must wait for the device lock");
+      await delay(20);
+    }
+    await tx.query("UPDATE device_authorizations SET expires_at = clock_timestamp() WHERE user_code = $1", [started.userCode]);
+  });
+  assert.deepEqual(await approval, { kind: "refused", reason: "expired" });
+  assert.equal(await e.status(started.userCode), "pending");
+  assert.equal((await e.database.query("SELECT 1 FROM admin_audit_events WHERE action = 'device.approve_from_web_session'")).rows.length, 0);
+});
+
+test("membership removal and rejoin preserve same-session refusals and the daily person cap", options, async t => {
+  const e = await fixture(t);
+  const manual = "cse_01MANUALREJOIN";
+  const hand = await e.start(manual);
+  assert.equal(await e.store.decideDeviceAuthorization({ userCode: hand.userCode, userId: e.person.userId,
+    workspaceId: e.person.workspaceId, approve: true }), "approved");
+  for (let i = 0; i < PERSON_APPROVALS_PER_WINDOW; i++) {
+    const name = `cse_01BEFOREDEPARTURE${i}`;
+    const code = await e.start(name);
+    assert.equal((await e.approve(code.userCode, name)).kind, "approved");
+  }
+  assert.equal(await e.depart(), true);
+  assert.equal((await e.database.query("SELECT 1 FROM device_authorizations")).rows.length, 0);
+  const again = await e.rejoin();
+  for (const name of ["cse_01BEFOREDEPARTURE0", manual]) {
+    const code = await e.start(name);
+    assert.deepEqual(await again(code.userCode, name), { kind: "refused", reason: "web_session_signed_in" });
+  }
+  const next = "cse_01AFTERDEPARTURE";
+  const pending = await e.start(next);
+  assert.deepEqual(await again(pending.userCode, next), { kind: "refused", reason: "person_limit" });
+  await e.database.query(`UPDATE admin_audit_events SET created_at = clock_timestamp() - interval '25 hours'
+    WHERE action IN ('device.approve_from_web_session', 'device.approve_bound_manually')`);
+  assert.equal((await again(pending.userCode, next)).kind, "approved");
+  const manualRetry = await e.database.query<{ user_code: string }>(
+    "SELECT user_code FROM device_authorizations WHERE web_session_id = $1 AND status = 'pending'", [manual]);
+  assert.deepEqual(await again(manualRetry.rows[0]!.user_code, manual), { kind: "refused", reason: "web_session_signed_in" });
 });

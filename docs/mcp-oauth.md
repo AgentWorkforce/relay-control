@@ -667,7 +667,8 @@ URL carries the same id. So the following rules also apply:
   request for, within the device session's refresh lifetime, is refused with
   `web_session_signed_in`. This holds whatever happened to that request
   afterwards: collected, lapsed, or voided by a connector revocation. Only the
-  caller's own approvals count.
+  caller's own approvals count. Control checks the database clock after
+  acquiring the device lock so a code that expires during the wait is refused.
 - **Workspace.** A device that named a different `workspace_id` is refused.
 - **Once per session.** The tool approves once per web session per person
   (the signed-in rule above); later sign-ins from that session go through the
@@ -686,7 +687,14 @@ The grant is exactly what the approval page grants a device: `DEVICE_SCOPES`
 at poll. A device session has no `desktop:workspaces`, so it cannot pick
 another workspace.
 
-Every approval is recorded twice: `approved_via = 'mcp_web_session'` and
+Membership removal deletes device requests. For a returning person Control
+also checks the surviving user audit records, deduplicating by device ID.
+A manual approval of a web-session-bound code records the device ID and
+session hash under `device.approve_bound_manually`. It counts for the
+signed-in check only. Manual denials count for neither limit. A prior
+approval without a retained device or audit record cannot be reconstructed.
+
+Every automated approval is recorded twice: `approved_via = 'mcp_web_session'` and
 `approved_by_oauth_grant_id` on the request, and a
 `device.approve_from_web_session` admin audit event in the same transaction.
 The audit target carries ids and a session hash only. Every call also logs a

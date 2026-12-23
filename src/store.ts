@@ -1812,7 +1812,7 @@ export class ControlPlaneStore {
           grant.requested_workspace_id !== workspace.id) return "not_member";
       const desktopHost = input.approve && input.desktopBrowser && grant.desktop_proof_required &&
         input.desktopConsentHost === grant.desktop_host_name ? grant.desktop_host_name : null;
-      const result = await tx.query<{ id: string }>(
+      const result = await tx.query<{ id: string; web_session_id: string | null }>(
         `UPDATE device_authorizations
             SET status = $2, approved_at = now(), approved_by_user_id = $3,
                 organization_id = $4, workspace_id = $5, updated_at = now(),
@@ -1827,12 +1827,21 @@ export class ControlPlaneStore {
           WHERE user_code = $1 AND status = 'pending' AND expires_at > clock_timestamp()
             AND (client_kind IS DISTINCT FROM 'ios_native' OR $2 = 'denied' OR
               ($7::boolean AND (requested_workspace_id IS NULL OR requested_workspace_id = $5)))
-          RETURNING id`,
+          RETURNING id, web_session_id`,
         [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id,
           desktopHost, nativeApproval, nativeApproval && input.iosDeviceConsent ? IOS_NATIVE_DEVICE_CLIENT_NAME : null,
           ...(personalColumns ? [approverPersonal] : [])],
       );
       if (!result.rows[0]) return "already_decided";
+      if (input.approve && result.rows[0].web_session_id) {
+        // Preserve the signed-in check if departure later deletes the device.
+        await recordAudit(tx, {
+          organizationId: workspace.organization_id, workspaceId: workspace.id,
+          actor: { kind: "user", userId: input.userId },
+          action: "device.approve_bound_manually",
+          target: `device:${result.rows[0].id} web_session:${shortHash(result.rows[0].web_session_id)}`,
+        });
+      }
       if (nativeApproval) {
         const liveBrowser = await tx.query(`SELECT id FROM token_sessions
           WHERE id=$1 AND user_id=$2 AND access_token_hash=$3 AND revoked_at IS NULL
