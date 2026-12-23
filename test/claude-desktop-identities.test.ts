@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import test, { type TestContext } from "node:test";
-import { request } from "./support/harness.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { close, listen, request } from "./support/harness.js";
 import { copilotDesktopSetup, desktopSecret, identitiesPath, installationId, MCP_PATH, tokensPath } from "./support/copilot-desktop.js";
 import { claudeSigner, toolUseId } from "./support/claude-signer.js";
 import { postgresClaudeHandoffStore } from "../src/mcp/claude-attestation.js";
@@ -69,7 +71,7 @@ test("desktop identities advertise claude_session_attestation and MCP initialize
   const listed = await request(env.origin, `/cloud${identitiesPath(env.workspaceId)}?source_id=${sourceId}`, { token: parent.accessToken });
   assert.equal(listed.status, 200);
   assert.deepEqual(listed.body.capabilities, {
-    native_session_identity: 1, provider_native_session_identity: 1, claude_active_alias: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1,
+    native_session_identity: 1, provider_native_session_identity: 1, claude_active_alias: 1, codex_active_sender: 1, spawned_native_session_identity: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1, antigravity_session_identity: 1,
     claude_attestation_handoff: 1, claude_attestation_async_handoff: 1,
   });
   const stored = await env.database.query<{ native_session_kind: string }>(
@@ -438,7 +440,7 @@ test("a handoff belongs to the Desktop sign-in that deposited it: another sign-i
   assert.equal((await env.database.query("SELECT 1 FROM mcp_attestation_handoffs")).rows.length, 0, "taken");
 });
 
-test("a handoff stored with no token family is never taken", async (t) => {
+test("a legacy handoff row with no token family is never taken", async (t) => {
   const { env, sign, hand } = await handoffDesktop(t);
   const tuid = toolUseId();
   assert.equal((await hand({ attestation: await sign("relay_status", tuid) })).status, 204);
@@ -501,6 +503,62 @@ test("handoff and take outcomes are logged without the proof, the tool-use id or
   }
 });
 
+test("a synced Claude alias follows the native chat across MCP reconnects and stays isolated from its sibling", async t => {
+  const { env, parent, identity, call, sourceId, sid } = await claudeDesktop(t);
+  const siblingSid = randomUUID();
+  function sender(name: string, nativeId: string) {
+    const agent = env.world.addAgent(name, { source: "relay-desktop", owner_hash: ownerHash(env.ownerId) });
+    return { name, address: `${name}@cloud-${agent.id}`, agent_id: agent.id, token: agent.token,
+      native_session: { kind: "claude", id: nativeId } };
+  }
+  const sibling = sender("sibling", siblingSid);
+  const alias = sender("renamed-chat", sid);
+  async function sync(identities: unknown[]) {
+    const response = await request(env.origin, identitiesPath(env.workspaceId), {
+      method: "PUT", token: parent.accessToken, body: { source_id: sourceId, identities },
+    });
+    assert.equal(response.status, 200, response.raw);
+  }
+  async function connect() {
+    const client = new Client({ name: "claude-code", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(env.origin + MCP_PATH), {
+      requestInit: { headers: { authorization: `Bearer ${parent.accessToken}`, "x-agent-relay-desktop": "1" } },
+    }));
+    t.after(() => client.close());
+    return client;
+  }
+  async function invoke(client: Client, nativeId: string, tool: string, args: Record<string, unknown> = {}) {
+    return client.callTool((await call(tool, args, { sid: nativeId })).params);
+  }
+  async function checkSender(client: Client, nativeId: string, expected: Pick<typeof identity, "address" | "agent_id">, text: string) {
+    const status = await invoke(client, nativeId, "relay_status");
+    assert.equal((status.structuredContent as { address: string }).address, expected.address);
+    const result = await invoke(client, nativeId, "send_relay_message", { to: "peer", text });
+    const receipt = result.structuredContent as { from_address: string; message_id: string };
+    assert.equal(receipt.from_address, expected.address);
+    const stored = env.world.messages.get(receipt.message_id);
+    assert.equal(stored?.agent_id, expected.agent_id);
+    assert.equal(stored?.text, text);
+  }
+
+  await sync([identity, sibling]);
+  const first = await connect();
+  const second = await connect();
+  await checkSender(first, sid, identity, "before rename");
+
+  // Keep the original registration addressable; only the current sender carries the signed native chat ID.
+  const { native_session, ...original } = identity;
+  await sync([original, alias, sibling]);
+  await checkSender(first, sid, alias, "after rename on original connection");
+  await checkSender(second, siblingSid, sibling, "from sibling");
+  const refused = await invoke(second, siblingSid, "join_relay", { desktop_address: alias.address });
+  assert.equal(refused.isError, true);
+  assert.equal(JSON.stringify(refused.content).includes(alias.address), false);
+
+  await first.close();
+  await checkSender(await connect(), sid, alias, "after reconnect without relinking");
+});
+
 // Async handoff: Desktop declares its token family, deposits proofs in the
 // background and posts a marker for each call it will not sign.
 
@@ -529,10 +587,12 @@ test("an async declare upserts the token family's sentinel for two hours and ans
   assert.ok(refreshed[0]!.ttl > 7_190, `ttl ${refreshed[0]!.ttl}`);
 });
 
-test("a declare or a marker from a session with no token family is 400 unbound", async () => {
+test("a proof, declare or marker from a session with no token family is 400 unbound", async () => {
+  const signer = await claudeSigner();
+  const attestation = await signer.sign({ tool: "relay_status", src: "desktop-source-claude", sid: randomUUID(), tuid: toolUseId() });
   const noDatabase = { query: async () => assert.fail("nothing is stored") } as unknown as Database;
   const logs: Record<string, unknown>[] = [];
-  for (const body of [{ async_handoff: true }, { unattested: toolUseId() }]) {
+  for (const body of [{ attestation }, { async_handoff: true }, { unattested: toolUseId() }]) {
     await assert.rejects(handleDesktopIdentityRoutes({} as IncomingMessage, {} as ServerResponse,
       `/api/v1/workspaces/${randomUUID()}/messaging/desktop-identities/attestations`, "POST", {
         workspaceAccess: async () => ({
@@ -547,9 +607,9 @@ test("a declare or a marker from a session with no token family is 400 unbound",
         csrfAllowed: () => true,
         log: (message, fields) => logs.push({ message, ...fields }),
       }), (error: unknown) => error instanceof MessagingHttpError && error.status === 400 && error.code === "unbound",
-    JSON.stringify(body));
+    Object.keys(body)[0]);
   }
-  assert.deepEqual(logs.map(line => line.outcome), ["unbound", "unbound"]);
+  assert.deepEqual(logs.map(line => line.outcome), ["unbound", "unbound", "unbound"]);
 });
 
 test("the handoff body is strict: exactly one of attestation, async_handoff or unattested", async (t) => {
@@ -767,6 +827,20 @@ test("Desktop v2 snapshot binds argument and handed-off Claude calls to the curr
     if (address.startsWith("unrelated")) assert.equal(joined.body.result?.isError, true);
     else assert.equal(joined.body.result?.structuredContent?.name, alias.name);
   }
+  const notifications: unknown[] = [];
+  const backend = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    notifications.push(JSON.parse(Buffer.concat(chunks).toString("utf8")).notify);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ kind: "reply", replies: ["ack"] }));
+  });
+  env.config.customerSupport = { url: await listen(backend), token: "support-test-token-".repeat(3) };
+  t.after(() => close(backend));
+  const supportId = toolUseId();
+  await rpc(env.origin, parent.accessToken, await call("ask_customer_support",
+    { message: "Synthetic support test", request_id: "support-message-001" }, { tuid: supportId, extra: claims(supportId) }));
+  assert.deepEqual(notifications, [{ desktopAddress: `${alias.name}@cloud-${alias.id}` }]);
   const writes = env.world.messages.size;
   assert.equal((await rpc(env.origin, parent.accessToken, legacy)).body.result?.isError, true);
   for (const invalid of [{ agent_id: chat.id }, { link_address: siblingAddress }, { workspace_id: randomUUID() },

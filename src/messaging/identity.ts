@@ -160,11 +160,12 @@ function usable(row: IdentityRow | null, relaycastWorkspaceId: string, keyring: 
   };
 }
 
+/** A guest is not a member here: they hold no Relay identity (docs/identity.md, "Guests"). */
 export async function isMember(executor: SqlExecutor, organizationId: string, userId: string): Promise<boolean> {
   const result = await executor.query<{ present: boolean }>(
     `SELECT true AS present
        FROM organization_memberships
-      WHERE organization_id = $1 AND user_id = $2`,
+      WHERE organization_id = $1 AND user_id = $2 AND role <> 'guest'`,
     [organizationId, userId],
   );
   return result.rows.length === 1;

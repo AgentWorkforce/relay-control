@@ -1,9 +1,10 @@
+import { normalizeReadIncomplete, READ_INCOMPLETE_HEADER } from "../sessions/read-incomplete.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { SelfhostConfig } from "../config.js";
 import { ReadCursorExpiredError, UpstreamError } from "../relayhistory.js";
 import { MCP_READER_HEADER } from "../session-read.js";
-import { isRecord, unsupportedReason, WORKSPACE_ATTESTATION_HEADER, type HistoryIdentity, type HistoryRead } from "../sessions/history.js";
+import { isRecord, unsupportedReason, upstreamReadFailure, WORKSPACE_ATTESTATION_HEADER, type HistoryIdentity, type HistoryRead } from "../sessions/history.js";
 import type { AccessReply, AccessRequest } from "../sessions/access.js";
 
 /**
@@ -13,12 +14,14 @@ import type { AccessReply, AccessRequest } from "../sessions/access.js";
  * public session-read route that this hop is the MCP reader, so the mint names
  * reader kind `mcp`. It is never logged.
  */
-type ReaderConfig = Pick<SelfhostConfig,"publicBaseUrl"|"sessionReadMcpReads"> & {
+type ReaderConfig = Pick<SelfhostConfig,"publicBaseUrl"|"sessionReadMcpReads"|"sessionReadPointSummaryWorkspace"> & {
   sessionReadApi?: Pick<NonNullable<SelfhostConfig["sessionReadApi"]>,"publicUrl"> | null;
 };
 
 /** Per-user reader client. Only Control sees the reader's internal issuer secret. */
 const READ_ROUTES = /^\/v1\/(?:events|sessions(?:\/activity|\/[^/]+\/(?:turns|metadata|events|summary|timing))?|relayfacts(?:\/[^/]+)?)$/;
+/** The point summary route alone; the optional one-workspace override selects nothing else. */
+const POINT_SUMMARY_ROUTE = /^\/v1\/sessions\/[^/]+\/summary$/;
 const READ_API_CURSOR = /^b96[a-z][0-9]+:/;
 /** relayfacts topic pages issue their own opaque cursors (md1: today), never session cursors. */
 const RELAYFACTS_ROUTE = /^\/v1\/relayfacts(?:\/|$)/;
@@ -119,9 +122,21 @@ async function heldSession(config:ReaderConfig,identity:HistoryIdentity,marker:s
   return pending;
 }
 
+/**
+ * SESSION_READ_API_POINT_SUMMARY_WORKSPACE: the admitted workspace (never a
+ * tool argument; identity comes from MCP admission) must equal the one
+ * configured id exactly, and only the point summary route is selected. Lists
+ * and every other route keep the install-wide selection.
+ */
+function pointSummaryOverride(config:ReaderConfig,identity:HistoryIdentity,path:string):boolean {
+  const selectedWorkspace=config.sessionReadPointSummaryWorkspace;
+  return Boolean(selectedWorkspace) && identity.workspaceId===selectedWorkspace && POINT_SUMMARY_ROUTE.test(path);
+}
+
 export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIdentity,path:string,params:URLSearchParams,marker:string):Promise<HistoryRead|null> {
   const cursor=params.get("cursor");
-  const selected=Boolean(config.sessionReadMcpReads && config.sessionReadApi && READ_ROUTES.test(path));
+  const selected=Boolean(config.sessionReadApi && (
+    (config.sessionReadMcpReads && READ_ROUTES.test(path)) || pointSummaryOverride(config,identity,path)));
   // Every History reader is the read API, so its cursors stay valid either way.
   if(!selected) return null;
   // A foreign/legacy cursor cannot silently switch the selected backend.
@@ -147,9 +162,11 @@ export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIde
     // reported (relayfacts tells a disabled flag from other refusals).
     if(response.status===501) return {status:"unsupported",reason:await unsupportedReason(response)};
     if(!response.ok) {
-      await response.body?.cancel().catch(()=>{});
-      if(response.status===410 && cursor) throw new ReadCursorExpiredError();
-      throw new UpstreamError("read",response.status);
+      if(response.status===410 && cursor) {
+        await response.body?.cancel().catch(()=>{});
+        throw new ReadCursorExpiredError();
+      }
+      throw await upstreamReadFailure(response);
     }
     if(response.headers.get(WORKSPACE_ATTESTATION_HEADER)!==identity.workspaceId) {
       await response.body?.cancel().catch(()=>{});
@@ -157,7 +174,7 @@ export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIde
     }
     const body:unknown=await response.json().catch(()=>null);
     if(!isRecord(body)) throw new UpstreamError("read",response.status);
-    return {status:"ok",body};
+    return {status:"ok",body:normalizeReadIncomplete(body,response.headers.get(READ_INCOMPLETE_HEADER))};
   }
   throw new UpstreamError("read",401);
 }

@@ -78,7 +78,7 @@ async function fixture(t:TestContext) {
     return {connection,pair,grantId,owner,tokenFamilyId};
   };
   const context=(connection:McpOAuthConnection,extra:Partial<McpContext>={}):McpContext=>({
-    principal:connection.access.principal,oauth:connection,authMode:"oauth",role:"owner",origin:ORIGIN,endpointUrl:RESOURCE,
+    principal:connection.access.principal,oauth:connection,authMode:"oauth",role:"owner",origin:ORIGIN,endpointUrl:RESOURCE,providerManagement:true,
     workspace:{id:actor.workspaceId,organizationId:actor.organizationId,name:"Workspace",role:"owner",relaycastWorkspaceId:"rc-primary",relaycastApiKey:"rk-primary"},
     desktopCall:{},members:async()=>[],providers:async()=>[],readHistory:async()=>{assert.fail("no history");},
     relaycast:{listAgents:async()=>[],listPresence:async()=>[]},
@@ -249,7 +249,11 @@ test("optional MCP permit tools advertise only explicit OAuth send authority and
   const result:any=await sdk.callTool({name:"bind_capy_thread",arguments:{thread_id:"jam_owned000"}});
   assert.equal(result.isError,undefined);assert.equal(JSON.parse(result.content[0].text).already_bound,true);
   assert.equal(JSON.stringify(result).includes(e.agents.get(e.binding.agent).token),false);
-  const sent:any=await sdk.callTool({name:"send_relay_message",arguments:{to:"peer",text:"mcp reply",as:e.binding.agent,idempotency_key:"stable-001"}});
+  const standard = await e.mcp({ ...ctx, providerManagement: false });
+  assert.ok(!(await standard.listTools()).tools.some(tool => tool.name === "bind_capy_thread"));
+  assert.match(standard.getInstructions() ?? "", /send_relay_message can send as that binding/);
+  assert.doesNotMatch(standard.getInstructions() ?? "", /Call bind_capy_thread/);
+  const sent:any=await standard.callTool({name:"send_relay_message",arguments:{to:"peer",text:"mcp reply",as:e.binding.agent,idempotency_key:"stable-001"}});
   assert.equal(sent.isError,undefined);assert.equal(e.writes.length,1);
   const removed:any=await sdk.callTool({name:"unbind_capy_thread",arguments:{thread_id:"jam_owned000"}});
   assert.equal(removed.isError,undefined);assert.equal(JSON.parse(removed.content[0].text).revoked,true);

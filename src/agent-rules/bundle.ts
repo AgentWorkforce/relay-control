@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -57,7 +57,7 @@ export function loadAgentRules(directory = agentRulesDirectory(), options: { ver
       return { id: section.id, title: section.title, audiences: section.audiences, text: null, builtin: section.builtin };
     }
     const path = resolve(directory, section.file);
-    if (!path.startsWith(resolve(directory) + "/")) throw new Error(`agent-rules section ${section.id} is outside the bundle`);
+    if (!path.startsWith(resolve(directory) + sep)) throw new Error(`agent-rules section ${section.id} is outside the bundle`);
     return { id: section.id, title: section.title, audiences: section.audiences, text: readFileSync(path, "utf8").trim(), builtin: null };
   });
   if (sections[0]?.id !== "safety") throw new Error("agent-rules must start with the safety section");
@@ -99,7 +99,7 @@ export function composeAgentRules(bundle: AgentRulesBundle, audience: AgentRules
 
 /** Patterns no rules text may contain: secrets and credential-bearing URLs. */
 const SECRET_PATTERNS: readonly RegExp[] = [
-  /crsr_[A-Za-z0-9_-]{8,}/, /whsec_[A-Za-z0-9+/=]{8,}/, /\b(?:sh_at|sh_wk|sh_fr|mcp_at|cld_at|rk_live|sk-ant)[_-][A-Za-z0-9_-]{8,}/,
+  /crsr_[A-Za-z0-9_-]{8,}/, /whsec_[A-Za-z0-9_+/=-]{8,}/, /\b(?:sh_at|sh_wk|sh_fr|mcp_at|cld_at|rk_live|sk-ant)[_-][A-Za-z0-9_-]{8,}/,
   /https?:\/\/[^\s/@:]+:[^\s/@]+@/, /api2\.cursor\.sh\/automations\/webhook\/[A-Za-z0-9_-]+/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
 ];

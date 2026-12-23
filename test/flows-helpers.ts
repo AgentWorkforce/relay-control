@@ -64,6 +64,7 @@ export async function startControlPlane(
   chief?: ChiefBackend,
   configOverrides: Partial<SelfhostConfig> = {},
   features: SelectedFeatures = testFeatures(),
+  skipProvider?: import("../src/skip/desktop.js").SkipProvider,
 ) {
   const database = new PGliteDatabase();
   await migrate(database);
@@ -91,7 +92,7 @@ export async function startControlPlane(
     defaultFlowsConfig({ queuePollMs: 25, queuePingMs: 200, ...flowsOverrides }),
     config.relaycastPublicUrl,
   );
-  const server = createServer(createApp({ config, store, flows, chief, features }));
+  const server = createServer(createApp({ config, store, flows, chief, features, skipProvider }));
   const origin = await listen(server);
   const api = apiClient(origin);
   return {
@@ -154,6 +155,7 @@ export async function seedTenant(api: Api) {
     otherWorkspaceId: other,
     ownerToken: await login(org.body.owner.id, primary),
     otherOwnerToken: await login(org.body.owner.id, other),
+    memberUserId: member.body.userId as string,
     memberToken: await login(member.body.userId, primary),
   };
 }

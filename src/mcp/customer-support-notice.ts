@@ -27,7 +27,7 @@ export async function customerSupportDesktop(context: McpContext): Promise<strin
     const nativeSession = context.desktopCall.nativeSession;
     if (!nativeSession) return null;
     return (await linkedDesktopIdentity({ ...common, database, workspaceId: context.workspace.id, nativeSession,
-      sourceId: context.desktopCall.nativeSourceId })).address;
+      sourceId: context.desktopCall.nativeSourceId, claudeSender: context.desktopCall.claudeSender })).address;
   }
   if (!sessionId) return null;
   const row = await findDesktopIdentityBySession(database, context.workspace.id, common.userId,
@@ -42,7 +42,7 @@ export async function deliverCustomerSupportNotice(store: ControlPlaneStore, dep
   const workspace = await store.workspaceForUser(notice.workspaceId, notice.userId);
   if (!workspace || workspace.organizationId !== notice.organizationId) return "not_authorized";
   const row = await findDesktopIdentityByAddress(store.database, notice.workspaceId, notice.userId, notice.desktopAddress);
-  if (!row || row.relaycastWorkspaceId !== workspace.relaycastWorkspaceId) return "no_desktop";
+  if (!row || row.relaycastWorkspaceId !== workspace.relaycastWorkspaceId || row.nativeSessionKind === "codex_sender") return "no_desktop";
   const client = createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl });
   // Gate-only installs: desktop identities hold rg_ tokens that only relaygate accepts.
   const gate = deps.relaygatePublicUrl
@@ -67,7 +67,7 @@ export async function deliverCustomerSupportNotice(store: ControlPlaneStore, dep
       const current = await tx.query<{ organization_id: string; relaycast_workspace_id: string | null }>(
         `SELECT w.organization_id, w.relaycast_workspace_id
            FROM workspaces w
-           JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2
+           JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2 AND m.role <> 'guest'
           WHERE w.id = $1`,
         [notice.workspaceId, notice.userId]);
       const row = current.rows[0];

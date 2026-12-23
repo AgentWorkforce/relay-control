@@ -63,3 +63,57 @@ test("transaction: a successful ROLLBACK rethrows the original error unchanged",
   });
   assert.deepEqual(stub.statements, ["BEGIN", "ROLLBACK"]);
 });
+
+test("transaction cancellation disposes of the held connection and fences later SQL", async () => {
+  const controller = new AbortController();
+  const statements: string[] = [];
+  const releases: boolean[] = [];
+  let signalHeld!: () => void;
+  let rejectQuery!: (error: Error) => void;
+  const held = new Promise<void>(resolve => { signalHeld = resolve; });
+  const client = {
+    async query(sql: string) {
+      statements.push(sql);
+      if (sql === "held") {
+        await new Promise<void>((_, reject) => {
+          rejectQuery = reject;
+          signalHeld();
+        });
+      }
+      return { rows: [] };
+    },
+    release(destroy: boolean) {
+      releases.push(destroy);
+      rejectQuery(new Error("disconnected"));
+    },
+  };
+  const database = new PostgresDatabase({ connect: async () => client } as unknown as pg.Pool);
+  const work = database.transaction(async tx => {
+    await tx.query("held");
+    await tx.query("later");
+  }, controller.signal);
+  await held;
+  controller.abort();
+  await assert.rejects(work, controller.signal.reason);
+  assert.deepEqual(statements, ["BEGIN", "held"]);
+  assert.deepEqual(releases, [true]);
+});
+
+test("transaction cancellation returns a late-acquired connection without running SQL", async () => {
+  const controller = new AbortController();
+  const statements: string[] = [];
+  let released = 0;
+  const client = {
+    async query(sql: string) { statements.push(sql); return { rows: [] }; },
+    release() { released++; },
+  };
+  let releaseAcquire!: (value: typeof client) => void;
+  const connected = new Promise<typeof client>(resolve => { releaseAcquire = resolve; });
+  const database = new PostgresDatabase({ connect: () => connected } as unknown as pg.Pool);
+  const work = database.transaction(tx => tx.query("unexpected"), controller.signal);
+  controller.abort();
+  releaseAcquire(client);
+  await assert.rejects(work, controller.signal.reason);
+  assert.deepEqual(statements, []);
+  assert.equal(released, 1);
+});
