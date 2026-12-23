@@ -61,12 +61,17 @@ const managedAs = z.string().trim().min(1).max(512).optional();
 function managedChatServer(server: McpServer, context: McpContext): McpServer {
   if (context.oauth || !(context.desktopCall.required || context.desktopCall.provider !== undefined)) return server;
   const registerTool = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
-  return { registerTool: (name: string, config: { inputSchema?: Record<string, unknown> }, ...rest: unknown[]) => {
-    const inputSchema = config.inputSchema;
-    if (!inputSchema || !("as" in inputSchema)) return registerTool(name, config, ...rest);
-    const shape = { ...inputSchema, as: managedAs };
-    if (context.listingTools) for (const field of ACTOR_FIELDS) delete (shape as Record<string, unknown>)[field];
-    return registerTool(name, { ...config, inputSchema: shape }, ...rest);
+  return { registerTool: (name: string, config: { inputSchema?: Record<string, unknown> | z.ZodObject }, ...rest: unknown[]) => {
+    const input = config.inputSchema;
+    // A tool may register plain fields or a whole object schema; the schema keeps its own rule for unknown fields.
+    const schema = input instanceof z.ZodObject ? input : undefined;
+    const fields = schema?.shape ?? input as Record<string, unknown> | undefined;
+    if (!fields || !("as" in fields)) return registerTool(name, config, ...rest);
+    const hidden = context.listingTools ? ACTOR_FIELDS.filter(field => field in fields) : [];
+    const inputSchema = schema
+      ? schema.extend({ as: managedAs }).omit(Object.fromEntries(hidden.map(field => [field, true])) as Record<string, true>)
+      : Object.fromEntries(Object.entries({ ...fields, as: managedAs }).filter(([field]) => !(hidden as string[]).includes(field)));
+    return registerTool(name, { ...config, inputSchema }, ...rest);
   } } as unknown as McpServer;
 }
 
