@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { PostgresDatabase, type Database } from "../src/database.js";
+import { PostgresDatabase, type Database, type SqlExecutor } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { hashSecret } from "../src/crypto.js";
 import { parseShepherds, type ShepherdBinding } from "../src/shepherd/bindings.js";
 import { advanceWriter, admitFollowUp, beginEffect, freezeWriter, installWriter, reserveEffect, settleEffect,
   requireDispatchWriter, recordVerifiedFollowUp, type Effect, type Writer } from "../src/shepherd/effect-fence.js";
-import { writerFunctions } from "./support/shepherd-writer-functions.js";
+import { allowLane, installer, writerFunctions } from "./support/shepherd-writer-functions.js";
 import { PGliteDatabase } from "./support/harness.js";
 
 const authorized = async () => true;
@@ -141,6 +141,19 @@ test("effect fence refuses stale identities, changed intents and uncertain trans
   await reserve(operation(), { binding: b, epoch: "3" });
 });
 
+async function pendingTask(tx: SqlExecutor, b: ShepherdBinding, e: Effect) {
+  await tx.query(`INSERT INTO relay_tasks(id,workspace_id,created_by_user_id,orchestrator_agent_id,title)
+    VALUES ($1,$2,$3,$4,'Synthetic')`,[e.taskId,b.workspaceId,b.userId,b.agentId]);
+  await tx.query(`INSERT INTO shepherd_tasks(task_id,repo_id,work_key,state,details)
+    VALUES ($1,$2,'synthetic','active',$3)`,[e.taskId,b.repoId,JSON.stringify({generation:e.generation,pendingFollowUp:e.id})]);
+}
+async function receipt(tx: SqlExecutor, b: ShepherdBinding, e: Effect, message: string) {
+  await tx.query("UPDATE shepherd_tasks SET details=details-'pendingFollowUp' WHERE task_id=$1",[e.taskId]);
+  await tx.query(`INSERT INTO shepherd_history(task_id,actor_id,action,recorded_at,receipt_id,details)
+    VALUES ($1,$2,'follow_up_sent',now(),$3,$4)`,[e.taskId,b.agentId,message,
+    JSON.stringify({attempt:{id:e.id,generation:e.generation}})]);
+}
+
 const url = process.env.TEST_DATABASE_URL;
 test("Postgres serializes competing starts, freezes, receipts and activation", { skip: !url }, async t => {
   const db = new PostgresDatabase(url!);
@@ -179,17 +192,21 @@ test("Postgres serializes competing starts, freezes, receipts and activation", {
     for (const r of results) if (r.status === "rejected") assert.match(String(r.reason), failure);
   }
   await oneWinner([installWriter(db, b), installWriter(db, b)], /writer_exists/);
+  await db.query("INSERT INTO users(id,email,name) VALUES($1,'synthetic@example.test','Synthetic')",[b.userId]);
   await restrictedRuntime(db,b,other);
   await db.transaction(tx=>writerFunctions(tx,b));
   const reminder = { ...operation(), kind: "follow_up" as const };
   const admit = (effect: Effect) => db.transaction(tx => admitFollowUp(tx,
     {binding:{...b,writerEpoch:"1"},epoch:"1"}, effect));
-  await oneWinner([admit(reminder), admit({...reminder,id:randomUUID()})], /effect_denied/);
+  await pendingTask(db,b,reminder);
+  await oneWinner([admit(reminder), admit(reminder)], /effect_denied/);
   const winner = (await db.query<{effect_id:string}>(
     "SELECT effect_id FROM shepherd_effects WHERE task_id=$1 AND state='sending'", [reminder.taskId])).rows;
   assert.equal(winner.length,1);
-  await db.transaction(tx => recordVerifiedFollowUp(tx, {binding:{...b,writerEpoch:"1"},epoch:"1"},
-    {...reminder,id:winner[0]!.effect_id},"42"));
+  await db.transaction(async tx => {
+    await receipt(tx,b,reminder,"42");
+    await recordVerifiedFollowUp(tx, {binding:{...b,writerEpoch:"1"},epoch:"1"},reminder,"42");
+  });
   await oneWinner([reserve(e), reserve(e)], /effect_exists/);
   let transportCalls = 0;
   const start = async () => { await beginEffect(db, w, e, authorized); transportCalls++; };
@@ -221,7 +238,22 @@ async function restrictedRuntime(db: Database, b: ShepherdBinding, other: Shephe
   await assert.rejects(db.transaction(tx=>requireDispatchWriter(tx,pin)),{code:"3F000"});
   await assert.rejects(db.transaction(async tx => {
     await tx.exec(`CREATE ROLE ${runtime} NOLOGIN NOINHERIT; CREATE ROLE ${owner} NOLOGIN NOINHERIT`);
-    await writerFunctions(tx,b,owner);
+    const second = {...operation(),kind:"follow_up" as const};
+    const wrongRepo = {...operation(),kind:"follow_up" as const};
+    const wrongAgent = {...operation(),kind:"follow_up" as const};
+    const wrongUser = {...operation(),kind:"follow_up" as const};
+    const wrongSpace = {...operation(),kind:"follow_up" as const};
+    const userId = randomUUID();
+    const workspaceId = randomUUID();
+    await tx.query("INSERT INTO users(id,email,name) VALUES($1,'second@example.test','Another')",[userId]);
+    await tx.query(`INSERT INTO workspaces(id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext)
+      SELECT $1,organization_id,'second','rw2','dummy' FROM workspaces WHERE id=$2`,[workspaceId,b.workspaceId]);
+    await pendingTask(tx,{...b,userId},wrongUser);
+    await pendingTask(tx,{...b,workspaceId},wrongSpace);
+    await pendingTask(tx,b,reminder);
+    await pendingTask(tx,b,second);
+    await pendingTask(tx,other,wrongRepo);
+    await pendingTask(tx,{...b,agentId:"other"},wrongAgent);
     const asRuntime = async () => {
       await tx.exec(`SET LOCAL ROLE ${runtime}`);
       assert.equal((await tx.query("SELECT current_user AS actor")).rows[0]!.actor,runtime);
@@ -231,7 +263,25 @@ async function restrictedRuntime(db: Database, b: ShepherdBinding, other: Shephe
       await assert.rejects(work(),{code});
       await tx.exec("ROLLBACK TO SAVEPOINT denied; RELEASE SAVEPOINT denied");
     }
-    await tx.exec(`GRANT USAGE ON SCHEMA shepherd_dispatch TO ${runtime}`);
+    await denied(()=>tx.exec(installer),"P0001"); // no preselected owner
+    await tx.exec(`SAVEPOINT bad_owner; ALTER ROLE ${owner} LOGIN`);
+    await denied(()=>writerFunctions(tx,b,owner),"P0001");
+    await tx.exec(`ROLLBACK TO SAVEPOINT bad_owner; RELEASE SAVEPOINT bad_owner;
+      SAVEPOINT defaults; ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO ${runtime}`);
+    await denied(()=>writerFunctions(tx,b,owner),"P0001");
+    await tx.exec("ROLLBACK TO SAVEPOINT defaults; RELEASE SAVEPOINT defaults");
+    await writerFunctions(tx,b,owner);
+    assert.deepEqual((await tx.query("SELECT * FROM shepherd_dispatch.lanes")).rows,[]);
+    await denied(()=>tx.exec(installer),"P0001"); // existing schema cannot be replaced
+    await tx.exec(`SET LOCAL ROLE ${owner}`);
+    for (const sql of ["UPDATE public.shepherd_writers SET frozen=false",
+      "DELETE FROM public.shepherd_effects","INSERT INTO shepherd_dispatch.lanes DEFAULT VALUES",
+      "CREATE TABLE shepherd_dispatch.extra(id int)","SELECT title FROM public.relay_tasks"])
+      await denied(()=>tx.exec(sql));
+    await tx.exec("RESET ROLE");
+    await asRuntime();
+    await denied(()=>requireDispatchWriter(tx,pin));
+    await tx.exec(`RESET ROLE; GRANT USAGE ON SCHEMA shepherd_dispatch TO ${runtime}`);
     await asRuntime();
     await denied(()=>requireDispatchWriter(tx,pin));
     await denied(()=>admitFollowUp(tx,w,reminder));
@@ -249,6 +299,17 @@ async function restrictedRuntime(db: Database, b: ShepherdBinding, other: Shephe
     ]) await denied(()=>tx.exec(sql));
     await denied(()=>reserveEffect(tx,w,reminder));
     await denied(()=>settleEffect(tx,w,reminder,"not_sent","caller-override"));
+    await assert.rejects(requireDispatchWriter(tx,pin),/writer_fenced/);
+    await assert.rejects(admitFollowUp(tx,w,reminder),/effect_denied/);
+    await tx.exec("RESET ROLE");
+    await allowLane(tx,b);
+    await asRuntime();
+    for (const e of [wrongRepo,wrongAgent,wrongUser,wrongSpace,{...reminder,taskId:randomUUID()}]) {
+      await assert.rejects(requireDispatchWriter(tx,pin,e.taskId),/writer_fenced/);
+      await assert.rejects(admitFollowUp(tx,w,e),/effect_denied/);
+    }
+    for (const patch of [{generation:2},{id:randomUUID()}])
+      await assert.rejects(admitFollowUp(tx,w,{...reminder,...patch}),/effect_denied/);
     await requireDispatchWriter(tx,pin);
     await requireDispatchWriter(tx,pin,reminder.taskId);
     for (const stale of [{...pin,identityId:randomUUID()}, {...pin,writerEpoch:"2"},
@@ -262,15 +323,20 @@ async function restrictedRuntime(db: Database, b: ShepherdBinding, other: Shephe
     await tx.exec("ROLLBACK TO SAVEPOINT ledger; RELEASE SAVEPOINT ledger");
     await admitFollowUp(tx,w,reminder);
     await assert.rejects(requireDispatchWriter(tx,pin,reminder.taskId),/writer_fenced/);
-    await requireDispatchWriter(tx,pin,randomUUID());
+    await requireDispatchWriter(tx,pin,second.taskId);
     await assert.rejects(admitFollowUp(tx,w,{...reminder,id:randomUUID()}),/effect_denied/);
     await assert.rejects(recordVerifiedFollowUp(tx,w,reminder,"relay-reply:42"),/invalid/i);
     for (const patch of [{generation:2},{taskId:randomUUID()},{id:randomUUID()},{target:"other"},
       {payloadHash:hashSecret("other")}])
       await assert.rejects(recordVerifiedFollowUp(tx,w,{...reminder,...patch},"42"),/effect_fenced/);
-    const second = {...operation(),kind:"follow_up" as const};
+    await assert.rejects(recordVerifiedFollowUp(tx,w,reminder,"42"),/effect_fenced/);
     await admitFollowUp(tx,w,second);
     await tx.exec("RESET ROLE");
+    await receipt(tx,b,reminder,"42");
+    await receipt(tx,b,{...reminder,id:randomUUID()},"98");
+    await receipt(tx,{...b,agentId:"other"},reminder,"97");
+    await receipt(tx,b,second,"42");
+    await receipt(tx,b,second,"43");
     await tx.query("UPDATE public.shepherd_writers SET frozen=true WHERE workspace_id=$1 AND repo_id=$2",
       [b.workspaceId,b.repoId]);
     await asRuntime();
@@ -280,6 +346,15 @@ async function restrictedRuntime(db: Database, b: ShepherdBinding, other: Shephe
       /effect_fenced/);
     await assert.rejects(recordVerifiedFollowUp(tx,{binding:{...pin,writerEpoch:"2"},epoch:"2"},reminder,"42"),
       /effect_fenced/);
+    for (const messageId of ["99","98","97"])
+      await assert.rejects(recordVerifiedFollowUp(tx,w,reminder,messageId),/effect_fenced/);
+    await tx.exec("RESET ROLE; SAVEPOINT drift");
+    await tx.query("UPDATE shepherd_tasks SET repo_id=$1 WHERE task_id=$2",[other.repoId,reminder.taskId]);
+    await asRuntime();
+    await assert.rejects(recordVerifiedFollowUp(tx,w,reminder,"42"),/effect_fenced/);
+    await tx.exec("ROLLBACK TO SAVEPOINT drift; RELEASE SAVEPOINT drift");
+    await asRuntime();
+    await assert.rejects(recordVerifiedFollowUp(tx,w,{...reminder,target:"changed"},"42"),/effect_fenced/);
     await recordVerifiedFollowUp(tx,w,reminder,"42");
     await assert.rejects(recordVerifiedFollowUp(tx,w,reminder,"43"),/effect_fenced/);
     await denied(()=>recordVerifiedFollowUp(tx,w,second,"42"),"23505");

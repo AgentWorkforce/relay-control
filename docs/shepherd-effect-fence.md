@@ -1,8 +1,8 @@
 # Rehearsing a repository writer transfer
 
-Migration 0167 creates two empty owner-only tables. This change adds no
-runtime grants, operator interface or automatic writer installation. **Keep
-live bindings disabled.** The runtime role cannot touch these tables. Local
+Migration 0167 creates two empty owner-only tables. The optional installer
+below runs separately from migrations and grants no runtime access.
+**Keep live bindings disabled.** The runtime role cannot touch these tables. Local
 tests exercise the integration against disposable databases and simulated DMs.
 
 ## Opt-in enforcement
@@ -73,43 +73,66 @@ There is no direct-table fallback.
 | `reserve_reminder` | Task UUID, effect UUID, generation integer and intent hash text |
 | `record_verified` | The reservation arguments and a verified `relay-reply:<decimal message ID>` text receipt |
 
-The test-only implementation in `test/support/shepherd-writer-functions.ts`
-models an owner-managed lane and trusts the synthetic Relay verifier for
-receipt content. It is **not** a deployment script or independent proof
-of live Relay delivery. The PostgreSQL suite uses a fresh disposable
-database, exercises two non-login roles inside a rollback-only transaction
-and verifies direct table access and operator actions are denied. The
-production schema and grants for these functions remain absent.
+## Optional database installation
 
-## Public staging runtime permission plan
+[`scripts/install-shepherd-dispatch.sql`](../scripts/install-shepherd-dispatch.sql)
+is a one-time operator step after migration 0167. It creates no roles,
+writer rows, lane entries or runtime grants. It runs atomically and refuses
+an existing schema. It never updates an earlier installation in place.
 
-1. Keep both tables in `OWNER_ONLY_TABLES`. Never add them to the ordinary
-   runtime CRUD list. Do not start a service with migration-owner credentials.
-   Verify the actual runtime role and role inheritance in a disposable clone.
-2. In a separate reviewed migration, expose only three fixed functions for
-   checking the current writer and unresolved task, admitting a follow-up
-   and settling a verified sent follow-up. Match the client contract above.
-   Use a dedicated non-login function owner with the minimum column
-   privileges, schema-qualified objects and a fixed trusted search path. Revoke default PUBLIC execution
-   before commit. Grant only these function signatures to the staging runtime
-   after explicit authorization. Restrict admitted lanes to the two approved
-   workspace and repository pairs in owner-managed state.
-3. The functions must enforce the exact lane, actor hash, epoch, task,
-   generation, effect ID and intent. Lock the writer row before checking
-   unresolved operations. Reject admission during freeze. Settlement can only
-   move a matching sending row to sent with unique namespaced evidence.
-   Keep installation, epoch updates, freeze, cancellation, `not_sent`,
-   unresolved recovery overrides and all deletion outside runtime authority.
-4. Prove with the actual restricted role that direct table reads and writes,
-   operator operations, other lanes, stale identities, wrong generations,
-   duplicate effects and mismatched receipts fail. Verify concurrent admission
-   and freeze in disposable PostgreSQL. Review and authorize runtime privileges
-   separately before any staging rollout. No grants are applied here.
-5. Drain all old replicas and callbacks. Verify zero pending sends and stop
-   incumbent paths before explicit activation. Rehearse only synthetic
-   reminders first. On failure freeze admission, reconcile pending sends,
-   advance the epoch under operator control and verify the old writer is
-   fenced. Removing the configuration alone is unsafe.
+Use a clean operator connection as the trusted table owner with permission
+to transfer function ownership. Separately provision and review an unused
+`NOLOGIN NOINHERIT` role with no elevated attributes, parent roles or
+members except the operator. Review inherited PUBLIC privileges and default
+ACLs first. The script rejects unexpected grants on the new objects. It
+grants the function owner schema usage, read access to the lane list and
+specific column privileges only. Schema creation rights for the function
+owner are revoked in the same statement. Keep the runtime out of both
+owner roles and keep both fence tables in `OWNER_ONLY_TABLES`.
+
+In a separately authorized psql session, substitute the reviewed function
+owner for the placeholder. The final query must return zero rows on first
+installation. Use `ROLLBACK` instead of committing for a rehearsal.
+
+```sql
+\set ON_ERROR_STOP on
+BEGIN;
+SET LOCAL shepherd_dispatch.function_owner = 'reviewed_function_owner';
+\i scripts/install-shepherd-dispatch.sql
+SELECT * FROM shepherd_dispatch.lanes;
+COMMIT;
+```
+
+### Separate activation checks
+
+1. Verify the actual service role and its inherited privileges on a disposable
+   clone. After separate authorization the runtime would need only schema
+   usage and execution of the three exact signatures above for this feature.
+   Never grant access to the lane list or underlying fence tables. Keep
+   installation, freeze, epoch advances, cancellation, negative receipts
+   and deletion outside runtime authority.
+2. An empty lane list denies all operations. Only the operator may admit
+   reviewed workspace UUID and repository ID pairs, each with the exact
+   ledger user UUID and orchestrator agent ID. During handoff, freeze the
+   writer and reconcile every send before changing a lane. Removing the
+   lane prematurely also blocks settlement.
+3. Control must retain its grant, ledger and task locks in the original
+   transaction. The SQL checks the writer hash, epoch and task scope.
+   Reservation requires the pending reminder UUID and generation.
+   Settlement requires the matching intent, cleared pending field and a
+   matching ledger receipt, including actor, operation and generation.
+   Only Control can verify the actual Relay message. Database checks bind
+   that proof to the ledger but cannot authenticate external delivery.
+4. Before activation, drain old replicas and callbacks, stop incumbent
+   paths and verify zero pending sends. Rehearse only synthetic reminders
+   first. On failure freeze admission, reconcile pending sends and advance
+   under operator control. Removing configuration alone is unsafe.
+
+The PostgreSQL suite runs the actual script with two synthetic roles in a
+rollback-only permissions test. It checks empty lanes, unsafe defaults,
+denied direct access, cross-lane tasks, stale writers and receipt mismatches.
+Concurrency tests and PGlite application tests run the same function bodies
+as the test invoker, without retaining any cluster role.
 
 ## Transfer protocol
 
@@ -149,7 +172,7 @@ production schema and grants for these functions remain absent.
 
 ## Remaining integration work
 
-Implement the permission plan, native launches and server-owned assignment
+Verify and authorize runtime access. Implement native launches and server-owned assignment
 DMs before cutover. Independently fence non-Events credentials and clients. A marker
 checked after a DM has been sent cannot prevent a duplicate send. Enforce the
 same boundary on incumbent Relay and local worker paths. Review observer-only
