@@ -61,7 +61,7 @@ test("two fixed requests per page, cursor fairness and stable PR signals", async
   assert.equal(first.items[0]?.ready, true);
   assert.deepEqual(first.items[1], { key: "pull:10", number: 10, branch: "feature", head, base,
     ci: "failing", failedChecks: ["build", "lint"], requested: ["a", "b", "team:infra"],
-    mergeHold: false, reviewDecision: null, verdicts: ["APPROVED@" + head], stale: true, unresolved: 1, ready: false, errors: [] });
+    mergeHold: false, isDraft: false, reviewDecision: null, verdicts: ["APPROVED@" + head], stale: true, unresolved: 1, ready: false, errors: [] });
   const last = await scanGithub(f.github, scope, first.next);
   assert.deepEqual(f.queries[1]?.variables, { id: repo.node_id, after: "cursor1" });
   assert.match(f.queries[1]!.query, /pullRequests\(states:\[OPEN\],first:25/);
@@ -269,4 +269,13 @@ test("held and incomplete label evidence never produces a candidate or exposes a
     [[true,false],[false,true],[null,false],[null,false],[null,false],[null,false]]);
   assert.ok(result.items.slice(2).every(item => item.errors.includes("labels_unverified")));
   assert.doesNotMatch(JSON.stringify(result), /untrusted text/);
+});
+
+test("retains draft changes even if the same commit is already blocked", async () => {
+  const blocked = { ...pull, mergeStateStatus: "BEHIND" };
+  const f = fixture([repo, response(page([blocked])), repo, response(page([{ ...blocked, isDraft: true }]))]);
+  const before = await scanGithub(f.github, scope);
+  const after = await scanGithub(f.github, scope);
+  assert.deepEqual([before.items[0]?.isDraft, after.items[0]?.isDraft], [false, true]);
+  assert.deepEqual([before.items[0]?.ready, after.items[0]?.ready], [false, false]);
 });
