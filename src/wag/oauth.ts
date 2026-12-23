@@ -34,6 +34,8 @@ export function createWagOAuth(options: {
   docs.set(metadataPath(as), () => ({
     issuer: authorizationServer,
     token_endpoint: tokenEndpoint,
+    // Required discovery field. This token-only server has no authorization endpoint.
+    response_types_supported: [],
     grant_types_supported: [JWT_BEARER_GRANT],
     authorization_grant_profiles_supported: [WAG_PROFILE],
     token_endpoint_auth_methods_supported: ["none"],

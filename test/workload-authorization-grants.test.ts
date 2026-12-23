@@ -249,8 +249,9 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   live = admit.scopes;
 
   const meta = await request(local, "/.well-known/oauth-authorization-server/oauth/workload");
+  assert.equal(meta.status, 200);
   assert.deepEqual(meta.body, {
-    issuer: audience, token_endpoint: audience + "/token",
+    issuer: audience, token_endpoint: audience + "/token", response_types_supported: [],
     grant_types_supported: [JWT_BEARER_GRANT], authorization_grant_profiles_supported: [WAG_PROFILE],
     token_endpoint_auth_methods_supported: ["none"],
   });
@@ -262,7 +263,7 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   const issued = await issue();
   assert(issued);
   const form = new URLSearchParams({ grant_type: JWT_BEARER_GRANT, assertion: issued, resource });
-  const exchange = (form: URLSearchParams) => request(local, "/oauth/workload/token", {
+  const exchange = (form: URLSearchParams) => request(local, new URL(meta.body.token_endpoint).pathname, {
     method: "POST", rawBody: String(form), contentType: "application/x-www-form-urlencoded",
   });
   const changed = (params: Record<string, string>) => new URLSearchParams({ ...Object.fromEntries(form), ...params });
