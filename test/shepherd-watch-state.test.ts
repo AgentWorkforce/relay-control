@@ -606,3 +606,25 @@ test("a close and reopen on the same tip cannot revive a pre-close review after 
   await run({...refresh,revision:1},proof);
   assert.equal((await get()).details.approvalRef,undefined);
 });
+
+test("a same-sweep reopen changes the alert once even with an unchanged green head",async t=>{
+  const {db,b}=await setup(t);
+  const item={key:"pull:4",number:4,branch:"feature",head:"a".repeat(40),base:"b".repeat(40),
+    ci:"passing" as const,failedChecks:[],requested:[],unresolved:0,stale:false,ready:true,errors:[]};
+  const scan={items:[item],next:{},wrapped:true,errors:[]};
+  const now=Date.now();
+  const closure={...item,terminal:{state:"closed" as const,closedAt:new Date(now-60000).toISOString(),mergeCommit:null}};
+  const apply=(n:number,closed:boolean)=>db.transaction(async tx=>saveBatch(tx,b,new Date(now+n),{
+    prior:await checkpoint(tx,b),scan,
+    closures:{items:closed?[closure]:[],checkpoint:{from:0,since:now+n}},
+  }));
+  await apply(0,false);
+  assert.deepEqual((await apply(1,true))?.changed,["pull:4"]);
+  assert.equal(await apply(2,false),undefined);
+  assert.equal(await apply(3,true),undefined);
+  const row=(await db.query<{evidence:{reopenedAfter:string;lastBlockedAt:number};changed_at:Date}>(
+    "SELECT evidence,changed_at FROM shepherd_observations WHERE ref_key='pull:4'")).rows[0]!;
+  assert.equal(+row.changed_at,now+1);
+  assert.equal(row.evidence.reopenedAfter,closure.terminal.closedAt);
+  assert.equal(row.evidence.lastBlockedAt,now+1);
+});

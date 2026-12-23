@@ -75,23 +75,30 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
     [...keys,now,JSON.stringify({...cursor,closures:closureState,cycleStartedAt:+cycleStartedAt,firstVerifiedAt}),fault,!incomplete&&scan.wrapped,prior?.generation??"0",!prior?.cursor.after]);
   if(!advance.rows.length) return;
   const changed:string[]=[];
-  const reopened=new Set<string>();
+  const reopened=new Map<string,string>();
   const valid=denied?[]:scan.items.filter(i=>!i.errors.length);
   // A confirmed reopen supersedes the closure but still invalidates prior
   // verification. A partial open read cannot cancel a verified closure.
   if (closures && fault!=="shepherd_repo_denied" && b.workflow==="pulls") {
     const open=new Set(valid.map(item=>item.key));
-    for (const item of closures.items) if (open.has(item.key)) reopened.add(item.key);
+    for (const item of closures.items) if (open.has(item.key) && item.terminal) reopened.set(item.key,item.terminal.closedAt);
     valid.push(...closures.items.filter(item=>!open.has(item.key)));
+    if (reopened.size) {
+      const priorReopens=await tx.query<{ref_key:string;marker:string}>(`SELECT ref_key,evidence->>'reopenedAfter' AS marker
+        FROM shepherd_observations WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4
+          AND ref_key=ANY($5::text[])`,[...keys,[...reopened.keys()]]);
+      for (const row of priorReopens.rows) if (reopened.get(row.ref_key)===row.marker) reopened.delete(row.ref_key);
+    }
   }
   if(valid.length){
     // A scan racing a task edit may only update the observation. Keep the
     // latest regression across green scans, outside the change fingerprint.
     const records=valid.map(item=>{
       const {base,...facts}=item;
-      const blocked=reopened.has(item.key) || (!item.terminal && b.workflow && watchReasons(item,b.workflow).length);
+      const blocked=!item.terminal && b.workflow && watchReasons(item,b.workflow).length;
+      const reopenedAfter=reopened.get(item.key);
       return {ref_key:facts.key, fingerprint:hashSecret(JSON.stringify(facts)),
-        evidence:blocked ? {...item,lastBlockedAt:+now} : item};
+        evidence:{...item,reopenedAfter,...(blocked || reopenedAfter ? {lastBlockedAt:+now} : {})}};
     });
     const rows=await tx.query<{ref_key:string;changed:boolean}>(`INSERT INTO shepherd_observations AS o
       (workspace_id,user_id,repo_id,workflow,ref_key,verified_at,changed_at,fingerprint,evidence)
@@ -99,8 +106,12 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
       FROM jsonb_to_recordset($6::jsonb) AS r(ref_key text,fingerprint text,evidence jsonb)
       ON CONFLICT(workspace_id,user_id,repo_id,workflow,ref_key) DO UPDATE SET
         verified_at=EXCLUDED.verified_at, changed_at=CASE WHEN o.fingerprint<>EXCLUDED.fingerprint
+          OR EXCLUDED.evidence ? 'reopenedAfter'
         THEN EXCLUDED.verified_at ELSE o.changed_at END, fingerprint=EXCLUDED.fingerprint,
         evidence=EXCLUDED.evidence || CASE
+          WHEN o.evidence ? 'reopenedAfter' AND NOT (EXCLUDED.evidence ? 'reopenedAfter')
+            THEN jsonb_build_object('reopenedAfter',o.evidence->'reopenedAfter')
+          ELSE '{}'::jsonb END || CASE
           WHEN EXCLUDED.evidence ? 'lastBlockedAt'
             OR (o.evidence ? 'terminal' AND o.evidence->'terminal' IS DISTINCT FROM EXCLUDED.evidence->'terminal')
             OR o.evidence->>'head' IS DISTINCT FROM EXCLUDED.evidence->>'head'
