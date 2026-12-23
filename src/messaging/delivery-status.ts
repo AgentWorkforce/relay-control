@@ -20,17 +20,20 @@ const recordedEvidence = z.discriminatedUnion("kind", [
   z.object({ ...evidenceFields, kind: z.literal("native_accepted") }),
   z.object({ ...evidenceFields, kind: z.literal("explicit_consume"), consume_turn_id: evidenceId.optional() }),
 ]).refine(value => (value.source_at === null) === (value.source_authority === null));
-type RecordedEvidence = z.infer<typeof recordedEvidence>;
+type EvidenceKind = z.infer<typeof recordedEvidence>["kind"];
+// A sender's receipt proves delivery, not access to the recipient's session.
+// Validate the complete upstream evidence, then expose only its kind and time.
+type SenderEvidence<K extends EvidenceKind> = { kind: K; recorded_at: string };
 
-function parseEvidence<K extends RecordedEvidence["kind"]>(
+function parseEvidence<K extends EvidenceKind>(
   value: unknown, kind: K, scope: { messageId: string; deliveryId: string; recipientId: string },
-): Extract<RecordedEvidence, { kind: K }> | null {
+): SenderEvidence<K> | null {
   const parsed = recordedEvidence.safeParse(value);
   if (!parsed.success) return null;
   const row = parsed.data;
   if (row.kind !== kind || row.message_id !== scope.messageId || row.delivery_id !== scope.deliveryId
     || row.recipient_agent_id !== scope.recipientId) return null;
-  return row as Extract<RecordedEvidence, { kind: K }>;
+  return { kind, recorded_at: row.recorded_at };
 }
 
 /** Sender-scoped Relaycast receipts. Raw status is not proof of acceptance. */
@@ -40,8 +43,8 @@ export type MessageDelivery = {
   created_at: string | null; delivered_at: string | null; accepted_at: string | null;
   acked_at: string | null; replied_at: string | null; reply_message_id: string | null;
   dead_lettered_at: string | null; error: string | null; read_at: string | null;
-  settlement?: Extract<RecordedEvidence, { kind: "native_accepted" }> | null;
-  explicit_consume?: Extract<RecordedEvidence, { kind: "explicit_consume" }> | null;
+  settlement?: SenderEvidence<"native_accepted"> | null;
+  explicit_consume?: SenderEvidence<"explicit_consume"> | null;
 };
 const deliveryStates: readonly string[] = ["queued", "delivered", "consumed", "replied", "failed"];
 const parseDeliveryState = (value: unknown): DeliveryState | null =>

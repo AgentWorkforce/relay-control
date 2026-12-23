@@ -26,7 +26,7 @@ The additive Control schema manifest was captured and verified with the isolated
 
 ## Notification delivery dependency
 
-Urgent/blocking creation atomically writes unique Desktop and mobile outbox rows. The worker leases bounded batches, uses stable provider idempotency keys, retries ambiguous outcomes, fences late attempts and settles alerts when an item is decided, cancelled or expired. Its transport input contains only owner/workspace/request routing IDs, destination and fixed generic text. It carries no question, actions, answer, agent name, approval reference, URL or confirmation secret, and defines no lock-screen decision action.
+Every newly created approval, regardless of severity, and urgent/blocking question creation atomically writes unique Desktop and mobile outbox rows. The worker leases bounded batches, uses stable provider idempotency keys, retries ambiguous outcomes, fences late attempts and settles alerts when an item is decided, cancelled or expired. Its transport input contains only owner/workspace/request routing IDs, destination and fixed generic text. It carries no question, actions, answer, agent name, approval reference, URL or confirmation secret, and defines no lock-screen decision action.
 
 The mobile adapter calls the dedicated generic receiver documented in relaycast-cloud `docs/owner-inbox-alerts.md`. It requires a separately provisioned, narrowly scoped enqueue credential; it never falls back to a messaging, internal-administration or human credential. Ordinary Relaycast DM/APNs presentation is not proof of generic decision push. The receiver, matching backend adapters and physical-device proof remain rollout dependencies. The worker tests prove durable retry and payload boundaries, not delivery on a physical Desktop or iOS device.
 
@@ -34,7 +34,7 @@ Each backend owns a private `human_inbox_alert_producers` row for the exact work
 
 The first attempt persists `transport_scope_id` and `transport_expires_at` on the outbox. The fixed deadline is at most one hour and is capped by both the request and producer expiry. Credential rotation within the same scope retains the identical hint body and idempotency key. A scope replacement or shortened authority deadline cannot redirect or widen a previously attempted hint. The adapter rechecks live membership, request state, producer record and exact outbox attempt after decryption waits, releases database locks before the HTTP request, refuses redirects, and accepts only the receiver's explicit 202 acknowledgement. Acceptance means a durable receiver hint, not proof that a device displayed it.
 
-Urgent/blocking creation wakes dispatch only after its transaction commits. Control registers a coalesced job with a ten-second recovery timer and graceful shutdown. Cloud first registers a retained Next `after` lifetime, then starts work immediately; a streaming MCP response staying open does not postpone dispatch. Its existing authenticated delegation-retention job also schedules recovery this way, so stalled delivery cannot hold up redaction or the maintenance response. Jobs process bounded batches with at most four concurrent sends and one additional coalesced pass. Their public twenty-second deadline and shutdown return even when a database adapter is stalled. An aborted underlying operation retains the single dispatch slot until it drains; repeated wakes cannot accumulate overlapping database work. Cancellation guards refuse subsequent SQL and roll back a transaction callback that resumes after cancellation. A driver operation already in progress still owns its own completion/timeout. Network failures never roll back request creation. No configured live producer means no transport call. Mobile dispatch never marks the Desktop row delivered: Desktop's local notification journal remains its own client transport.
+New approval creation at every severity and urgent/blocking question creation wake dispatch only after its transaction commits. Control registers a coalesced job with a ten-second recovery timer and graceful shutdown. Cloud first registers a retained Next `after` lifetime, then starts work immediately; a streaming MCP response staying open does not postpone dispatch. Its existing authenticated delegation-retention job also schedules recovery this way, so stalled delivery cannot hold up redaction or the maintenance response. Jobs process bounded batches with at most four concurrent sends and one additional coalesced pass. Their public twenty-second deadline and shutdown return even when a database adapter is stalled. An aborted underlying operation retains the single dispatch slot until it drains; repeated wakes cannot accumulate overlapping database work. Cancellation guards refuse subsequent SQL and roll back a transaction callback that resumes after cancellation. A driver operation already in progress still owns its own completion/timeout. Network failures never roll back request creation. No configured live producer means no transport call. Mobile dispatch never marks the Desktop row delivered: Desktop's local notification journal remains its own client transport.
 
 Question detail links currently use the working human-authenticated detail API, because the existing dashboard renders approvals only. Native clients use that same endpoint to render questions. A browser question card is a separate client integration, and must be proven before replacing this detail link with a dashboard URL.
 
@@ -42,4 +42,43 @@ The ten-second send timeout signals cancellation while retaining the actual sink
 
 ## Release evidence
 
-Keep the implementation PRs draft with `merge-train:hold` until both services' CI passes, notification integration is proven, and an independent reviewer signs off on each exact head. Send the full heads and CI results for owner approval. No merge, deployment, real-database migration or protect-main change is authorized by this implementation plan or by a passing test.
+Keep the implementation PRs draft with `merge-train:hold` until both services' CI passes on each exact head and notification integration is proven. Send the full heads and CI results for owner approval. No merge, deployment, real-database migration or protect-main change is authorized by this implementation plan or by a passing test.
+
+## Structured questions
+
+An agent asks a structured question with `inbox_version: 1` and `choices`: two
+to ten ordered `{id, label, description?}` objects with unique IDs (label up to
+200 characters, description up to 500). A yes/no question uses
+`[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]`; clients render exactly
+two yes/no, approve/deny or allow/deny choices as swipe-or-tap.
+`multi_select: true` lets the owner pick several choices. `allow_other: true`
+lets the owner type a free-text answer: instead of a choice, or with a
+multi-select, alongside them. `source` is display-only context about the asking
+harness session (`harness`, and optional `session_id`, `tool`, `cwd_label`). It
+grants nothing. Replaying a creation key
+requires the same choices in the same order, the same flags and the same source.
+Every projection, the reviewer's included, shows `choices`, `multi_select`,
+`allow_other` and `source`. The request digest covers them (false flags and a
+null source are left out, so free-text digests are unchanged).
+
+The owner answers with `{choice_ids?, answer?}`. `choice_id` is still accepted
+as the single-choice alias on prepare. The owner can answer through the v1 card
+(`POST …/inbox/requests/{id}/confirmations` with `decision: "answer"`, then
+confirm with the card digest) or through the direct answer route
+(`POST …/delegates/inbox/questions/{id}`). The card digest binds the selection:
+SHA-256 of the compact JSON array `["owner-inbox-v1-choice", item_digest, id]`
+for one choice, `["owner-inbox-v1-other", item_digest, text]` for typed text
+alone, and `["owner-inbox-v1-choices", item_digest, ids, text_or_null]`
+otherwise. IDs settle in the question's order. The settled owner item and the
+requester's poll (`get_owner_question`) return `choice_ids` (null until a
+structured question is answered, and for free text), `choice_id` (the first of
+them, for #466 compatibility), `other` for typed text, and `answer`: the chosen
+labels then any typed text, joined with ", ". Reviewer reads reveal none of
+them.
+
+Migration 0148 is expand-only: nullable or defaulted columns and no
+constraint. During a rolling upgrade an older server sees a structured question
+as free text and can record a free-text answer without `choice_ids`. The new
+server reads that as an answer with no choice picked and accepts an exact
+replay of it. A card an older server prepared on a structured question (free
+text, no `choice_ids`) still confirms on a new server, as that free text.

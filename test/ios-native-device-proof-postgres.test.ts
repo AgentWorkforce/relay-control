@@ -127,7 +127,7 @@ test("forward native retirement migration preserves applied checksums, proof and
   const beforeReplay = (await sessions()).rows;
   assert.deepEqual(await e.collect(started.deviceCode), { kind: "error", error: "invalid_grant", intervalSeconds: 0 });
   assert.deepEqual((await sessions()).rows, beforeReplay);
-  assert.equal(await e.store.authenticateAccessToken(issued.tokens.accessToken, { allowIosNative: true }), null);
+  assert.equal(await e.store.authenticateAccessToken(issued.tokens.accessToken), null);
 });
 
 test("native consumption requires atomic session linkage and verified proof; ordinary grants still retire", options, async t => {
@@ -268,6 +268,6 @@ test("native Inbox authorization racing membership removal never locks the child
     await removal.query("COMMIT");
     const response = await inbox;
     assert.equal(response.status, 404, response.raw);
-    assert.equal(await e.store.authenticateAccessToken(issued.tokens.accessToken, { allowIosNative: true }), null);
+    assert.equal(await e.store.authenticateAccessToken(issued.tokens.accessToken), null);
   } finally { await removal.query("ROLLBACK"); removal.release(); }
 });

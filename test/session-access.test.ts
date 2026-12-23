@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   accessHistory,
   getAccess,
+  getAccessCard,
   resetAccess,
   sessionAccessConfigured,
   setAccess,
@@ -77,6 +78,32 @@ test("get: maps user ids to current members and shows a former member as member:
     { userId: "user-gone", perm: "r", member: false },
   ]);
   assert.deepEqual(calls.map((call) => [call.method, call.path]), [["GET", `/v1/sessions/${SESSION}/access`]]);
+});
+
+test("card: viewer is relaygate's actor when it names a known power, and null otherwise", async () => {
+  for (const actor of ["admin", "owner", "narrower"]) {
+    const { deps } = stub(() => ok({ ...policyBody(3), actor }));
+    const card = await getAccessCard(deps, SESSION);
+    assert.ok(card.outcome === "ok");
+    assert.equal(card.value.viewer, actor);
+    assert.equal(card.value.access.version, 3);
+    assert.ok(!("viewer" in card.value.access));
+  }
+  // An older relaygate says nothing; anything else is not a power either.
+  for (const extra of [{}, { actor: null }, { actor: "deny" }, { actor: "ADMIN" }, { actor: 1 }, { actor: { role: "admin" } }]) {
+    const { deps } = stub(() => ok({ ...policyBody(3), ...extra }));
+    const card = await getAccessCard(deps, SESSION);
+    assert.ok(card.outcome === "ok");
+    assert.equal(card.value.viewer, null, JSON.stringify(extra));
+  }
+  // getAccess keeps the policy alone.
+  const plain = await getAccess(stub(() => ok({ ...policyBody(3), actor: "admin" })).deps, SESSION);
+  assert.ok(plain.outcome === "ok");
+  assert.ok(!("viewer" in plain.value));
+  // Refusals are the same as getAccess's.
+  assert.equal((await getAccessCard(stub(() => ({ kind: "response", status: 403, body: {} })).deps, SESSION)).outcome, "not_access_admin");
+  assert.equal((await getAccessCard(stub(() => ok({ actor: "admin" })).deps, SESSION)).outcome, "unavailable");
+  assert.equal((await getAccessCard(stub(() => ok(policyBody(3))).deps, "bad/session")).outcome, "invalid_request");
 });
 
 test("set: without a version reads first, then PATCHes with that version and only user ids", async () => {

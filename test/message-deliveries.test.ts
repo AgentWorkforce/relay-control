@@ -59,19 +59,26 @@ test("sender status and DM send bind explicit consumption to the same message, d
   const accepted = "2026-12-16T01:00:00Z";
   const read = "2026-12-16T01:01:00Z";
   const evidence = { message_id: "123", delivery_id: "456", recipient_agent_id: "789", evidence_id: "e",
-    adapter: "native", session_id: "s", turn_id: null, source_at: null, source_authority: null,
+    adapter: "private-adapter", session_id: "private-session", turn_id: "private-turn", consume_turn_id: "private-consume",
+    source_at: accepted, source_authority: "private-source",
     observed_at: read, recorded_at: read, kind: "explicit_consume", extra: "withheld" };
   for (const consume of [evidence, undefined, { ...evidence, message_id: "other" }, { ...evidence, delivery_id: "other" },
+    { ...evidence, session_id: "" }, { ...evidence, consume_turn_id: 42 }, { ...evidence, source_authority: null },
     { ...evidence, recipient_agent_id: "other" }, { ...evidence, kind: "native_accepted" }, { ...evidence, recorded_at: "bad" }]) {
     const delivery = { id: "456", agent_id: "789", status: "acked", state: "consumed", accepted_at: accepted,
       read_at: read, acked_at: read, settlement: { ...evidence, kind: "native_accepted", recorded_at: accepted }, explicit_consume: consume };
     const client = createRelaycastClient({ internalOrigin: "https://cast.example.test", fetchImpl: async url =>
       Response.json({ ok: true, data: String(url).endsWith("/dm") ? { conversation_id: "c", message: { id: "123" }, delivery }
+        : String(url).endsWith("/replies") ? { id: "123", conversation_id: "c", delivery }
         : { message_id: "123", deliveries: [delivery] } }) });
     const [status] = (await client.getMessageDeliveries("sender", "123"))!;
-    assert.equal(status?.settlement?.recorded_at, accepted);
+    assert.deepEqual(status?.settlement, { kind: "native_accepted", recorded_at: accepted });
     const sent = await client.sendDirectMessage({ token: "sender", recipientId: "789", to: "receiver", text: "test", idempotencyKey: "key" });
-    for (const row of [sent.delivery, status]) {
+    const reply = await client.replyToMessage({ token: "sender", recipientId: "789", parentId: "100", text: "reply", idempotencyKey: "reply-key" });
+    for (const row of [sent.delivery, reply.delivery, status]) {
+      assert.deepEqual(row?.explicit_consume, consume === evidence ? { kind: "explicit_consume", recorded_at: read }
+        : consume === undefined ? undefined : null);
+      assert.doesNotMatch(JSON.stringify(row ?? null), /private-|session_id|turn_id|source_authority|evidence_id|adapter/);
       assert.deepEqual(receiptSummary(row), { deliveredAt: accepted, readAt: consume === evidence ? read : null,
         readStatus: consume === evidence ? "read" : "unknown" });
       assert.equal(JSON.stringify(row ?? null).includes("withheld"), false);

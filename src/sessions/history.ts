@@ -129,6 +129,11 @@ async function readToken(
   return nativeReadToken(config, identity, cache, key, now, cached);
 }
 
+/** Mints (or reuses) this person's read token now, so concurrent reads that follow share one mint. */
+export async function warmReadToken(config: SelfhostConfig, identity: HistoryIdentity): Promise<void> {
+  await readToken(config, identity);
+}
+
 export function forgetHistoryTokens(config: SelfhostConfig): void {
   tokenCaches.delete(config);
 }
@@ -149,6 +154,34 @@ export type HistoryRead =
   | { status: "unsupported"; reason: string };
 
 export const UNSUPPORTED_BY_BACKEND = "unsupported_by_backend";
+
+const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/u;
+const RETRY_SECONDS = /^\d{1,6}$/u;
+
+/**
+ * The error for a read API answer that is not ok (and not 401/404/410/501,
+ * which callers handle first). A 503 keeps its code and Retry-After, so a
+ * session that is still indexing (`session_partial`) reaches clients as a
+ * bounded retry rather than a plain outage. Only a code token and whole
+ * seconds are kept; nothing else from the body leaves here. Any other status
+ * releases the body and carries only its status.
+ */
+export async function upstreamReadFailure(response: Response): Promise<UpstreamError> {
+  if (response.status !== 503) {
+    await response.body?.cancel().catch(() => {});
+    return new UpstreamError("read", response.status);
+  }
+  const code = await unsupportedReason(response);
+  const retryAfter = response.headers.get("retry-after")?.trim() ?? "";
+  return new UpstreamError(
+    "read",
+    503,
+    undefined,
+    true,
+    code !== UNSUPPORTED_BY_BACKEND && FAILURE_CODE.test(code) ? code : null,
+    RETRY_SECONDS.test(retryAfter) ? retryAfter : null,
+  );
+}
 
 export async function unsupportedReason(response: Response): Promise<string> {
   const body: unknown = await response.json().catch(() => null);
@@ -223,11 +256,14 @@ export async function readWorkspaceHistory(
       throw new UpstreamError("read", response.status);
     }
     if (!response.ok) {
-      // Includes a dormant read-API container (503 not_configured). The
-      // cached read token is kept: only a 401 evicts it.
-      await response.body?.cancel().catch(() => {});
-      if (response.status === 410) throw new ReadCursorExpiredError();
-      throw new UpstreamError("read", response.status, undefined, response.status === 503);
+      // Includes a dormant read-API container (503 not_configured) and a
+      // session still indexing (503 session_partial). The cached read token
+      // is kept: only a 401 evicts it.
+      if (response.status === 410) {
+        await response.body?.cancel().catch(() => {});
+        throw new ReadCursorExpiredError();
+      }
+      throw await upstreamReadFailure(response);
     }
     if (response.headers.get(WORKSPACE_ATTESTATION_HEADER) !== identity.workspaceId) {
       await response.body?.cancel().catch(() => {});
@@ -238,6 +274,131 @@ export async function readWorkspaceHistory(
       throw new UpstreamError("read", response.status, "RelayHistory returned invalid JSON");
     }
     return { status: "ok", body: normalizeReadIncomplete(body, response.headers.get(READ_INCOMPLETE_HEADER)), agentMatch: response.headers.get(AGENT_MATCH_HEADER) };
+  }
+  throw new UpstreamError("read", 401);
+}
+
+/** Longest a relayed live stream may stay open; the read API ends each one itself after 30 seconds. */
+const LIVE_STREAM_MAX_MS = 60_000;
+/** The read API refused to open a stream: the caller keeps reading pages instead. */
+export type LiveRefusal = { status: 404 | 409 | 429 | 501 | 503; reason: string; retryAfter: string | null };
+
+/**
+ * Opens a session's live stream for one authorized workspace. Same token, origin and
+ * attestation rules as readWorkspaceHistory, except that the body is returned unread.
+ * `signal` ends the upstream read when the caller leaves.
+ */
+export async function openWorkspaceStream(
+  config: SelfhostConfig,
+  identity: HistoryIdentity,
+  path: string,
+  params: URLSearchParams,
+  signal: AbortSignal,
+): Promise<{ body: ReadableStream<Uint8Array> } | LiveRefusal> {
+  const query = new URLSearchParams(params);
+  query.set("workspace", identity.workspaceId);
+  const origin = config.relayhistoryUrl;
+  const url = new URL(`${path}?${query}`, `${origin}/`);
+  if (url.origin !== new URL(origin).origin || !url.pathname.startsWith("/v1/")) {
+    throw new UpstreamError("read", undefined, "RelayHistory read origin mismatch");
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const accessToken = await readToken(config, identity);
+    // The opening answer is bounded like any read; after it, only the stream's own limit applies.
+    const opening = new AbortController();
+    const timer = setTimeout(() => opening.abort(), 15_000);
+    let response: Response;
+    try {
+      response = await globalThis.fetch(url, {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.any([signal, opening.signal, AbortSignal.timeout(LIVE_STREAM_MAX_MS)]),
+        headers: { accept: "text/event-stream", authorization: `Bearer ${accessToken}` },
+      });
+    } catch (error) {
+      throw new UpstreamError("read", undefined, error instanceof Error ? error.message : undefined);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (response.status === 401 && attempt === 0) {
+      await response.body?.cancel().catch(() => {});
+      cacheFor(config).delete(cacheKey(identity));
+      continue;
+    }
+    if ([404, 409, 429, 501, 503].includes(response.status)) {
+      const retryAfter = response.headers.get("retry-after");
+      const reason = await unsupportedReason(response);
+      return {
+        status: response.status as LiveRefusal["status"],
+        // A code token only: nothing else of an upstream refusal reaches the caller.
+        reason: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unavailable",
+        retryAfter: retryAfter && /^\d{1,4}$/.test(retryAfter) ? retryAfter : null,
+      };
+    }
+    if (!response.ok || !response.body || !(response.headers.get("content-type") ?? "").startsWith("text/event-stream")) {
+      await response.body?.cancel().catch(() => {});
+      throw new UpstreamError("read", response.status);
+    }
+    if (response.headers.get(WORKSPACE_ATTESTATION_HEADER) !== identity.workspaceId) {
+      await response.body.cancel().catch(() => {});
+      throw new UpstreamError("read", response.status, "RelayHistory did not attest the workspace");
+    }
+    return { body: response.body };
+  }
+  throw new UpstreamError("read", 401);
+}
+
+/**
+ * POST a JSON body to a read API path as the person in `identity` (the same
+ * person-bound read token as readWorkspaceHistory, minted for exactly this
+ * {user, organization, workspace}; never the caller's bearer). Used only for
+ * batched read checks such as POST /v1/sessions/visibility. A 401 mints a
+ * fresh read token once. A workspace attestation header, when the Reader sends
+ * one, must name this workspace. Every other non-200 answer throws.
+ */
+export async function postWorkspaceHistory(
+  config: SelfhostConfig,
+  identity: HistoryIdentity,
+  path: string,
+  body: Record<string, unknown>,
+  options: { timeoutMs?: number } = {},
+): Promise<Record<string, unknown>> {
+  const origin = config.relayhistoryUrl;
+  const url = new URL(path, `${origin}/`);
+  if (url.origin !== new URL(origin).origin || !url.pathname.startsWith("/v1/") || url.search) {
+    throw new UpstreamError("read", undefined, "RelayHistory read origin mismatch");
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const accessToken = await readToken(config, identity);
+    let response: Response;
+    try {
+      response = await globalThis.fetch(url, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
+        headers: { accept: "application/json", "content-type": "application/json", authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ ...body, workspace: identity.workspaceId }),
+      });
+    } catch (error) {
+      throw new UpstreamError("read", undefined, error instanceof Error ? error.message : undefined);
+    }
+    if (response.status === 401 && attempt === 0) {
+      await response.body?.cancel().catch(() => {});
+      cacheFor(config).delete(cacheKey(identity));
+      continue;
+    }
+    if (response.status !== 200) {
+      await response.body?.cancel().catch(() => {});
+      throw new UpstreamError("read", response.status);
+    }
+    const attested = response.headers.get(WORKSPACE_ATTESTATION_HEADER);
+    if (attested !== null && attested !== identity.workspaceId) {
+      await response.body?.cancel().catch(() => {});
+      throw new UpstreamError("read", response.status, "RelayHistory did not attest the workspace");
+    }
+    const parsed: unknown = await response.json().catch(() => null);
+    if (!isRecord(parsed)) throw new UpstreamError("read", response.status, "RelayHistory returned invalid JSON");
+    return parsed;
   }
   throw new UpstreamError("read", 401);
 }
