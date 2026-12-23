@@ -54,7 +54,7 @@ its archive goes to a fresh container. Each container runs as an unprivileged
 user with no network beyond its private loopback, no persistent writes, no
 host mounts and no shared database. Cloud contract tests and Control run
 sequentially in separate containers. Control runs typecheck, agent tests,
-the response-policy ledger, the owner-inbox suites, all Node tests, the
+the response-policy and Core enrollment suites, the owner-inbox suites, all Node tests, the
 Cloud import verifier and the real PostgreSQL suites. The verifier and
 PostgreSQL suites use separate disposable clusters. The Node test budget
 is 1–8 concurrent test processes. The container wall-clock budget is shared.
@@ -78,3 +78,35 @@ decision for any repository protection change. If branch protection requires
 a GitHub check, preserve it. This CLI cannot satisfy that check or authorize
 a bypass. Verify main’s resulting commit and record the receipt before
 retiring the review ref.
+
+## Fast native API smoke test for trusted code
+
+For an independently reviewed commit that includes both synthetic suites,
+use a trusted Control checkout and its already installed dependencies. The
+host needs Python 3.11+, Node 22, PostgreSQL 15 binaries, tar and Git. Run
+as an unprivileged local user. No server needs to be running.
+
+```sh
+python3 -I -B scripts/review-native.py \
+  --trusted-head "$REVIEWED_COMMIT_SHA" \
+  --dependencies "$TRUSTED_CONTROL_CHECKOUT" \
+  --pg-bin /opt/homebrew/opt/postgresql@15/bin
+```
+
+Treat the source, tools and dependency installation as trusted. This path
+executes code directly as the current user with access to local files and
+network. The lockfile comparison cannot verify installed package contents.
+Keep untrusted proposals on isolated workers. Never treat smoke output as
+full parity, CI evidence for a required check, or permission to land.
+
+The runner verifies a fresh Git archive, uses the existing dependency
+directory and runs both the synthetic response-policy and Core enrollment
+suites. It starts a disposable PostgreSQL cluster with TCP disabled and
+local trust confined to a new private directory. The real Control HTTP
+handler listens on a private Unix socket. The fixture applies migrations,
+checks health and readiness, creates a synthetic organization and workspace,
+then verifies a pending device request, approval, token issuance and replay
+refusal. All generated credentials remain in that process and its disposable
+database. An error, timeout or interrupt stops the server and cleans up the
+directory. A successful exit prints a single unsigned JSON summary. No
+GitHub action, Docker daemon, staging resource or package download is used.

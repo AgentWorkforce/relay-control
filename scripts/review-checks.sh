@@ -21,6 +21,7 @@ npm ci --offline --ignore-scripts --no-audit --no-fund
 npm run typecheck
 python3 -m unittest discover -s agent/test -v
 node --test --test-concurrency=1 test/response-policy-synthetic.test.mjs
+node --test --test-concurrency=1 test/core-observation-enrollment.test.mjs
 node --import tsx --test --test-concurrency=1 test/owner-inbox-{contract,http,delivery,task-ledger}.test.ts
 node --import tsx --test --test-concurrency="$jobs" test/*.test.ts
 

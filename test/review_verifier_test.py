@@ -4,6 +4,8 @@ import importlib.util
 import io
 import json
 import os
+import runpy
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -83,6 +85,28 @@ class ReviewTest(unittest.TestCase):
         for image, jobs in [("latest", 1), (IMAGE, 0), (IMAGE, 9)]:
             with self.assertRaises(review.Refused):
                 review.command("test", image, jobs, "control")
+
+    def test_both_synthetic_checks_are_mandatory(self):
+        shell = review.command("test", IMAGE, 3, "control")[-4]
+        for suite in ("response-policy-synthetic", "core-observation-enrollment"):
+            self.assertIn("node --test --test-concurrency=1 test/" + suite + ".test.mjs", shell.splitlines())
+
+    def test_native_cluster_stops_on_api_failure(self):
+        native = runpy.run_path(str(ROOT / "scripts/review-native.py"))
+        with patch.object(subprocess, "run") as run, patch.object(subprocess, "Popen") as start:
+            run.return_value.returncode = 0
+            start.return_value.poll.return_value = None
+            with self.assertRaisesRegex(ValueError, "api failed"):
+                with native["cluster"](self.folder, Path("/pg-bin"), {}):
+                    raise ValueError("api failed")
+            init = run.call_args_list[0].args[0]
+            self.assertIn("--auth-local=trust", init)
+            self.assertIn("--auth-host=reject", init)
+            cmd = start.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("-h")+1], "")
+            self.assertEqual(cmd[cmd.index("-k")+1], self.folder)
+            start.return_value.send_signal.assert_called_once_with(signal.SIGINT)
+            start.return_value.wait.assert_called_once_with(timeout=15)
 
     def test_deadline_and_bounded_output(self):
         with tempfile.TemporaryFile() as source:
