@@ -166,7 +166,8 @@
     {"name":"0167_shepherd_effect_fence.sql","sha256":"7c5efd902cee381989ed20806151f464b5ae2d4d619dde94a8bb81acd49301f8"},
     {"name":"0168_workload_authorization_grants.sql","sha256":"04e7b0f7f8f05eb7ebf8aeed898b9651986fdf0f924ce350a36ae9ba84ac191e"},
     {"name":"0169_wag_spawn_enrollment.sql","sha256":"49a4ff609a1dfce5d92cc5dedfc36a5eed7cc127afe17ded28ffce0ce2bf6750"},
-    {"name":"0170_owner_request_origin.sql","sha256":"ac991613cadfba87a25c0156b02021c75f998eb96a78942a98fb9124da87149e"}
+    {"name":"0170_owner_request_origin.sql","sha256":"ac991613cadfba87a25c0156b02021c75f998eb96a78942a98fb9124da87149e"},
+    {"name":"0173_owner_request_why.sql","sha256":"ad53412d25660a97435d1b66168cc76db719e39d6e077db52220db29510a1938"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -499,6 +500,7 @@
     {"kind":"column","name":"public.delegation_approval_requests.severity","definition":{"collation":"pg_catalog.default","default":"'normal'::text","generated":"","identity":"","not_null":true,"position":15,"type":"text"}},
     {"kind":"column","name":"public.delegation_approval_requests.single_use","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":8,"type":"boolean"}},
     {"kind":"column","name":"public.delegation_approval_requests.status","definition":{"collation":"pg_catalog.default","default":"'pending'::text","generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
+    {"kind":"column","name":"public.delegation_approval_requests.why","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":25,"type":"text"}},
     {"kind":"column","name":"public.delegation_approval_requests.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.delegation_approvals.actions","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"jsonb"}},
     {"kind":"column","name":"public.delegation_approvals.consumed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"timestamp with time zone"}},
@@ -1144,6 +1146,7 @@
     {"kind":"column","name":"public.human_inbox_questions.requester_agent_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.severity","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.source","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":19,"type":"jsonb"}},
+    {"kind":"column","name":"public.human_inbox_questions.why","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":26,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_quota_locks.owner_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_quota_locks.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
@@ -4325,5 +4328,5 @@
   "optional":{
 
   },
-  "sha256":"c09399a6ed8565ea803916e748d7d352afc84ba946d5fb52047efb983800cd62"
+  "sha256":"e0f0bb079b075ba463da502a36261a1d84d3efab9b98678d7d142d76480bc11b"
 }

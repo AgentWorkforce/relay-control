@@ -16,6 +16,7 @@ export const inboxKeySchema = z.string().trim().min(1).max(128).describe("Stable
 export const questionIdSchema = z.string().regex(/^huq_[A-Za-z0-9]{8,64}$/u);
 export const questionInputSchema = z.object({
   question: z.string().trim().min(1).max(4_000),
+  why: z.string().trim().min(1).max(2_000).optional().describe("Your reason for asking, shown as untrusted text to the owner."),
   severity: severitySchema,
   ...questionShapeInput,
   idempotency_key: inboxKeySchema,
@@ -43,6 +44,7 @@ type QuestionRow = {
   requester_agent_id: string;
   requester_agent_name: string;
   question: string;
+  why: string | null;
   severity: Severity;
   answer: string | null;
   choices: InboxChoice[] | null;
@@ -56,7 +58,7 @@ type QuestionRow = {
   expires_at: Date | string | null;
   cancelled_at: Date | string | null;
 };
-const COLUMNS = "origin_session_id, origin_session_kind, origin_run_id, origin_thread_id, id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, answer, choices, multi_select, allow_other, source, choice_ids, answer_other, created_at, answered_at, expires_at, cancelled_at";
+const COLUMNS = "origin_session_id, origin_session_kind, origin_run_id, origin_thread_id, id, owner_user_id, requester_agent_id, requester_agent_name, question, why, severity, answer, choices, multi_select, allow_other, source, choice_ids, answer_other, created_at, answered_at, expires_at, cancelled_at";
 
 async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<Date> {
   if (clock) return clock();
@@ -73,6 +75,7 @@ function view(row: QuestionRow, now: Date) {
     request_id: row.id,
     requester: { agent_id: row.requester_agent_id, name: row.requester_agent_name },
     question: row.question,
+    why: row.why,
     ...questionShapeView(row),
     severity: row.severity,
     status,
@@ -136,7 +139,7 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
   const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
   async function replayQuestion(tx: SqlExecutor, owner: Owner, replay: QuestionRow, now: Date) {
     const previousLifetime = replay.expires_at === null ? null : new Date(replay.expires_at).getTime() - new Date(replay.created_at).getTime();
-    if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime ||
+    if (replay.question !== input.question || replay.why !== (input.why ?? null) || replay.severity !== input.severity || previousLifetime !== lifetime ||
         !sameQuestionShape(replay, shape)) throw new InboxKeyConflict();
     if (!await sameTaskLineage(tx, owner, replay.id, options.task, options.escalation?.kind)) throw new InboxKeyConflict();
     return options.task ? withTaskView(tx, owner, view(replay, now)) : view(replay, now);
@@ -190,13 +193,13 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
     if (Number(quota.total) >= 200 || Number(quota.per_agent) >= 20) throw new InboxError("pending_question_limit", 429);
     const inserted = (await tx.query<QuestionRow>(
       `INSERT INTO human_inbox_questions
-        (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, idempotency_key, created_at, expires_at,
+        (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, why, severity, idempotency_key, created_at, expires_at,
          choices, multi_select, allow_other, source, origin_session_id, origin_session_kind, origin_run_id, origin_thread_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17, $18)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15::jsonb, $16, $17, $18, $19)
        ON CONFLICT (workspace_id, owner_user_id, requester_agent_id, idempotency_key) DO NOTHING
        RETURNING ${COLUMNS}`,
       [mintId("huq"), owner.workspaceId, owner.ownerUserId, requester.agentId, requester.name,
-        input.question, input.severity, input.idempotency_key, now, expiresAt,
+        input.question, input.why ?? null, input.severity, input.idempotency_key, now, expiresAt,
         shape.choices && JSON.stringify(shape.choices), shape.multi_select, shape.allow_other, shape.source && JSON.stringify(shape.source), requester.origin?.sessionId ?? null, requester.origin?.sessionKind ?? null,
         requester.origin?.runId ?? null, requester.origin?.threadId ?? null],
     )).rows[0];

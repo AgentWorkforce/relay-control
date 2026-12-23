@@ -37,6 +37,7 @@ export const approvalRequestInputSchema = z.object({
     .refine(actions => new Set(actions.map(action => `${action.class}\u0000${action.target}`)).size === actions.length,
       "one entry per class and target"),
   note: z.string().trim().min(1).max(APPROVAL_REQUEST_NOTE_MAX).optional(),
+  why: z.string().trim().min(1).max(2_000).optional(),
   single_use: z.literal(true).optional(),
   severity: severitySchema.optional(),
   idempotency_key: inboxKeySchema.optional(),
@@ -90,6 +91,7 @@ type ApprovalRequestRow = {
   actions: Action[];
   environment: ApprovalEnvironment | null;
   note: string | null;
+  why: string | null;
   single_use: boolean;
   severity: Severity;
   request_fingerprint: string | null;
@@ -113,6 +115,7 @@ export type ApprovalRequestRecord = {
   actions: Action[];
   environment: ApprovalEnvironment;
   note: string | null;
+  why: string | null;
   singleUse: boolean;
   severity: Severity;
   status: ApprovalRequestStatus;
@@ -122,13 +125,13 @@ export type ApprovalRequestRecord = {
   decidedAt: Date | null;
 };
 
-const COLUMNS = `origin_session_id, origin_session_kind, origin_run_id, origin_thread_id, id, workspace_id, owner_user_id::text AS owner_user_id, requester_agent_id, requester_agent_name, actions, environment, note, cancelled_at,
+const COLUMNS = `origin_session_id, origin_session_kind, origin_run_id, origin_thread_id, id, workspace_id, owner_user_id::text AS owner_user_id, requester_agent_id, requester_agent_name, actions, environment, note, why, cancelled_at,
   single_use, severity, request_fingerprint, status, approval_id, expires_at, created_at, decided_at`;
 
 function recordFrom(row: ApprovalRequestRow): ApprovalRequestRecord {
   return { originSessionId: row.origin_session_id, originSessionKind: row.origin_session_kind,
     originRunId: row.origin_run_id, originThreadId: row.origin_thread_id, id: row.id, workspaceId: row.workspace_id, ownerUserId: row.owner_user_id, requesterAgentId: row.requester_agent_id,
-    requesterAgentName: row.requester_agent_name, actions: row.actions, environment: approvalEnvironment(row.environment), note: row.note, singleUse: row.single_use, severity: row.severity,
+    requesterAgentName: row.requester_agent_name, actions: row.actions, environment: approvalEnvironment(row.environment), note: row.note, why: row.why, singleUse: row.single_use, severity: row.severity,
     status: row.cancelled_at ? "cancelled" : row.status, approvalId: row.approval_id, expiresAt: new Date(row.expires_at), createdAt: new Date(row.created_at),
     decidedAt: row.decided_at === null ? null : new Date(row.decided_at) };
 }
@@ -136,7 +139,7 @@ function recordFrom(row: ApprovalRequestRow): ApprovalRequestRecord {
 /** A request as its owner and its requester read it. Carries no secret: an approval id grants nothing alone. */
 export function approvalRequestView(request: ApprovalRequestRecord) {
   return { ...ownerRequestOriginView({ origin_session_id: request.originSessionId, origin_session_kind: request.originSessionKind,
-    origin_run_id: request.originRunId, origin_thread_id: request.originThreadId }), request_id: request.id, status: request.status, actions: request.actions, environment: request.environment, note: request.note,
+    origin_run_id: request.originRunId, origin_thread_id: request.originThreadId }), request_id: request.id, status: request.status, actions: request.actions, environment: request.environment, note: request.note, why: request.why,
     single_use: request.singleUse, severity: request.severity, requester: { agent_id: request.requesterAgentId, name: request.requesterAgentName },
     approval_id: request.approvalId, expires_at: request.expiresAt.toISOString(), created_at: request.createdAt.toISOString(),
     decided_at: request.decidedAt?.toISOString() ?? null };
@@ -191,17 +194,19 @@ export async function openApprovalRequest(database: Database, input: { workspace
   const minutes = input.request.expires_in_minutes ?? APPROVAL_REQUEST_DEFAULT_MINUTES;
   const singleUse = true;
   const note = input.request.note ?? null;
+  const why = input.request.why ?? null;
   const severity = input.request.severity ?? "normal";
   const environment = input.request.environment ?? issuingApprovalEnvironment();
   const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
   const key = input.request.idempotency_key;
   const id = key ? `apq_${digest(["approval-inbox-v1", input.workspaceId, input.ownerUserId, input.requester.agentId, key]).slice(0, 48)}` : mintId("apq");
-  // Lineage joins the fingerprint only when present, so earlier keys replay unchanged.
+  // A reason and lineage join the fingerprint only when present, so earlier keys replay unchanged.
   const task = input.task;
   const reserved = dedupeKeyRefusal(task);
   if (reserved) throw reserved;
   const lineage = task ? [taskLineageFingerprint(task)] : [];
-  const fingerprint = key ? digest([actions, note, singleUse, minutes, severity, environment, ...lineage]) : null;
+  const reason = why === null ? [] : [{ why }];
+  const fingerprint = key ? digest([actions, note, singleUse, minutes, severity, environment, ...reason, ...lineage]) : null;
   const owner = { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId };
   let created = false;
   const opened = await database.transaction(async (tx): Promise<{ request: ApprovalRequestRecord; deduplicatedFrom?: string }> => {
@@ -220,12 +225,12 @@ export async function openApprovalRequest(database: Database, input: { workspace
     }
     const row = (await tx.query<ApprovalRequestRow>(
       `INSERT INTO delegation_approval_requests
-         (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, actions, note, single_use, expires_at, severity, request_fingerprint, created_at, environment, origin_session_id, origin_session_kind, origin_run_id, origin_thread_id)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+         (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, actions, note, why, single_use, expires_at, severity, request_fingerprint, created_at, environment, origin_session_id, origin_session_kind, origin_run_id, origin_thread_id)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
        ON CONFLICT (id) DO NOTHING
        RETURNING ${COLUMNS}`,
       [id, input.workspaceId, input.ownerUserId, input.requester.agentId, input.requester.name,
-        JSON.stringify(actions), note, singleUse, expiresAt, severity, fingerprint, now, environment, input.requester.origin?.sessionId ?? null, input.requester.origin?.sessionKind ?? null,
+        JSON.stringify(actions), note, why, singleUse, expiresAt, severity, fingerprint, now, environment, input.requester.origin?.sessionId ?? null, input.requester.origin?.sessionKind ?? null,
         input.requester.origin?.runId ?? null, input.requester.origin?.threadId ?? null],
     )).rows[0];
     if (!row) {
@@ -238,9 +243,9 @@ export async function openApprovalRequest(database: Database, input: { workspace
       // as false. Return that row with its original terms on the same input.
       const legacyMatch = existing?.single_use === false && input.request.single_use === undefined &&
         input.request.environment === undefined &&
-        existing.request_fingerprint === digest([actions, note, false, minutes, severity, ...lineage]);
+        existing.request_fingerprint === digest([actions, note, false, minutes, severity, ...reason, ...lineage]);
       const previousMatch = existing?.environment === null && input.request.environment === undefined &&
-        existing.request_fingerprint === digest([actions, note, singleUse, minutes, severity, ...lineage]);
+        existing.request_fingerprint === digest([actions, note, singleUse, minutes, severity, ...reason, ...lineage]);
       if (!key || !existing || (existing.request_fingerprint !== fingerprint && !legacyMatch && !previousMatch)) {
         throw new ApprovalRequestRefused("idempotency_conflict", "This request key was used for a different approval request");
       }

@@ -5063,6 +5063,31 @@ paths:
         "409": { description: Already decided, expired, stale action, or replacement required; refresh the item }
         "429": { description: Confirmation preparation rate limit }
         "503": { description: Inbox unavailable; no decision was fabricated }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/requests/{requestId}/follow-ups:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: requestId, in: path, required: true, schema: { type: string, pattern: "^(apq|huq)_[A-Za-z0-9]{8,64}$" } }
+    post:
+      operationId: sendOwnerInboxFollowUp
+      tags: [Owner delegates]
+      description: Sends owner text to the stored verified origin's Relay identity. Request body cannot select a recipient, session, or thread.
+      security: [{bearerAuth: []}, {cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text, idempotency_key]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 4000 }
+                idempotency_key: { type: string, minLength: 8, maxLength: 128, pattern: "^[A-Za-z0-9_-]+$" }
+      responses:
+        "201": { description: Delivered to the origin's Relay identity; includes request_id, reply_target, and message_id }
+        "400": { description: Invalid follow-up body }
+        "404": { description: Request is outside this owner's scope }
+        "409": { description: Origin unknown or no longer reachable }
   /api/v1/workspaces/{workspaceId}/delegates/inbox/requests/{requestId}/confirmations:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -7301,6 +7326,30 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnsupportedByBackend"
+  /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/owner-origin:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: sessionId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: lookupOwnerRequestOriginSession
+      tags: [Sessions]
+      description: Owner-only lookup by verified origin session ID, scoped to an owner request in this workspace. Does not depend on the agent roster. When the session backend serves no summaries, a recorded session is still available with a null summary.
+      security: [{bearerAuth: []}, {cookieAuth: []}]
+      responses:
+        "200":
+          description: Session available or unavailable in History
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, session_id, source, session_url, summary]
+                properties:
+                  status: { type: string, enum: [available, unavailable] }
+                  session_id: { type: string }
+                  source: { type: string }
+                  session_url: { type: [string, "null"] }
+                  summary: { type: [object, "null"] }
+        "404": { description: No owner request in this workspace has this verified origin }
   /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/summary:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -14440,6 +14489,8 @@ components:
         origin_session_kind: { type: [string, "null"], readOnly: true }
         origin_run_id: { type: [string, "null"], readOnly: true, description: Verified run ID when available; otherwise null. }
         origin_thread_id: { type: [string, "null"], readOnly: true, description: Verified native thread ID when available; currently null. }
+        reply_target: { $ref: "#/components/schemas/OwnerRequestReplyTarget" }
+        why: { type: [string, "null"], maxLength: 2000, description: Untrusted text supplied by the requesting agent; display as plain text. }
         kind: { type: string, enum: [approval, question] }
         request_id: { type: string }
         status: { type: string, enum: [pending, approved, denied, answered, expired, cancelled] }
@@ -14812,6 +14863,14 @@ components:
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+    OwnerRequestReplyTarget:
+      type: [object, "null"]
+      readOnly: true
+      description: Derived solely from verified origin attribution; null when unavailable. Never accepted from agent input.
+      properties:
+        session_id: { type: string }
+        session_kind: { type: string }
+        thread_id: { type: [string, "null"] }
     OwnerQuestionSocketError:
       type: object
       required: [error]
@@ -14848,6 +14907,8 @@ components:
         origin_session_kind: { type: [string, "null"], readOnly: true }
         origin_run_id: { type: [string, "null"], readOnly: true, description: Verified run ID when available; otherwise null. }
         origin_thread_id: { type: [string, "null"], readOnly: true, description: Verified native thread ID when available; currently null. }
+        reply_target: { $ref: "#/components/schemas/OwnerRequestReplyTarget" }
+        why: { type: [string, "null"], maxLength: 2000, description: Untrusted agent supplied display text. }
         kind: { type: string, enum: [question] }
         request_id: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" }
         requester:
@@ -14879,6 +14940,8 @@ components:
         origin_session_kind: { type: [string, "null"], readOnly: true }
         origin_run_id: { type: [string, "null"], readOnly: true, description: Verified run ID when available; otherwise null. }
         origin_thread_id: { type: [string, "null"], readOnly: true, description: Verified native thread ID when available; currently null. }
+        reply_target: { $ref: "#/components/schemas/OwnerRequestReplyTarget" }
+        why: { type: [string, "null"], maxLength: 2000, description: Untrusted agent supplied display text. }
         request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
         status: { type: string, enum: [pending, approved, denied, expired, cancelled] }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }

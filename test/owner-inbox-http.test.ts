@@ -446,3 +446,32 @@ test("owner inbox MCP decision links reject the other request kind", async t => 
     assert.match(JSON.stringify(result.content), /invalid arguments/i, name);
   }
 });
+
+test("owner follow-up sends to the saved requester and refuses a replacement agent", async t => {
+  const env = await copilotDesktopSetup(t, {}, undefined, { approvalsPageEnabled: true });
+  const desktop = await env.desktopSignIn({ hostName: "owner-client" });
+  await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true) ON CONFLICT (workspace_id) DO UPDATE SET delegation_enabled=true", [env.workspaceId]);
+  const requester = env.world.addAgent("original-agent");
+  const created = await openApprovalRequest(env.database, { workspaceId: env.workspaceId, ownerUserId: env.ownerId,
+    authMethod: "mcp", origin: env.origin, requester: { agentId: requester.id, name: requester.name,
+      origin: { sessionId: "native-session-1", sessionKind: "codex", threadId: "native-session-1" } },
+    request: { actions: [{ class: "merge", target: "acme/web#7", conditions: [{ type: "ci_green" }] }], why: "Need a decision." } });
+  const path = `/cloud/api/v1/workspaces/${env.workspaceId}/delegates/inbox/requests/${created.request_id}`;
+  const detail = await request(env.origin, path, { cookie: desktop.session });
+  assert.deepEqual(detail.body.reply_target, { session_id: "native-session-1", session_kind: "codex", thread_id: "native-session-1" });
+  const sent = await request(env.origin, `${path}/follow-ups`, { method: "POST", cookie: desktop.session,
+    headers: { origin: env.origin }, body: { text: "Can you explain the risk?", idempotency_key: "follow-up-123" } });
+  assert.equal(sent.status, 201, sent.raw);
+  assert.equal(sent.body.reply_target.session_id, "native-session-1");
+  assert.equal(env.world.pending(requester.name).length, 1);
+  assert.equal(env.world.pending(requester.name)[0]!.message.text, "Can you explain the risk?");
+  const duplicate = await request(env.origin, `${path}/follow-ups`, { method: "POST", cookie: desktop.session,
+    headers: { origin: env.origin }, body: { text: "Can you explain the risk?", idempotency_key: "follow-up-123" } });
+  assert.equal(duplicate.status, 201);
+  assert.equal(env.world.pending(requester.name).length, 1);
+  env.world.agents.delete(requester.name);
+  const unavailable = await request(env.origin, `${path}/follow-ups`, { method: "POST", cookie: desktop.session,
+    headers: { origin: env.origin }, body: { text: "Another question", idempotency_key: "follow-up-456" } });
+  assert.equal(unavailable.status, 409);
+  assert.equal(unavailable.body.code, "origin_unavailable");
+});

@@ -61,12 +61,17 @@ const managedAs = z.string().trim().min(1).max(512).optional();
 function managedChatServer(server: McpServer, context: McpContext): McpServer {
   if (context.oauth || !(context.desktopCall.required || context.desktopCall.provider !== undefined)) return server;
   const registerTool = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
-  return { registerTool: (name: string, config: { inputSchema?: Record<string, unknown> }, ...rest: unknown[]) => {
-    const inputSchema = config.inputSchema;
-    if (!inputSchema || !("as" in inputSchema)) return registerTool(name, config, ...rest);
-    const shape = { ...inputSchema, as: managedAs };
-    if (context.listingTools) for (const field of ACTOR_FIELDS) delete (shape as Record<string, unknown>)[field];
-    return registerTool(name, { ...config, inputSchema: shape }, ...rest);
+  return { registerTool: (name: string, config: { inputSchema?: Record<string, unknown> | z.ZodObject }, ...rest: unknown[]) => {
+    const input = config.inputSchema;
+    // A tool may register plain fields or a whole object schema; the schema keeps its own rule for unknown fields.
+    const schema = input instanceof z.ZodObject ? input : undefined;
+    const fields = schema?.shape ?? input as Record<string, unknown> | undefined;
+    if (!fields || !("as" in fields)) return registerTool(name, config, ...rest);
+    const hidden = context.listingTools ? ACTOR_FIELDS.filter(field => field in fields) : [];
+    const inputSchema = schema
+      ? schema.extend({ as: managedAs }).omit(Object.fromEntries(hidden.map(field => [field, true])) as Record<string, true>)
+      : Object.fromEntries(Object.entries({ ...fields, as: managedAs }).filter(([field]) => !(hidden as string[]).includes(field)));
+    return registerTool(name, { ...config, inputSchema }, ...rest);
   } } as unknown as McpServer;
 }
 
@@ -292,9 +297,10 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
         "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
         "On a relaygate-only install, requester redemption is unavailable, so this tool also refuses with approvals_unavailable before filing a request.",
       ].join(" "),
-      inputSchema: {
+      inputSchema: z.object({
         actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).describe("The exact actions to approve, each {class, target, conditions?}."),
         note: z.string().optional().describe("Why you need it, shown to your owner (at most 500 characters). Never put your owner's words here."),
+        why: z.string().trim().min(1).max(2_000).optional().describe("Your reason for requesting this decision, shown as untrusted text to the owner."),
         single_use: z.literal(true).optional().describe("Every new request is single use; false is refused."),
         severity: severitySchema.optional().describe("Inbox priority. Use blocking if dependent work is stopped, urgent for a time-sensitive decision, or normal."),
         idempotency_key: inboxKeySchema.optional().describe("Reuse for retries of this exact request."),
@@ -303,7 +309,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
           .describe("Target environment for this approval. Defaults to this control plane's SELFHOST_ENVIRONMENT."),
         task: taskLineage,
         as: as.describe("Request as your own hosted participant by name (e.g. a Cursor cloud agent run); omitted, your session's own identity."),
-      },
+      }).strict(),
       annotations: { ...annotations, readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     }, input => run(service => service.requestOwnerApproval(input)));
 
@@ -325,7 +331,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
   }
   server.registerTool("ask_owner_question", {
     description: "Put a question in your owner's private Agent Relay inbox. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns request_id and status. Set expires_in_minutes for a deadline returned as expires_at. A retry with the same key and lifetime preserves the deadline. A different lifetime conflicts, including adding or removing one. Use a new key to ask again after expiry. For a multiple-choice question, set inbox_version 1 and choices (2-10 of {id, label, description?}); multi_select lets your owner pick several, allow_other lets them type their own answer. get_owner_question then returns choice_ids (choice_id is the first) and answer: the picked labels, or typed text, joined with a comma. source is display-only context: {harness, session_id?, tool?, cwd_label?}.",
-    inputSchema: { ...questionInputSchema.shape, task: taskLineage, as },
+    inputSchema: z.object({ ...questionInputSchema.shape, task: taskLineage, as }).strict(),
     annotations: { ...annotations, readOnlyHint: false },
   }, input => run(service => service.askOwnerQuestion(input)));
 

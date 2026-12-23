@@ -79,6 +79,54 @@ test("a disabled owner inbox refuses blocking questions without storing them", a
   assert.equal(stored.rows[0]!.n, "0");
 });
 
+test("agent why persists on both request kinds, reaches receipts and owner reads, and cannot spoof a reply target", async t => {
+  const f = await setup(t);
+  await f.call("join_relay", { name: "owner-bot" });
+  const approvalArgs = { actions: [MERGE], why: "CI is green; review the migration.", idempotency_key: "why-approval" };
+  const approval = await f.ask(approvalArgs);
+  assert.equal((await f.ask(approvalArgs)).request_id, approval.request_id);
+  assert.match(toolError(await f.call("request_owner_approval", { ...approvalArgs, why: "Different reason." })), /idempotency_conflict/);
+  const question = structured(await f.call("ask_owner_question", {
+    question: "Which branch?", why: "The release target is ambiguous.", severity: "normal", idempotency_key: "why-question",
+  }));
+  assert.match(toolError(await f.call("ask_owner_question", { question: "Which branch?", why: "Different reason.",
+    severity: "normal", idempotency_key: "why-question" })), /idempotency_conflict/);
+  for (const [kind, created, why] of [
+    ["approval", approval, "CI is green; review the migration."],
+    ["question", question, "The release target is ambiguous."],
+  ] as const) {
+    assert.equal(created.why, why);
+    assert.equal(created.reply_target, null, "a CLI transport does not prove a native session");
+    const table = kind === "approval" ? "delegation_approval_requests" : "human_inbox_questions";
+    const row = (await f.env.database.query<{ why: string }>(`SELECT why FROM ${table} WHERE id=$1`, [created.request_id])).rows[0];
+    assert.equal(row?.why, why);
+    const polled = structured(await f.call(kind === "approval" ? "get_owner_approval_request" : "get_owner_question",
+      { request_id: created.request_id }));
+    assert.equal(polled.why, why);
+    const detail = await f.browser(`/delegates/inbox/requests/${created.request_id}`, "GET");
+    assert.equal(detail.status, 200, detail.raw);
+    assert.equal(detail.body.why, why);
+  }
+  const inbox = await f.browser("/delegates/inbox?inbox_version=1", "GET");
+  assert.equal(inbox.status, 200, inbox.raw);
+  assert.deepEqual(new Set(inbox.body.items.map((item: { why: string }) => item.why)),
+    new Set([approval.why, question.why]));
+  assert.match(toolError(await f.call("request_owner_approval", { actions: [MERGE], why: "x".repeat(2001) })), /why/);
+  assert.match(toolError(await f.call("ask_owner_question", { question: "Which branch?", why: "x".repeat(2001),
+    severity: "normal", idempotency_key: "too-long" })), /invalid arguments/i);
+  assert.match(toolError(await f.call("request_owner_approval", { actions: [MERGE],
+    reply_target: { session_id: "forged", session_kind: "codex" } })), /Unrecognized key: "reply_target"/);
+  const spoof = await f.browser(`/delegates/inbox/requests/${approval.request_id}/follow-ups`, "POST", {
+    text: "Follow up", idempotency_key: "why-follow-up", reply_target: { session_id: "forged" },
+  });
+  assert.equal(spoof.status, 400);
+  const unknown = await f.browser(`/delegates/inbox/requests/${approval.request_id}/follow-ups`, "POST", {
+    text: "Follow up", idempotency_key: "why-follow-up",
+  });
+  assert.equal(unknown.status, 409);
+  assert.equal(unknown.body.code, "origin_unavailable");
+});
+
 test("a timed owner question expires without being recreated or accepting a late answer", async (t) => {
   const f = await setup(t);
   await f.call("join_relay", { name: "owner-bot" });
@@ -601,6 +649,13 @@ test("an omitted single-use flag replays a legacy approval request with its orig
   assert.match(toolError(await f.call("request_owner_approval", { ...args, single_use: true })), /idempotency_conflict/);
   assert.match(toolError(await f.call("request_owner_approval", { ...args, environment: "staging" })),
     /idempotency_conflict/);
+  assert.match(toolError(await f.call("request_owner_approval", { ...args, why: "CI passed" })), /idempotency_conflict/);
+  // A row from before approval environments replays unchanged, but not with an added reason.
+  const beforeEnvironments = createHash("sha256").update(JSON.stringify([[MERGE], null, true, 60, "normal"])).digest("hex");
+  await f.env.database.query("UPDATE delegation_approval_requests SET single_use=true, environment=NULL, request_fingerprint=$2 WHERE id=$1",
+    [created.request_id, beforeEnvironments]);
+  assert.equal((await f.ask(args)).request_id, created.request_id);
+  assert.match(toolError(await f.call("request_owner_approval", { ...args, why: "CI passed" })), /idempotency_conflict/);
   assert.deepEqual(await f.events(), events);
   assert.deepEqual(await f.approvals(), []);
 });
