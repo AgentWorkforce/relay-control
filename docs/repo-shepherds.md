@@ -158,6 +158,14 @@ transaction, then reads at most 48 pages of 25 entries per cycle with a
 90-second scheduling budget per repository. An unfinished scan resumes at
 the saved cursor. It rechecks the grant and subscription before committing
 a page batch and its alert together. A version check rejects stale results.
+For open wake-triage and failed-CI tasks, `shepherd_ledger` list and get
+include `lastGitHubObservation` when the current repository watch has
+matching stored evidence. Compare its observation time and SHA with the
+latest work. A PR merge, PR closure or landed branch is a prompt to verify
+the outcome, including remaining checks and obligations. The lookup leaves
+the task open and never grants dispatch, acceptance or approval. An absent
+observation supplies no evidence of closure.
+
 One watch alert lists up to 20 changed keys. Use shepherd_changes with
 since and offset to inspect the rest. A changed base alone does not wake
 the model through the discovery alert if head and review signals stayed
