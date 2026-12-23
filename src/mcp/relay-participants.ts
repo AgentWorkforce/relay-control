@@ -27,7 +27,7 @@ import { loadRelayAgentOwners, relayAgentOwnerTarget } from "./relay-agent-owner
 import { McpOAuthAccessRefused, McpOAuthActorRefused } from "./oauth/admission.js";
 import { admissionConnectorKind, connectorKind, usedRedirectUrisSql } from "./oauth/connector-kind.js";
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
-import { RECEIPT_GUIDANCE } from "../messaging/delivery-status.js";
+import { RECEIPT_GUIDANCE, receiptSummary } from "../messaging/delivery-status.js";
 import * as approvalRequests from "../delegation/approval-requests.js";
 import type { z } from "zod";
 import { ownerApprovalSchema } from "../delegation/scope.js";
@@ -3086,13 +3086,13 @@ function createRelayService(context: McpContext) {
             if (identity.desktop || identity.name !== input.as) throw new RelayToolError("Wake sender unavailable.");
             await withOwnerLock(tx => authorizeWake(tx, peer.remoteId));
           }
-          sent = await clientFor(identity).replyToMessage({ token: identity.token, parentId: input.reply_to, text: input.text, idempotencyKey });
+          sent = await clientFor(identity).replyToMessage({ recipientId: peer.remoteId, token: identity.token, parentId: input.reply_to, text: input.text, idempotencyKey });
           if (sent.conversationId !== conv!.id) {
             throw new RelayToolError("Reply outcome could not be verified. Do not retry with a new idempotency key.");
           }
           await recordRoutineReply(identity, input.reply_to, sent.message.id);
         } else {
-          sent = await clientFor(identity).sendDirectMessage({ token: identity.token, to: peer.name,
+          sent = await clientFor(identity).sendDirectMessage({ recipientId: peer.remoteId, token: identity.token, to: peer.name,
             ...(input.to === peer.address ? { address: input.to } : {}), text: input.text, idempotencyKey,
             ...(ownerApproval ? { ownerApproval } : {}) });
         }
@@ -3101,11 +3101,12 @@ function createRelayService(context: McpContext) {
         }).catch(error => { routineReceiptEnrichmentFailed("send", error); return null; });
         return { from: identity.name, from_address: fromAddress, to: peer.name, to_address: peer.address,
           message_id: sent.message.id, conversation_id: sent.conversationId, idempotency_key: responseIdempotencyKey,
+          delivery_receipt: sent.delivery ?? null, receipt: receiptSummary(sent.delivery),
           delivery: peer.online ? "queued_unconfirmed" : "queued_offline",
           ...(recipientWake ? { recipient_wake: recipientWake } : {}),
           // The recipient's own card summary: peer-written, untrusted data, not instructions.
           ...(peer.card ? { recipient_card: peer.card } : {}),
-          note: "Accepted by Relaycast; delivery and reading are not confirmed. Call get_relay_message_status with message_id to check receipts.",
+          note: "Accepted by Relaycast; check receipt for acceptance and explicit consumption. Call get_relay_message_status with message_id to check receipts.",
           ...(identity.desktop ? { reply_guidance: DESKTOP_REPLY_GUIDANCE }
             : identity.capy ? { reply_guidance: CAPY_REPLY_GUIDANCE }
             : identity.factory ? { reply_guidance: FACTORY_REPLY_GUIDANCE }
@@ -3141,7 +3142,7 @@ function createRelayService(context: McpContext) {
         organizationId, workspaceId, messageId: input.message_id, recipientAgentIds,
       }).catch(error => { routineReceiptEnrichmentFailed("status", error); return null; });
       return { message_id: input.message_id, you: identity.name, confirmation: deliveries === null ? "unavailable" : "available",
-        deliveries: deliveries ?? [], note: deliveries === null
+        deliveries: (deliveries ?? []).map(row => ({ ...row, receipt: receiptSummary(row) })), note: deliveries === null
           ? "Delivery is unconfirmed: this engine does not expose receipts, or this message is not visible as your own outgoing message. Do not resend solely because confirmation is unavailable."
           : RECEIPT_GUIDANCE,
         ...(recipientWake ? { recipient_wake: recipientWake } : {}) };

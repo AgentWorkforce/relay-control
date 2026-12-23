@@ -105,6 +105,13 @@ export type SelfhostConfig = {
   /** Opt in to viewer-bound work groups on a direct Reader without reader_kind. */
   directReaderWorkGroups?: boolean;
   /**
+   * SESSION_READ_API_POINT_SUMMARY_WORKSPACE: one complete workspace UUID
+   * whose native point-summary reads (`GET /v1/sessions/{id}/summary`) use
+   * the read API even with sessionReadMcpReads off. Lowercase; null (unset,
+   * empty or not exactly one UUID) selects nobody. Default null.
+   */
+  sessionReadPointSummaryWorkspace?: string | null;
+  /**
    * SESSION_READ_MINT_INCLUDE_ROLE: send the member's org role in the read API
    * mint/refresh bodies. Default off; enable only after the read API accepts it.
    */
@@ -684,6 +691,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     sessionReadMcpReads: loadSessionReadMcpReads(env),
     sessionAudience: loadSessionAudienceConfig(env),
     directReaderWorkGroups: env.SESSION_READ_DIRECT_WORK_GROUPS?.trim() === "true",
+    sessionReadPointSummaryWorkspace: loadSessionReadPointSummaryWorkspace(env),
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
     ...introspection,
@@ -817,6 +825,23 @@ export function loadSessionAudienceConfig(env: Env): SessionAudienceConfig | nul
       ? { secret: secrets.get("SESSION_CREATED_INTAKE_SECRET")!, defaultsSecret: secrets.get("RELAYGATE_SESSION_DEFAULTS_SECRET")! }
       : null,
   };
+}
+
+const WORKSPACE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Exactly one workspace, or nobody. The trimmed value must be one complete
+ * UUID (compared in lowercase, the form workspace ids are stored in); an
+ * empty, malformed, wildcard, prefix or comma-separated value selects no
+ * workspace, leaving every read on today's single-reader selection. A set
+ * but unusable value logs one warning that never includes the value.
+ */
+export function loadSessionReadPointSummaryWorkspace(env: Env, warn: (message: string) => void = console.warn): string | null {
+  const value = env.SESSION_READ_API_POINT_SUMMARY_WORKSPACE?.trim().toLowerCase() ?? "";
+  if (WORKSPACE_UUID.test(value)) return value;
+  // One startup warning for a set but unusable value; the value is never echoed.
+  if (value) warn("[selfhost-api] SESSION_READ_API_POINT_SUMMARY_WORKSPACE is not one complete workspace UUID; no workspace is selected");
+  return null;
 }
 
 function loadSessionErasureApiConfig(env: Env): SelfhostConfig["sessionErasureApi"] {
