@@ -791,6 +791,9 @@ test("failed CI intake preserves pending overflow and never advances a task afte
     await db.transaction(tx=>saveBatch(tx,pin,new Date(++time),{prior,stagingCiIntake:b.workspaceId,scan}));
     await drain();
   };
+  await page({items:[{...items[0]!,head:"d".repeat(40)}],errors:["graphql_partial"],next:{},wrapped:true});
+  assert.equal((await checkpoint(db,pin))?.fault,"incomplete_github_read");
+  assert.equal(await count(),9);
   await page({items:[],errors:["shepherd_repo_denied"],next:{},wrapped:false});
   await page({items:[{...items[0]!,head:"c".repeat(40)}],errors:[],next:{after:"more"},wrapped:false});
   assert.equal(await count(),9);

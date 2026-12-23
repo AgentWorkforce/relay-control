@@ -204,15 +204,15 @@ export class ShepherdReconciler {
         if(result.health!=="subscription_unavailable") {
           try {
             const polled=await this.poll(binding,at,cycleStartedAt);
+            if(polled) {
+              result.queued+=polled.queued;
+              if(polled.health!=="ok") result.health=polled.health;
+            }
             if(eligibleIntake(binding,this.stagingCiIntake)) {
               const current=now??new Date();
               await this.database.transaction(async tx=>{
                 if(await pinnedSubscription(tx,binding,current))await drainCiFailures(tx,binding,current,this.stagingCiIntake);
               },AbortSignal.any([this.controller.signal,AbortSignal.timeout(10_000)]));
-            }
-            if(polled) {
-              result.queued+=polled.queued;
-              if(polled.health!=="ok") result.health=polled.health;
             }
           } catch {
             // The ledger transaction above already committed its deliveries.

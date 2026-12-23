@@ -244,3 +244,17 @@ test("a later closure page failure retains earlier evidence without advancing co
   assert.equal((await observations(db,binding,{})).items?.length,1);
   assert.equal((await worker.runOnce(new Date(+now+660_000)))[0]?.queued,0);
 });
+
+test("an intake outage preserves both committed wake counts",async t=>{
+  const db=new PGliteDatabase();
+  t.after(()=>db.close());
+  await migrate(db);
+  const {b}=await enroll(db,"AgentWorkforce/relay-control","1450141592");
+  const binding={...b,mode:"observe" as const,workflow:"pulls" as const,agentName:"gpt-repo-relay-control-shepherd",
+    wakeSubscriptionIds:["sub_"+"a".repeat(32)]};
+  const worker=new ShepherdReconciler(db,[binding],undefined,undefined,b.workspaceId);
+  Object.assign(worker,{sweep:async()=>({health:"ok",queued:1}),poll:async()=>({health:"ok",queued:2})});
+  const outage=t.mock.method(db,"transaction",async()=>{throw new Error("intake unavailable");});
+  assert.deepEqual(await worker.runOnce(),[{health:"sweep_failed",queued:3}]);
+  assert.equal(outage.mock.callCount(),1);
+});
