@@ -56,6 +56,17 @@ test("issuer is configured, never inferred from request host, and public resourc
   assert.ok(protocol.mcpOAuthChallenge(`https://attacker.example.test/cloud${SHARED}`).includes(`resource_metadata="${ORIGIN}/`));
 });
 
+test("the provider profile keeps the canonical OAuth audience", () => {
+  const profiled = `${SHARED_URL}?tool_profile=provider-management`;
+  assert.equal(protocol.parseMcpResource(profiled), SHARED);
+  assert.equal(protocol.canonicalMcpResourceParam(profiled), SHARED_URL);
+  assert.deepEqual(protocol.parseMcpResourceRequest(`${EVENTS_URL}?agent_name=bot&tool_profile=provider-management`),
+    { resourcePath: EVENTS, agentNameHint: "bot" });
+  assert.equal(protocol.parseMcpResource(`${profiled}&tool_profile=provider-management`), null);
+  assert.equal(protocol.parseMcpResource(`${profiled}&unknown=value`), null);
+  assert.equal(protocol.parseMcpResource(`${SHARED_URL}?tool_profile=unknown`), null);
+});
+
 test("Grok agent_name is one display hint, never an alternate audience", () => {
   const hint = `${EVENTS_URL}?agent_name=fake.bot_1-a`;
   assert.deepEqual(protocol.parseMcpResourceRequest(hint), { resourcePath: EVENTS, agentNameHint: "fake.bot_1-a" });

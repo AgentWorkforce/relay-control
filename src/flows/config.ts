@@ -119,6 +119,11 @@ export function defaultFlowsConfig(overrides: Partial<FlowsConfig> = {}): FlowsC
   };
 }
 
+/** SELFHOST_FLOWS_ENROLLMENT_TTL_MS: the default worker enrollment token lifetime. */
+export function loadEnrollmentTokenTtlMs(env: Env = process.env): number {
+  return duration(env, "SELFHOST_FLOWS_ENROLLMENT_TTL_MS", 3_600_000, 60_000, 7 * 86_400_000);
+}
+
 export function loadFlowsConfig(env: Env = process.env): FlowsConfig {
   const storageKind = env.SELFHOST_FLOWS_STORAGE?.trim() || "postgres";
   let storage: BlobBackend;
@@ -152,13 +157,7 @@ export function loadFlowsConfig(env: Env = process.env): FlowsConfig {
     ),
     dashboardUrl,
     queueWaitMs: duration(env, "SELFHOST_FLOWS_QUEUE_WAIT_MS", 600_000, 10_000, 86_400_000),
-    enrollmentTokenTtlMs: duration(
-      env,
-      "SELFHOST_FLOWS_ENROLLMENT_TTL_MS",
-      3_600_000,
-      60_000,
-      7 * 86_400_000,
-    ),
+    enrollmentTokenTtlMs: loadEnrollmentTokenTtlMs(env),
     queuePingMs: duration(env, "SELFHOST_FLOWS_QUEUE_PING_MS", 20_000, 1_000, 120_000),
     storage,
     runtimeEnvironment,
