@@ -305,6 +305,7 @@ const messagingPolicySync = config.messagingPolicySync && identityConfig.relayca
   ? createMessagingPolicySync({
     database,
     engine: relaycastMessagingPolicyEngine({ relaycastUrl: config.relaycastUrl, internalSecret: identityConfig.relaycastInternalSecret }),
+    binding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
     gateOnly: config.relaygatePublicUrl !== null && config.relaygatePublicUrl !== undefined,
   })
   : null;
@@ -535,7 +536,8 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   const inboxStopped = inboxMaintenance.stop();
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
   if (directoryRenewalTimer) clearInterval(directoryRenewalTimer);
-  void messagingPolicySync?.stop();
+  // Waits briefly for running pushes, then releases the leases this replica still holds.
+  const messagingPolicySyncStopped = messagingPolicySync?.stop();
   if (audienceRecoveryTimer) clearInterval(audienceRecoveryTimer);
   if (connectExpiryTimer) clearInterval(connectExpiryTimer);
   if (connectWakeTimer) clearInterval(connectWakeTimer);
@@ -558,7 +560,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await chatEventsWorker?.stop();
   await factory.stop();
   identity.stop();
-  await Promise.all([httpStopped, tlsStopped, inboxStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
+  await Promise.all([httpStopped, tlsStopped, inboxStopped, messagingPolicySyncStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
   await inboxMaintenance.close();
   process.exit(0);
 }

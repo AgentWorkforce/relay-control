@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
-import { iso } from "../admin/audit.js";
+import { iso, recordAudit } from "../admin/audit.js";
 import { renewalQueue } from "../sessions/directory-renewal.js";
 import {
   bumpMessagingGeneration, messagingPolicy, messagingPolicySnapshot, messagingWorkspace,
@@ -14,25 +14,31 @@ import {
  *
  * Off unless SELFHOST_MESSAGING_POLICY_SYNC=true. Every
  * MESSAGING_POLICY_SYNC_INTERVAL_MS, and right after a settings write, each
- * workspace with a Relaycast binding whose policy the engine should hold is
- * checked: when its generation is past the acknowledged one, or the attested
- * agent owners changed, the full snapshot is sent with
- * `PUT /internal/workspaces/:relaycastWorkspaceId/messaging-policy`. The worker
- * never runs on a request path; a route only enqueues.
+ * workspace with a Relaycast binding is looked at read-only. Only when the
+ * engine needs something (its generation is behind, the attested agent owners
+ * changed, the engine lost or changed what it was told) does a replica take
+ * the workspace's lease and push the full snapshot with
+ * `PUT /internal/workspaces/:relaycastWorkspaceId/messaging-policy`. The
+ * worker never runs on a request path; a route only enqueues.
+ *
+ * Nothing is ever pushed to a Relaycast workspace until the engine confirmed,
+ * with the workspace's own stored key, that the key belongs to it: the
+ * internal secret reaches every engine workspace, and an organization admin
+ * chooses the binding.
  *
  * Mode off stays off: a workspace whose mode is off and that this Control
- * never pushed to its current Relaycast workspace is never pushed (the engine
- * already treats a workspace without a policy as off). Once pushed, every
- * later change is pushed, mode off included, so that turning a workspace back
- * to off reaches the engine.
+ * never pushed to its current Relaycast workspace is not pushed, except to
+ * turn off a policy the engine already holds there (checked once per binding).
+ * Once pushed, every later change is pushed, mode off included. A rebind or a
+ * deletion retires the engine workspace pushed before (messaging_policy_retirements).
  */
 
 export const MESSAGING_POLICY_SYNC_INTERVAL_MS = 10_000;
-/** Workspaces pushed at once (a few short transactions and one or two HTTP calls each). */
+/** Workspaces worked on at once (a few short transactions and one or two HTTP calls each). */
 export const MESSAGING_POLICY_SYNC_CONCURRENCY = 2;
 /** One engine call. */
 export const MESSAGING_POLICY_PUSH_TIMEOUT_MS = 10_000;
-/** Statement and lock wait bound of each read. */
+/** Statement and lock wait bound of each read and bookkeeping write. */
 export const MESSAGING_POLICY_QUERY_TIMEOUT_MS = 5_000;
 /** Backstop for a transaction whose connection hangs (see DIRECTORY_RENEW_HUNG_MS). */
 export const MESSAGING_POLICY_HUNG_MS = 30_000;
@@ -41,27 +47,66 @@ export const MESSAGING_POLICY_LEASE_MS = 60_000;
 /** The first retry after a failure; doubled each time up to the maximum. */
 export const MESSAGING_POLICY_RETRY_MIN_MS = 10_000;
 export const MESSAGING_POLICY_RETRY_MAX_MS = 5 * 60_000;
-/** The engine's limit on `agents` (relaycast MESSAGING_POLICY_LIMITS.agents). */
-export const MESSAGING_POLICY_AGENTS_MAX = 50_000;
+/** A current workspace's attested agent owners are rebuilt at most this often per replica. */
+export const MESSAGING_POLICY_OWNERS_RECHECK_MS = 60_000;
+/** A current workspace's engine policy is read back at most this often per replica. */
+export const MESSAGING_POLICY_RECONCILE_MS = 5 * 60_000;
+/** A retirement that keeps failing is given up after this many attempts (about four hours at the maximum backoff). */
+export const MESSAGING_POLICY_RETIRE_MAX_ATTEMPTS = 50;
 
-/** The engine's id rule: 1 to 256 printable ASCII characters, no space. */
-const ENGINE_ID = /^[\x21-\x7e]{1,256}$/;
+/**
+ * The engine's caps on one snapshot, mirrored from relaycast#787
+ * (MESSAGING_POLICY_LIMITS in @relaycast/engine/gateway, at e2d1abec;
+ * docs/messaging-policy.md "Limits"), the generation range and the actors
+ * gateway's body cap. A snapshot over any of them is not sent: the push fails
+ * with `over_limit:<what>`. Nothing is truncated. relay-control does not
+ * depend on the engine package, so a change there must be copied here.
+ */
+export const ENGINE_POLICY_LIMITS = Object.freeze({
+  people: 10_000,
+  allowPerPerson: 50,
+  allowTotal: 25_000,
+  teamsPerPerson: 100,
+  teamsTotal: 25_000,
+  guestGrants: 10_000,
+  agents: 50_000,
+  idLength: 64,
+  generationMax: Number.MAX_SAFE_INTEGER,
+  bodyBytes: 16 * 1024 * 1024,
+});
+
+/** The engine's id rule: 1 to 64 printable ASCII characters, without space, '"' or '\'. */
+const ENGINE_ID = /^[\x21\x23-\x5b\x5d-\x7e]{1,64}$/;
 
 export type MessagingPolicySyncError =
   | "engine_not_found" // 404: an engine without the route (older than relaycast#787), or an unknown Relaycast workspace
-  | "unauthorized" // 401 or 403: RELAYCAST_INTERNAL_SECRET is not the engine's
-  | "rejected" // another 4xx or a redirect: the engine refused the body
+  | "unauthorized" // 401 or 403 on the internal route: RELAYCAST_INTERNAL_SECRET is not the engine's
+  | "rejected" // another 4xx or a redirect: the engine refused the request
   | "unavailable" // 429 or 5xx
   | "timeout"
   | "unreachable"
   | "stale_generation" // 409 that one forced re-push did not resolve
-  | "snapshot_failed"; // Control could not read its own policy
+  | "foreign_policy" // 409 on a Relaycast workspace never pushed from here, holding a policy: left to the operator
+  | "key_mismatch" // the workspace's stored key belongs to another Relaycast workspace
+  | "key_rejected" // the engine refused the workspace's stored key
+  | "over_limit" // the snapshot is over one of the engine's caps
+  | "snapshot_failed"; // Control could not read its own state
 
-/** Where an agent's owner comes from. Each is a fact Control itself holds; see attestedAgentOwners. */
-export type AgentOwnerSource =
-  | "person" | "hosted" | "desktop" | "launch" | "capy" | "factory" | "assistant_inbox" | "events_inbox";
+/** Failures that wait the longest at once: they need an upgrade or an operator. */
+const OPERATOR_ERRORS: ReadonlySet<MessagingPolicySyncError> = new Set([
+  "engine_not_found", "foreign_policy", "key_mismatch", "key_rejected", "over_limit",
+]);
 
 export type AttestedAgentOwner = { agentId: string; personId: string };
+
+export type AttestedAgentOwners = {
+  /** Sorted by agent id. */
+  owners: AttestedAgentOwner[];
+  /** Agent ids two sources gave to different people: left unowned. */
+  ambiguous: number;
+  /** Agent ids the engine cannot take (its id rule): left unowned. */
+  invalid: number;
+};
 
 /**
  * The agents Control can attest belong to a person, for one workspace on its
@@ -72,36 +117,33 @@ export type AttestedAgentOwner = { agentId: string; personId: string };
  * An agent with no such row stays unowned, and the engine applies its unowned
  * rules to it.
  *
- * - person: the person's own human agent (person_identities), registered by
- *   Control for them.
- * - hosted: hosted MCP participants owned by a person (hosted_relay_participants
- *   with user_id), which Control registered or recovered and whose token it
- *   holds. This covers hosted MCP sessions, connector chats (ChatGPT, Grok,
- *   Muse, Cursor cloud runs), Amp and Replicas bindings. On gate-only installs
- *   agent_remote_id stays the upstream Relaycast id. Workspace agent
- *   identities (agent_identity_id, no user_id) belong to the workspace, not a
- *   person, and stay unowned.
- * - desktop: Desktop identities synced by the person's signed-in Desktop
- *   (desktop_relay_identities), kept only after Relaycast confirmed the
- *   presented token controls exactly that agent id (or, for a spawned chat,
- *   after the person's node claim and launch receipt matched). Skipped on
- *   gate-only installs, where the stored id is relaygate's, not the engine's.
- * - launch: agents launched through Control for the person (relay_spawns in
- *   state ready), whose invocation Relaycast attributed to the person's actor
- *   and node.
- * - capy, factory: Capy and Factory bindings in state bound, registered by
- *   Control for the person.
- * - assistant_inbox: the person's assistant-application inbox agent.
- * - events_inbox: the hosted sender of an events-shim inbox the person linked
- *   to one of their bound agents.
+ * - person_identities: the person's own human agent, registered by Control.
+ * - hosted_relay_participants with user_id: hosted participants Control
+ *   registered or recovered for the person and whose token it holds (hosted
+ *   MCP sessions, connector chats, Cursor cloud runs, Amp and Replicas
+ *   bindings). On gate-only installs agent_remote_id stays the upstream
+ *   Relaycast id. Workspace agent identities (agent_identity_id) belong to the
+ *   workspace, not a person.
+ * - desktop_relay_identities: kept only after Relaycast confirmed the token the
+ *   person's signed-in Desktop presented controls exactly that agent id (or,
+ *   for a spawned chat, the person's node claim and launch receipt matched).
+ *   Skipped on gate-only installs, where the stored id is relaygate's.
+ * - relay_spawns in state ready: launched through Control for the person, the
+ *   invocation attributed by Relaycast to the person's actor and node.
+ * - capy_bindings and factory_bindings in state bound: registered by Control
+ *   for the person. factory_bindings has no Relaycast workspace column; its
+ *   rows count whatever the binding (docs/messaging-scope.md explains why that
+ *   is inert after a rebind).
+ * - assistant_inboxes: the person's assistant-application inbox agent.
  *
- * An agent id that two sources give to different people is ambiguous and
- * left out. Sorted by agent id.
+ * Events-inbox senders (events_shim_agent_links) are left out on purpose: they
+ * relay untrusted webhook content, so they must not carry their creator's
+ * standing.
  */
 export async function attestedAgentOwners(
   db: SqlExecutor,
   input: { workspaceId: string; relaycastWorkspaceId: string; gateOnly: boolean },
-): Promise<AttestedAgentOwner[]> {
+): Promise<AttestedAgentOwners> {
   const { rows } = await db.query<{ agent_id: string; person_id: string }>(
     `SELECT agent_id, person_id FROM (
        SELECT agent_remote_id AS agent_id, user_id::text AS person_id FROM person_identities
@@ -124,23 +166,30 @@ export async function attestedAgentOwners(
        UNION ALL
        SELECT agent_remote_id, user_id::text FROM assistant_inboxes
         WHERE workspace_id = $1 AND relaycast_workspace_id = $2
-       UNION ALL
-       SELECT sender_remote_id, user_id::text FROM events_shim_agent_links
-        WHERE workspace_id = $1 AND relaycast_workspace_id = $2
      ) owned
      ORDER BY agent_id, person_id`,
     [input.workspaceId, input.relaycastWorkspaceId, input.gateOnly],
   );
   const owners = new Map<string, string | null>();
+  const invalid = new Set<string>();
   for (const row of rows) {
-    if (!ENGINE_ID.test(row.agent_id)) continue;
+    if (!ENGINE_ID.test(row.agent_id)) {
+      invalid.add(row.agent_id);
+      continue;
+    }
     const person = row.person_id.toLowerCase();
     const known = owners.get(row.agent_id);
     if (known === undefined) owners.set(row.agent_id, person);
     else if (known !== person) owners.set(row.agent_id, null);
   }
-  return [...owners].flatMap(([agentId, personId]) => (personId === null ? [] : [{ agentId, personId }]))
-    .sort((a, b) => (a.agentId < b.agentId ? -1 : a.agentId > b.agentId ? 1 : 0));
+  let ambiguous = 0;
+  const list: AttestedAgentOwner[] = [];
+  for (const [agentId, personId] of owners) {
+    if (personId === null) ambiguous += 1;
+    else list.push({ agentId, personId });
+  }
+  list.sort((a, b) => (a.agentId < b.agentId ? -1 : a.agentId > b.agentId ? 1 : 0));
+  return { owners: list, ambiguous, invalid: invalid.size };
 }
 
 /** Identifies a mapping; compared with the one the engine acknowledged. */
@@ -150,6 +199,8 @@ export function agentOwnersDigest(owners: readonly AttestedAgentOwner[]): string
 
 /** The engine's PUT body. Owners Control does not list in `people` are dropped (the engine refuses them). */
 export type MessagingPolicyPushBody = {
+  /** Must equal the path's id (relaycast#787 refuses a mismatch with 400 workspace_mismatch). */
+  relaycastWorkspaceId: string;
   generation: number;
   mode: MessagingMode;
   defaultScope: MessagingPolicySnapshot["defaultScope"];
@@ -158,33 +209,67 @@ export type MessagingPolicyPushBody = {
   agents: AttestedAgentOwner[];
 };
 
-export function messagingPolicyPushBody(snapshot: MessagingPolicySnapshot, owners: readonly AttestedAgentOwner[]): MessagingPolicyPushBody {
+export function messagingPolicyPushBody(
+  snapshot: MessagingPolicySnapshot & { relaycastWorkspaceId: string },
+  owners: readonly AttestedAgentOwner[],
+): MessagingPolicyPushBody {
   const people = new Set(snapshot.people.map((person) => person.personId));
   return {
+    relaycastWorkspaceId: snapshot.relaycastWorkspaceId,
     generation: snapshot.generation,
     mode: snapshot.mode,
     defaultScope: snapshot.defaultScope,
     people: snapshot.people,
     guestGrants: snapshot.guestGrants,
-    agents: owners.filter((owner) => people.has(owner.personId)).slice(0, MESSAGING_POLICY_AGENTS_MAX),
+    agents: owners.filter((owner) => people.has(owner.personId)),
   };
+}
+
+/** The first engine cap the body breaks, or null. Checked before every PUT; nothing is ever truncated. */
+export function engineLimitBreach(body: MessagingPolicyPushBody): string | null {
+  const limits = ENGINE_POLICY_LIMITS;
+  if (!ENGINE_ID.test(body.relaycastWorkspaceId)) return "relaycast_workspace_id";
+  if (!Number.isSafeInteger(body.generation) || body.generation < 1 || body.generation > limits.generationMax) return "generation";
+  if (body.people.length > limits.people) return "people";
+  if (body.guestGrants.length > limits.guestGrants) return "guest_grants";
+  if (body.agents.length > limits.agents) return "agents";
+  let allowTotal = 0;
+  let teamsTotal = 0;
+  for (const person of body.people) {
+    if (person.allow.length > limits.allowPerPerson) return "allow";
+    if (person.teams.length > limits.teamsPerPerson) return "teams";
+    allowTotal += person.allow.length;
+    teamsTotal += person.teams.length;
+    if (!ENGINE_ID.test(person.personId) || !person.allow.every((id) => ENGINE_ID.test(id))
+      || !person.teams.every((id) => ENGINE_ID.test(id))) return "id";
+  }
+  if (allowTotal > limits.allowTotal) return "allow_total";
+  if (teamsTotal > limits.teamsTotal) return "teams_total";
+  if (!body.guestGrants.every((grant) => ENGINE_ID.test(grant.guestId) && ENGINE_ID.test(grant.personId))) return "id";
+  if (!body.agents.every((agent) => ENGINE_ID.test(agent.agentId))) return "id";
+  if (Buffer.byteLength(JSON.stringify(body)) > limits.bodyBytes) return "body_bytes";
+  return null;
 }
 
 // ---------------------------------------------------------------------------
 // The engine.
 
+type EngineError = { kind: "error"; error: MessagingPolicySyncError; status: number | null; code?: string };
+
 export type EnginePushResult =
   | { kind: "ok"; generation: number; replayed: boolean }
   | { kind: "stale"; generation: number | null }
-  | { kind: "error"; error: MessagingPolicySyncError; status: number | null; code?: string };
+  | EngineError;
 
-export type EngineStatusResult =
-  | { kind: "ok"; generation: number; mode: string }
-  | { kind: "error"; error: MessagingPolicySyncError; status: number | null; code?: string };
+export type EngineStatusResult = { kind: "ok"; generation: number; mode: string } | EngineError;
+
+export type EngineWorkspaceResult = { kind: "ok"; relaycastWorkspaceId: string } | EngineError;
 
 export type MessagingPolicyEngine = {
   put(relaycastWorkspaceId: string, body: MessagingPolicyPushBody): Promise<EnginePushResult>;
   get(relaycastWorkspaceId: string): Promise<EngineStatusResult>;
+  /** The Relaycast workspace a workspace key belongs to (`GET /v1/workspace` with that key). */
+  workspaceForKey(workspaceKey: string): Promise<EngineWorkspaceResult>;
 };
 
 function statusError(status: number): MessagingPolicySyncError {
@@ -212,15 +297,21 @@ function errorCode(body: Record<string, unknown> | null): string | undefined {
   return typeof code === "string" && /^[a-z0-9_]{1,64}$/.test(code) ? code : undefined;
 }
 
-function thrown(error: unknown): { kind: "error"; error: MessagingPolicySyncError; status: null } {
+function failed(status: number, parsed: Record<string, unknown> | null): EngineError {
+  const code = errorCode(parsed);
+  return { kind: "error", error: statusError(status), status, ...(code ? { code } : {}) };
+}
+
+function thrown(error: unknown): EngineError {
   const name = error instanceof Error ? error.name : "";
   return { kind: "error", error: name === "TimeoutError" || name === "AbortError" ? "timeout" : "unreachable", status: null };
 }
 
 /**
  * The engine's internal messaging-policy routes, with the
- * RELAYCAST_INTERNAL_SECRET bearer. Every call has its own time bound and
- * never follows a redirect.
+ * RELAYCAST_INTERNAL_SECRET bearer, and `GET /v1/workspace` with a workspace
+ * key. Every call has its own time bound and never follows a redirect
+ * (`redirect: "manual"`: a 3xx is a refusal, and no bearer goes anywhere else).
  */
 export function relaycastMessagingPolicyEngine(input: {
   relaycastUrl: string; internalSecret: string; fetchImpl?: typeof fetch; timeoutMs?: number;
@@ -229,21 +320,23 @@ export function relaycastMessagingPolicyEngine(input: {
   const fetchImpl = input.fetchImpl ?? globalThis.fetch;
   const timeoutMs = input.timeoutMs ?? MESSAGING_POLICY_PUSH_TIMEOUT_MS;
   const url = (relaycastWorkspaceId: string) => `${base}/internal/workspaces/${encodeURIComponent(relaycastWorkspaceId)}/messaging-policy`;
+  const call = async (target: string, init: RequestInit): Promise<{ response: Response; parsed: Record<string, unknown> | null } | EngineError> => {
+    try {
+      const response = await fetchImpl(target, { ...init, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+      return { response, parsed: await answer(response) };
+    } catch (error) {
+      return thrown(error);
+    }
+  };
   return {
     async put(relaycastWorkspaceId, body) {
-      let response: Response;
-      try {
-        response = await fetchImpl(url(relaycastWorkspaceId), {
-          method: "PUT",
-          headers: { authorization: `Bearer ${input.internalSecret}`, "content-type": "application/json" },
-          body: JSON.stringify(body),
-          redirect: "manual",
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-      } catch (error) {
-        return thrown(error);
-      }
-      const parsed = await answer(response).catch(() => null);
+      const done = await call(url(relaycastWorkspaceId), {
+        method: "PUT",
+        headers: { authorization: `Bearer ${input.internalSecret}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if ("kind" in done) return done;
+      const { response, parsed } = done;
       if (response.status === 200) {
         const data = parsed?.data as Record<string, unknown> | undefined;
         const generation = Number(data?.generation);
@@ -256,31 +349,27 @@ export function relaycastMessagingPolicyEngine(input: {
         const generation = Number(details?.generation);
         return { kind: "stale", generation: Number.isSafeInteger(generation) ? generation : null };
       }
-      const code = errorCode(parsed);
-      return { kind: "error", error: statusError(response.status), status: response.status, ...(code ? { code } : {}) };
+      return failed(response.status, parsed);
     },
     async get(relaycastWorkspaceId) {
-      let response: Response;
-      try {
-        response = await fetchImpl(url(relaycastWorkspaceId), {
-          method: "GET",
-          headers: { authorization: `Bearer ${input.internalSecret}` },
-          redirect: "manual",
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-      } catch (error) {
-        return thrown(error);
-      }
-      const parsed = await answer(response).catch(() => null);
-      if (response.status === 200) {
-        const data = parsed?.data as Record<string, unknown> | undefined;
-        const generation = Number(data?.generation);
-        return Number.isSafeInteger(generation) && typeof data?.mode === "string"
-          ? { kind: "ok", generation, mode: data.mode }
-          : { kind: "error", error: "rejected", status: 200 };
-      }
-      const code = errorCode(parsed);
-      return { kind: "error", error: statusError(response.status), status: response.status, ...(code ? { code } : {}) };
+      const done = await call(url(relaycastWorkspaceId), { method: "GET", headers: { authorization: `Bearer ${input.internalSecret}` } });
+      if ("kind" in done) return done;
+      const { response, parsed } = done;
+      if (response.status !== 200) return failed(response.status, parsed);
+      const data = parsed?.data as Record<string, unknown> | undefined;
+      const generation = Number(data?.generation);
+      return Number.isSafeInteger(generation) && typeof data?.mode === "string"
+        ? { kind: "ok", generation, mode: data.mode }
+        : { kind: "error", error: "rejected", status: 200 };
+    },
+    async workspaceForKey(workspaceKey) {
+      const done = await call(`${base}/v1/workspace`, { method: "GET", headers: { authorization: `Bearer ${workspaceKey}` } });
+      if ("kind" in done) return done;
+      const { response, parsed } = done;
+      if (response.status === 401 || response.status === 403) return { kind: "error", error: "key_rejected", status: response.status };
+      if (response.status !== 200) return failed(response.status, parsed);
+      const id = (parsed?.data as Record<string, unknown> | undefined)?.id;
+      return typeof id === "string" && id.length > 0 ? { kind: "ok", relaycastWorkspaceId: id } : { kind: "error", error: "rejected", status: 200 };
     },
   };
 }
@@ -291,15 +380,27 @@ export function relaycastMessagingPolicyEngine(input: {
 type SyncRow = {
   relaycast_workspace_id: string | null;
   acked_generation: string | null;
+  acked_mode: MessagingMode | null;
   acked_agents_digest: string | null;
+  verified_relaycast_workspace_id: string | null;
+  engine_checked_relaycast_workspace_id: string | null;
+  adopt_engine_policy: boolean;
   failures: number;
+  due: boolean;
+  leased: boolean;
 };
+
+const SYNC_COLUMNS = `relaycast_workspace_id, acked_generation::text AS acked_generation, acked_mode, acked_agents_digest,
+  verified_relaycast_workspace_id, engine_checked_relaycast_workspace_id, adopt_engine_policy, failures,
+  (next_attempt_at IS NULL OR next_attempt_at <= now()) AS due, (lease_until IS NOT NULL AND lease_until >= now()) AS leased`;
 
 export type MessagingPolicySyncStatus = {
   /** SELFHOST_MESSAGING_POLICY_SYNC. */
   enabled: boolean;
   /** The Relaycast workspace the acknowledged push went to. */
   relaycastWorkspaceId: string | null;
+  /** The Relaycast workspace the engine confirmed the stored key belongs to. */
+  verifiedRelaycastWorkspaceId: string | null;
   /** The generation the engine last acknowledged; null: never pushed. */
   ackedGeneration: number | null;
   ackedMode: MessagingMode | null;
@@ -310,17 +411,23 @@ export type MessagingPolicySyncStatus = {
   lastError: string | null;
   failures: number;
   nextAttemptAt: string | null;
+  /** In the last push: agents with one attested owner, and agent ids left unowned because sources disagreed. */
+  ownedAgents: number | null;
+  ambiguousAgents: number | null;
+  /** The operator allowed the next push to move past a policy this Control did not write. */
+  adoptPending: boolean;
 };
 
 /** What the operator and the workspace's owners and admins see on GET /messaging-policy. */
 export async function messagingPolicySyncStatus(db: SqlExecutor, workspaceId: string, enabled: boolean): Promise<MessagingPolicySyncStatus> {
   const { rows: [row] } = await db.query<{
-    relaycast_workspace_id: string | null; acked_generation: string | null; acked_mode: MessagingMode | null;
-    acked_at: Date | string | null; last_attempt_at: Date | string | null; last_error: string | null; failures: number;
-    next_attempt_at: Date | string | null;
+    relaycast_workspace_id: string | null; verified_relaycast_workspace_id: string | null; acked_generation: string | null;
+    acked_mode: MessagingMode | null; acked_at: Date | string | null; last_attempt_at: Date | string | null; last_error: string | null;
+    failures: number; next_attempt_at: Date | string | null; owned_agents: number | null; ambiguous_agents: number | null;
+    adopt_engine_policy: boolean;
   }>(
-    `SELECT relaycast_workspace_id, acked_generation::text AS acked_generation, acked_mode, acked_at, last_attempt_at,
-            last_error, failures, next_attempt_at
+    `SELECT relaycast_workspace_id, verified_relaycast_workspace_id, acked_generation::text AS acked_generation, acked_mode, acked_at,
+            last_attempt_at, last_error, failures, next_attempt_at, owned_agents, ambiguous_agents, adopt_engine_policy
        FROM workspace_messaging_policy_sync WHERE workspace_id = $1`,
     [workspaceId],
   );
@@ -328,6 +435,7 @@ export async function messagingPolicySyncStatus(db: SqlExecutor, workspaceId: st
   return {
     enabled,
     relaycastWorkspaceId: row?.relaycast_workspace_id ?? null,
+    verifiedRelaycastWorkspaceId: row?.verified_relaycast_workspace_id ?? null,
     ackedGeneration: row?.acked_generation == null ? null : Number(row.acked_generation),
     ackedMode: row?.acked_mode ?? null,
     lastPushAt: time(row?.acked_at),
@@ -335,86 +443,68 @@ export async function messagingPolicySyncStatus(db: SqlExecutor, workspaceId: st
     lastError: row?.last_error ?? null,
     failures: row?.failures ?? 0,
     nextAttemptAt: time(row?.next_attempt_at),
+    ownedAgents: row?.owned_agents ?? null,
+    ambiguousAgents: row?.ambiguous_agents ?? null,
+    adoptPending: row?.adopt_engine_policy ?? false,
   };
 }
 
 /**
- * Workspaces to check now: bound to Relaycast, past generation 0, in a mode
- * other than off or already pushed to their current Relaycast workspace, and
- * neither backing off nor held by another replica.
+ * The operator's go to move past a policy the engine holds that this Control
+ * did not write (lastError foreign_policy): the next push may, once. Also
+ * clears the backoff so it is tried now.
+ */
+export async function adoptEngineMessagingPolicy(database: Database, input: { workspaceId: string; organizationId: string }): Promise<void> {
+  await database.transaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO workspace_messaging_policy_sync (workspace_id, adopt_engine_policy) VALUES ($1, true)
+       ON CONFLICT (workspace_id) DO UPDATE SET adopt_engine_policy = true, next_attempt_at = NULL, updated_at = now()`,
+      [input.workspaceId],
+    );
+    await recordAudit(tx, { organizationId: input.organizationId, workspaceId: input.workspaceId, actor: { kind: "bootstrap" },
+      action: "messaging_policy.sync.adopt", target: input.workspaceId });
+  });
+}
+
+/**
+ * Workspaces to look at now: bound to Relaycast, neither backing off nor held
+ * by another replica, and either already pushed to their current Relaycast
+ * workspace, in a mode other than off, or not yet checked once with the
+ * engine on this binding.
  */
 export async function messagingPolicySyncCandidates(db: SqlExecutor): Promise<string[]> {
   const { rows } = await db.query<{ id: string }>(
     `SELECT w.id::text AS id
        FROM workspaces w
-       JOIN workspace_messaging_policy p ON p.workspace_id = w.id
+       LEFT JOIN workspace_messaging_policy p ON p.workspace_id = w.id
        LEFT JOIN workspace_messaging_policy_sync s ON s.workspace_id = w.id
-      WHERE w.relaycast_workspace_id IS NOT NULL AND p.generation > 0
-        AND (p.mode <> 'off' OR (s.acked_generation IS NOT NULL AND s.relaycast_workspace_id = w.relaycast_workspace_id))
+      WHERE w.relaycast_workspace_id IS NOT NULL
         AND (s.next_attempt_at IS NULL OR s.next_attempt_at <= now())
         AND (s.lease_until IS NULL OR s.lease_until < now())
+        AND ((s.acked_generation IS NOT NULL AND s.relaycast_workspace_id = w.relaycast_workspace_id)
+          OR COALESCE(p.mode, 'off') <> 'off'
+          OR s.engine_checked_relaycast_workspace_id IS DISTINCT FROM w.relaycast_workspace_id)
       ORDER BY w.id`,
   );
   return rows.map((row) => row.id);
 }
 
-/** Take the workspace's lease, unless another replica holds it or it is backing off. */
-async function claim(db: SqlExecutor, workspaceId: string): Promise<SyncRow | null> {
-  await db.query("INSERT INTO workspace_messaging_policy_sync (workspace_id) VALUES ($1) ON CONFLICT DO NOTHING", [workspaceId]);
-  const { rows } = await db.query<SyncRow>(
-    `UPDATE workspace_messaging_policy_sync
-        SET lease_until = now() + ($2::text || ' milliseconds')::interval, updated_at = now()
-      WHERE workspace_id = $1 AND (lease_until IS NULL OR lease_until < now())
-        AND (next_attempt_at IS NULL OR next_attempt_at <= now())
-     RETURNING relaycast_workspace_id, acked_generation::text AS acked_generation, acked_agents_digest, failures`,
-    [workspaceId, String(MESSAGING_POLICY_LEASE_MS)],
+/** Retired engine workspaces due for their `off` push. */
+export async function messagingPolicyRetirementCandidates(db: SqlExecutor): Promise<string[]> {
+  const { rows } = await db.query<{ id: string }>(
+    `SELECT relaycast_workspace_id AS id FROM messaging_policy_retirements
+      WHERE (next_attempt_at IS NULL OR next_attempt_at <= now()) AND (lease_until IS NULL OR lease_until < now())
+      ORDER BY created_at`,
   );
-  return rows[0] ?? null;
-}
-
-async function release(db: SqlExecutor, workspaceId: string): Promise<void> {
-  await db.query("UPDATE workspace_messaging_policy_sync SET lease_until = NULL WHERE workspace_id = $1", [workspaceId]);
-}
-
-async function recordAck(db: SqlExecutor, workspaceId: string, ack: {
-  relaycastWorkspaceId: string; generation: number; mode: MessagingMode; digest: string;
-}): Promise<void> {
-  await db.query(
-    `UPDATE workspace_messaging_policy_sync
-        SET relaycast_workspace_id = $2, acked_generation = $3, acked_mode = $4, acked_agents_digest = $5, acked_at = now(),
-            last_attempt_at = now(), last_error = NULL, failures = 0, next_attempt_at = NULL, lease_until = NULL, updated_at = now()
-      WHERE workspace_id = $1`,
-    [workspaceId, ack.relaycastWorkspaceId, ack.generation, ack.mode, ack.digest],
-  );
+  return rows.map((row) => row.id);
 }
 
 /** The wait before the next attempt after `failures` consecutive failures. */
 export function messagingPolicyRetryDelayMs(failures: number, error: MessagingPolicySyncError): number {
-  // An engine without the route stays that way until it is upgraded: wait the longest at once.
-  if (error === "engine_not_found") return MESSAGING_POLICY_RETRY_MAX_MS;
+  // These stay as they are until an upgrade or an operator acts: wait the longest at once.
+  if (OPERATOR_ERRORS.has(error)) return MESSAGING_POLICY_RETRY_MAX_MS;
   const exponent = Math.min(Math.max(failures - 1, 0), 16);
   return Math.min(MESSAGING_POLICY_RETRY_MIN_MS * 2 ** exponent, MESSAGING_POLICY_RETRY_MAX_MS);
-}
-
-async function recordFailure(db: SqlExecutor, workspaceId: string, failures: number, error: MessagingPolicySyncError, code?: string): Promise<void> {
-  const delay = messagingPolicyRetryDelayMs(failures, error);
-  await db.query(
-    `UPDATE workspace_messaging_policy_sync
-        SET last_attempt_at = now(), last_error = $2, failures = $3,
-            next_attempt_at = now() + ($4::text || ' milliseconds')::interval, lease_until = NULL, updated_at = now()
-      WHERE workspace_id = $1`,
-    [workspaceId, code ? `${error}:${code}` : error, failures, String(delay)],
-  );
-}
-
-/** Move the workspace's generation past the engine's, so the next push is newer than what it holds. */
-async function bumpPast(db: SqlExecutor, workspaceId: string, engineGeneration: number): Promise<void> {
-  await db.query(
-    `INSERT INTO workspace_messaging_policy (workspace_id, generation) VALUES ($1, $2::bigint + 1)
-     ON CONFLICT (workspace_id) DO UPDATE
-       SET generation = GREATEST(workspace_messaging_policy.generation, $2::bigint) + 1, updated_at = now()`,
-    [workspaceId, engineGeneration],
-  );
 }
 
 // ---------------------------------------------------------------------------
@@ -425,131 +515,331 @@ export type MessagingPolicySyncLog = (event: string, fields: Record<string, unkn
 export type MessagingPolicySyncDeps = {
   database: Database;
   engine: MessagingPolicyEngine;
+  /** The workspace's stored Relaycast binding, key decrypted (ControlPlaneStore.existingRelaycastBinding). */
+  binding: (workspaceId: string) => Promise<{ relaycastWorkspaceId: string; relaycastApiKey: string } | null>;
   /** Gate-only install (SELFHOST_RELAYGATE_PUBLIC_URL set): Desktop rows hold relaygate ids and are skipped. */
   gateOnly: boolean;
   log?: MessagingPolicySyncLog;
+  /** MESSAGING_POLICY_OWNERS_RECHECK_MS unless set (tests). */
+  ownersRecheckMs?: number;
+  /** MESSAGING_POLICY_RECONCILE_MS unless set (tests). */
+  reconcileMs?: number;
 };
 
 export type MessagingPolicySyncOutcome =
-  | "pushed" | "replayed" | "current" | "skipped_off" | "unbound" | "busy" | "failed";
+  | "pushed" | "replayed" | "current" | "checked" | "skipped_off" | "unbound" | "busy" | "backing_off" | "failed";
+
+/** Per-replica memory: when this replica last rebuilt the owners and read back the engine, per workspace. */
+export type MessagingPolicySyncMemo = Map<string, { ownersAt?: number; reconciledAt?: number }>;
+
+export type MessagingPolicySyncOptions = {
+  memo?: MessagingPolicySyncMemo;
+  /** Sees each failure (the worker logs once per workspace). */
+  onError?: (error: MessagingPolicySyncError, detail: { status: number | null; code?: string }) => void;
+  /** Lease ids this replica holds while it works, so stop() can release them. */
+  held?: Set<string>;
+  /** Test hook: runs after the read-only look and before the lease is taken. */
+  afterLook?: () => Promise<void>;
+};
+
+function bounded<T>(database: Database, run: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+  return database.transaction(async (tx) => {
+    await tx.query("SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)",
+      [`${MESSAGING_POLICY_QUERY_TIMEOUT_MS}ms`]);
+    return run(tx);
+  }, AbortSignal.timeout(MESSAGING_POLICY_HUNG_MS));
+}
+
+/** Take the workspace's lease, unless another replica holds it or it is backing off. */
+async function claim(database: Database, workspaceId: string): Promise<{ leaseId: string; row: SyncRow } | null> {
+  const leaseId = randomUUID();
+  return bounded(database, async (tx) => {
+    await tx.query("INSERT INTO workspace_messaging_policy_sync (workspace_id) VALUES ($1) ON CONFLICT DO NOTHING", [workspaceId]);
+    const { rows: [row] } = await tx.query<SyncRow>(
+      `UPDATE workspace_messaging_policy_sync
+          SET lease_id = $2, lease_until = now() + ($3::text || ' milliseconds')::interval, updated_at = now()
+        WHERE workspace_id = $1 AND (lease_until IS NULL OR lease_until < now())
+          AND (next_attempt_at IS NULL OR next_attempt_at <= now())
+       RETURNING ${SYNC_COLUMNS}`,
+      [workspaceId, leaseId, String(MESSAGING_POLICY_LEASE_MS)],
+    );
+    return row ? { leaseId, row } : null;
+  });
+}
 
 /**
- * Bring one workspace's engine policy up to date. Never throws: a failure is
+ * Bring one workspace's engine policy up to date. Never throws. A failure is
  * recorded on the workspace's row with its backoff and returned as "failed".
- * `onError` sees each failure (used to log once per workspace).
  */
 export async function syncWorkspaceMessagingPolicy(
   deps: MessagingPolicySyncDeps,
   workspaceId: string,
-  onError: (error: MessagingPolicySyncError, detail: { status: number | null; code?: string }) => void = () => undefined,
+  options: MessagingPolicySyncOptions = {},
 ): Promise<MessagingPolicySyncOutcome> {
-  const { database } = deps;
-  // A fresh backstop per transaction, so a slow engine call never cuts a later read short.
-  const read = () => ({ queryTimeoutMs: MESSAGING_POLICY_QUERY_TIMEOUT_MS, signal: AbortSignal.timeout(MESSAGING_POLICY_HUNG_MS) });
-  const bounded = <T>(run: (tx: SqlExecutor) => Promise<T>) => {
-    const { queryTimeoutMs, signal } = read();
-    return database.transaction(async (tx) => {
-      await tx.query("SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)", [`${queryTimeoutMs}ms`]);
-      return run(tx);
-    }, signal);
-  };
+  const { database, engine } = deps;
+  const memo = options.memo ?? new Map();
+  const onError = options.onError ?? (() => undefined);
+  const now = Date.now();
+  const remembered = memo.get(workspaceId) ?? {};
 
-  // Mode off stays off: an engine that never heard from this Control already
-  // treats the workspace as off, so there is nothing to send and nothing is
-  // written here, not even a bookkeeping row.
-  const first = await bounded(async (tx) => {
+  // 1. Read only: is anything needed?
+  const look = await bounded(database, async (tx) => {
     const workspace = await messagingWorkspace(tx, workspaceId);
     const policy = await messagingPolicy(tx, workspaceId);
-    const { rows: [sync] } = await tx.query<{ relaycast_workspace_id: string | null; acked_generation: string | null }>(
-      "SELECT relaycast_workspace_id, acked_generation::text AS acked_generation FROM workspace_messaging_policy_sync WHERE workspace_id = $1",
-      [workspaceId],
-    );
+    const { rows: [sync] } = await tx.query<SyncRow>(
+      `SELECT ${SYNC_COLUMNS} FROM workspace_messaging_policy_sync WHERE workspace_id = $1`, [workspaceId]);
     return { workspace, policy, sync };
   }).catch(() => null);
-  if (!first) return "failed";
-  if (!first.workspace?.relaycastWorkspaceId) return "unbound";
-  const pushedBefore = first.sync?.acked_generation != null && first.sync.relaycast_workspace_id === first.workspace.relaycastWorkspaceId;
-  if (first.policy.generation === 0 || (first.policy.mode === "off" && !pushedBefore)) return "skipped_off";
+  if (!look) return "failed";
+  const relaycastWorkspaceId = look.workspace?.relaycastWorkspaceId;
+  if (!relaycastWorkspaceId) return "unbound";
+  const sync = look.sync;
+  if (sync && !sync.due) return "backing_off";
+  if (sync?.leased) return "busy";
+  const pushedHere = sync?.acked_generation != null && sync.relaycast_workspace_id === relaycastWorkspaceId;
+  const acked = pushedHere ? Number(sync!.acked_generation) : null;
+  let task: "push" | "off_check" | null = null;
+  /** The engine's generation, when a read-back found it ahead of or equal to ours with another mode. */
+  let engineAhead: number | null = null;
+  if (!pushedHere && look.policy.mode === "off") {
+    // Mode off stays off, but a policy the engine already holds there is turned off (checked once per binding).
+    if (sync?.engine_checked_relaycast_workspace_id === relaycastWorkspaceId) return "skipped_off";
+    task = "off_check";
+  } else if (pushedHere && look.policy.generation === acked) {
+    if (now - (remembered.reconciledAt ?? 0) >= (deps.reconcileMs ?? MESSAGING_POLICY_RECONCILE_MS)) {
+      // The engine may have been reset or restored: read it back.
+      const status = await engine.get(relaycastWorkspaceId);
+      memo.set(workspaceId, { ...remembered, reconciledAt: now });
+      if (status.kind === "ok" && (status.generation !== acked || status.mode !== sync!.acked_mode)) {
+        deps.log?.("messaging_policy.sync.drift", {
+          workspace_id: workspaceId, acked_generation: acked, engine_generation: status.generation, engine_mode: status.mode,
+        });
+        task = "push";
+        if (status.generation >= acked!) engineAhead = status.generation;
+      }
+    }
+    if (!task) {
+      if (now - (remembered.ownersAt ?? 0) < (deps.ownersRecheckMs ?? MESSAGING_POLICY_OWNERS_RECHECK_MS)) return "current";
+      const mapping = await bounded(database, (tx) =>
+        attestedAgentOwners(tx, { workspaceId, relaycastWorkspaceId, gateOnly: deps.gateOnly })).catch(() => null);
+      if (!mapping) return "failed";
+      memo.set(workspaceId, { ...memo.get(workspaceId), ownersAt: now });
+      if (agentOwnersDigest(mapping.owners) === sync!.acked_agents_digest) return "current";
+      task = "push";
+    }
+  } else {
+    task = "push";
+  }
+  await options.afterLook?.();
 
-  const state = await claim(database, workspaceId).catch(() => null);
-  if (!state) return "busy";
+  // 2. Something is needed: take the lease.
+  const claimed = await claim(database, workspaceId).catch(() => null);
+  if (!claimed) return "busy";
+  const { leaseId, row: state } = claimed;
+  options.held?.add(leaseId);
   let failures = state.failures;
+  const guarded = (sql: string, params: unknown[]) => bounded(database, (tx) => tx.query(sql, [workspaceId, leaseId, ...params]));
+  const release = () => guarded(
+    `UPDATE workspace_messaging_policy_sync SET lease_id = NULL, lease_until = NULL, updated_at = now()
+      WHERE workspace_id = $1 AND lease_id = $2`, []);
   const fail = async (error: MessagingPolicySyncError, detail: { status: number | null; code?: string } = { status: null }) => {
     failures += 1;
     onError(error, detail);
-    await recordFailure(database, workspaceId, failures, error, detail.code);
+    await guarded(
+      `UPDATE workspace_messaging_policy_sync
+          SET last_attempt_at = now(), last_error = $3, failures = $4,
+              next_attempt_at = now() + ($5::text || ' milliseconds')::interval, lease_id = NULL, lease_until = NULL, updated_at = now()
+        WHERE workspace_id = $1 AND lease_id = $2`,
+      [detail.code ? `${error}:${detail.code}` : error, failures, String(messagingPolicyRetryDelayMs(failures, error))],
+    );
     return "failed" as const;
   };
+  const errorOf = (result: EngineError) => fail(result.error, { status: result.status, ...(result.code ? { code: result.code } : {}) });
   try {
-    let read1: { relaycastWorkspaceId: string; policy: Awaited<ReturnType<typeof messagingPolicy>>; owners: AttestedAgentOwner[] } | null;
+    // Recheck the mode under the lease: the look above may be stale. (A rebind since the look is caught
+    // by the binding read before verifying and by the snapshot before every PUT.)
+    let read: { policy: Awaited<ReturnType<typeof messagingPolicy>> };
     try {
-      read1 = await bounded(async (tx) => {
-        const workspace = await messagingWorkspace(tx, workspaceId);
-        if (!workspace?.relaycastWorkspaceId) return null;
-        return {
-          relaycastWorkspaceId: workspace.relaycastWorkspaceId,
-          policy: await messagingPolicy(tx, workspaceId),
-          owners: await attestedAgentOwners(tx, { workspaceId, relaycastWorkspaceId: workspace.relaycastWorkspaceId, gateOnly: deps.gateOnly }),
-        };
-      });
+      read = { policy: await bounded(database, (tx) => messagingPolicy(tx, workspaceId)) };
     } catch {
       return await fail("snapshot_failed");
     }
-    if (!read1) {
-      await release(database, workspaceId);
-      return "unbound";
-    }
-    const { relaycastWorkspaceId, policy, owners } = read1;
-    const pushedHere = state.acked_generation !== null && state.relaycast_workspace_id === relaycastWorkspaceId;
-    if (policy.generation === 0 || (policy.mode === "off" && !pushedHere)) {
-      await release(database, workspaceId);
+    if (!pushedHere && read.policy.mode === "off" && task === "push") {
+      await release();
       return "skipped_off";
     }
-    const digest = agentOwnersDigest(owners);
-    if (pushedHere && policy.generation === Number(state.acked_generation)) {
-      if (digest === state.acked_agents_digest) {
-        await release(database, workspaceId);
-        return "current";
+    // The workspace's own stored key must belong to the Relaycast workspace before anything is sent there.
+    if (state.verified_relaycast_workspace_id !== relaycastWorkspaceId) {
+      const binding = await deps.binding(workspaceId).catch(() => null);
+      if (!binding || binding.relaycastWorkspaceId !== relaycastWorkspaceId) {
+        await release();
+        return "unbound";
       }
-      // The attested agent owners changed, which no settings write bumps: a new generation carries them.
-      await bumpMessagingGeneration(database, workspaceId);
+      const owner = await engine.workspaceForKey(binding.relaycastApiKey);
+      if (owner.kind === "error") return await errorOf(owner);
+      if (owner.relaycastWorkspaceId !== relaycastWorkspaceId) return await fail("key_mismatch");
+      await guarded(
+        `UPDATE workspace_messaging_policy_sync SET verified_relaycast_workspace_id = $3, verified_at = now(), updated_at = now()
+          WHERE workspace_id = $1 AND lease_id = $2`, [relaycastWorkspaceId]);
     }
+
+    /** Set when this push may move past whatever generation the engine holds. */
+    let mayPass = pushedHere || state.adopt_engine_policy;
+    if (task === "off_check") {
+      const status = await engine.get(relaycastWorkspaceId);
+      if (status.kind === "error" && status.error !== "engine_not_found") return await errorOf(status);
+      if (status.kind === "error" || status.mode === "off") {
+        // Nothing to turn off (or an engine without the route, where nothing can be on).
+        await guarded(
+          `UPDATE workspace_messaging_policy_sync
+              SET engine_checked_relaycast_workspace_id = $3, last_attempt_at = now(), last_error = NULL, failures = 0,
+                  next_attempt_at = NULL, lease_id = NULL, lease_until = NULL, updated_at = now()
+            WHERE workspace_id = $1 AND lease_id = $2`, [relaycastWorkspaceId]);
+        return "checked";
+      }
+      // The engine enforces or audits a policy Control has off: turn it off, past its generation.
+      deps.log?.("messaging_policy.sync.engine_not_off", { workspace_id: workspaceId, engine_generation: status.generation, engine_mode: status.mode });
+      engineAhead = status.generation;
+      mayPass = true;
+    }
+
+    let mapping: AttestedAgentOwners;
+    try {
+      mapping = await bounded(database, (tx) => attestedAgentOwners(tx, { workspaceId, relaycastWorkspaceId, gateOnly: deps.gateOnly }));
+    } catch {
+      return await fail("snapshot_failed");
+    }
+    const digest = agentOwnersDigest(mapping.owners);
+    // Another body at the generation the engine already has needs a new generation.
+    if (pushedHere && read.policy.generation <= acked! && digest !== state.acked_agents_digest) {
+      await bounded(database, (tx) => bumpMessagingGeneration(tx, workspaceId));
+    }
+    if (engineAhead !== null) await bounded(database, (tx) => bumpPast(tx, workspaceId, engineAhead!));
 
     for (let attempt = 0; ; attempt += 1) {
       let snapshot: MessagingPolicySnapshot | null;
       try {
-        snapshot = await messagingPolicySnapshot(database, workspaceId, read());
+        snapshot = await messagingPolicySnapshot(database, workspaceId,
+          { queryTimeoutMs: MESSAGING_POLICY_QUERY_TIMEOUT_MS, signal: AbortSignal.timeout(MESSAGING_POLICY_HUNG_MS) });
       } catch {
         return await fail("snapshot_failed");
       }
       if (!snapshot || snapshot.relaycastWorkspaceId !== relaycastWorkspaceId || snapshot.generation < 1) {
-        // Unbound or rebound since the read above: the next pass sees the new binding.
-        await release(database, workspaceId);
+        await release();
         return "unbound";
       }
-      const result = await deps.engine.put(relaycastWorkspaceId, messagingPolicyPushBody(snapshot, owners));
+      const body = messagingPolicyPushBody({ ...snapshot, relaycastWorkspaceId }, mapping.owners);
+      const breach = engineLimitBreach(body);
+      if (breach) return await fail("over_limit", { status: null, code: breach });
+      const result = await engine.put(relaycastWorkspaceId, body);
       if (result.kind === "ok") {
-        await recordAck(database, workspaceId, { relaycastWorkspaceId, generation: snapshot.generation, mode: snapshot.mode, digest });
+        await guarded(
+          `UPDATE workspace_messaging_policy_sync
+              SET acked_generation = CASE WHEN relaycast_workspace_id = $3 THEN GREATEST(COALESCE(acked_generation, 0), $4) ELSE $4 END,
+                  relaycast_workspace_id = $3, acked_mode = $5, acked_agents_digest = $6, acked_at = now(),
+                  engine_checked_relaycast_workspace_id = $3, adopt_engine_policy = false, owned_agents = $7, ambiguous_agents = $8,
+                  last_attempt_at = now(), last_error = NULL, failures = 0, next_attempt_at = NULL,
+                  lease_id = NULL, lease_until = NULL, updated_at = now()
+            WHERE workspace_id = $1 AND lease_id = $2`,
+          [relaycastWorkspaceId, snapshot.generation, snapshot.mode, digest, body.agents.length, mapping.ambiguous],
+        );
+        memo.set(workspaceId, { ownersAt: Date.now(), reconciledAt: Date.now() });
+        deps.log?.("messaging_policy.sync.pushed", {
+          workspace_id: workspaceId, generation: snapshot.generation, mode: snapshot.mode, replayed: result.replayed,
+          owned_agents: body.agents.length, ambiguous_agents: mapping.ambiguous, invalid_agent_ids: mapping.invalid,
+        });
         return result.replayed ? "replayed" : "pushed";
       }
-      if (result.kind === "error") return await fail(result.error, { status: result.status, ...(result.code ? { code: result.code } : {}) });
-      // 409 stale_generation: the engine holds this generation with another body, or a newer one (a
-      // restored Control database, or a push this Control did not record). Read the engine's
-      // generation, move past it and push once more.
+      if (result.kind === "error") return await errorOf(result);
+      // 409 stale_generation: the engine holds this generation with another body, or a newer one.
       if (attempt > 0) return await fail("stale_generation", { status: 409 });
-      const engine = await deps.engine.get(relaycastWorkspaceId);
-      const held = engine.kind === "ok" ? engine.generation : result.generation;
-      if (held === null) {
-        return engine.kind === "error"
-          ? await fail(engine.error, { status: engine.status, ...(engine.code ? { code: engine.code } : {}) })
-          : await fail("stale_generation", { status: 409 });
-      }
+      const status = await engine.get(relaycastWorkspaceId);
+      // The higher of what the 409 and a fresh read say the engine holds.
+      const held = status.kind === "ok" ? Math.max(status.generation, result.generation ?? 0) : result.generation;
+      if (held === null) return status.kind === "error" ? await errorOf(status) : await fail("stale_generation", { status: 409 });
+      // A Relaycast workspace this Control never pushed already holds a policy: it may be another
+      // Control's. Moving past it is the operator's call (POST .../messaging-policy/sync/adopt).
+      if (!mayPass && held > 0) return await fail("foreign_policy", { status: 409 });
       deps.log?.("messaging_policy.sync.stale", { workspace_id: workspaceId, generation: snapshot.generation, engine_generation: held });
-      await bumpPast(database, workspaceId, Math.max(held, snapshot.generation));
+      await bounded(database, (tx) => bumpPast(tx, workspaceId, Math.max(held, snapshot!.generation)));
     }
   } catch {
     // A bookkeeping write failed: the lease runs out on its own.
     return "failed";
+  } finally {
+    options.held?.delete(leaseId);
+  }
+}
+
+/** Move the workspace's generation past `generation`, so the next push is newer than what the engine holds. */
+async function bumpPast(db: SqlExecutor, workspaceId: string, generation: number): Promise<void> {
+  await db.query(
+    `INSERT INTO workspace_messaging_policy (workspace_id, generation) VALUES ($1, $2::bigint + 1)
+     ON CONFLICT (workspace_id) DO UPDATE
+       SET generation = GREATEST(workspace_messaging_policy.generation, $2::bigint) + 1, updated_at = now()`,
+    [workspaceId, generation],
+  );
+}
+
+export type MessagingPolicyRetirementOutcome = "retired" | "superseded" | "gone" | "busy" | "failed" | "gave_up";
+
+/**
+ * Tell a retired engine workspace `off` (its Control workspace was rebound or
+ * deleted), one above the generation last acknowledged there, then forget it.
+ * A newer generation there (409) means someone pushed since: nothing to do.
+ */
+export async function retireMessagingPolicy(
+  deps: Pick<MessagingPolicySyncDeps, "database" | "engine" | "log">,
+  relaycastWorkspaceId: string,
+  held?: Set<string>,
+): Promise<MessagingPolicyRetirementOutcome> {
+  const { database, engine } = deps;
+  const leaseId = randomUUID();
+  const claimed = await bounded(database, async (tx) => (await tx.query<{ generation: string; workspace_id: string; attempts: number; reason: string }>(
+    `UPDATE messaging_policy_retirements SET lease_id = $2, lease_until = now() + ($3::text || ' milliseconds')::interval
+      WHERE relaycast_workspace_id = $1 AND (lease_until IS NULL OR lease_until < now())
+        AND (next_attempt_at IS NULL OR next_attempt_at <= now())
+     RETURNING generation::text AS generation, workspace_id::text AS workspace_id, attempts, reason`,
+    [relaycastWorkspaceId, leaseId, String(MESSAGING_POLICY_LEASE_MS)],
+  )).rows[0]).catch(() => undefined);
+  if (!claimed) return "busy";
+  held?.add(leaseId);
+  const forget = () => bounded(database, (tx) =>
+    tx.query("DELETE FROM messaging_policy_retirements WHERE relaycast_workspace_id = $1 AND lease_id = $2", [relaycastWorkspaceId, leaseId]));
+  const fields = { relaycast_workspace_id: relaycastWorkspaceId, workspace_id: claimed.workspace_id, reason: claimed.reason };
+  try {
+    const result = await engine.put(relaycastWorkspaceId, {
+      relaycastWorkspaceId, generation: Number(claimed.generation), mode: "off", defaultScope: "everyone",
+      people: [], guestGrants: [], agents: [],
+    });
+    if (result.kind === "ok") {
+      await forget();
+      deps.log?.("messaging_policy.sync.retired", fields);
+      return "retired";
+    }
+    if (result.kind === "stale" || result.error === "engine_not_found") {
+      await forget();
+      deps.log?.("messaging_policy.sync.retirement_dropped", { ...fields, cause: result.kind === "stale" ? "newer_generation" : "not_found" });
+      return result.kind === "stale" ? "superseded" : "gone";
+    }
+    const attempts = claimed.attempts + 1;
+    if (attempts >= MESSAGING_POLICY_RETIRE_MAX_ATTEMPTS) {
+      await forget();
+      deps.log?.("messaging_policy.sync.retirement_given_up", { ...fields, error: result.error });
+      return "gave_up";
+    }
+    await bounded(database, (tx) => tx.query(
+      `UPDATE messaging_policy_retirements
+          SET attempts = $3, last_error = $4, next_attempt_at = now() + ($5::text || ' milliseconds')::interval,
+              lease_id = NULL, lease_until = NULL
+        WHERE relaycast_workspace_id = $1 AND lease_id = $2`,
+      [relaycastWorkspaceId, leaseId, attempts, result.error, String(messagingPolicyRetryDelayMs(attempts, result.error))]));
+    if (attempts === 1) deps.log?.("messaging_policy.sync.retirement_failed", { ...fields, error: result.error, status: result.status });
+    return "failed";
+  } catch {
+    return "failed";
+  } finally {
+    held?.delete(leaseId);
   }
 }
 
@@ -558,49 +848,75 @@ export async function syncWorkspaceMessagingPolicy(
 
 export type MessagingPolicySync = {
   start(): void;
+  /** Stops the loop, waits briefly for running work, then releases any lease this replica still holds. */
   stop(): Promise<void>;
-  /** Check one workspace soon (after a settings write). Never blocks and never throws. */
+  /** Look at one workspace soon (after a settings write). Never blocks and never throws. */
   kick(workspaceId: string): void;
+  /** Push the pending retirements soon (after a rebind or a deletion). Never blocks and never throws. */
+  retireSoon(): void;
   /** One periodic pass (tests call it directly). */
   tick(): Promise<void>;
   /** Resolves once nothing is queued or running (tests). */
   idle(): Promise<void>;
 };
 
+const RETIRE = "retire:";
+
 /**
  * The periodic loop, every MESSAGING_POLICY_SYNC_INTERVAL_MS, over a FIFO that
- * runs at most MESSAGING_POLICY_SYNC_CONCURRENCY workspaces at a time and
- * never queues a workspace twice (renewalQueue, as directory renewal). A
- * failure is logged once per workspace until that workspace succeeds again,
- * so an engine older than relaycast#787 (404) or an outage does not flood the
+ * runs at most MESSAGING_POLICY_SYNC_CONCURRENCY workspaces (and retirements)
+ * at a time and never queues one twice (renewalQueue, as directory renewal). A
+ * failure is logged once per workspace until that workspace succeeds again, so
+ * an engine older than relaycast#787 (404) or an outage does not flood the
  * log; the backoff on the workspace's row spaces the attempts.
  */
-export function createMessagingPolicySync(deps: MessagingPolicySyncDeps & { intervalMs?: number }): MessagingPolicySync {
+export function createMessagingPolicySync(deps: MessagingPolicySyncDeps & { intervalMs?: number; stopWaitMs?: number }): MessagingPolicySync {
   const log = deps.log ?? ((event, fields) => console.error(`[messaging-policy] ${event}`, fields));
+  const withLog = { ...deps, log };
   const logged = new Map<string, string>();
-  const queue = renewalQueue(MESSAGING_POLICY_SYNC_CONCURRENCY, async (workspaceId) => {
-    const outcome = await syncWorkspaceMessagingPolicy({ ...deps, log }, workspaceId, (error, detail) => {
-      const key = detail.code ? `${error}:${detail.code}` : error;
-      if (logged.get(workspaceId) === key) return;
-      logged.set(workspaceId, key);
-      log("messaging_policy.sync.failed", { workspace_id: workspaceId, error, status: detail.status, ...(detail.code ? { code: detail.code } : {}) });
+  const memo: MessagingPolicySyncMemo = new Map();
+  const held = new Set<string>();
+  let stopping = false;
+  const queue = renewalQueue(MESSAGING_POLICY_SYNC_CONCURRENCY, async (key) => {
+    if (stopping) return;
+    if (key.startsWith(RETIRE)) {
+      await retireMessagingPolicy(withLog, key.slice(RETIRE.length), held);
+      return;
+    }
+    const workspaceId = key;
+    const outcome = await syncWorkspaceMessagingPolicy(withLog, workspaceId, {
+      memo,
+      held,
+      onError: (error, detail) => {
+        const code = detail.code ? `${error}:${detail.code}` : error;
+        if (logged.get(workspaceId) === code) return;
+        logged.set(workspaceId, code);
+        log("messaging_policy.sync.failed", { workspace_id: workspaceId, error, status: detail.status, ...(detail.code ? { code: detail.code } : {}) });
+      },
     });
-    if ((outcome === "pushed" || outcome === "replayed" || outcome === "current") && logged.delete(workspaceId)) {
+    if (["pushed", "replayed", "current", "checked"].includes(outcome) && logged.delete(workspaceId)) {
       log("messaging_policy.sync.recovered", { workspace_id: workspaceId });
     }
   });
   let timer: ReturnType<typeof setInterval> | null = null;
   let ticking: Promise<void> | null = null;
   const tick = async () => {
+    if (stopping) return;
     try {
-      queue.enqueue(await messagingPolicySyncCandidates(deps.database));
+      queue.enqueue([
+        ...(await messagingPolicyRetirementCandidates(deps.database)).map((id) => RETIRE + id),
+        ...await messagingPolicySyncCandidates(deps.database),
+      ]);
     } catch {
       log("messaging_policy.sync.candidates_failed", {});
     }
   };
+  const idle = async () => {
+    while (queue.active > 0 || queue.waiting > 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  };
   return {
     start() {
-      if (timer) return;
+      if (timer || stopping) return;
       timer = setInterval(() => {
         if (ticking) return;
         ticking = tick().finally(() => { ticking = null; });
@@ -608,16 +924,32 @@ export function createMessagingPolicySync(deps: MessagingPolicySyncDeps & { inte
       timer.unref();
     },
     async stop() {
+      stopping = true;
       if (timer) clearInterval(timer);
       timer = null;
       await ticking;
+      let waited: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([idle(), new Promise((resolve) => { waited = setTimeout(resolve, deps.stopWaitMs ?? 2_000); })]);
+      clearTimeout(waited);
+      if (held.size === 0) return;
+      // Still running past the wait: free the leases so another replica takes over at once. A late
+      // write of the run still going is refused by the lease id.
+      const leases = [...held];
+      await bounded(deps.database, async (tx) => {
+        await tx.query("UPDATE workspace_messaging_policy_sync SET lease_id = NULL, lease_until = NULL WHERE lease_id = ANY($1::uuid[])", [leases]);
+        await tx.query("UPDATE messaging_policy_retirements SET lease_id = NULL, lease_until = NULL WHERE lease_id = ANY($1::uuid[])", [leases]);
+      }).catch(() => log("messaging_policy.sync.release_failed", {}));
     },
     kick(workspaceId) {
-      queue.enqueue([workspaceId]);
+      if (!stopping) queue.enqueue([workspaceId]);
+    },
+    retireSoon() {
+      if (stopping) return;
+      void messagingPolicyRetirementCandidates(deps.database)
+        .then((ids) => { if (!stopping) queue.enqueue(ids.map((id) => RETIRE + id)); })
+        .catch(() => log("messaging_policy.sync.candidates_failed", {}));
     },
     tick,
-    async idle() {
-      while (queue.active > 0 || queue.waiting > 0) await new Promise((resolve) => setTimeout(resolve, 5));
-    },
+    idle,
   };
 }

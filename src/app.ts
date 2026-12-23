@@ -129,7 +129,7 @@ import {
   messagingPolicy, MessagingScopeError, messagingWorkspace, parseMessagingScopeInput, personMessagingScope, revokeMessagingGuest,
   setPersonMessagingScope, updateMessagingPolicy, type MessagingDefaultScope, type MessagingMode, type MessagingScope,
 } from "./messaging/messaging-scope.js";
-import { messagingPolicySyncStatus, type MessagingPolicySync } from "./messaging/messaging-policy-sync.js";
+import { adoptEngineMessagingPolicy, messagingPolicySyncStatus, type MessagingPolicySync } from "./messaging/messaging-policy-sync.js";
 import {
   grantJson,
   parseMintRequest,
@@ -560,7 +560,7 @@ export function createApp(input: {
    * The messaging policy sync worker (SELFHOST_MESSAGING_POLICY_SYNC; docs/messaging-scope.md).
    * Settings writes kick it; it never runs on the request path. Null or absent: sync is off.
    */
-  messagingPolicySync?: Pick<MessagingPolicySync, "kick"> | null;
+  messagingPolicySync?: Pick<MessagingPolicySync, "kick" | "retireSoon"> | null;
   /** Factory sessions (dormant unless SELFHOST_FACTORY_ENABLED). The server passes its module so it can run the worker. */
   factory?: FactoryModule;
   /** Internal dormant Capy send resolver; server wiring requires a complete runtime. */
@@ -3989,6 +3989,11 @@ finally {button.disabled=false}
         throw error;
       });
       if (!updated) throw new HttpError(404, "workspace_not_found", "Workspace not found");
+      // A rebind leaves the former Relaycast workspace a retirement (migration 0166's trigger): push it now.
+      if (body.relaycastWorkspaceId !== undefined) {
+        messagingPolicySync?.retireSoon();
+        messagingPolicySync?.kick(workspaceId);
+      }
       json(response, 200, updated);
       return;
     }
@@ -4022,6 +4027,8 @@ finally {button.disabled=false}
       if (outcome === "in_use") {
         throw new HttpError(409, "workspace_in_use", "Disconnect workspace integrations and finish their cleanup first");
       }
+      // The engine workspace it pushed is told off (best effort; the deletion never waits on it).
+      messagingPolicySync?.retireSoon();
       response.writeHead(204);
       response.end();
       return;
@@ -4340,6 +4347,23 @@ finally {button.disabled=false}
       });
       messagingPolicySync?.kick(workspace.id);
       json(response, 200, await withSync(updated), true);
+      return;
+    }
+
+    // The operator lets the next push move past a policy the engine holds that
+    // this Control did not write (sync lastError foreign_policy).
+    const messagingPolicyAdopt = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/messaging-policy\/sync\/adopt$/);
+    if (messagingPolicyAdopt && method === "POST") {
+      const access = await workspaceOrOperatorAccess(request, messagingPolicyAdopt[0]!);
+      if (access.kind !== "operator") {
+        throw new HttpError(403, "operator_only", "Only the installation operator can adopt the engine's messaging policy");
+      }
+      await adoptEngineMessagingPolicy(store.database, { workspaceId: access.workspace.id, organizationId: access.workspace.organizationId });
+      messagingPolicySync?.kick(access.workspace.id);
+      json(response, 200, {
+        ...await messagingPolicy(store.database, access.workspace.id),
+        sync: await messagingPolicySyncStatus(store.database, access.workspace.id, messagingPolicySync !== null),
+      }, true);
       return;
     }
 

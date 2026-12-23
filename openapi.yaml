@@ -4057,6 +4057,28 @@ paths:
         "401": { description: Missing or invalid token }
         "403": { description: "`forbidden` (member), `operator_only` (mode), `guest_forbidden`, `csrf_rejected` or `handoff_not_exchanged`" }
         "404": { description: Workspace not found or not the token's workspace }
+  /api/v1/workspaces/{workspaceId}/messaging-policy/sync/adopt:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      operationId: adoptEngineMessagingPolicy
+      description: |
+        The bootstrap bearer only. Lets the next push of this workspace's policy move past a policy
+        the Relaycast engine already holds that this Control did not write (sync `lastError`
+        `foreign_policy`), once, and clears the backoff so it is tried now. Audited as
+        `messaging_policy.sync.adopt`. Answers as GET /messaging-policy does for the operator. See
+        docs/messaging-scope.md, "Sync to the engine".
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The policy, with `sync` (`adoptPending` true until the next push)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessagingPolicy" }
+        "401": { description: Missing or invalid token }
+        "403": { description: "`operator_only` (any other caller), `guest_forbidden` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found }
   /api/v1/workspaces/{workspaceId}/messaging-policy/guest-grants:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -15594,10 +15616,13 @@ components:
             acknowledged for this workspace (docs/messaging-scope.md, "Sync to the engine").
           type: object
           additionalProperties: false
-          required: [enabled, relaycastWorkspaceId, ackedGeneration, ackedMode, lastPushAt, lastAttemptAt, lastError, failures, nextAttemptAt]
+          required: [enabled, relaycastWorkspaceId, verifiedRelaycastWorkspaceId, ackedGeneration, ackedMode, lastPushAt, lastAttemptAt, lastError, failures, nextAttemptAt, ownedAgents, ambiguousAgents, adoptPending]
           properties:
             enabled: { type: boolean, description: SELFHOST_MESSAGING_POLICY_SYNC }
             relaycastWorkspaceId: { type: [string, "null"], description: The Relaycast workspace the acknowledged push went to }
+            verifiedRelaycastWorkspaceId:
+              type: [string, "null"]
+              description: The Relaycast workspace the engine confirmed the workspace's stored key belongs to; nothing is pushed to any other
             ackedGeneration: { type: [integer, "null"], minimum: 1, description: "null: never pushed" }
             ackedMode: { type: [string, "null"], enum: ["off", audit, enforce, null] }
             lastPushAt: { type: [string, "null"], format: date-time }
@@ -15606,11 +15631,18 @@ components:
               type: [string, "null"]
               description: |
                 null after a successful push. Otherwise a code, optionally followed by `:` and the engine's
-                error code: `engine_not_found` (404: an engine older than relaycast#787 or an unknown
-                Relaycast workspace), `unauthorized`, `rejected`, `unavailable`, `timeout`, `unreachable`,
-                `stale_generation` or `snapshot_failed`.
+                error code or the broken cap: `engine_not_found` (404: an engine older than relaycast#787 or
+                an unknown Relaycast workspace), `unauthorized`, `rejected`, `unavailable`, `timeout`,
+                `unreachable`, `stale_generation`, `foreign_policy` (the engine holds a policy this Control
+                did not write; see .../sync/adopt), `key_mismatch` or `key_rejected` (the stored key does
+                not belong to the bound Relaycast workspace), `over_limit` (`:people`, `:allow`,
+                `:allow_total`, `:teams`, `:teams_total`, `:guest_grants`, `:agents`, `:id`,
+                `:body_bytes`) or `snapshot_failed`.
             failures: { type: integer, minimum: 0, description: Consecutive failed attempts }
             nextAttemptAt: { type: [string, "null"], format: date-time, description: "Backing off until then; null: due" }
+            ownedAgents: { type: [integer, "null"], minimum: 0, description: "Agents with one attested owner in the last push; null: never pushed" }
+            ambiguousAgents: { type: [integer, "null"], minimum: 0, description: "Agent ids sources gave to different people, left unowned, in the last push" }
+            adoptPending: { type: boolean, description: "The operator allowed the next push to move past the engine's policy" }
     MessagingGuestGrant:
       type: object
       required: [guestId, personId, grantedBy, createdAt]

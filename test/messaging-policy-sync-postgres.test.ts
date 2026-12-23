@@ -49,9 +49,13 @@ test("real Postgres: two replicas syncing one workspace at once push it once", o
       await held;
       return { kind: "ok", generation: body.generation, replayed: false };
     },
-    async get() { return { kind: "ok", generation: 0, mode: "off" }; },
+    async get() { return { kind: "ok", generation: pushed.at(-1)?.generation ?? 0, mode: pushed.at(-1)?.mode ?? "off" }; },
+    async workspaceForKey() { return { kind: "ok", relaycastWorkspaceId: "rw_alpha" }; },
   };
-  const deps = { database: env.database, engine, gateOnly: false };
+  const deps = {
+    database: env.database, engine, gateOnly: false,
+    binding: async () => ({ relaycastWorkspaceId: "rw_alpha", relaycastApiKey: "fake-alpha" }),
+  };
   const first = syncWorkspaceMessagingPolicy(deps, env.workspace.id);
   // Wait until the first replica holds the lease and is inside the engine call.
   for (let i = 0; i < 200 && pushed.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -70,4 +74,42 @@ test("real Postgres: two replicas syncing one workspace at once push it once", o
   // Nothing changed since: a later check is current, with no further push.
   assert.equal(await syncWorkspaceMessagingPolicy(deps, env.workspace.id), "current");
   assert.equal(pushed.length, 1);
+});
+
+test("real Postgres: a write from a replica whose lease was taken over is refused", options, async (t) => {
+  const env = await setup(t);
+  await updateMessagingPolicy(env.database, {
+    workspaceId: env.workspace.id, organizationId: env.org.id, actor: { kind: "bootstrap" }, mode: "enforce",
+  });
+  let entered!: () => void;
+  const inside = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const engine: MessagingPolicyEngine = {
+    async put(_id, body): Promise<EnginePushResult> {
+      entered();
+      await held;
+      return { kind: "ok", generation: body.generation, replayed: false };
+    },
+    async get() { return { kind: "ok", generation: 0, mode: "off" }; },
+    async workspaceForKey() { return { kind: "ok", relaycastWorkspaceId: "rw_alpha" }; },
+  };
+  const deps = {
+    database: env.database, engine, gateOnly: false,
+    binding: async () => ({ relaycastWorkspaceId: "rw_alpha", relaycastApiKey: "fake-alpha" }),
+  };
+  const slow = syncWorkspaceMessagingPolicy(deps, env.workspace.id);
+  await inside;
+  // The lease ran out and another replica holds the workspace now.
+  const other = randomUUID();
+  await env.database.query(
+    "UPDATE workspace_messaging_policy_sync SET lease_id = $2, lease_until = now() + interval '1 minute' WHERE workspace_id = $1",
+    [env.workspace.id, other]);
+  release();
+  await slow;
+  const { rows: [row] } = await env.database.query<{ acked_generation: string | null; lease_id: string }>(
+    "SELECT acked_generation::text AS acked_generation, lease_id::text AS lease_id FROM workspace_messaging_policy_sync WHERE workspace_id = $1",
+    [env.workspace.id]);
+  assert.equal(row!.acked_generation, null, "the stale holder's acknowledgement is not written");
+  assert.equal(row!.lease_id, other, "nor is the new holder's lease released");
 });

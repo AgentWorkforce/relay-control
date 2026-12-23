@@ -121,6 +121,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "mcp_oauth_retired_refresh_tokens",
   "mcp_oauth_revocations",
   "mcp_oauth_sessions",
+  "messaging_policy_retirements",
   "organization_domains",
   "organization_invitations",
   "organization_memberships",
