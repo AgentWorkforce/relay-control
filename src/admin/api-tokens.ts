@@ -134,6 +134,23 @@ export type ApiTokenPurpose = keyof typeof API_TOKEN_PURPOSE_SCOPES;
 export const RELAYFILE_AGENT_PURPOSE = "relayfile-agent" satisfies ApiTokenPurpose;
 export const ACQUISITION_OPERATOR_PURPOSE = "acquisition-operator" satisfies ApiTokenPurpose;
 export const RELAY_NODE_PURPOSE = "relay-node" satisfies ApiTokenPurpose;
+
+/** The token `t` was self-minted: its mint is audited so, and nothing on the row itself tells it from an admin's. */
+const SELF_MINTED = `EXISTS (SELECT 1 FROM admin_audit_events a
+   WHERE a.workspace_id = t.workspace_id AND a.action = 'relay_node.token.self_minted'
+     AND a.target LIKE t.id::text || ' %')`;
+
+/**
+ * A relay-node token `t` (workspace `w`) that the broker and the node socket
+ * accept. A self-minted one is its creator's own: it works only while they are
+ * a member, whichever way the membership ended. An admin-minted one belongs to
+ * the workspace.
+ */
+export const LIVE_RELAY_NODE_TOKEN = `t.purpose = '${RELAY_NODE_PURPOSE}' AND t.revoked_at IS NULL
+   AND (t.expires_at IS NULL OR t.expires_at > now())
+   AND (EXISTS (SELECT 1 FROM organization_memberships m
+                 WHERE m.organization_id = w.organization_id AND m.user_id = t.created_by_user_id AND m.role <> 'guest')
+        OR NOT ${SELF_MINTED})`;
 export const DESKTOP_ENROLLMENT_PURPOSE = "desktop-enrollment" satisfies ApiTokenPurpose;
 export const ENROLLMENT_OPERATOR_PURPOSE = "enrollment-operator" satisfies ApiTokenPurpose;
 export const AGENT_IDENTITY_PURPOSE = "agent-identity" satisfies ApiTokenPurpose;
@@ -845,17 +862,20 @@ export class ApiTokenStore {
   ): Promise<string> {
     await lockIdentity(tx, input.email);
     await lockOrganization(tx, input.organizationId);
-    const found = await tx.query<{ id: string; member: boolean; elsewhere: boolean }>(
+    const found = await tx.query<{ id: string; role: string | null; elsewhere: boolean }>(
       `SELECT u.id,
-              EXISTS (SELECT 1 FROM organization_memberships m
-                       WHERE m.organization_id = $2 AND m.user_id = u.id) AS member,
+              (SELECT m.role FROM organization_memberships m
+                WHERE m.organization_id = $2 AND m.user_id = u.id) AS role,
               EXISTS (SELECT 1 FROM organization_memberships m
                        WHERE m.organization_id <> $2 AND m.user_id = u.id) AS elsewhere
          FROM users u WHERE u.email = $1`,
       [input.email, input.organizationId],
     );
     const existing = found.rows[0];
-    if (existing?.member) return existing.id;
+    if (existing?.role === "guest") {
+      throw new ApiTokenError(409, "guest_not_allowed", "This person is a guest. Make them a member before enrolling their desktop");
+    }
+    if (existing?.role) return existing.id;
     if (existing?.elsewhere) {
       throw new ApiTokenError(
         409,
@@ -1107,6 +1127,38 @@ export class ApiTokenStore {
   }
 
   /**
+   * Membership removal or demotion to guest: revokes the person's live
+   * self-minted relay-node tokens in the organization, audited like
+   * revokeEnrollmentKeysForMemberIn. Tokens they minted as an admin are the
+   * workspace's nodes' and stay. Runs inside the membership transaction.
+   */
+  async revokeSelfMintedRelayNodesForMemberIn(
+    tx: SqlExecutor,
+    input: { organizationId: string; userId: string; actor: AuditActor },
+  ): Promise<number> {
+    const tokens = await tx.query<{ id: string; workspace_id: string }>(
+      `SELECT t.id, t.workspace_id
+         FROM workspace_api_tokens t
+         JOIN workspaces w ON w.id = t.workspace_id
+        WHERE t.created_by_user_id = $1 AND t.purpose = '${RELAY_NODE_PURPOSE}' AND w.organization_id = $2
+          AND t.revoked_at IS NULL AND ${SELF_MINTED}
+        ORDER BY t.id`,
+      [input.userId, input.organizationId],
+    );
+    let revoked = 0;
+    for (const token of tokens.rows) {
+      if (await this.revokeIn(tx, {
+        workspaceId: token.workspace_id,
+        organizationId: input.organizationId,
+        tokenId: token.id,
+        actor: input.actor,
+        reason: "member_removed",
+      })) revoked += 1;
+    }
+    return revoked;
+  }
+
+  /**
    * POST /api/v1/workspaces/{id}/relay-node/self-tokens (gate-only installs,
    * docs/relay-node-credential.md "Member self-mint"): the caller's signed-in
    * Desktop mints a relay-node token for its own node. One transaction under
@@ -1149,6 +1201,17 @@ export class ApiTokenStore {
     const label = input.label === undefined ? `desktop ${input.desktopHostName}` : input.label;
     const userId = input.actor.userId;
     return this.database.transaction(async (tx) => {
+      // Removal and demotion hold the organization lock, so a mint already past
+      // sign-in either commits first and is revoked with the rest, or is refused.
+      await lockOrganization(tx, input.organizationId);
+      const member = await tx.query(
+        `SELECT 1 FROM organization_memberships
+          WHERE organization_id = $1 AND user_id = $2 AND role <> 'guest'`,
+        [input.organizationId, userId],
+      );
+      if (member.rows.length === 0) {
+        throw new ApiTokenError(403, "forbidden", "Only a member of this organization can mint a relay-node token");
+      }
       await tx.query(
         `SELECT pg_advisory_xact_lock(hashtext('relay-node-self-mint:' || $1::text))`,
         [input.workspaceId],
@@ -1231,6 +1294,8 @@ export class ApiTokenStore {
   }): Promise<boolean> {
     if (!/^[0-9a-f-]{36}$/i.test(input.tokenId)) return false;
     return this.database.transaction(async (tx) => {
+      // Before the token row, as membership removal does.
+      await lockOrganization(tx, input.organizationId);
       const found = await tx.query<{ agent_name: string | null }>(
         `SELECT agent_name FROM workspace_api_tokens
           WHERE id = $1 AND workspace_id = $2 AND purpose = '${RELAY_NODE_PURPOSE}'
@@ -1266,6 +1331,11 @@ export class ApiTokenStore {
   }): Promise<boolean> {
     if (!/^[0-9a-f-]{36}$/i.test(input.tokenId)) return false;
     return this.database.transaction(async (tx) => {
+      // Before the token row, as membership removal does. Relay-node tokens only: a password change locks
+      // enrollment keys before the organization. A token's purpose never changes, so this read takes no lock.
+      const purpose = (await tx.query<{ purpose: string }>("SELECT purpose FROM workspace_api_tokens WHERE id = $1 AND workspace_id = $2",
+        [input.tokenId, input.workspaceId])).rows[0]?.purpose;
+      if (purpose === RELAY_NODE_PURPOSE) await lockOrganization(tx, input.organizationId);
       if (input.mintedByTokenId !== undefined) {
         const own = await tx.query(
           `SELECT 1 FROM workspace_api_tokens
@@ -1502,7 +1572,17 @@ export class ApiTokenStore {
     return { id: row.id, agentName: row.agent_name };
   }
 
-  /** A live relay-node token (not revoked, not expired), recording its use; else null. */
+  /** Whether a relay-node token accepted earlier still is; an open node socket asks again as it runs. */
+  async relayNodeTokenLive(tokenId: string): Promise<boolean> {
+    const result = await this.database.query(
+      `SELECT 1 FROM workspace_api_tokens t JOIN workspaces w ON w.id = t.workspace_id
+        WHERE t.id = $1 AND ${LIVE_RELAY_NODE_TOKEN}`,
+      [tokenId],
+    );
+    return result.rows.length > 0;
+  }
+
+  /** A live relay-node token (LIVE_RELAY_NODE_TOKEN), recording its use; else null. */
   async authenticateRelayNode(token: string): Promise<RelayNodePrincipal | null> {
     if (!token.startsWith(API_TOKEN_PREFIX)) return null;
     const result = await this.database.query<{
@@ -1514,11 +1594,7 @@ export class ApiTokenStore {
       `UPDATE workspace_api_tokens t
           SET last_used_at = now()
          FROM workspaces w
-        WHERE t.token_hash = $1
-          AND t.revoked_at IS NULL
-          AND (t.expires_at IS NULL OR t.expires_at > now())
-          AND t.purpose = 'relay-node'
-          AND w.id = t.workspace_id
+        WHERE t.token_hash = $1 AND w.id = t.workspace_id AND ${LIVE_RELAY_NODE_TOKEN}
         RETURNING t.id, t.workspace_id, w.organization_id, t.agent_name`,
       [hashSecret(token)],
     );

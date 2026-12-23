@@ -147,6 +147,31 @@ function checkToken(check: CheckRequest, callerToken: string): string {
   return token;
 }
 
+test("launch-check expiry stays tied to the session issue time across a clock boundary", async t => {
+  const env = await setup(t);
+  // Emulate the application clock crossing a second after BEGIN. PostgreSQL
+  // fixes now() at transaction start, which supplies token_sessions.created_at.
+  const transaction = env.database.transaction.bind(env.database);
+  const delayed: typeof env.database.transaction = (run, ...rest) => transaction(async tx => {
+    const clock = Date.now;
+    const skew = t.mock.method(Date,"now",()=>clock()+1500);
+    try {
+      return await run(tx);
+    } finally {
+      skew.mock.restore();
+    }
+  }, ...rest);
+  t.mock.method(env.database,"transaction",delayed);
+  await env.store.issueLaunchCheckSession({userId:env.ownerId,organizationId:env.orgId,workspaceId:env.workspaceId});
+  const {rows} = await env.database.query<{access_ms:string;refresh_ms:string}>(`
+    SELECT extract(epoch from access_token_expires_at-created_at)*1000 AS access_ms,
+           extract(epoch from refresh_token_expires_at-created_at)*1000 AS refresh_ms
+    FROM token_sessions WHERE label='relay-launch-check'`);
+  assert.equal(rows.length,1);
+  for (const value of [rows[0]!.access_ms,rows[0]!.refresh_ms])
+    assert.ok(Number(value)>59999 && Number(value)<=60000, "lifetime in milliseconds " + value);
+});
+
 test("the launch-check session has no scopes, introspects active for the launching user, and revoke ends it", async (t) => {
   const env = await setup(t);
   const before = Date.now();

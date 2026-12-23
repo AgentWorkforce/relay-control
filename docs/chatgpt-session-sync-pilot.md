@@ -19,6 +19,11 @@ general ChatGPT text are excluded. Channel capture needs a reviewed mapping of
 channel ACLs into Sessions access before it can join this pilot. There is no
 Save action, transcript scraping or export backfill.
 
+Shepherd chats are excluded: they record only through their own `historySync`
+setting ([shepherd-history.md](shepherd-history.md)), whose status is the separate
+`relay_events_status.session_history`. Approval-bearing and person sends are not
+captured, and a private draft keeps only tool metadata, never its text.
+
 `SELFHOST_CHATGPT_SESSION_SYNC_WORKSPACES` is an exact comma-separated workspace
 allowlist, empty by default. Request arguments never select the tenant. Upload
 authorization re-reads the grant's user, organization, workspace, scopes,
@@ -30,7 +35,7 @@ S3 or search directly and does not override session sharing or retention.
 
 The injected `PushSessionFactory` is the same internal seam used by Amp history.
 There is currently **no production background push-session factory in Control**.
-The server deliberately leaves it absent. `relay_events_status.session_history`
+The server deliberately leaves it absent. `relay_events_status.relay_session_history`
 therefore reports `disabled`, or `push_session_unavailable` if the workspace was
 allowlisted. It must not report the pilot ready merely because Events works.
 No caller, bootstrap token, workspace key or new credential mint substitutes for

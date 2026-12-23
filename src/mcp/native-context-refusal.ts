@@ -17,6 +17,8 @@ const PROOF_REASONS = new Map<string, string>([
   ["malformed segment", "malformed_segment"],
   ["unexpected header", "unexpected_header"],
   ["unexpected payload", "unexpected_payload"],
+  ["unexpected sender binding", "unexpected_sender_binding"],
+  ["account mismatch", "account_mismatch"],
   ["provider mismatch", "provider_mismatch"],
   ["tool use mismatch", "tool_use_mismatch"],
   ["tool mismatch", "tool_mismatch"],

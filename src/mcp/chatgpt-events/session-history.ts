@@ -45,7 +45,8 @@ export function messageRecord(owner: HistoryOwner, message: RelayHistoryMessage)
 /** Only native Relay message fields are read; provider events and identity checks are excluded. */
 export function eventMessage(value: unknown): RelayHistoryMessage | null {
   const event = object(value), data = object(event.data), detail = object(event.detail);
-  if (event.name !== "relay.message" || data.identityCheck === true) return null;
+  if (event.name !== "relay.message" || data.identityCheck || data.shepherdWake || data.owner_approval != null
+    || data.channel != null || data.channelId != null) return null;
   const id = text(data.messageId), body = text(detail.text) ?? text(data.text) ?? text(event.text);
   const at = text(event.timestamp);
   return id && body && at ? { id, text: body, at, direction: "received" } : null;

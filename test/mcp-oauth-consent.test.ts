@@ -10,7 +10,7 @@ const ORIGIN = "https://relay.example.test";
 const SHARED = "/api/v1/mcp/shared-sessions";
 const EVENTS = "/api/v1/mcp/relay-events";
 const client = { clientId: "mcpc_fake", clientName: "fake-client", redirectUris: ["https://client.example.test/cb"] };
-const principal = { userId: "fake-user", organizationId: "fake-org", workspaceId: "fake-workspace", scopes: ["account"] };
+const principal = { userId: "fake-user", organizationId: "fake-org", workspaceId: "fake-workspace", scopes: ["account"], nonPersonalSignIn: false };
 const params = { client_id: client.clientId, response_type: "code", redirect_uri: client.redirectUris[0]!,
   code_challenge: pkceS256("fake-verifier"), code_challenge_method: "S256", resource: `${ORIGIN}/cloud${SHARED}`, state: "" };
 const body = { params, decision: "approve", workspace_id: principal.workspaceId, agent_name: "fake-agent" };
@@ -65,7 +65,31 @@ test("consent binds code to the authenticated tenant, ignoring user/org fields a
   assert.equal(redirect.searchParams.get("iss"), `${ORIGIN}/cloud`);
   const call = calls.find(call => call.operation === "code")!.input as { owner: unknown };
   assert.deepEqual(call.owner, { userId: principal.userId, organizationId: principal.organizationId,
-    workspaceId: principal.workspaceId, agentName: "fake-agent" });
+    workspaceId: principal.workspaceId, agentName: "fake-agent", personalSignIn: true });
+});
+
+test("OAuth consent records whether the browser session was provisioned", async () => {
+  const { handlers, calls } = harness({ session: { transport: "cookie",
+    principal: { ...principal, provisionedByTokenId: "enrollment-key" } } });
+  assert.equal((await handlers.authorize(request())).status, 200);
+  const call = calls.find(entry => entry.operation === "code")!.input as { owner: { personalSignIn: boolean } };
+  assert.equal(call.owner.personalSignIn, false);
+});
+
+test("OAuth consent from a derived browser session is not personal", async () => {
+  const { handlers, calls } = harness({ session: { transport: "cookie",
+    principal: { ...principal, nonPersonalSignIn: true } } });
+  assert.equal((await handlers.authorize(request())).status, 200);
+  const call = calls.find(entry => entry.operation === "code")!.input as { owner: { personalSignIn: boolean } };
+  assert.equal(call.owner.personalSignIn, false);
+});
+
+test("consent read before the origin column appears cannot record personal consent after it appears", async () => {
+  const stalePrincipal = { ...principal, nonPersonalSignIn: undefined };
+  const { handlers, calls } = harness({ session: { transport: "cookie", principal: stalePrincipal } });
+  assert.equal((await handlers.authorize(request())).status, 200);
+  const code = calls.find(entry => entry.operation === "code")!.input as { owner: { personalSignIn: boolean } };
+  assert.equal(code.owner.personalSignIn, false);
 });
 
 test("bearer, absent session, legacy scopes and both handoff classes cannot consent via browser headers", async () => {
