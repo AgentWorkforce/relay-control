@@ -360,8 +360,11 @@ watched head and PR body. Missing or truncated evidence keeps delivery on.
 New comments, changed content, review activity, pushes, closure, merge,
 focused subscriptions and Relay messages keep their normal callbacks.
 A suppressed edit retains a terminal delivery row with status `failed`,
-disposition `coalesced_pr_edit` and zero attempts. Exclude these markers
-from transport failure counts. They keep retries tied to the original
+disposition `coalesced_pr_edit` and zero attempts. Reconciliation excludes
+these markers from delivery health and missed-event alerts before applying
+its 50-row limit. Use `status = 'failed' AND disposition IS DISTINCT FROM
+'coalesced_pr_edit'` for transport failure counts so failures with a null
+disposition remain visible. These markers keep retries tied to the original
 inbox and issue no wake proof or triage access. An authorized cursor replay
 can still queue the event in that same inbox. For all PR subscriptions,
 including those moved back to the default inbox, a retained delivery row

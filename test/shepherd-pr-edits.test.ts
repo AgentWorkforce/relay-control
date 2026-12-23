@@ -137,3 +137,21 @@ test("a suppressed undated edit survives " + (move ? "a move to " + move : "late
   assert.equal(f.callbacks.length, move ? 1 : 2);
   assert.deepEqual(await f.post(edit("new")), [202, {queued: 1}]);
 });
+
+test("coalesced edits do not degrade health or trigger missed-event wakes, but transport failures do", async t => {
+  const { f, b, send, sub } = await setup(t);
+  b.coalescePrEdits = true;
+  await send(1);
+  await send(0);
+  const alerts = async () => (await f.database.query(`SELECT payload->'detail'->'failedProviderEventIds' AS ids
+    FROM mcp_chat_events WHERE payload->'detail' ? 'failedProviderEventIds'`)).rows;
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{health: "ok", queued: 0}]);
+  assert.deepEqual(await alerts(), []);
+
+  const failed = await f.database.query<{event_id: string}>(`UPDATE mcp_chat_event_deliveries
+    SET status='failed', attempts=8 WHERE subscription_id=$1 AND status='pending' RETURNING event_id`, [sub.id]);
+  assert.equal(failed.rows.length, 1);
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{health: "delivery_failed", queued: 1}]);
+  assert.deepEqual(await alerts(), [{ids: [failed.rows[0]!.event_id]}]);
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{health: "delivery_failed", queued: 0}]);
+});
