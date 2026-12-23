@@ -11,7 +11,7 @@ Omit `writerEpoch` from each `SELFHOST_REPO_SHEPHERDS` entry for the existing
 behavior. A positive decimal string pins a server-configured lead to one
 writer epoch. It requires a pinned wake subscription, one primary identity,
 no alternate writer, no pilot and no launch targets. A pinned
-`wakeOnlyIdentityId` can read its verified callback only. Adding,
+`wakeOnlyIdentityId` is read-only by default. Adding,
 rotating or removing this transport changes the writer digest and
 requires a drained transfer to a fresh epoch. The API never accepts
 an epoch from a tool or message. Missing grants, absent or frozen rows and
