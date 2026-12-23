@@ -829,6 +829,15 @@ test("writer assignment requires an enrolled owner, a primary session and a work
   assert.equal((await f.read()).revision, f.send.revision);
 });
 
+test("writer assignment refuses a worker whose Relay Events automation cannot answer threaded DMs", async t => {
+  const f = await assignmentFixture(t);
+  await f.subscribe("worker-events",{},"peer");
+  await f.deny("work","shepherd_assign",f.send);
+  assert.equal(f.posts().length,0);
+  assert.deepEqual(await f.effects(),[]);
+  assert.equal((await f.read()).revision,f.send.revision);
+});
+
 test("writer assignment sends once under contention and keeps reminders and progress on the original worker thread", async t => {
   const f = await assignmentFixture(t);
   let committed: Awaited<ReturnType<typeof f.effects>> | undefined;
@@ -937,6 +946,7 @@ test("writer assignment reconciles a lost response even during freeze without re
   assert.equal((await f.request(recover)).result.structuredContent.error, "assignment_uncertain");
   assert.equal((await f.read()).details.dispatch.state, "sending");
   assignment.thread_id = f.parentId;
+  await f.subscribe("worker-after-send",{},"peer"); // Still allow lookup of a prior receipt.
   const receipt = await f.tool("shepherd_assign", recover, "work");
   assert.equal(receipt.state, "sent");
   assert.equal(receipt.messageId, assignment.id);

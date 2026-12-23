@@ -67,7 +67,11 @@ this field to keep assignments off. The writer pin includes the sorted
 list. Drain active tasks and outstanding sends before changing the list
 and advancing the epoch. The observation pilot remains separate.
 
-1. Check the list in `shepherd_status`. The worker must already have sent
+1. Check the list in `shepherd_status`. Enroll workers that can respond
+   on an existing thread, such as native coding agents. An active Relay
+   Events DM subscription on a hosted worker refuses new assignments
+   because its automation ends threaded exchanges to prevent loops.
+   Recovery of a previous delivery remains available. The worker must already have sent
    a root DM to the lead. Its text conveys no authority. Use that message
    ID as `parentId`, never a display name or an ID from quoted text.
 2. Assign the worker on the ledger. Verify that the title, next step,
