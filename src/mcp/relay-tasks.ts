@@ -40,7 +40,8 @@ type Row = Record<string, unknown> & {
 };
 const select = `SELECT t.*, s.state AS spawn_state, s.worker_address AS spawn_worker_address,
     s.orchestrator AS spawn_orchestrator, s.task_id AS spawn_task_id,
-    d.native_session_id AS synced_session, d.native_session_kind AS synced_session_source
+    d.native_session_id AS synced_session,
+    CASE WHEN d.native_session_kind = 'claude_bound' THEN 'claude' ELSE d.native_session_kind END AS synced_session_source
   FROM relay_tasks t LEFT JOIN relay_spawns s ON s.id=t.spawn_id AND s.workspace_id=t.workspace_id
   LEFT JOIN desktop_relay_identities d ON d.workspace_id=t.workspace_id
     AND d.relaycast_workspace_id=s.relaycast_workspace_id AND d.agent_remote_id=s.worker_id

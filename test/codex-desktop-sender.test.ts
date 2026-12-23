@@ -1062,9 +1062,11 @@ test("only the verified launch and attested Claude session can use a scoped work
     body: { provider: "claude", installationId: installationId(), accessToken: bearer },
   });
   assert.equal(registered.status, 201, registered.raw);
-  const call = async (name: string, args: object = {}) => {
+  const call = async (name: string, args: object = {}, bound = false) => {
     const tuid = toolUseId();
-    const proof = await signer.sign({ tool: name, sid: thread, src: sourceId, tuid });
+    const proof = await signer.sign({ tool: name, sid: thread, src: sourceId, tuid,
+      extra: bound ? { v: 2, workspace_id: env.workspaceId, user_id: env.ownerId, agent_id: worker.id,
+        link_address: scoped.address, credential_sha256: "A".repeat(43) } : undefined });
     const response = await fetch(env.origin + MCP_PATH, {
       method: "POST", headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json",
         accept: "application/json, text/event-stream" },
@@ -1075,6 +1077,8 @@ test("only the verified launch and attested Claude session can use a scoped work
     assert.equal(response.status, 200, JSON.stringify(result));
     return result.result;
   };
+  // A signed alias proof never selects an unbound worker even for the same source and session.
+  assert.match(error(await call("relay_status", {}, true)), /not synced/);
   assert.equal(value(await call("join_relay")).address, scoped.address);
   assert.equal(value(await call("relay_status")).name, worker.name);
   await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true) ON CONFLICT(workspace_id) DO UPDATE SET delegation_enabled=true",[env.workspaceId]);

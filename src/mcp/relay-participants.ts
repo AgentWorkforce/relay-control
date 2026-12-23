@@ -626,7 +626,7 @@ function createRelayService(context: McpContext) {
         return { ...await linkedDesktopIdentity({
           database, keyring, client, ...(gate ? { gate } : {}), relaycastApiKey: key,
           workspaceId, userId, relaycastWorkspaceId: relayWorkspaceId,
-          nativeSession: desktopCall.nativeSession, sourceId: desktopCall.nativeSourceId,
+          nativeSession: desktopCall.nativeSession, sourceId: desktopCall.nativeSourceId, claudeSender: desktopCall.claudeSender,
         }), desktop: true as const };
       } catch (error) {
         if (error instanceof DesktopIdentityUnavailable) {
@@ -641,7 +641,7 @@ function createRelayService(context: McpContext) {
 
   function scopedNative() {
     const native = desktopCall.nativeSession;
-    if (!managed || gate || !native || desktopCall.provider !== native.kind) return null;
+    if (!managed || gate || !native || desktopCall.claudeSender || desktopCall.provider !== native.kind) return null;
     if (native.kind === "codex" || (native.kind === "claude" && desktopCall.nativeSourceId)) {
       return { kind: native.kind, threadId: native.id, sourceId: desktopCall.nativeSourceId };
     }
@@ -1157,7 +1157,8 @@ function createRelayService(context: McpContext) {
         continue;
       }
       matched.add(agent.id);
-      const kind = row.native_session_kind.trim() === "codex_sender" ? "codex" : row.native_session_kind.trim();
+      const storedKind = row.native_session_kind.trim();
+      const kind = storedKind === "codex_sender" ? "codex" : storedKind === "claude_bound" ? "claude" : storedKind;
       if (syncedSessionKinds.has(kind) && syncedSessionId.test(row.native_session_id)) {
         sessions.set(agent.id, { sessionId: row.native_session_id, sessionKind: kind });
       }
@@ -1472,7 +1473,8 @@ function createRelayService(context: McpContext) {
       // this join never changes the card. Another name or address is refused.
       const otherName = Boolean(input.name) && input.name!.trim().toLowerCase() !== identity.name.toLowerCase()
         && input.name!.trim().toLowerCase() !== original?.name.toLowerCase();
-      if (otherName || (input.desktop_address && input.desktop_address !== identity.address && input.desktop_address !== original?.address)) {
+      if (otherName || (input.desktop_address && input.desktop_address !== identity.address && input.desktop_address !== original?.address &&
+          input.desktop_address !== desktopCall.claudeSender?.linkAddress)) {
         throw new RelayToolError(MANAGED_JOIN_REFUSED);
       }
       return { joined: true, linked: "desktop" as const, name: identity.name, address: identity.address,
