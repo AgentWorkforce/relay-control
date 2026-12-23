@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import test from "node:test";
+import type pg from "pg";
+import { PostgresDatabase } from "../src/database.js";
 import { createApp } from "../src/app.js";
 import { INTROSPECT_PATH } from "../src/auth/introspect.js";
 import type { SelfhostConfig } from "../src/config.js";
@@ -352,6 +354,46 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   available = false;
   assert.equal((await lookup()).status, 503);
   available = true;
+  // A checked-out client can stall even after PostgreSQL accepted the query.
+  // The lookup must reject in time for Cloud and discard that connection.
+  const statements: string[] = [];
+  const releases: boolean[] = [];
+  let disconnect!: (error: Error) => void;
+  const stall = () => new Promise<never>((_, reject) => {
+    const watchdog = setTimeout(() => reject(new Error("test watchdog")), 5_000);
+    disconnect = error => {
+      clearTimeout(watchdog);
+      reject(error);
+    };
+  });
+  const stalled = new PostgresWagStore(new PostgresDatabase({
+    query: stall,
+    connect: async () => ({
+      async query(sql: string) {
+        statements.push(sql);
+        if (sql.includes("FROM relay_workloads")) return stall();
+        return { rows: [] };
+      },
+      release(destroy: boolean) {
+        releases.push(destroy);
+        disconnect?.(new Error("disconnected"));
+      },
+    }),
+  } as unknown as pg.Pool));
+  const loadActive = store.loadActive;
+  try {
+    store.loadActive = stalled.loadActive.bind(stalled);
+    const outage = await lookup();
+    assert.equal(outage.status, 503);
+    assert.deepEqual(outage.body, { error: "temporarily_unavailable" });
+    assert.deepEqual(releases, [true]);
+    assert.equal(statements[0], "BEGIN");
+    assert.match(statements[1]!, /SET LOCAL statement_timeout/);
+    assert.match(statements[2]!, /FROM relay_workloads/);
+  } finally {
+    store.loadActive = loadActive;
+  }
+  assert.equal((await lookup()).body.active, true);
   // A live spawn and a valid supervisor do not confer membership on the owner.
   const pendingGrant = await issue();
   assert(pendingGrant);

@@ -50,7 +50,7 @@ type WorkloadSender = Readonly<{
 }>;
 
 export interface WagStore {
-  loadActive(issuer: string, subject: string): Promise<Workload | null>;
+  loadActive(issuer: string, subject: string, signal?: AbortSignal): Promise<Workload | null>;
   // Atomically consume (issuer, jti) and write the token record while the workload is active.
   consume(tokenHash: string, access: WorkloadAccess): Promise<boolean>;
   access(tokenHash: string): Promise<WorkloadAccess | null>;
@@ -87,9 +87,30 @@ export class WagAuthority {
     return new Set(workload.scopes.filter(scope => live.includes(scope)));
   }
 
+  private async loadSender(sender: WorkloadSender): Promise<Workload | null> {
+    // Leave time for the response inside Cloud's two-second request budget.
+    // Abort releases a checked-out connection. Race acquisition as well, since
+    // the pool may take five seconds to return a queued client.
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(controller.signal.reason);
+      }, 1_500);
+    });
+    try {
+      return await Promise.race([
+        this.options.store.loadActive(sender.issuer, sender.subject, controller.signal), deadline,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async resolveMessageSenderOwner(sender: WorkloadSender): Promise<string | null> {
     if (!this.options.resources.has(sender.resource)) return null;
-    const workload = await this.options.store.loadActive(sender.issuer, sender.subject);
+    const workload = await this.loadSender(sender);
     if (!workload || workload.identity.workspace_id !== sender.workspaceId ||
         workload.relayWorkspaceId !== sender.relayWorkspaceId || workload.relayAgentId !== sender.relayAgentId) return null;
     const allowed = await this.allowed(workload, sender.resource);
