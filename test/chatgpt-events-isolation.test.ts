@@ -776,11 +776,12 @@ async function reportFixture(t: test.TestContext, watch = {}) {
   return { ...f, ledger, taskId, peer, read, progress, reserve, sent, threaded };
 }
 
-async function assignmentFixture(t: test.TestContext, watch = {}) {
+async function assignmentFixture(t: test.TestContext, watch = {}, replies = false) {
   const f = await reportFixture(t,watch);
   const worker = { id: f.peer.id, name: "test-peer" };
   f.binding.writerEpoch = "1";
   f.binding.assignmentWorkers = [worker];
+  if (replies) f.binding.stagingWriterReplies = true;
   await installTestWriter(f.database, f.binding);
   const { reply, alias } = await f.deliver("Worker available. Do not quote this private request.");
   const parentId = reply.reply_to;
@@ -974,6 +975,20 @@ test("writer assignment sweep settles a lost reply during freeze and sends nothi
   assert.deepEqual(await f.effects(),[{kind:"assignment",state:"sent",evidence_id:"relay-reply:"+receipt}]);
   await run();
   assert.equal(f.posts().length,1);
+});
+
+test("a frozen staging writer can verify a lost assignment after revocation without sending", async t => {
+  const f = await assignmentFixture(t,{},true);
+  f.world.failNext("POST", "/v1/messages/" + f.parentId + "/replies", 503, { after:true });
+  assert.equal((await f.request(f.send)).result.structuredContent.error,"assignment_uncertain");
+  const writer = {binding:f.binding,epoch:"1"};
+  await freezeWriter(f.database,writer);
+  await f.consent(false);
+  const recover = {...f.send,action:"recover",revision:(await f.read()).revision};
+  const receipt = await f.tool("shepherd_assign",recover,"work");
+  assert.equal(receipt.messageId,f.responses()[0]!.id);
+  assert.equal(f.posts().length,1);
+  assert.equal(await advanceWriter(f.database,writer,f.binding),"2");
 });
 
 test("writer assignment reconciles a lost response even during freeze without repeating the send", async t => {

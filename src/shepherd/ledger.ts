@@ -1007,6 +1007,11 @@ export async function assignmentTarget(tx:SqlExecutor, s:LedgerScope, input:Assi
   if (!s.writerEpoch || s.mode !== "lead" || s.workerPilot || r.details.pilotStamp ||
       closed(r) || !r.owner_agent_id || !r.owner_agent_name || r.revision !== input.revision)
     throw new RelayTaskError(409,"assignment_changed");
+  // Reject unrelated read-back before looking up any worker DM.
+  const prior = r.details.dispatch;
+  if (input.action === "recover" && (prior?.kind !== "manual" || prior.state !== "sending" ||
+      prior.assignmentThread !== input.parentId || prior.receipt || prior.manualProof))
+    throw new RelayTaskError(409,"assignment_changed");
   return {taskId:r.id,revision:r.revision,parent:input.parentId,recipient:r.owner_agent_id,name:r.owner_agent_name};
 }
 

@@ -203,7 +203,7 @@ a separate clean target unless the manifest policy is reviewed separately.
    verify the exact receipt in the private journal before any transfer.
    A mismatch or error leaves the hold. The tests simulate lost receipt
    commits both with and without the event row.
-5. Revoking reply consent stops new reminders. Pending reminders still
+5. Revoking reply consent stops new assignments and reminders. Prior pending sends of either kind still
    use read-only receipt reconciliation for this staging setting, even
    while frozen. They never use the operator wake reply helper.
 

@@ -22,16 +22,18 @@ export async function assignWorker(db:Database, transport:FollowUpTransport, bin
     throw new RelayTaskError(403,"assignment_disabled");
   const b = structuredClone(binding);
   const writer = {binding:b,epoch:binding.writerEpoch};
+  input = {...input};
+  const purpose = input.action === "recover" ? "assignment-recovery" : "assignment";
   const target = await transaction(tx=>assignmentTarget(tx,b,input));
   // Always address an existing worker-authored 1:1 DM. A rename or a
   // different registration bearing the same name must never redirect work.
-  const root = await dispatchRoot(db,transport,b,target,signal,"assignment");
+  const root = await dispatchRoot(db,transport,b,target,signal,purpose);
   if (!root) throw new RelayTaskError(403,"assignment_thread_unverified");
   const {conversation,via,token,row} = root;
   async function recheck(tx:SqlExecutor,now:Date) {
     signal.throwIfAborted();
     const sub = await pinnedSubscription(tx,b,now);
-    const current = sub && await authorize(tx,b,target,now,"assignment");
+    const current = sub && await authorize(tx,b,target,now,purpose);
     if (!current || current.token_ciphertext !== row.token_ciphertext ||
         current.relaycast_workspace_id !== row.relaycast_workspace_id || current.relaygate_agent_id !== row.relaygate_agent_id)
       throw new RelayTaskError(403,"assignment_unavailable");
