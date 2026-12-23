@@ -1,105 +1,10 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { loadMcpOAuthConfig } from "../src/mcp/oauth/config.js";
-import { evidenceCommand, wakeEvidenceEnabled } from "../src/shepherd/wake-evidence.js";
-import { rotatingWakeFixture } from "./chatgpt-events.fixture.js";
-
-const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
-const permissions = {
-  contents: "read",
-  pull_requests: "read",
-  checks: "read",
-  statuses: "read",
-  issues: "read",
-  actions: "read",
-  metadata: "read",
-};
-const secret = "ghs_fixture_private";
-const pageInfo = { hasNextPage: false };
-const head = "a".repeat(40);
-const pull = {
-  number: 7,
-  state: "OPEN",
-  isDraft: true,
-  mergeable: "CONFLICTING",
-  title: secret,
-  labels: { pageInfo, nodes: [{ name: "merge-train:hold" }, { name: secret }] },
-  commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] },
-};
-const run = { id: 123, head_sha: head, run_attempt: 2, status: "completed", conclusion: "cancelled", name: secret };
-const job = { ...run, id: 2, run_id: 123, conclusion: "failure" };
-
-async function pilot(t: test.TestContext, app = false) {
-  const slug = app ? "relay-app" : "relay-control";
-  const repo = "AgentWorkforce/" + slug;
-  const id = app ? 1455893451 : 1450141592;
-  const repository = { id, full_name: repo, node_id: "R1" };
-  const state = {
-    snapshot: { id: "R1", nameWithOwner: repo, pullRequests: { totalCount: 1, pageInfo, nodes: [pull] } },
-    run: { ...run, repository },
-    jobs: { total_count: 1, jobs: [job] },
-    after: async () => {},
-  };
-  const calls: string[] = [];
-  const f = await rotatingWakeFixture(t, undefined, "gpt-repo-" + slug + "-shepherd", async (url, options) => {
-    const path = new URL(String(url)).pathname;
-    calls.push(path);
-    if (path === "/app/installations/42/access_tokens")
-      return Response.json(
-        {
-          token: secret,
-          expires_at: new Date(Date.now() + 1800000).toISOString(),
-          permissions,
-        },
-        { status: 201 },
-      );
-    if (path === "/installation/repositories") return Response.json({ total_count: 1, repositories: [{ id }] });
-    const base = "/repositories/" + id;
-    if (path === base) return Response.json(repository);
-    if (path === "/graphql") {
-      assert.deepEqual(JSON.parse(String(options?.body)).variables, { id: "R1" });
-      await state.after();
-      return Response.json({ data: { node: state.snapshot } });
-    }
-    if (path === base + "/actions/runs/123") return Response.json(state.run);
-    if (path === base + "/actions/runs/123/attempts/2/jobs") {
-      await state.after();
-      return Response.json(state.jobs);
-    }
-    throw Error(secret);
-  });
-  const b = f.binding;
-  const pin = { workspaceId: b.workspaceId, repoId: String(id), repo };
-  Object.assign(b, pin, { workflow: app ? "branches" : "pulls" });
-  const raw = JSON.stringify([b]);
-  const config = (enable?: string, env = "staging", workspace = b.workspaceId, triage = "on") =>
-    loadMcpOAuthConfig(
-      {
-        SELFHOST_ENVIRONMENT: env,
-        SELFHOST_MCP_EVENTS: "on",
-        SELFHOST_REPO_SHEPHERDS: raw,
-        SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE: workspace,
-        SELFHOST_SHEPHERD_EVENT_TRIAGE: triage,
-        SELFHOST_SHEPHERD_WAKE_EVIDENCE: enable,
-      },
-      () => undefined,
-    ).shepherds![0]!;
-  Object.assign(b, config("on"));
-  f.config.shepherdReadApp = {
-    appId: "24",
-    installationId: "42",
-    privateKey,
-    allowlist: [pin],
-    optionalReads: ["actions"],
-  };
-  const read = async (text: string, trusted = true) => {
-    const dm = await f.deliver(text, trusted);
-    const event = await f.get(dm.alias, "pool");
-    return { ...dm, event, evidence: event.githubEvidence };
-  };
-  return { ...f, b, calls, read, state, configFor: config };
-}
+import type { McpContext } from "../src/mcp/context.js";
+import { appIntakeRepo } from "../src/shepherd/ci-intake.js";
+import { evidenceCommand, readWakeEvidence, wakeEvidenceEnabled } from "../src/shepherd/wake-evidence.js";
+import { head, job, pilot } from "./shepherd-wake-evidence.fixture.js";
 
 test("wake evidence needs both switches and a staging observer pin, old proofs retain only prior rights", async (t) => {
   const f = await pilot(t);
@@ -152,7 +57,7 @@ test("verified DM gets only fixed aggregate once, no titles, other labels, fallb
     open: 1,
     observedAt: f.clock().toISOString(),
   });
-  f.state.snapshot.nameWithOwner = "acme/other";
+  f.state.snapshot.nameWithOwner = appIntakeRepo.repo;
   const denied = await f.read("shepherd pr status");
   assert.deepEqual(denied.evidence, { status: "unavailable", observedAt: f.clock().toISOString() });
   await f.tool("send_relay_message", { ...denied.reply, automatic_event_id: denied.event.eventId }, "pool");
@@ -173,7 +78,7 @@ test("App run status pins exact run, attempt, job, head and repository", async (
   });
   f.state.run.repository = { ...f.state.run.repository, id: 42 };
   assert.equal((await read()).status, "unavailable");
-  f.state.run.repository.id = 1455893451;
+  f.state.run.repository.id = Number(f.b.repoId);
   f.state.jobs.jobs = [{ ...job, run_id: 124 }];
   assert.equal((await read()).status, "unavailable");
   f.state.jobs.jobs = [job];
@@ -221,4 +126,44 @@ test("a stalled GitHub response times out without losing the one ordinary reply"
   assert.equal(f.calls.at(-1), "/graphql");
   assert.deepEqual(evidence, { observedAt: f.clock().toISOString(), status: "unavailable" });
   await f.tool("send_relay_message", { ...reply, automatic_event_id: event.eventId }, "pool");
+});
+
+test("grant revocation during a GitHub request refuses the entire read", async (t) => {
+  const f = await pilot(t);
+  const { alias } = await f.deliver("shepherd pr status");
+  f.state.after = async () => {
+    await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=$2 WHERE id=$1", [f.binding.grantId, f.clock()]);
+  };
+  await f.deny("pool", "get_event", { eventId: alias });
+  assert.equal(f.calls.at(-1), "/graphql");
+});
+
+test("no Actions permission or no token prevents any API request, reflected token drops evidence", async (t) => {
+  const f = await pilot(t);
+  f.config.shepherdReadApp!.optionalReads = [];
+  assert.equal((await f.read("shepherd run 123")).evidence.status, "unavailable");
+  assert.deepEqual(f.calls, []);
+  let token: string | null = null;
+  const calls: string[] = [];
+  const context = {
+    workspace: { id: f.b.workspaceId },
+    shepherdGithub: () => ({
+      token: async () => token,
+      allowed: true,
+      optionalReads: ["actions"],
+      fetchImpl: async (url: string) => {
+        const path = new URL(url).pathname;
+        calls.push(path);
+        const repository = { id: Number(f.b.repoId), full_name: f.b.repo };
+        if (path.endsWith("/jobs")) return Response.json(f.state.jobs);
+        if (path.endsWith("/runs/123")) return Response.json({ ...f.state.run, repository });
+        return Response.json(repository);
+      },
+    }),
+  } as unknown as McpContext;
+  assert.deepEqual(await readWakeEvidence(context, f.b, 123), { status: "unavailable" });
+  assert.deepEqual(calls, []);
+  token = head;
+  assert.deepEqual(await readWakeEvidence(context, f.b, 123), { status: "unavailable" });
+  assert.equal(calls.length, 4);
 });

@@ -167,14 +167,15 @@ export async function readWakeEvidence(context: McpContext, b: ShepherdBinding, 
   const pin = { repoId, repo, workspaceId };
   try {
     if (!wakeEvidenceEnabled(b) || context.workspace.id !== workspaceId) throw Error();
-    const github = context.shepherdGithub?.(pin);
+    const signal = AbortSignal.timeout(4000);
+    const github = context.shepherdGithub?.(pin, signal);
     if (
       !github?.allowed ||
       (command !== "pulls" &&
         (!github.optionalReads.includes("actions") || !Number.isSafeInteger(command) || command <= 0))
     )
       throw Error();
-    const reader = await pinnedReader(github, pin, 4000);
+    const reader = await pinnedReader(github, pin, { signal, requireToken: true });
     if (!reader?.token) throw Error();
     const evidence = command === "pulls" ? await pulls(reader, repo) : await workflow(reader, repo, command);
     if (JSON.stringify(evidence).includes(reader.token)) throw Error();

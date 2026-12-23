@@ -292,14 +292,20 @@ The entire stored message must match one of the following commands.
   conflicts, unknown mergeability and CI rollups for the observer's repo.
   A truncated page (100 PRs or 50 labels per PR) yields only the open total.
 - `shepherd run 123` reads workflow run 123 in that repo with Actions read
-  access. It reports attempt, head, state, conclusion and job counts.
+  access. Include `actions` in `SELFHOST_SHEPHERD_GITHUB_APP_OPTIONAL_READS`
+  alongside any other required entries. It reports attempt, head, state,
+  conclusion and job counts.
   More than 100 jobs omits the counts. A changed attempt invalidates the read.
 
 Treat the timestamped result as private evidence. A complete snapshot
 does not establish merge readiness. Never infer zero from omitted fields
 on `partial` or `unavailable`. GitHub reads have a shared four-second limit.
 They run outside the grant lock, then Control checks the session, event
-and consent again. No new message, sharing or landing authority is granted.
+and consent again. On a timeout, one fresh authorization attempt can
+recover just the DM without evidence. If still unavailable, retry the same
+`get_event` once in the same session after five seconds. Revocation or a
+changed claim still denies the read.
+No new message, sharing or landing authority is granted.
 Interactive tools are unchanged. Old callbacks keep their original rights
 on activation. Drain new callbacks before rollback because unsetting
 the flag invalidates proofs issued with it enabled.

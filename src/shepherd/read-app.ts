@@ -13,7 +13,7 @@ export type ShepherdReadApp = GithubAppConfig & {
   allowlist: readonly Repo[];
   optionalReads: readonly OptionalRead[];
 };
-export type ShepherdGithub = (scope: Repo) => TaskGithub & { allowed: boolean; optionalReads: readonly OptionalRead[] };
+export type ShepherdGithub = (scope: Repo, deadline?: AbortSignal) => TaskGithub & { allowed: boolean; optionalReads: readonly OptionalRead[] };
 const prefix = "SELFHOST_SHEPHERD_GITHUB_APP_";
 const settings = new Set(["ID", "INSTALLATION_ID", "PRIVATE_KEY_FILE", "ALLOWLIST", "OPTIONAL_READS"]);
 const numericId = /^[1-9]\d{0,19}$/;
@@ -58,7 +58,7 @@ export function loadShepherdReadApp(
 /** Construct only for the Events tool and its reconciler. A denial throws:
  * returning null would instead authorize an anonymous public GitHub request. */
 export function shepherdGithub(app: ShepherdReadApp, fetchImpl: typeof fetch): ShepherdGithub {
-  return scope => ({
+  return (scope, deadline) => ({
     fetchImpl,
     allowed: app.allowlist.some(row => matches(row, scope)),
     optionalReads: app.optionalReads,
@@ -66,7 +66,14 @@ export function shepherdGithub(app: ShepherdReadApp, fetchImpl: typeof fetch): S
       if (workspaceId !== scope.workspaceId || !app.allowlist.some(row => matches(row, scope))) {
         throw new GithubAppTokenError("shepherd_repo_denied", 403);
       }
-      const minted = await mintGithubInstallationToken(app, app.installationId, fetchImpl, {
+      // The wake budget includes both mint and scope verification. A rejected
+      // token still needs its independently bounded upstream cleanup.
+      const minted = await mintGithubInstallationToken(app, app.installationId, (url, init) => {
+        if (!deadline || init.method === "DELETE") return fetchImpl(url, init);
+        deadline.throwIfAborted();
+        const signal = init.signal ? AbortSignal.any([deadline, init.signal]) : deadline;
+        return fetchImpl(url, { ...init, signal });
+      }, {
         repositoryId: Number(scope.repoId), readOnly: true, optionalReads: app.optionalReads,
       });
       return minted.accessToken;

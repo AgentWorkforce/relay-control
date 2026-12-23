@@ -142,3 +142,27 @@ test("optional settings grant precisely the selected extra read and leave scoped
     assert.deepEqual(JSON.parse(String(f.calls[0]?.init?.body)).permissions, expected);
   }
 });
+
+test("a wake deadline covers mint and verification but leaves rejected token cleanup independent", async () => {
+  for (const stage of ["POST","GET"]) {
+    const deadline = new AbortController();
+    const calls: string[] = [];
+    const github = shepherdGithub(app, async (_url, init) => {
+      const method = init?.method!;
+      calls.push(method);
+      if (method === "DELETE") {
+        assert.equal(init?.signal?.aborted, false);
+        return new Response(null, {status:204});
+      }
+      if (method === stage) {
+        deadline.abort();
+        assert.equal(init?.signal?.aborted, true);
+      }
+      if (method === "POST") return mint();
+      init?.signal?.throwIfAborted();
+      return Response.json(selected);
+    })(pin, deadline.signal);
+    await assert.rejects(github.token(pin.workspaceId));
+    assert.deepEqual(calls, stage === "POST" ? ["POST","DELETE"] : ["POST","GET","DELETE"]);
+  }
+});

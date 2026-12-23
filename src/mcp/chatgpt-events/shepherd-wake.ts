@@ -1,3 +1,4 @@
+import { McpOAuthAccessRefused, McpOAuthActorRefused, McpOAuthAgentRetiring } from "../oauth/admission.js";
 import { wakeEvidenceEnabled, evidenceCommand, readWakeEvidence } from "../../shepherd/wake-evidence.js";
 import { wakeReplyDigest } from "../../shepherd/wake-receipt.js";
 import { fenceWakeReply } from "../../shepherd/effect-fence.js";
@@ -390,21 +391,38 @@ export async function wakeTool(
       let githubEvidence;
       if (read.firstRead && read.command) {
         const evidence = await readWakeEvidence(context, read.binding, read.command);
-        const signal = AbortSignal.timeout(750);
-        try {
+        const recheck = async (recovery?: "wake-read") => {
+          const signal = AbortSignal.timeout(recovery ? 2500 : 750);
           const check = service.withGrant(oauth, tx => lookup(tx, service, context, session,
-            {eventId: read.event.eventId, triage: true}, named), signal);
+            { eventId: read.event.eventId, triage: true }, named), signal, recovery);
           const live = await Promise.race([check, new Promise<never>((_, reject) => {
             signal.throwIfAborted();
-            signal.addEventListener("abort", () => reject(signal.reason), {once:true});
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
           })]);
           if (!live?.command || live.row.token_hash !== read.row.token_hash ||
               live.event.data.text !== read.event.data.text || live.subject?.ref !== read.subject?.ref ||
               live.event.data.senderAgentId !== read.event.data.senderAgentId ||
-              live.event.data.conversationId !== read.event.data.conversationId) return unavailable();
+              live.event.data.conversationId !== read.event.data.conversationId) return;
+          return live.event;
+        };
+        const denied = (error: unknown) => error instanceof McpOAuthAccessRefused ||
+          error instanceof McpOAuthActorRefused || error instanceof McpOAuthAgentRetiring;
+        try {
+          if (!await recheck()) return unavailable();
           githubEvidence = { ...evidence, observedAt: service.clock().toISOString() };
-        } catch {
-          return unavailable();
+        } catch (error) {
+          if (denied(error)) return unavailable();
+          // Discard evidence on any transient error. Recover only the freshly
+          // authorized ordinary DM, never a cached copy or an unverified reply.
+          try {
+            const original = await recheck("wake-read");
+            if (!original) return unavailable();
+            read.event = original;
+          } catch (retryError) {
+            if (denied(retryError)) return unavailable();
+            return { isError: true, content: [{ type: "text",
+              text: "Wake temporarily unavailable. Retry this same get_event once in this session after five seconds. Do not send manually." }] };
+          }
         }
       }
       // Grant-locked snapshot, rechecked under the sender lock before the
