@@ -8,10 +8,11 @@ import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, decryptSecret } from "../src/crypto.js";
 import { migrate } from "../src/migrations.js";
+import { beforeWorkspaceIsolation } from "./support/workspace-isolation.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { createRelaycastClient, RelaycastCallError } from "../src/messaging/relaycast.js";
 import { GrokRoutines, GROK_SETUP_PATH } from "../src/mcp/grok-routines.js";
-import { parseGrokRoutineCredentials } from "../src/mcp/grok-routine.js";
+import { parseGrokRoutineCredentials, parseGrokRoutineDetails } from "../src/mcp/grok-routine.js";
 import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
 import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
 import { revokeMcpOAuthGrantRows } from "../src/mcp/oauth/revocations.js";
@@ -24,7 +25,7 @@ const KEYRING = { active: { id: "fake-key", key: Buffer.alloc(32, 7) } };
 const URL = "https://api2.cursor.sh/automations/webhook/rt_fake";
 const KEY = "crsr_" + "fake_routine_key_".repeat(3);
 
-async function fixture(t: test.TestContext, resourcePath: typeof SHARED | "/mcp" = SHARED) {
+async function fixture(t: test.TestContext, resourcePath: typeof SHARED | "/mcp" = SHARED, dashboardOrigin = ORIGIN) {
   const database = new PGliteDatabase(); t.after(() => database.close()); await migrate(database);
   const owner = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID(), grantId: randomUUID(), tokenFamilyId: randomUUID() };
   const clientId = "mcpc_" + randomUUID();
@@ -71,12 +72,12 @@ async function fixture(t: test.TestContext, resourcePath: typeof SHARED | "/mcp"
   const cast = createRelaycastClient({ internalOrigin: "http://fake-relay.test", fetchImpl: relayFetch });
   const calls: Array<{ url: string; headers: Headers; body: any; redirect?: RequestRedirect }> = [];
   let webhookStatus = 202;
-  const routines = new GrokRoutines({ database, keyring: KEYRING, client: cast, publicOrigin: ORIGIN, tenancyMode: "multi", now: () => now,
+  const routines = new GrokRoutines({ database, keyring: KEYRING, client: cast, dashboardOrigin, publicOrigin: ORIGIN, tenancyMode: "multi", now: () => now,
     fetchImpl: async (input, init) => {
       calls.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)), redirect: init?.redirect });
       return new Response("PROVIDER_SECRET_MUST_NOT_LEAK", { status: webhookStatus });
     } });
-  const config: SelfhostConfig = { databaseUrl: "unused", publicBaseUrl: ORIGIN, dashboardUrl: ORIGIN,
+  const config: SelfhostConfig = { databaseUrl: "unused", publicBaseUrl: ORIGIN, dashboardUrl: dashboardOrigin,
     relaycastUrl: "http://fake-relay.test", relaycastPublicUrl: "https://cast.example.test",
     relayhistoryUrl: "http://unused-history.test", relayhistoryPublicUrl: "https://history.example.test",
     sessionReadApi: { url: "http://unused-history.test", publicUrl: "https://history.example.test", secret: "session-read-secret-".repeat(2) },
@@ -92,7 +93,7 @@ async function fixture(t: test.TestContext, resourcePath: typeof SHARED | "/mcp"
   t.after(() => client.close());
   const tool = async (name: string, args = {}) => client.callTool({ name, arguments: args });
   const setup = async (method = "GET", body?: unknown, headers: Record<string, string> = {}) => fetch(base + GROK_SETUP_PATH + "?grant=" + owner.grantId, {
-    method, redirect: "manual", headers: { cookie: `agent_relay_session=${browser.accessToken}`, origin: ORIGIN, "content-type": "application/json", ...headers },
+    method, redirect: "manual", headers: { cookie: `agent_relay_session=${browser.accessToken}`, origin: dashboardOrigin, "content-type": "application/json", ...headers },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const save = () => setup("POST", { webhook_url: URL, authorization: `Authorization: Bearer ${KEY}` });
@@ -103,6 +104,24 @@ async function fixture(t: test.TestContext, resourcePath: typeof SHARED | "/mcp"
   return { database, owner, clientId, pair, routines, world, calls, tool, setup, save, message, base, stall,
     advance: () => { now = new Date(now.getTime() + 301_000); }, fail: (status: number) => { webhookStatus = status; } };
 }
+
+test("split-host Grok setup signs in and saves on the dashboard for an API-issued grant", async t => {
+  const dashboard = "https://dashboard.example.test";
+  const f = await fixture(t, SHARED, dashboard);
+  const result = (await f.tool("connect_grok_bot_routine")).structuredContent as { setup_url: string };
+  const target = new globalThis.URL(result.setup_url);
+  assert.equal(target.origin, dashboard);
+  assert.equal(target.pathname, GROK_SETUP_PATH);
+  assert.equal(target.searchParams.get("grant"), f.owner.grantId);
+  const anonymous = await f.setup("GET", undefined, { cookie: "" });
+  assert.equal(anonymous.status, 302);
+  const login = new globalThis.URL(anonymous.headers.get("location")!);
+  assert.equal(login.origin, dashboard);
+  assert.equal(login.pathname, "/login");
+  assert.equal(login.searchParams.get("next"), GROK_SETUP_PATH + "?grant=" + f.owner.grantId);
+  assert.equal((await f.setup()).status, 200);
+  assert.equal((await f.save()).status, 200);
+});
 
 test("self-hosted Grok OAuth discovers wake-ups, creates its pinned participant and stores browser-only encrypted credentials", async t => {
   const f = await fixture(t);
@@ -174,6 +193,34 @@ test("worker shutdown aborts either Relaycast read without waiting for its deadl
       assert.equal(row.failures, 1); assert.equal(row.last_error, "delivery_unavailable");
     });
   }
+});
+
+test("accepts webhook secrets in either form and sends only Bearer authentication", async t => {
+  const key = "whsec_fake_routine_key_+/AA==";
+  assert.deepEqual(parseGrokRoutineDetails(`${URL} Secret: ${key}`), { webhookUrl: URL, apiKey: key });
+  assert.throws(() => parseGrokRoutineDetails(`${URL} ${key} ${KEY}`));
+  // A key ending a sentence keeps working; an overlong or over-padded key is refused, not truncated.
+  assert.deepEqual(parseGrokRoutineDetails(`${URL}\nAuthorization: Bearer ${KEY}.`), { webhookUrl: URL, apiKey: KEY });
+  assert.deepEqual(parseGrokRoutineDetails(`${URL}\nSecret: ${key}.`), { webhookUrl: URL, apiKey: key });
+  assert.throws(() => parseGrokRoutineDetails(`${URL} ${key}=`));
+  assert.throws(() => parseGrokRoutineDetails(`${URL} crsr_${"a".repeat(513)}`));
+  // A field name's = starts a whsec_ key; = or / inside a base64 run does not.
+  for (const label of ["secret=", "api_key=", "?secret=", "Secret: "]) {
+    assert.deepEqual(parseGrokRoutineDetails(`${URL}\n${label}${key}`), { webhookUrl: URL, apiKey: key }, label);
+  }
+  assert.throws(() => parseGrokRoutineDetails(`${URL} AB==${key}`));
+  assert.throws(() => parseGrokRoutineDetails(`${URL} abc/${key}`));
+  assert.throws(() => parseGrokRoutineCredentials(URL, "whsec_short"), error =>
+    error instanceof Error && !error.message.includes("whsec_short"));
+  const f = await fixture(t, "/mcp");
+  await f.tool("connect_grok_bot_routine");
+  const result = await f.setup("POST", { webhook_url: URL, authorization: key });
+  assert.equal(result.status, 200);
+  assert.ok(!(await result.text()).includes(key));
+  await f.message();
+  await f.routines.tick();
+  assert.equal(f.calls[0]!.headers.get("authorization"), `Bearer ${key}`);
+  assert.equal(f.calls[0]!.headers.get("webhook-signature"), null);
 });
 
 test("worker wakes pending inbox once across restarts, includes no message text and leaves acknowledgement to the bot", async t => {
@@ -418,4 +465,19 @@ test("a post in a channel the bot subscribed to wakes its routine, and its threa
   assert.equal(reply.thread_id, post.id);
   const thread = (await f.tool("read_relay_channel", { channel: "family", thread_id: post.id })).structuredContent as any;
   assert.deepEqual(thread.replies.map((m: any) => [m.sender, m.text, m.mine]), [["fake-grok", "on it", true]]);
+});
+
+
+test("workspace isolation upgrades an existing webhook routine without setup or a lost next wake",async t=>{
+  const f=await fixture(t);await f.tool("connect_grok_bot_routine");assert.equal((await f.save()).status,200);
+  await beforeWorkspaceIsolation(f.database);await migrate(f.database);
+  await f.message();await f.routines.tick();assert.equal(f.calls.length,1);
+  assert.equal((await f.database.query("SELECT relay_workspace_id,relay_rebound_at FROM grok_bot_routines")).rows[0]!.relay_workspace_id,"fake-workspace");
+});
+
+test("workspace isolation first routine refresh from an unknown binding preserves unread source messages",async t=>{
+  const f=await fixture(t);await f.tool("connect_grok_bot_routine");assert.equal((await f.save()).status,200);
+  await f.database.query("UPDATE grok_bot_routines SET relay_workspace_id=NULL");
+  await f.message();f.advance();assert.equal((await f.save()).status,200);await f.routines.tick();assert.equal(f.calls.length,1);
+  assert.equal((await f.database.query("SELECT relay_rebound_at FROM grok_bot_routines")).rows[0]!.relay_rebound_at,null);
 });

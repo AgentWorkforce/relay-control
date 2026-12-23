@@ -354,7 +354,7 @@ async function fence(deps: AmpDeps, tx: SqlExecutor, claim: Claim): Promise<Fenc
        FROM amp_deliveries d
        JOIN amp_bindings b ON b.id = d.binding_id
        LEFT JOIN amp_connections c ON c.workspace_id = b.workspace_id AND c.user_id = b.user_id
-       JOIN organization_memberships m ON m.organization_id = b.organization_id AND m.user_id = b.user_id
+       JOIN organization_memberships m ON m.organization_id = b.organization_id AND m.user_id = b.user_id AND m.role <> 'guest'
       WHERE d.id = $1
       FOR UPDATE OF d`,
     [claim.deliveryId],
@@ -550,7 +550,7 @@ export async function replySend(deps: AmpDeps, bindingId: string, bearer: string
       `SELECT d.id, d.message_id, d.state, d.payload_ciphertext, d.reply_expires_at, d.reply_request_id,
               d.reply_body_hash, d.reply_message_id,
               EXISTS (SELECT 1 FROM organization_memberships m
-                       WHERE m.organization_id = b.organization_id AND m.user_id = b.user_id) AS member
+                       WHERE m.organization_id = b.organization_id AND m.user_id = b.user_id AND m.role <> 'guest') AS member
          FROM amp_deliveries d JOIN amp_bindings b ON b.id = d.binding_id
         WHERE d.reply_hash = $1 AND d.binding_id = $2 AND b.state = 'bound'
         FOR UPDATE OF d`,

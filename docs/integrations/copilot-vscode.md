@@ -29,7 +29,7 @@ Ported from the hosted control plane's Copilot Desktop integration.
 | Managed join/send as the verified Desktop identity | `lib/mcp/relay-participants` desktop path | Ported for provider-bound (child credential) connections and `X-Agent-Relay-Desktop: 1` parent connections |
 | 128 KiB Copilot body cap | MCP route | Ported (64 KiB for every other caller) |
 | Claude session attestation (`claude_session_attestation`) | `lib/mcp/claude-attestation.ts` | Ported and advertised; see [claude-code.md](claude-code.md) |
-| Provider-native capability flags beyond `native_session_identity` | identities route | Not ported; not advertised |
+| Antigravity native identity capability | identities route | Ported separately as `antigravity_session_identity: 1`; see [antigravity.md](antigravity.md) |
 | Managed mode via `X-Agent-Relay-Desktop` on a parent connection (Codex `threadId`, Claude proofs) | MCP route | Ported: such calls act only as the verified chat's Desktop identity and fail closed without one |
 | Linked MCP connection (`join_relay desktop_address`, `linked_mcp`) | `lib/mcp/relay-service.ts`, `lib/mcp/relay-dependencies.ts`, identities route | Ported (migration 0035, `desktop_relay_session_bindings`); no Claude Code on the web auto-link |
 | Native wake / stop-hook delivery | Desktop | Out of scope (Desktop's job) |
@@ -102,7 +102,11 @@ tokens are refused.
 
 - `GET ?source_id=<uuid>` returns `{identities: [{agent_id, linked_mcp,
   linked_at}], capabilities: {native_session_identity: 1,
-  claude_session_attestation: 1, copilot_session_attestation: 1}}`. `linked_mcp` is `"agent-relay-sessions"`
+  codex_active_sender: 1, claude_session_attestation: 1,
+  copilot_session_attestation: 1, cursor_session_attestation: 1,
+  antigravity_session_identity: 1, claude_attestation_handoff: 1,
+  claude_attestation_async_handoff: 1}}`.
+  `linked_mcp` is `"agent-relay-sessions"`
   and `linked_at` the ISO time of the newest link when a hosted MCP session
   has linked that identity with `join_relay desktop_address`, else both are
   null. The PUT response reports the same pair per synced identity. No token
@@ -110,9 +114,10 @@ tokens are refused.
 - `PUT` body (strict):
   `{source_id, identities: [{name, address, agent_id, token, web_session_id?,
   native_session?: {kind, id}}], attestation_key?: {kid, alg: "Ed25519",
-  public_key}}`. `native_session.kind` is one of codex, grok, pi, claude,
-  copilot (UUID id) or opencode (`ses_...`). `kid` must equal base64url of
-  the first 16 bytes of SHA-256 of the raw 32-byte public key.
+  public_key}}`. `native_session.kind` is one of codex, codex_sender, grok,
+  pi, claude, copilot, cursor, antigravity (UUID id) or opencode (`ses_...`).
+  `codex_sender` is sync-only; it cannot identify an MCP tool call. `kid` must
+  equal base64url of the first 16 bytes of SHA-256 of the raw 32-byte public key.
 - Each identity is kept only after Relaycast confirms the token authenticates
   exactly that agent, and the workspace-key lookup shows
   `metadata.source = "relay-desktop"` and `owner_hash = sha256(userId)` hex.
@@ -199,7 +204,8 @@ provider credential routes.
 - A parent from another workspace gets 404 `workspace_not_found`, not 403.
 - `web_session_id` is ignored: there is no Claude Code on the web auto-link.
 - Provider-native capability flags beyond `native_session_identity`,
-  `claude_session_attestation` and `copilot_session_attestation` (such as
+  `claude_session_attestation`, `copilot_session_attestation`,
+  `cursor_session_attestation` and `antigravity_session_identity` (such as
   `provider_native_session_identity`) are not advertised.
 
 ## Release verification

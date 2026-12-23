@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import {
-  claudeAttestationFor, ClaudeAttestationError, CLAUDE_TOOL_USE_META, verifyClaudeAttestation, verifyClaudeHandoff,
-  type ClaudeHandoffStore,
+  claudeAsyncHandoffSentinel, claudeAttestationFor, ClaudeAttestationError, CLAUDE_ASYNC_HANDOFF_WAIT_MS,
+  CLAUDE_IDENTITY_FREE_TOOLS, CLAUDE_TOOL_USE_META, verifyClaudeAttestation, verifyClaudeHandoff, type ClaudeHandoffStore,
 } from "../src/mcp/claude-attestation.js";
 import { ATTESTATION_ARGUMENT, type AttestationStore } from "../src/mcp/copilot-attestation.js";
 import { claudeSigner, toolUseId } from "./support/claude-signer.js";
@@ -194,6 +194,17 @@ function memoryHandoffs(): MemoryHandoffs {
       rows.delete(key(input));
       return stored;
     },
+    async declareAsync(input) {
+      rows.set(key({ ...input, toolUseId: claudeAsyncHandoffSentinel(input.tokenFamilyId) }), "");
+    },
+    async markUnattested(input) {
+      if (rows.has(key(input))) return "exists";
+      rows.set(key(input), "");
+      return "stored";
+    },
+    async asyncDeclared(input) {
+      return rows.has(key({ ...input, toolUseId: claudeAsyncHandoffSentinel(input.tokenFamilyId) }));
+    },
   };
   self.use = { store: self, log: (message, fields) => logs.push({ message, ...fields }) };
   return self;
@@ -337,4 +348,276 @@ test("a store failure while taking a handoff is logged and leaves the call unatt
   const serialized = JSON.stringify(handoffs.logs);
   for (const [tuid] of handoffs.rows) assert.equal(serialized.includes(tuid.split("/").at(-1)!), false);
   assert.equal(serialized.includes(wrong.params._meta[CLAUDE_TOOL_USE_META]), false, "no tool-use id in logs");
+});
+
+// Async handoff: an async Desktop deposits the proof in the background, so a
+// call may arrive first. A declared token family's call waits a bounded time.
+
+/**
+ * A fake clock: sleep advances time and records each delay; `onSleep` runs
+ * after each one. A read bound by `timer` that has not settled once pending
+ * callbacks have run is cut off, and the clock jumps by the time it was given.
+ */
+function fakeClock(onSleep: (count: number) => Promise<void> | void = () => undefined) {
+  let now = 1_000_000;
+  const sleeps: number[] = [];
+  return {
+    sleeps,
+    now: () => now,
+    sleep: async (ms: number) => {
+      sleeps.push(ms);
+      now += ms;
+      await onSleep(sleeps.length);
+    },
+    timer: (ms: number) => {
+      let handle: ReturnType<typeof setImmediate> | undefined;
+      const elapsed = new Promise<void>(resolve => { handle = setImmediate(() => { now += ms; resolve(); }); });
+      return { elapsed, cancel: () => clearImmediate(handle) };
+    },
+  };
+}
+
+/** An unchanged call for `tool` with a fresh tool use, nothing handed off yet. */
+function plainCall(tool = "send_relay_message", tuid = toolUseId()) {
+  return {
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: tool, arguments: { to: "peer", text: "hi" }, _meta: { [CLAUDE_TOOL_USE_META]: tuid } },
+  };
+}
+
+test("a marker take is no attestation, is logged unattested and is never verified", async () => {
+  const handoffs = memoryHandoffs();
+  const body = plainCall();
+  const tuid = body.params._meta[CLAUDE_TOOL_USE_META];
+  assert.equal(await handoffs.markUnattested({ ...auth, toolUseId: tuid }), "stored");
+  // Any key read or spend would mean the marker was verified.
+  const untouched = { publicKey: async () => assert.fail("a marker is never verified"),
+    spend: async () => assert.fail("a marker is never spent") } as AttestationStore;
+  const clock = fakeClock();
+  await handoffs.declareAsync(auth);
+  assert.equal(await claudeAttestationFor(body, desktopHeaders, auth, untouched, undefined, { ...handoffs.use, ...clock }), undefined);
+  assert.deepEqual(clock.sleeps, [], "a marker ends the call at once");
+  assert.deepEqual(handoffs.logs, [{ message: "claude attestation handoff take", workspace_id: "w1", user_id: "u1",
+    tool: "send_relay_message", outcome: "unattested" }]);
+  assert.equal(handoffs.rows.size, 1, "the marker was taken; only the sentinel remains");
+});
+
+test("a miss with no async declare never waits", async () => {
+  const value = await fixture();
+  const handoffs = memoryHandoffs();
+  const clock = fakeClock();
+  assert.equal(await claudeAttestationFor(plainCall(), desktopHeaders, auth, value.store, undefined, { ...handoffs.use, ...clock }), undefined);
+  assert.deepEqual(clock.sleeps, []);
+  assert.equal(handoffs.logs.at(-1)!.outcome, "miss");
+  // Another family's declare does not count for this call.
+  await handoffs.declareAsync({ ...auth, tokenFamilyId: "f2" });
+  assert.equal(await claudeAttestationFor(plainCall(), desktopHeaders, auth, value.store, undefined, { ...handoffs.use, ...clock }), undefined);
+  assert.deepEqual(clock.sleeps, []);
+  assert.equal(handoffs.logs.at(-1)!.outcome, "miss");
+});
+
+test("a call awaits a slow take of the proof deposited while checking for an absent declaration", async () => {
+  const value = await fixture();
+  const handoffs = memoryHandoffs();
+  const tuid = toolUseId();
+  const proof = await value.signer.sign({ tool: "send_relay_message", src: value.src, sid: value.sid, tuid });
+  const clock = fakeClock();
+  const store = {
+    ...handoffs.use.store,
+    asyncDeclared: async () => {
+      await handoffs.put({ ...auth, toolUseId: tuid, proof, expiresAt: new Date(Date.now() + 60_000) });
+      return false;
+    },
+    async take(input: Parameters<ClaudeHandoffStore["take"]>[0]) {
+      const taken = await handoffs.take(input);
+      if (taken !== null) await new Promise<void>(resolve => setImmediate(() => setImmediate(resolve)));
+      return taken;
+    },
+  };
+  let waits = 0;
+  const result = await claudeAttestationFor(plainCall("send_relay_message", tuid), desktopHeaders, auth, value.store, undefined,
+    { ...handoffs.use, ...clock, store, onWait: () => { waits++; } });
+  assert.deepEqual(result, { nativeSession: { kind: "claude", id: value.sid }, sourceId: value.src });
+  assert.equal(handoffs.rows.size, 0);
+  assert.equal(value.store.spent.size, 1);
+  assert.deepEqual(clock.sleeps, []);
+  assert.equal(waits, 1);
+});
+
+test("a miss on an identity-free tool never waits, even for a declared family", async () => {
+  const value = await fixture();
+  const handoffs = memoryHandoffs();
+  await handoffs.declareAsync(auth);
+  assert.equal(CLAUDE_IDENTITY_FREE_TOOLS.size, 12);
+  for (const tool of CLAUDE_IDENTITY_FREE_TOOLS) {
+    const clock = fakeClock();
+    assert.equal(await claudeAttestationFor(plainCall(tool), desktopHeaders, auth, value.store, undefined,
+      { ...handoffs.use, ...clock }), undefined, tool);
+    assert.deepEqual(clock.sleeps, [], tool);
+    assert.deepEqual(handoffs.logs.at(-1), { message: "claude attestation handoff take", workspace_id: "w1", user_id: "u1",
+      tool, outcome: "miss" });
+  }
+});
+
+test("a declared family's miss picks up a proof deposited while it waits", async () => {
+  const value = await fixture();
+  const handoffs = memoryHandoffs();
+  await handoffs.declareAsync(auth);
+  const tuid = toolUseId();
+  const proof = await value.signer.sign({ tool: "send_relay_message", src: value.src, sid: value.sid, tuid });
+  // The proof lands after the third delay.
+  const clock = fakeClock(async (count) => {
+    if (count === 3) await handoffs.put({ ...auth, toolUseId: tuid, proof, expiresAt: new Date(Date.now() + 60_000) });
+  });
+  const result = await claudeAttestationFor(plainCall("send_relay_message", tuid), desktopHeaders, auth, value.store, undefined,
+    { ...handoffs.use, ...clock });
+  assert.deepEqual(result, { nativeSession: { kind: "claude", id: value.sid }, sourceId: value.src });
+  assert.deepEqual(clock.sleeps, [100, 150, 250]);
+  assert.equal(handoffs.logs.at(-1)!.outcome, "hit");
+  assert.equal(value.store.spent.size, 1);
+  assert.equal(handoffs.rows.size, 1, "the sentinel is read, never taken");
+
+  // A marker deposited while waiting ends the wait with no attestation.
+  const marked = toolUseId();
+  const markerClock = fakeClock(async (count) => {
+    if (count === 2) await handoffs.markUnattested({ ...auth, toolUseId: marked });
+  });
+  assert.equal(await claudeAttestationFor(plainCall("relay_status", marked), desktopHeaders, auth, value.store, undefined,
+    { ...handoffs.use, ...markerClock }), undefined);
+  assert.deepEqual(markerClock.sleeps, [100, 150]);
+  assert.equal(handoffs.logs.at(-1)!.outcome, "unattested");
+  assert.equal(value.store.spent.size, 1, "the marker was not verified");
+});
+
+test("a declared family's miss still empty after the wait is no attestation, logged miss_after_wait", async () => {
+  const value = await fixture();
+  const handoffs = memoryHandoffs();
+  await handoffs.declareAsync(auth);
+  let takes = 0;
+  const counting = { ...handoffs.use, store: { ...handoffs, take: async (input: Parameters<ClaudeHandoffStore["take"]>[0]) => {
+    takes++;
+    return handoffs.take(input);
+  } } };
+  const clock = fakeClock();
+  assert.equal(await claudeAttestationFor(plainCall(), desktopHeaders, auth, value.store, undefined, { ...counting, ...clock }), undefined);
+  assert.equal(CLAUDE_ASYNC_HANDOFF_WAIT_MS, 10_000);
+  assert.deepEqual(clock.sleeps.slice(0, 6), [100, 150, 250, 400, 500, 500]);
+  assert.equal(clock.sleeps.reduce((sum, ms) => sum + ms, 0), 10_000, "exactly the 10 s budget");
+  assert.ok(clock.sleeps.every(ms => ms > 0 && ms <= 500));
+  assert.equal(takes, clock.sleeps.length + 1, "one take after each delay");
+  assert.deepEqual(handoffs.logs.at(-1), { message: "claude attestation handoff take", workspace_id: "w1", user_id: "u1",
+    tool: "send_relay_message", outcome: "miss_after_wait" });
+});
+
+test("a store error while waiting, or while reading the declare, is no attestation, logged error", async () => {
+  const value = await fixture();
+  const handoffs = memoryHandoffs();
+  await handoffs.declareAsync(auth);
+  let takes = 0;
+  const failing = { ...handoffs.use, store: { ...handoffs, take: async (input: Parameters<ClaudeHandoffStore["take"]>[0]) => {
+    if (++takes === 3) throw new TypeError("connection reset");
+    return handoffs.take(input);
+  } } };
+  const clock = fakeClock();
+  assert.equal(await claudeAttestationFor(plainCall(), desktopHeaders, auth, value.store, undefined, { ...failing, ...clock }), undefined);
+  assert.deepEqual(clock.sleeps, [100, 150]);
+  assert.deepEqual(handoffs.logs.at(-1), { message: "claude attestation handoff take", workspace_id: "w1", user_id: "u1",
+    tool: "send_relay_message", outcome: "error", error: "TypeError" });
+  const brokenDeclare = { ...handoffs.use, store: { ...handoffs, asyncDeclared: async () => { throw new RangeError("down"); } } };
+  assert.equal(await claudeAttestationFor(plainCall(), desktopHeaders, auth, value.store, undefined, { ...brokenDeclare, ...fakeClock() }),
+    undefined);
+  assert.deepEqual(handoffs.logs.at(-1), { message: "claude attestation handoff take", workspace_id: "w1", user_id: "u1",
+    tool: "send_relay_message", outcome: "error", error: "RangeError" });
+});
+
+test("onWait runs once when a declared family's call starts waiting, and never for a call that does not wait", async () => {
+  const value = await fixture();
+  const handoffs = memoryHandoffs();
+  let waits = 0;
+  const onWait = () => { waits++; };
+  // No declare: no wait, no callback.
+  await claudeAttestationFor(plainCall(), desktopHeaders, auth, value.store, undefined, { ...handoffs.use, ...fakeClock(), onWait });
+  assert.equal(waits, 0);
+  await handoffs.declareAsync(auth);
+  // An identity-free tool, or a hit on the first take: no wait, no callback.
+  await claudeAttestationFor(plainCall("list_relay_agents"), desktopHeaders, auth, value.store, undefined,
+    { ...handoffs.use, ...fakeClock(), onWait });
+  const handed = await handedOff(value, handoffs);
+  assert.ok(await claudeAttestationFor(handed, desktopHeaders, auth, value.store, undefined, { ...handoffs.use, ...fakeClock(), onWait }));
+  assert.equal(waits, 0);
+  // A wait that finds the proof, and one that runs out: one callback each.
+  const tuid = toolUseId();
+  const proof = await value.signer.sign({ tool: "send_relay_message", src: value.src, sid: value.sid, tuid });
+  const clock = fakeClock(async (count) => {
+    if (count === 2) await handoffs.put({ ...auth, toolUseId: tuid, proof, expiresAt: new Date(Date.now() + 60_000) });
+  });
+  assert.ok(await claudeAttestationFor(plainCall("send_relay_message", tuid), desktopHeaders, auth, value.store, undefined,
+    { ...handoffs.use, ...clock, onWait }));
+  assert.equal(waits, 1);
+  await claudeAttestationFor(plainCall(), desktopHeaders, auth, value.store, undefined, { ...handoffs.use, ...fakeClock(), onWait });
+  assert.equal(waits, 2);
+});
+
+test("a store read that stalls during the wait is cut off at the 10 s budget: no attestation, miss_after_wait", async () => {
+  const value = await fixture();
+  const handoffs = memoryHandoffs();
+  await handoffs.declareAsync(auth);
+  const stalled = new Promise<never>(() => undefined);
+  // The third take never answers.
+  let takes = 0;
+  const stallingTake = { ...handoffs.use, store: { ...handoffs, take: (input: Parameters<ClaudeHandoffStore["take"]>[0]) =>
+    ++takes === 3 ? stalled : handoffs.take(input) } };
+  const clock = fakeClock();
+  const start = clock.now();
+  let waits = 0;
+  assert.equal(await claudeAttestationFor(plainCall(), desktopHeaders, auth, value.store, undefined,
+    { ...stallingTake, ...clock, onWait: () => { waits++; } }), undefined);
+  assert.deepEqual(clock.sleeps, [100, 150], "no further take after the stalled one");
+  assert.equal(takes, 3);
+  assert.equal(clock.now() - start, CLAUDE_ASYNC_HANDOFF_WAIT_MS, "the stalled read ended exactly at the budget");
+  assert.equal(waits, 1);
+  assert.deepEqual(handoffs.logs.at(-1), { message: "claude attestation handoff take", workspace_id: "w1", user_id: "u1",
+    tool: "send_relay_message", outcome: "miss_after_wait" });
+
+  // A sentinel read that stalls is cut off the same way, and still re-checks the credential.
+  const stallingDeclare = { ...handoffs.use, store: { ...handoffs, asyncDeclared: () => stalled } };
+  const declareClock = fakeClock();
+  const declareStart = declareClock.now();
+  let declareWaits = 0;
+  assert.equal(await claudeAttestationFor(plainCall(), desktopHeaders, auth, value.store, undefined,
+    { ...stallingDeclare, ...declareClock, onWait: () => { declareWaits++; } }), undefined);
+  assert.equal(declareClock.now() - declareStart, CLAUDE_ASYNC_HANDOFF_WAIT_MS);
+  assert.deepEqual(declareClock.sleeps, []);
+  assert.equal(declareWaits, 1);
+  assert.equal(handoffs.logs.at(-1)!.outcome, "miss_after_wait");
+
+  // A read abandoned at the deadline that fails afterwards changes nothing (and is not an unhandled rejection).
+  let fail!: (error: Error) => void;
+  const late = new Promise<never>((_, reject) => { fail = reject; });
+  const lateFailure = { ...handoffs.use, store: { ...handoffs, asyncDeclared: () => late } };
+  assert.equal(await claudeAttestationFor(plainCall(), desktopHeaders, auth, value.store, undefined,
+    { ...lateFailure, ...fakeClock() }), undefined);
+  assert.equal(handoffs.logs.at(-1)!.outcome, "miss_after_wait");
+  fail(new TypeError("connection reset"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(handoffs.logs.at(-1)!.outcome, "miss_after_wait");
+});
+
+test("a slow sentinel read that answers spends the same budget: polling stops 10 s after the first miss", async () => {
+  const value = await fixture();
+  const handoffs = memoryHandoffs();
+  await handoffs.declareAsync(auth);
+  const clock = fakeClock();
+  const start = clock.now();
+  // The lookup answers "declared" after 3 s of the 10 s budget.
+  const slowDeclare = { ...handoffs.use, store: { ...handoffs, asyncDeclared: async (input: Parameters<ClaudeHandoffStore["asyncDeclared"]>[0]) => {
+    await clock.sleep(3_000);
+    return handoffs.asyncDeclared(input);
+  } } };
+  assert.equal(await claudeAttestationFor(plainCall(), desktopHeaders, auth, value.store, undefined, { ...slowDeclare, ...clock }), undefined);
+  const polls = clock.sleeps.slice(1);
+  assert.deepEqual(polls.slice(0, 5), [100, 150, 250, 400, 500], "the usual backoff once the lookup answers");
+  assert.equal(polls.reduce((sum, ms) => sum + ms, 0), 7_000, "only what is left of the budget");
+  assert.equal(clock.now() - start, CLAUDE_ASYNC_HANDOFF_WAIT_MS);
+  assert.equal(handoffs.logs.at(-1)!.outcome, "miss_after_wait");
 });

@@ -4,7 +4,7 @@ import {
   EXPORT_COLUMNS, RESTRICT_PROBE_CONCURRENCY, RESTRICT_PROBE_MAX, readAuditCsv, restrictReadAudit,
   type ReadAuditAccessProbe, type ReadAuditExportRow,
 } from "../src/mcp/read-audit.js";
-import { confirmsAccessAdministrator } from "../src/sessions/access.js";
+import { accessAdministratorProbe, confirmsAccessAdministrator } from "../src/sessions/access.js";
 
 /**
  * Read audit export redaction under per-session access
@@ -79,11 +79,25 @@ test("the administrator check asks about the first id relaygate accepts, and is 
   assert.equal(refused.restricted, true);
 });
 
+test("the administrator check is relaygate's admin-only history read, not the access card", () => {
+  const request = accessAdministratorProbe("sess a/b");
+  assert.equal(request.method, "GET");
+  assert.equal(request.path, "/v1/sessions/sess%20a%2Fb/access/history");
+  assert.deepEqual([...request.query!.entries()], [["after", "0"], ["limit", "1"]]);
+});
+
 test("confirmsAccessAdministrator fails closed on every answer but relaygate's own", () => {
-  assert.equal(confirmsAccessAdministrator(200, { runtime: true, access: { sessionId: "sess-a", version: 1 } }, "sess-a"), true);
-  assert.equal(confirmsAccessAdministrator(200, { access: { sessionId: "sess-b" } }, "sess-a"), false);
+  assert.equal(confirmsAccessAdministrator(200, { rows: [] }, "sess-a"), true);
+  assert.equal(confirmsAccessAdministrator(200, { rows: [{ seq: 1, session_id: "sess-a", version: 1 }] }, "sess-a"), true);
+  assert.equal(confirmsAccessAdministrator(200, { rows: [{ seq: 1, session_id: "sess-b", version: 1 }] }, "sess-a"), false);
+  assert.equal(confirmsAccessAdministrator(200, { rows: [{ seq: 1, version: 1 }] }, "sess-a"), false);
+  assert.equal(confirmsAccessAdministrator(200, { rows: [null] }, "sess-a"), false);
+  assert.equal(confirmsAccessAdministrator(200, { rows: {} }, "sess-a"), false);
+  // The access card answers 200 to the session owner and to a narrower too: never an administrator.
+  assert.equal(confirmsAccessAdministrator(200, { runtime: true, access: { sessionId: "sess-a", version: 1 } }, "sess-a"), false);
   assert.equal(confirmsAccessAdministrator(200, { sessionId: "sess-a" }, "sess-a"), false);
   assert.equal(confirmsAccessAdministrator(200, "", "sess-a"), false);
+  assert.equal(confirmsAccessAdministrator(403, { ok: false, error: { code: "relaygate_denied" } }, "sess-a"), false);
   assert.equal(confirmsAccessAdministrator(404, { ok: false, error: { code: "relaygate_not_found", message: "x" } }, "sess-a"), true);
   assert.equal(confirmsAccessAdministrator(404, { error: "relaygate_not_found" }, "sess-a"), true);
   assert.equal(confirmsAccessAdministrator(404, { ok: false, error: { code: "relaygate_route_not_proxied" } }, "sess-a"), false);

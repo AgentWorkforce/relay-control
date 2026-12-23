@@ -400,6 +400,11 @@ test("environment-level MCP: discovery, policies, admission order, enrolment, to
     const memberToken2 = token({ workspace_id: WORKSPACE_2, creator_id: "creator-member" });
     assert.equal((await rpc(api, memberToken2, "tools/list")).status, 200);
     assert.equal(await spawns(env), 2);
+    // A guest is admitted no more than someone who left (docs/identity.md, "Guests").
+    await database.query("UPDATE organization_memberships SET role = 'guest' WHERE user_id = $1", [memberId]);
+    const asGuest = await callTool(api, memberToken2, "list_relay_agents");
+    assert.equal(asGuest.status, 403);
+    assert.equal(asGuest.body.error.message, "replica_creator_not_allowed");
     await database.query("DELETE FROM organization_memberships WHERE user_id = $1", [memberId]);
     const refused = await callTool(api, memberToken2, "list_relay_agents");
     assert.equal(refused.status, 403);
@@ -704,6 +709,15 @@ test("VM principal: null and unmapped creators act as the explicit principal; ch
     assert.deepEqual(view.body.principal, { userId: memberId, member: true });
     assert.equal((await rpc(api, token({ creator_id: null, environment_id: ENV_B }), "tools/list")).status, 200);
     assert.equal((await binding(env, WORKSPACE_1)).user_id, memberId);
+  });
+
+  await t.test("a principal who became a guest admits nobody", async () => {
+    await database.query("UPDATE organization_memberships SET role = 'guest' WHERE user_id = $1", [memberId]);
+    const refused = await callTool(api, token({ creator_id: null, environment_id: ENV_B }), "list_relay_agents");
+    assert.equal(refused.status, 403, refused.text);
+    assert.equal(refused.body.error.message, "replica_creator_not_allowed");
+    const view = await api(`${base}/environment-policies`, { token: ownerToken });
+    assert.deepEqual(view.body.principal, { userId: memberId, member: false });
   });
 
   await t.test("a principal who left the organization admits nobody", async () => {

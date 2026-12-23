@@ -13,7 +13,22 @@
  *   delegation.audit_write_failed a best-effort audit write failed (the answer is unchanged)
  *   delegation.revoke_failed      a durable system revocation failed (the use is still refused)
  *   delegation.dependency_failed  a JWKS (or other dependency) read failed (fails closed)
- *   delegation.refused            one refusal, by `op` and `reason` (info level)
+ *   delegation.refused            one refusal, by `op` and `reason` (info level). For op
+ *                                 `approver_grant` (a refused approver grant, cloud#6730) the reason is
+ *                                 identity_unpinnable, identity_mismatch, approver_target_not_repo,
+ *                                 approver_class_not_release, approver_repo_not_allowed,
+ *                                 unconfigured (with `repo`, merge_targets "unconfigured") or
+ *                                 codeowners_unreadable (with `repo`). For ops attest and redeem, a
+ *                                 `not_pending` (one answer for several checks) also carries `step`:
+ *                                 caller_membership, recipient_binding (binding_rows, at most 3; binding_sources;
+ *                                 binding_verified, true only for one verified row; binding_resolved;
+ *                                 binding_owner_match), recipient_token (relaycast_status), recipient_identity
+ *                                 (mismatched field names, binding_source), pending_delivery (relaycast_status,
+ *                                 delivery "absent", or mismatched), recheck_membership, recheck_session or
+ *                                 locked_session. Any refusal from the re-checks under locks (not only
+ *                                 not_pending: also revoked, expired, out_of_scope and the rest) has step
+ *                                 locked_state, or late_state for redeem's last check before consuming.
+ *                                 Counts, sources and field names only, never ids (relay#2479)
  *   delegation.redaction_backlog  the Relaycast redaction queue after a sweep (warn when it needs an operator)
  *   delegation.audit_fenced       a paged audit read held events back behind a running transaction (info)
  *   delegation.repository_mismatch a gate redeem token matched a gate by name but carried other repository ids (warn)
@@ -23,7 +38,8 @@
  * the Worker's waitUntil for the same reason).
  */
 export type DelegationOp = "attest" | "redeem" | "gate_redeem" | "prompt_delegates" | "conditions" | "standing" |
-  "github_oidc_jwks" | "retention" | "audit" | "gate_registry" | "trust_backfill";
+  "github_oidc_jwks" | "retention" | "audit" | "gate_registry" | "trust_backfill" | "role_seed" | "role_quiesce" | "bindings" | "approver_grant" |
+  "approval_request" | "owner_question";
 
 export type SafeContext = {
   workspaceId?: string | null;

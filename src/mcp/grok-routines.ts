@@ -1,3 +1,4 @@
+import { WORKSPACE_MOVED, WORKSPACE_RECHECK_MS } from "./chatgpt-events/workspace.js";
 import { randomBytes } from "node:crypto";
 import type { SelfhostConfig } from "../config.js";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../crypto.js";
@@ -32,7 +33,7 @@ type RoutineKind = "grok-bot" | "cursor-cloud";
  * message). Rows saved without it keep the inbox-batch behaviour whatever the flag says now, so turning
  * the flag on never changes a routine whose pasted prompt reads the inbox.
  */
-type Routine = { credentials_ciphertext: string | null; notified_delivery_ids: string[]; failures: number;
+type Routine = { connection_wake_after?: Date | string | null; relay_workspace_id: string | null; relay_rebound_at: Date | string | null; relay_left_at: Date | string | null; credentials_ciphertext: string | null; notified_delivery_ids: string[]; failures: number;
   last_delivered_at: Date | string | null; last_error: string | null; cloud_copy: boolean;
   delivery_mode: "webhook" | "polling"; reply_mode: ReplyMode; from_filter: string | null; polling_since: Date | string | null };
 /** A gated participant to enrol again at relaygate after the delivery transaction ends (GrokRoutines.recover). */
@@ -43,6 +44,25 @@ type Acknowledgement = { via: RelaycastClient; token: string; ids: string[] };
 const DUPLICATE_ROUTINE = "This Grok routine is already connected to another Agent Relay connection. Disconnect it there first, or use a different routine.";
 const ROUTINE_URL_INDEX = "grok_bot_routines_routine_url";
 const FROM = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,511}$/;
+export const GROK_ROUTINE_SCAN_LIMIT = 100;
+export const GROK_ROUTINE_SCAN_CONCURRENCY = 5;
+export const GROK_ROUTINE_SCAN_INTERVAL_MS = 1_000;
+export const GROK_ROUTINE_MAX_BACKOFF_MS = 30_000;
+const GROK_ROUTINE_RETENTION_SWEEP_MS = 60 * 60_000;
+
+export async function runGrokRoutineTasks<T>(values: readonly T[], concurrency: number,
+  visit: (value: T) => Promise<void>): Promise<void> {
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < values.length) {
+      const value = values[cursor++];
+      if (value !== undefined) await visit(value);
+    }
+  };
+  const results = await Promise.allSettled(Array.from({ length: Math.min(concurrency, values.length) }, worker));
+  const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failure) throw failure.reason;
+}
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
 const escape = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -74,7 +94,7 @@ export function grokRoutinesOptions(config: SelfhostConfig,
     cursorRunIdentityRequired: config.cursorCloud?.enabled !== false && config.cursorCloud?.runIdentity === "required",
     ...(config.relaygatePublicUrl
       ? { gate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: deps.fetchImpl }) } : {}),
-    publicOrigin: new URL(config.publicBaseUrl).origin, tenancyMode: deps.tenancyMode,
+    publicOrigin: new URL(config.publicBaseUrl).origin, dashboardOrigin: new URL(config.dashboardUrl).origin, tenancyMode: deps.tenancyMode,
     ...(deps.now ? { now: deps.now } : {}),
     // SELFHOST_GROK_ROUTINES_CLOUD_COPY (docs/grok-bot.md); off unless set.
     cloudCopy: config.mcpOAuth?.grokCloudCopy === true,
@@ -92,7 +112,7 @@ export class GrokRoutines {
      * its approved agent, so it has no identity a routine could wake; its routine setup is refused.
      */
     cursorRunIdentityRequired?: boolean;
-    publicOrigin: string; tenancyMode: TenancyMode; fetchImpl?: typeof fetch; now?: () => Date; requestTimeoutMs?: number;
+    publicOrigin: string; dashboardOrigin?: string; tenancyMode: TenancyMode; fetchImpl?: typeof fetch; now?: () => Date; requestTimeoutMs?: number;
     /** SELFHOST_GROK_ROUTINES_CLOUD_COPY: Cloud's copied prompt, polling, event log and wakes (spec Phase 1). Default off. */
     cloudCopy?: boolean;
     /**
@@ -104,6 +124,7 @@ export class GrokRoutines {
   get cloudCopy(): boolean { return this.options.cloudCopy === true; }
 
   private now() { return this.options.now?.() ?? new Date(); }
+  private lastRetentionSweep?: number;
 
   async grant(tx: SqlExecutor, id: string, owner: Owner): Promise<Grant> {
     await lockUser(tx, owner.userId);
@@ -112,7 +133,7 @@ export class GrokRoutines {
         ${usedRedirectUrisSql("g.id", "g.client_id")} AS used
       FROM mcp_oauth_grants g JOIN mcp_oauth_clients c ON c.client_id=g.client_id
       JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
-      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id
+      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.role <> 'guest'
       WHERE g.id=$1 AND g.user_id=$2 AND g.organization_id=$3 AND g.workspace_id=$4
         AND g.revoked_at IS NULL AND 'relay:mcp'=ANY(g.scopes)
         AND g.resource=ANY($5::text[])
@@ -129,8 +150,12 @@ export class GrokRoutines {
     return { ...row, kind: kind as RoutineKind };
   }
 
+  get setupOrigin(): string {
+    return this.options.dashboardOrigin ?? this.options.publicOrigin;
+  }
+
   setupUrl(grantId: string, from?: string): string {
-    return `${this.options.publicOrigin}${GROK_SETUP_PATH}?${new URLSearchParams({ grant: grantId, ...(from ? { from } : {}) })}`;
+    return `${this.setupOrigin}${GROK_SETUP_PATH}?${new URLSearchParams({ grant: grantId, ...(from ? { from } : {}) })}`;
   }
 
   /**
@@ -223,10 +248,12 @@ export class GrokRoutines {
       const grant = await this.grant(tx, grantId, owner);
       this.assertSetupAllowed(grant);
       const now = this.now();
-      await tx.query(`INSERT INTO grok_bot_routines(grant_id,credentials_ciphertext,delivery_mode,from_filter,polling_since,next_attempt_at,updated_at,cloud_copy)
-        VALUES ($1,NULL,'polling',$2,$3,$3,$3,true) ON CONFLICT (grant_id) DO UPDATE SET credentials_ciphertext=NULL,routine_url_hash=NULL,
+      await tx.query(`INSERT INTO grok_bot_routines(grant_id,credentials_ciphertext,delivery_mode,from_filter,polling_since,next_attempt_at,updated_at,cloud_copy,relay_workspace_id)
+        VALUES ($1,NULL,'polling',$2,$3,$3,$3,true,(SELECT nullif(btrim(w.relaycast_workspace_id), '') FROM mcp_oauth_grants g JOIN workspaces w ON w.id=g.workspace_id WHERE g.id=$1)) ON CONFLICT (grant_id) DO UPDATE SET credentials_ciphertext=NULL,routine_url_hash=NULL,
         delivery_mode='polling',from_filter=$2,polling_since=$3,next_attempt_at=$3,updated_at=$3,failures=0,last_error=NULL,last_delivered_at=NULL,
-        notified_delivery_ids='{}',cloud_copy=true`, [grantId, from ?? null, now]);
+        notified_delivery_ids='{}',cloud_copy=true,
+        relay_rebound_at=CASE WHEN grok_bot_routines.relay_left_at IS NOT NULL OR (grok_bot_routines.relay_workspace_id IS NOT NULL AND grok_bot_routines.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id) THEN $3 ELSE grok_bot_routines.relay_rebound_at END,
+        relay_workspace_id=EXCLUDED.relay_workspace_id,relay_left_at=NULL`, [grantId, from ?? null, now]);
       return { agent: grant.agent_name, since: now.toISOString(),
         routine_prompt: this.pastePrompt(grant.agent_name, { delivery_mode: "polling", polling_since: now, from_filter: from ?? null, cloud_copy: true }) };
     });
@@ -259,7 +286,8 @@ export class GrokRoutines {
     const url = new URL(request.url);
     const grantId = url.searchParams.get("grant") ?? "";
     if (!/^[0-9a-f-]{36}$/i.test(grantId)) return json({ error: "not_found" }, 404);
-    if (request.method !== "GET" && request.headers.get("origin") !== this.options.publicOrigin) return json({ error: "forbidden" }, 403);
+    const origin = request.headers.get("origin");
+    if (request.method !== "GET" && origin !== this.setupOrigin && origin !== this.options.publicOrigin) return json({ error: "forbidden" }, 403);
     try {
       if (request.method === "POST") {
         let body: Record<string, unknown>;
@@ -285,10 +313,12 @@ export class GrokRoutines {
             if ((await tx.query("SELECT 1 FROM grok_bot_routines WHERE routine_url_hash=$1 AND grant_id<>$2", [urlHash, grantId])).rows.length) {
               throw new GrokRoutineError(DUPLICATE_ROUTINE);
             }
-            await tx.query(`INSERT INTO grok_bot_routines(grant_id,credentials_ciphertext,next_attempt_at,updated_at,delivery_mode,reply_mode,from_filter,routine_url_hash,cloud_copy)
-              VALUES ($1,$2,$3,$3,'webhook',$4,$5,$6,$7) ON CONFLICT (grant_id) DO UPDATE SET credentials_ciphertext=$2,
+            await tx.query(`INSERT INTO grok_bot_routines(grant_id,credentials_ciphertext,next_attempt_at,updated_at,delivery_mode,reply_mode,from_filter,routine_url_hash,cloud_copy,relay_workspace_id)
+              VALUES ($1,$2,$3,$3,'webhook',$4,$5,$6,$7,(SELECT nullif(btrim(w.relaycast_workspace_id), '') FROM mcp_oauth_grants g JOIN workspaces w ON w.id=g.workspace_id WHERE g.id=$1)) ON CONFLICT (grant_id) DO UPDATE SET credentials_ciphertext=$2,
               next_attempt_at=$3,updated_at=$3,failures=0,last_error=NULL,last_delivered_at=NULL,notified_delivery_ids='{}',
-              delivery_mode='webhook',reply_mode=$4,from_filter=$5,routine_url_hash=$6,polling_since=NULL,cloud_copy=$7`,
+              delivery_mode='webhook',reply_mode=$4,from_filter=$5,routine_url_hash=$6,polling_since=NULL,cloud_copy=$7,
+              relay_rebound_at=CASE WHEN grok_bot_routines.relay_left_at IS NOT NULL OR (grok_bot_routines.relay_workspace_id IS NOT NULL AND grok_bot_routines.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id) THEN $3 ELSE grok_bot_routines.relay_rebound_at END,
+              relay_workspace_id=EXCLUDED.relay_workspace_id,relay_left_at=NULL`,
             [grantId, encryptSecret(JSON.stringify(credentials), this.options.keyring.active), this.now(), replyMode, rawFrom ?? null, urlHash, this.cloudCopy]);
           });
         } catch (error) {
@@ -333,15 +363,21 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
    * is not scanned while the copy is off, so it can neither wake nor starve the scan.
    */
   async tick(signal?: AbortSignal): Promise<void> {
-    // Retention holds whatever the flag says and whether or not a routine still exists to scan.
-    await this.options.database.query("DELETE FROM grok_bot_events WHERE created_at<$1", [this.retainedSince()]);
+    // Retention holds whatever the flag says and whether or not a routine still exists to scan. The worker now scans
+    // every second, so keep retention cleanup hourly instead of putting two DELETEs on every pass.
+    const now = this.now();
+    if (this.lastRetentionSweep === undefined || now.getTime() - this.lastRetentionSweep >= GROK_ROUTINE_RETENTION_SWEEP_MS) {
+      await this.options.database.query("DELETE FROM grok_bot_events WHERE created_at<$1", [this.retainedSince()]);
+      await this.options.database.query("DELETE FROM grok_bot_answered_messages WHERE answered_at<$1", [this.retainedSince()]);
+      this.lastRetentionSweep = now.getTime();
+    }
     const candidates = await this.options.database.query<{ grant_id: string; user_id: string; organization_id: string; workspace_id: string }>(
       `SELECT r.grant_id,g.user_id,g.organization_id,g.workspace_id FROM grok_bot_routines r
        JOIN mcp_oauth_grants g ON g.id=r.grant_id WHERE r.next_attempt_at<=$1 AND ($2::boolean OR NOT r.cloud_copy)
-       ORDER BY r.next_attempt_at LIMIT 20`, [this.now(), this.cloudCopy]);
+       ORDER BY r.next_attempt_at,r.grant_id LIMIT $3`, [this.now(), this.cloudCopy, GROK_ROUTINE_SCAN_LIMIT]);
     const acknowledgements: Acknowledgement[] = [];
-    for (const candidate of candidates.rows) {
-      if (signal?.aborted) break;
+    await runGrokRoutineTasks(candidates.rows, GROK_ROUTINE_SCAN_CONCURRENCY, async candidate => {
+      if (signal?.aborted) return;
       const owner: Owner = { userId: candidate.user_id, organizationId: candidate.organization_id, workspaceId: candidate.workspace_id };
       const recovery = await this.options.database.transaction(async (tx): Promise<Recovery | null> => {
         let grant: Grant;
@@ -354,6 +390,26 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
         const routine = (await tx.query<Routine>(`SELECT * FROM grok_bot_routines WHERE grant_id=$1 AND next_attempt_at<=$2
           AND ($3::boolean OR NOT cloud_copy) FOR UPDATE`, [grant.id, this.now(), this.cloudCopy])).rows[0];
         if (!routine) return null;
+        // A live binding and the setup-time snapshot are independent of a participant that can be rebound in place.
+        const connection = (await tx.query<{ realm: string | null; wake_after: Date | string | null }>("SELECT nullif(btrim(relaycast_workspace_id), '') AS realm, mcp_relay_wake_after AS wake_after FROM workspaces WHERE id=$1", [owner.workspaceId])).rows[0];
+        const connectionCutoff=connection?.wake_after;
+        const bound=connection?.realm;
+        routine.connection_wake_after=connectionCutoff;
+        if (bound && routine.relay_left_at && bound === routine.relay_workspace_id?.trim()) {
+          routine.relay_rebound_at=this.now();
+          routine.relay_left_at=null;
+          await tx.query("UPDATE grok_bot_routines SET relay_rebound_at=$2,relay_left_at=NULL WHERE grant_id=$1",[grant.id,this.now()]);
+        }
+        const knownMoved = Boolean(bound && routine.relay_workspace_id && bound !== routine.relay_workspace_id.trim());
+        if (knownMoved) await tx.query(`UPDATE grok_bot_events SET notified_at=$2,withheld_after_move_at=coalesce(withheld_after_move_at,$2)
+          WHERE grant_id=$1 AND notified_at IS NULL`, [grant.id,this.now()]);
+        if (!bound || !routine.relay_workspace_id || knownMoved) {
+          await tx.query("UPDATE grok_bot_routines SET next_attempt_at=$2,last_error=$3,relay_left_at=CASE WHEN $4 THEN coalesce(relay_left_at,$5) ELSE relay_left_at END WHERE grant_id=$1",
+            [grant.id,new Date(+this.now()+WORKSPACE_RECHECK_MS),knownMoved ? WORKSPACE_MOVED : "relay_workspace_unknown",knownMoved,this.now()]);
+          return null;
+        }
+        if (connectionCutoff && (!routine.relay_rebound_at || new Date(connectionCutoff)>new Date(routine.relay_rebound_at)))
+          routine.relay_rebound_at=connectionCutoff;
         // A failing statement must not abort the scan's transaction: roll back to here, record the failure, go on.
         await tx.query("SAVEPOINT grok_routine_scan");
         try {
@@ -417,8 +473,18 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
           }
           if (!routine.credentials_ciphertext) throw new Error("routine_unavailable");
           const credentialsCiphertext = routine.credentials_ciphertext;
-          const inbox = (await via.readHostedInbox(token, requestSignal)).slice(0, 100).filter(message => message.sender_id !== remote.id);
-          const ids = inbox.map(message => message.delivery_id).sort();
+          const inbox = (await via.readHostedInbox(token, requestSignal)).slice(0, 100).filter(message => message.sender_id !== remote.id
+            && (!routine.relay_rebound_at || (message.created_at && new Date(message.created_at) >= new Date(routine.relay_rebound_at))));
+          const current = (await tx.query<{realm:string|null;wake_after:Date|string|null}>(
+            "SELECT nullif(btrim(relaycast_workspace_id), '') AS realm,mcp_relay_wake_after AS wake_after FROM workspaces WHERE id=$1",[owner.workspaceId])).rows[0];
+          const live=current?.realm;
+          if (!live || live !== participant.relaycast_workspace_id || live !== routine.relay_workspace_id) {
+            await tx.query("UPDATE grok_bot_routines SET next_attempt_at=$2,last_error=$3,relay_left_at=CASE WHEN $4 THEN coalesce(relay_left_at,$5) ELSE relay_left_at END WHERE grant_id=$1",
+              [grant.id,new Date(+this.now()+WORKSPACE_RECHECK_MS),live ? WORKSPACE_MOVED : "relay_workspace_unknown",Boolean(live),this.now()]);
+            return null;
+          }
+          const eligible=inbox.filter(message=>!current?.wake_after || (message.created_at && new Date(message.created_at)>=new Date(current.wake_after)));
+          const ids = eligible.map(message => message.delivery_id).sort();
           const fresh = ids.filter(id => !routine.notified_delivery_ids.includes(id));
           if (fresh.length) {
             const saved = JSON.parse(decryptSecret(credentialsCiphertext, this.options.keyring));
@@ -441,18 +507,18 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
         return null;
       });
       if (recovery) await this.recover(owner, candidate.grant_id, recovery);
-    }
+    });
     // Cloud copy: acknowledge only deliveries whose events have committed. A failed acknowledgement is retried on the
     // next scan; the event id is stable per delivery, so the re-read inserts nothing new. Each routine's acknowledgements
     // share one budget, and stop() aborts them, so one hung connection cannot hold the scan.
-    for (const { via, token, ids } of acknowledgements) {
+    await runGrokRoutineTasks(acknowledgements, GROK_ROUTINE_SCAN_CONCURRENCY, async ({ via, token, ids }) => {
       const deadline = AbortSignal.timeout(this.options.requestTimeoutMs ?? 5_000);
       const ackSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
       for (const id of ids) {
         if (signal?.aborted) return;
         try { await via.acknowledgeDelivery(token, id, ackSignal); } catch { break; }
       }
-    }
+    });
   }
 
   /**
@@ -478,7 +544,9 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
         const event = eventFromDelivery({ grantId: grant.id, agent: remote.name, message, now,
           channel: message.channel_id ? channels.get(message.channel_id) ?? null : null,
           senderKind: message.sender_id && senders.people.has(message.sender_id) ? "person" : "agent" });
-        await insertEvent(tx, this.options.keyring, grant.id, event, wakesRoutine(event), now);
+        await insertEvent(tx, this.options.keyring, grant.id, event, wakesRoutine(event)
+          && (!routine.connection_wake_after || (Boolean(message.created_at) && !Number.isNaN(new Date(message.created_at!).getTime())))
+          && (!routine.relay_rebound_at || event.occurredAt >= new Date(routine.relay_rebound_at)), now, input.relaycastWorkspaceId);
       }
     }
     let woke = false;
@@ -487,10 +555,25 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
       const saved = JSON.parse(decryptSecret(routine.credentials_ciphertext, this.options.keyring));
       const credentials = parseGrokRoutineCredentials(saved.url, saved.key);
       for (const row of await pendingWakes(tx, grant.id)) {
+        const current=(await tx.query<{realm:string|null;wake_after:Date|string|null}>("SELECT nullif(btrim(relaycast_workspace_id), '') AS realm,mcp_relay_wake_after AS wake_after FROM workspaces WHERE id=$1",[input.owner.workspaceId])).rows[0];
+        const live=current?.realm;
+        if (!live) {
+          await tx.query("UPDATE grok_bot_routines SET next_attempt_at=$2,last_error='relay_workspace_unknown' WHERE grant_id=$1",[grant.id,new Date(+this.now()+WORKSPACE_RECHECK_MS)]);
+          return page.map(message=>message.delivery_id);
+        }
+        if (!row.relay_workspace_id) continue; // Legacy unknown content stays closed; no routing inference.
+        if (live !== row.relay_workspace_id || live !== routine.relay_workspace_id || (current?.wake_after && new Date(row.occurred_at)<new Date(current.wake_after))) {
+          await tx.query(`UPDATE grok_bot_events SET notified_at=$3,withheld_after_move_at=coalesce(withheld_after_move_at,$3)
+            WHERE grant_id=$1 AND event_id=$2`,[grant.id,row.event_id,now]);
+          continue;
+        }
         // An event whose payload cannot be read (a removed key) is skipped rather than blocking later wakes.
         const body = wakeBody(row, this.options.keyring, remote.name);
         // Cloud's `from` narrows which messages wake the routine; others stay readable through get_recent_events.
+        let sent = false;
         if (body && (!routine.from_filter || row.sender === routine.from_filter)) {
+          await tx.query("UPDATE grok_bot_events SET wake_attempts=wake_attempts+1 WHERE grant_id=$1 AND event_id=$2",
+            [grant.id, row.event_id]);
           try {
             const response = await (this.options.fetchImpl ?? fetch)(credentials.url, { method: "POST", redirect: "error", signal: input.signal,
               headers: { "content-type": "application/json", ...grokRoutineHeaders(credentials.key, grant.id, row.event_id) },
@@ -499,8 +582,10 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
             if (!response.ok) throw new Error("webhook_unavailable");
           } catch { failure = true; break; }
           woke = true;
+          sent = true;
         }
-        await tx.query("UPDATE grok_bot_events SET notified_at=$3 WHERE grant_id=$1 AND event_id=$2", [grant.id, row.event_id, now]);
+        await tx.query(`UPDATE grok_bot_events SET notified_at=$3,wake_sent_at=CASE WHEN $4 THEN $3 ELSE wake_sent_at END
+          WHERE grant_id=$1 AND event_id=$2`, [grant.id, row.event_id, now, sent]);
       }
     } else if (routine.delivery_mode === "polling") {
       // A schedule reads the log itself; nothing is pending a wake.
@@ -519,7 +604,7 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
   /** Neither provider error bodies nor URLs/keys are ever stored or logged. */
   private async failed(tx: SqlExecutor, grantId: string, failures: number): Promise<void> {
     await tx.query(`UPDATE grok_bot_routines SET failures=failures+1,last_error='delivery_unavailable',next_attempt_at=$2,updated_at=$3
-      WHERE grant_id=$1`, [grantId, new Date(this.now().getTime() + Math.min(300_000, 5_000 * 2 ** Math.min(failures + 1, 6))), this.now()]);
+      WHERE grant_id=$1`, [grantId, new Date(this.now().getTime() + Math.min(GROK_ROUTINE_MAX_BACKOFF_MS, 5_000 * 2 ** Math.min(failures + 1, 6))), this.now()]);
   }
 
   /**
@@ -574,7 +659,7 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
     const run = () => {
       if (this.abort?.signal.aborted) return;
       this.active = this.tick(this.abort?.signal).catch(() => console.warn("[grok-routines] scan unavailable")).finally(() => {
-        if (!this.abort?.signal.aborted) { this.timer = setTimeout(run, 5_000); this.timer.unref(); }
+        if (!this.abort?.signal.aborted) { this.timer = setTimeout(run, GROK_ROUTINE_SCAN_INTERVAL_MS); this.timer.unref(); }
       });
     };
     run();
