@@ -140,15 +140,23 @@ export async function readWorkGroups(
   // A direct Reader never applies per-session access, so a team-scoped
   // workspace (docs/team-scoped-sessions.md) reads work groups only through
   // relaygate. An error deciding counts as scoped.
-  if (direct && !sessionAccessConfigured(config) && (await (options.teamScoped?.() ?? Promise.resolve(false)).catch(() => true))) {
-    return workGroupsUnsupported(WORK_GROUPS_TEAM_SCOPED);
-  }
+  const directBlocked = async () => {
+    if (!direct) return false;
+    try {
+      return (await options.teamScoped?.()) !== false;
+    } catch {
+      return true;
+    }
+  };
+  if (await directBlocked()) return workGroupsUnsupported(WORK_GROUPS_TEAM_SCOPED);
   const params = new URLSearchParams();
   if (version === 2) params.set("contract", "2");
   if (cursor !== undefined) params.set("cursor", cursor);
   let read;
   try {
-    read = await readWorkspaceHistory(config, identity, WORK_GROUPS_READER_PATH, params, { allowNotFound: true });
+    read = await readWorkspaceHistory(config, identity, WORK_GROUPS_READER_PATH, params, {
+      allowNotFound: true, requireNestedContractReason: version === 2,
+    });
   } catch (error) {
     if (error instanceof ReadCursorExpiredError) return workGroupsError(409, "stale_cursor");
     if (error instanceof UpstreamError && error.stage === "read") {
@@ -181,5 +189,8 @@ export async function readWorkGroups(
   ) {
     return workGroupsError(502, "upstream_failed");
   }
+  // A workspace can enable team filtering during a read. A direct Reader
+  // cannot enforce that policy, even when the caller is still a member.
+  if (await directBlocked()) return workGroupsUnsupported(WORK_GROUPS_TEAM_SCOPED);
   return { status: 200, body };
 }

@@ -8046,7 +8046,11 @@ paths:
         the `session_access` capability must be on. A direct Reader without
         relaygate and with reader_kind minting disabled can opt in using
         SESSION_READ_DIRECT_WORK_GROUPS=true. This enables only work-group
-        reads and leaves the session_access capability unchanged.
+        reads and leaves the session_access capability unchanged. For a
+        direct Reader, Control checks team sync before the read and again
+        before returning a page. If team sync is active or its setting cannot
+        be verified, both versions return 501 with reason team_scoped_sessions
+        and no page data.
 
         A 200 is the Reader's page as sent. Every error uses
         `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501

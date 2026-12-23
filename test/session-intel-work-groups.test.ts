@@ -5,6 +5,7 @@ import { createServer, type ServerResponse } from "node:http";
 import test, { type TestContext } from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
+import { unsupportedReason } from "../src/sessions/history.js";
 import { readWorkGroups } from "../src/session-intel-work-groups.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
@@ -357,6 +358,52 @@ function pageAfter(during: () => Promise<unknown>, result: ReaderReply = page("p
       (error: unknown) => { response.writeHead(599); response.end(String(error)); });
   };
 }
+
+test("enabling team sync during a direct Reader request drops v1 and v2 pages", async t => {
+  const env = await setup(t);
+  env.config.sessionReadApi.mintReaderKind = false;
+  env.config.directReaderWorkGroups = true;
+  env.config.relaygatePublicUrl = null;
+  for (const [query, fixture] of [["", "page-one"], ["?contract=2&cursor=wg2.next", "v2-d-semantic-labelled"]] as const) {
+    await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: false });
+    env.reply(pageAfter(() => setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: true }), page(fixture)));
+    const answer = await env.get(query);
+    assertError(answer, 501, "unsupported_by_backend", "team_scoped_sessions");
+    assert.equal(answer.raw, JSON.stringify({ error: answer.body.error }));
+  }
+  assert.equal(env.readerCalls().length, 2);
+});
+
+test("direct Reader refuses missing policy checks and a policy outage on recheck", async t => {
+  const env = await setup(t);
+  env.config.sessionReadApi.mintReaderKind = false;
+  env.config.directReaderWorkGroups = true;
+  env.config.relaygatePublicUrl = null;
+  const identity = { userId: env.org.owner.id, organizationId: env.org.id, workspaceId: env.alpha.id,
+    callerToken: env.pair.accessToken, role: "owner", readerKind: "device" } as const;
+  const missing = await readWorkGroups(env.config, identity, undefined, 2);
+  assert.equal(missing.status, 501);
+  assert.equal(env.calls.length, 0);
+  let probes = 0;
+  env.reply(page("v2-d-semantic-labelled"));
+  const failed = await readWorkGroups(env.config, identity, undefined, 2, {
+    teamScoped: async () => {
+      if (++probes === 2) throw new Error("policy lookup failed");
+      return false;
+    },
+  });
+  assert.equal(failed.status, 501);
+  assert.equal(probes, 2);
+  assert.equal(env.readerCalls().length, 1);
+});
+
+test("ordinary History 501 reasons retain their precedence outside v2 negotiation", async () => {
+  for (const body of [{ reason: "param_contract" }, { error: { code: "param_contract" } }]) {
+    assert.equal(await unsupportedReason(Response.json(body, { status: 501 })), "param_contract");
+  }
+  const mixed = { reason: "other", error: { code: "unsupported_by_backend", reason: "param_contract" } };
+  assert.equal(await unsupportedReason(Response.json(mixed, { status: 501 })), "other");
+});
 
 test("a member removed while the read is in flight gets the usual 403 and none of the page", async (t) => {
   const env = await setup(t);

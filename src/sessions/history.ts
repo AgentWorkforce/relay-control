@@ -183,13 +183,13 @@ export async function upstreamReadFailure(response: Response, signal?: AbortSign
   );
 }
 
-export async function unsupportedReason(response: Response, signal?: AbortSignal): Promise<string> {
+export async function unsupportedReason(response: Response, signal?: AbortSignal, requireNestedContractReason = false): Promise<string> {
   const body: unknown = await response.json().catch((error: unknown) => {
     if (signal && readTimedOut(error, signal)) throw new UpstreamError("read", undefined, undefined, true);
     return null;
   });
   const reason = readErrorReason(body, response.status);
-  if (response.status !== 501) return reason;
+  if (!requireNestedContractReason || response.status !== 501) return reason;
   if (isRecord(body) && isRecord(body.error) &&
     body.error.code === UNSUPPORTED_BY_BACKEND && body.error.reason === "param_contract") {
     return "param_contract";
@@ -231,7 +231,7 @@ export async function readWorkspaceHistory(
   identity: HistoryIdentity,
   path: string,
   params: URLSearchParams,
-  options: { allowNotFound?: boolean; agentFilter?: boolean } = {},
+  options: { allowNotFound?: boolean; agentFilter?: boolean; requireNestedContractReason?: boolean } = {},
 ): Promise<HistoryRead> {
   const query = new URLSearchParams(params);
   query.delete("workspace");
@@ -271,7 +271,7 @@ export async function readWorkspaceHistory(
     }
     if (response.status === 501) {
       // json() consumes the body (or fails, which releases it).
-      return { status: "unsupported", reason: await unsupportedReason(response, signal) };
+      return { status: "unsupported", reason: await unsupportedReason(response, signal, options.requireNestedContractReason) };
     }
     if (response.status === 400 && options.agentFilter) {
       const code = await unsupportedReason(response, signal);
