@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { TaskGithub } from "../mcp/relay-task-github.js";
 import { redactShareText } from "../sessions/share-egress.js";
 import { scrubText } from "../telemetry/technical-foul-scrub.js";
-import { githubInput, readWatchPage, REVIEW_FOLLOWUPS } from "./github.js";
+import { graphRef, githubInput, readWatchPage, REVIEW_FOLLOWUPS } from "./github.js";
 
 type WatchScope = { workspaceId: string; repo: string; repoId: string; workflow: "pulls" | "branches" };
 export type WatchCursor = { after?: string };
@@ -18,6 +18,10 @@ export type WatchItem = {
   requested: string[];
   reviewDecision?: string | null;
   verdicts?: string[];
+  /** Only the merge-train:hold label. Unknown for incomplete or historical observations. */
+  mergeHold?: boolean | null;
+  /** Absent on branches, legacy observations and unverified snapshots. */
+  isDraft?: boolean;
   unresolved: number | null;
   stale: boolean | null;
   /** This exact branch tip is already contained in main. */
@@ -29,12 +33,7 @@ export type WatchItem = {
 export type WatchScan = { items: WatchItem[]; next: WatchCursor; wrapped: boolean; errors: string[] };
 
 const sha = githubInput.shape.sha.unwrap();
-// Observed refs are returned as untrusted evidence, never used to build a
-// request URL. Keep caller-selectable request paths on their narrower schema.
-const ref = z.string().min(1).max(1024).refine(value =>
-  !/[\x00-\x20\x7f~^:?*\[\\]/u.test(value) && !value.includes("..") &&
-  !value.includes("@{") && !value.endsWith(".") &&
-  value.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock")));
+const ref = graphRef;
 export const watchRef = ref;
 const cursorValue = githubInput.shape.cursor.unwrap();
 const oid = z.object({ oid: sha });
@@ -48,7 +47,7 @@ const pull = z.object({
   number: githubInput.shape.number.unwrap(), state: z.literal("OPEN"),
   headRefName: ref, headRefOid: sha, baseRefOid: sha, isDraft: z.boolean(),
   mergeStateStatus: z.string(), mergeable: z.string(), reviewDecision: z.string().nullable(),
-  commits: z.unknown(), reviewRequests: z.unknown(), latestOpinionatedReviews: z.unknown(), reviewThreads: z.unknown(),
+  labels: z.unknown(), commits: z.unknown(), reviewRequests: z.unknown(), latestOpinionatedReviews: z.unknown(), reviewThreads: z.unknown(),
 });
 const branch = z.object({ prefix: z.literal("refs/heads/"), name: ref, target: oid.passthrough(), compare: z.unknown() });
 const compare = z.object({
@@ -109,9 +108,28 @@ function checks(raw: unknown, head: string, errors: string[]): Pick<WatchItem, "
   return { ci, failedChecks: unique(failedChecks) };
 }
 
+// Preserve a positive match even if the connection is incomplete. Never
+// persist arbitrary label names or infer clearance from missing pages.
+function mergeHoldEvidence(raw: unknown): boolean | null {
+  const labels = page.extend({ totalCount: z.number().int().nonnegative() }).safeParse(raw);
+  if (!labels.success) return null;
+  const { nodes, totalCount, pageInfo } = labels.data;
+  const names = new Set<string>();
+  for (const row of nodes) {
+    const parsed = z.object({ name: label }).safeParse(row);
+    if (!parsed.success) continue;
+    const name = parsed.data.name.toLowerCase();
+    if (name === "merge-train:hold") return true;
+    names.add(name);
+  }
+  return !pageInfo.hasNextPage && nodes.length === totalCount && names.size === totalCount ? false : null;
+}
+
 function pullItem(raw: unknown, errors: string[]): WatchItem {
   const p = pull.parse(raw);
   const head = p.headRefOid;
+  const mergeHold = mergeHoldEvidence(p.labels);
+  if (mergeHold === null) errors.push("labels_unverified");
   const last = tip.safeParse(p.commits);
   const result = checks(last.data?.nodes[0].commit, head, errors);
   const requested = unique(rows(p.reviewRequests, reviewer, errors, "requests").map(({ requestedReviewer: r }) =>
@@ -125,11 +143,11 @@ function pullItem(raw: unknown, errors: string[]): WatchItem {
   const stale = p.mergeStateStatus === "UNKNOWN" ? null : ["BEHIND", "DIRTY"].includes(p.mergeStateStatus);
   return {
     key: "pull:" + p.number, number: p.number, branch: p.headRefName, head, base: p.baseRefOid, ...result,
-    reviewDecision: p.reviewDecision,
+    mergeHold, isDraft: p.isDraft, reviewDecision: p.reviewDecision,
     // Keep repeated verdicts (two approvals on one head) but ignore API ordering.
     verdicts: reviews.map(r => r.state + "@" + (r.commit?.oid ?? "unknown")).sort(),
     requested, unresolved, stale, errors: unique(errors),
-    ready: !errors.length && result.ci === "passing" && approved && !requested.length && unresolved === 0
+    ready: mergeHold === false && !errors.length && result.ci === "passing" && approved && !requested.length && unresolved === 0
       && !p.isDraft && p.mergeable === "MERGEABLE" && p.mergeStateStatus === "CLEAN",
   };
 }

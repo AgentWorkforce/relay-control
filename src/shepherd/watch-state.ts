@@ -4,10 +4,12 @@ import { z } from "zod";
 import { hashSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import type { ShepherdBinding } from "./bindings.js";
-import { invalidateWatchedHeads, watchReasons } from "./ledger.js";
-import type { WatchCursor, WatchScan } from "./watch.js";
+import { requireDispatchWriter } from "./effect-fence.js";
+import { invalidateWatchedHeads, lockLedger, watchReasons } from "./ledger.js";
+import type { WatchCursor, WatchItem, WatchScan } from "./watch.js";
 
 export const watchInput = z.strictObject({
+  expectedGeneration: z.string().regex(/^(0|[1-9][0-9]{0,18})$/).optional(),
   offset: z.number().int().min(0).max(1000000).optional(),
   since: z.string().datetime({offset:true}).optional(),
 });
@@ -28,25 +30,37 @@ export async function checkpoint(tx:SqlExecutor,b:ShepherdBinding) {
 
 export async function observations(tx:SqlExecutor,b:ShepherdBinding,input:unknown) {
   if (!b.workflow) return {error:"watch_disabled"};
-  const {since,offset=0}=watchInput.parse(input);
+  const {since,offset=0,expectedGeneration}=watchInput.parse(input);
+  // Bound reads and reconciliation commits hold the grant lock. A later
+  // page must start over if an intervening batch changed the order.
   const state=await checkpoint(tx,b);
-  const rows=(await tx.query(`SELECT ref_key,verified_at,changed_at,evidence
+  const generation=state?.generation??null;
+  if (expectedGeneration !== undefined && expectedGeneration !== generation)
+    return {error:"watch_generation_changed",guidance:"Discard earlier pages and restart from shepherd_status."};
+  const rows=(await tx.query(`SELECT ref_key,verified_at,changed_at,
+      CASE WHEN $4='pulls' AND NOT (evidence ? 'terminal') AND (
+        (evidence->'mergeHold') IS DISTINCT FROM 'false'::jsonb OR (evidence->'isDraft') IS DISTINCT FROM 'false'::jsonb)
+        THEN evidence || '{"ready":false}'::jsonb ELSE evidence END AS evidence
     FROM shepherd_observations WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4
       AND ($5::timestamptz IS NULL OR changed_at >= $5)
     ORDER BY changed_at DESC,ref_key LIMIT 21 OFFSET $6`,[...scope(b),since??null,offset])).rows;
-  return { workflow:b.workflow,lastAttempt:state?.checked_at??null,lastComplete:state?.completed_at??null,
+  return { workflow:b.workflow,generation,lastAttempt:state?.checked_at??null,lastComplete:state?.completed_at??null,
     fault:state?.fault??null,items:rows.slice(0,20),nextOffset:rows.length>20?offset+20:null,
     closures:b.workflow==="pulls" && state?.closures ? {
       checkedFrom:new Date(state.closures.from), checkedBefore:new Date(state.closures.since),
       partial:!!state.closures.pending || !!state.closures.lagging || !!state.fault,
     } : undefined,
-    guidance:"Historical observations only. An absent ref is not a closure. Recheck head and live evidence before acting. A candidate never grants approval." };
+    guidance:"Historical observations only. An absent ref is not a closure. Missing or null isDraft or mergeHold means unknown. mergeHold=false excludes only the merge-train:hold label. Recheck all holds and live evidence. A candidate never grants approval." };
 }
 
 export type WatchBatch = { stagingCiIntake?:string; closures?:ClosureBatch;prior?:Checkpoint;scan:WatchScan;startedAt?:Date;cycleStartedAt?:Date };
 // Must be called under the current grant and subscription lock. Compare the
 // persisted generation to discard late results from competing replicas.
 export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior,scan,closures,stagingCiIntake,startedAt=now,cycleStartedAt=startedAt}:WatchBatch) {
+  if (b.writerEpoch !== undefined) {
+    await lockLedger(tx,b);
+    await requireDispatchWriter(tx,b);
+  }
   const keys=scope(b);
   await tx.query(`INSERT INTO shepherd_watch(workspace_id,user_id,repo_id,workflow)
     VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,keys);
@@ -162,6 +176,41 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   }
   const closed=valid.filter(item=>item.terminal && changed.includes(item.key))
     .map(({number,head,terminal})=>({number,head,...terminal}));
+  // An unrelated partial connection cannot lift or hide a PR label hold.
+  // Carry only negative evidence forward. Never refresh the prior head, CI
+  // or verification timestamp, and never supersede a terminal observation.
+  if (b.workflow==="pulls" && fault!=="shepherd_repo_denied") {
+    const partial = scan.items.filter(i=>i.errors.length && i.mergeHold!==false &&
+      i.number && i.key==="pull:"+i.number && !valid.some(v=>!v.terminal && v.key===i.key));
+    if (partial.length) {
+      const records=partial.map(item=>{
+        const block:WatchItem={key:item.key,number:item.number,branch:item.branch,head:item.head,base:item.base,
+          ci:"unknown",failedChecks:[],requested:[],unresolved:null,stale:null,ready:false,
+          mergeHold:item.mergeHold??null,errors:["partial_label_observation"]};
+        return {ref_key:item.key,fingerprint:hashSecret(JSON.stringify(block)),evidence:{...block,lastBlockedAt:+now}};
+      });
+      const rows=await tx.query<{evidence:WatchItem;changed:boolean}>(`INSERT INTO shepherd_observations AS o
+          (workspace_id,user_id,repo_id,workflow,ref_key,verified_at,changed_at,fingerprint,evidence)
+        SELECT $1,$2,$3,$4,r.ref_key,$5,$5,r.fingerprint,r.evidence
+        FROM jsonb_to_recordset($6::jsonb) AS r(ref_key text,fingerprint text,evidence jsonb)
+        ON CONFLICT(workspace_id,user_id,repo_id,workflow,ref_key) DO UPDATE SET
+          changed_at=CASE WHEN o.evidence ? 'terminal' AND
+            (o.evidence->'mergeHold'='true' OR o.evidence->'mergeHold'=EXCLUDED.evidence->'mergeHold')
+            THEN o.changed_at WHEN o.fingerprint<>EXCLUDED.fingerprint THEN EXCLUDED.changed_at ELSE o.changed_at END,
+          fingerprint=CASE WHEN o.evidence ? 'terminal' THEN o.fingerprint ELSE EXCLUDED.fingerprint END,
+          evidence=o.evidence || jsonb_build_object(
+            'mergeHold',CASE WHEN o.evidence->'mergeHold'='true' THEN 'true'::jsonb ELSE EXCLUDED.evidence->'mergeHold' END,
+            'ready',false,'lastBlockedAt',EXCLUDED.evidence->'lastBlockedAt') ||
+            CASE WHEN o.evidence ? 'terminal' THEN '{}'::jsonb
+              ELSE jsonb_build_object('errors',EXCLUDED.evidence->'errors') END
+        RETURNING evidence, changed_at=$5 AS changed`,
+        [...keys,now,JSON.stringify(records)]);
+      for (const row of rows.rows) if (row.changed && !changed.includes(row.evidence.key)) changed.push(row.evidence.key);
+      // Only invalidate. Preserve the task head and never take approval,
+      // CI or closure evidence from an incomplete observation.
+      await invalidateWatchedHeads(tx,b,"pulls",rows.rows.map(({evidence})=>({...evidence,errors:[]})),startedAt,now,"labels_only");
+    }
+  }
   if (closed.length) return {fault,changed:changed.slice(0,20),closed:closed.slice(0,20),count:changed.length,wrapped:scan.wrapped};
   // Do not page the user for each old review branch during initial inventory.
   if(!prior?.completed_at && !fault && !scan.wrapped) return;

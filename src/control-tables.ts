@@ -161,6 +161,8 @@ export const CONTROL_TABLES: readonly string[] = [
   "shepherd_wake_sessions",
   "shepherd_claims",
   "shepherd_memories",
+  "relay_workload_access",
+  "relay_workloads",
   "relaycast_rekey_backups",
   "remote_agent_connections",
   "replica_deliveries",

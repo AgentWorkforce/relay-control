@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { parse } from "yaml";
+import { shardArgs } from "../scripts/node-test-shard.js";
 
 const workflow = parse(readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"));
 const trusted = "github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork";
@@ -209,14 +210,39 @@ test("docs-only classification of a main push compares with the newest successfu
 test("parallel Node shards cover the full npm test command exactly once", () => {
   const job = workflow.jobs.tests;
   const shards: string[] = job.strategy.matrix.shard;
-  assert.ok(shards.length > 1);
+  assert.equal(shards.length, 11);
   assert.deepEqual(shards, shards.map((_, i) => (i + 1) + "/" + shards.length));
   assert.equal(job.strategy["fail-fast"], false);
   assert.equal(job["runs-on"], workflow.jobs.verify["runs-on"]);
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const command = job.steps.find((step: { name: string }) => step.name === "Test").run;
-  assert.ok(command.includes("--test-shard=${{ matrix.shard }} test/*.test.ts"));
-  assert.equal(command.replace("--test-shard=${{ matrix.shard }} ", ""), pkg.scripts.test);
+  assert.equal(command, "node --import tsx scripts/node-test-shard.ts ${{ matrix.shard }} test/*.test.ts");
+  const files = readdirSync(new URL("./", import.meta.url))
+    .filter(name => !name.startsWith(".") && name.endsWith(".test.ts")).map(name => "test/" + name);
+  for (const input of [files, [...files, "test/new suite.test.ts"]]) {
+    const all = shards.flatMap(shard => {
+      const args = shardArgs(shard, input);
+      assert.deepEqual(args, shardArgs(shard, [...input].reverse()));
+      const first = args.findIndex(arg => arg.startsWith("test/"));
+      assert.ok(first > 0);
+      assert.equal(args[0], "--liftoff-only");
+      assert.equal(["node", ...args.slice(1, first), "test/*.test.ts"].join(" "), pkg.scripts.test);
+      return args.slice(first);
+    });
+    assert.deepEqual(all.sort(), [...input].sort());
+  }
+});
+
+test("weighted shards separate expensive suites and reject invalid ranges", () => {
+  const files = ["test/connect.test.ts", "test/new.test.ts", "test/owner-delegates.test.ts"];
+  for (const shard of ["1/2", "2/2"]) {
+    assert.equal(shardArgs(shard, files).filter(file => file === files[0] || file === files[2]).length, 1);
+  }
+  assert.throws(() => shardArgs("1/2", [...files, files[0]!]), /unique/);
+  assert.throws(() => shardArgs("1/2", [...files, "--test-only"]), /unique/);
+  for (const shard of ["", "1/0", "0/2", "3/2", "1/4", "1/2-extra"]) {
+    assert.throws(() => shardArgs(shard, files), /nonempty Node test shard/);
+  }
 });
 
 test("Control parity checks out the Cloud adapter by full commit hash", () => {
@@ -244,4 +270,33 @@ test("cloud import scope survives deleted base refs and runs on missing history"
   assert.equal(decide(sha, "src/config.ts"), "run=true");
   assert.equal(decide("b".repeat(40), "docs/guide.md"), "run=true");
   assert.equal(decide("", "docs/guide.md"), "run=true");
+});
+
+test("parity uses the committed Control engine and restores Node 22 for Cloud", t => {
+  const { steps } = parse(readFileSync(new URL("../.github/workflows/owner-inbox-parity.yml", import.meta.url), "utf8")).jobs.parity;
+  const i = steps.findIndex((step: { id?: string }) => step.id === "control_runtime");
+  assert.ok(i > 0);
+  const change = (version: number | string) => ({
+    uses: "actions/setup-node@v4", if: "steps.control_runtime.outputs.use24 == 'true'", with: { "node-version": version },
+  });
+  assert.deepEqual(steps[i + 1], change(">=24.5.0 <25"));
+  assert.match(steps[i + 2].run, /cd "\$CONTROL_DIR"/);
+  assert.deepEqual(steps[i + 3], change(22));
+  assert.match(steps[i + 4].run, /cd "\$CLOUD_DIR"/);
+  const dir = mkdtempSync(join(tmpdir(), "control-runtime-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const output = join(dir, "result");
+  function select(engine: string, locked = engine) {
+    writeFileSync(output, "");
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ engines: { node: engine } }));
+    writeFileSync(join(dir, "package-lock.json"), JSON.stringify({ packages: { "": { engines: { node: locked } } } }));
+    const result = spawnSync("bash", ["-ec", steps[i].run], {
+      env: { PATH: process.env.PATH, CONTROL_DIR: dir, GITHUB_OUTPUT: output },
+    });
+    return [result.status, readFileSync(output, "utf8").trim()];
+  }
+  assert.deepEqual(select(">=22"), [0, "use24=false"]);
+  assert.deepEqual(select(">=24.5.0"), [0, "use24=true"]);
+  assert.deepEqual(select(">=24.5.0", ">=22"), [1, ""]);
+  assert.deepEqual(select(">=24"), [1, ""]);
 });

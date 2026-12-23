@@ -138,6 +138,16 @@ test("the intake parses only the RFC's fields, with Idempotency-Key equal to eve
   reject({ ...good, source: "backfill" });
   reject({ ...good, accepted_at: "2026-12-21 10:00:00" });
   reject({ ...good, accepted_at: "2026-12-21T10:00:00+01:00" });
+  // JavaScript represents year zero, but PostgreSQL has no year zero.
+  reject({ ...good, accepted_at: "0000-01-01T00:00:00Z" });
+  // Impossible calendar dates and times: PostgreSQL rejects them, so the intake must answer 422 first.
+  for (const accepted_at of ["2026-02-30T00:00:00Z", "2026-02-29T00:00:00Z", "2026-04-31T00:00:00Z", "2026-13-01T00:00:00Z",
+    "2026-00-10T00:00:00Z", "2026-12-00T00:00:00Z", "2026-12-21T24:00:00Z", "2026-12-21T10:60:00Z", "2026-12-21T10:00:60Z"]) {
+    reject({ ...good, accepted_at });
+  }
+  for (const accepted_at of ["0001-01-01T00:00:00Z", "2028-02-29T00:00:00Z", "2026-12-31T23:59:59.999999999Z", "2026-01-01T00:00:00Z"]) {
+    assert.ok(!("status" in parseSessionCreated(JSON.stringify({ ...good, accepted_at }), good.event_id)), accepted_at);
+  }
   reject({ ...good, attribution: "verified", creator_user_id: null });
   reject({ ...good, workspace_id: "" });
   const { harness: _drop, ...missing } = good;

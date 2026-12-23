@@ -558,7 +558,7 @@ for (const failure of ["send outcome", "receipt bookkeeping"] as const) test(`wa
   assert.equal((await f.reconciler.runOnce(f.clock()))[0]!.health, "wake_stalled");
 });
 
-test("wake-only identity pins require unique observer identities and exact subscription pins", () => {
+test("wake-only identity pins require distinct identities and exact subscription pins", () => {
   const row = { workspaceId: randomUUID(), userId: randomUUID(), grantId: randomUUID(), participantId: randomUUID(),
     identityId: randomUUID(), agentId: "first", agentName: "first", repo: "org/one", repoId: "1",
     wakeSubscriptionIds: ["sub_" + "1".repeat(32)], wakeOnlyIdentityId: randomUUID() };
@@ -625,6 +625,74 @@ test("wake History stays off without a pin and a failed enqueue cannot undo a ve
   await f.get(next.alias, "fresh-wake");
   await f.deny("other", "get_event", { eventId: next.alias });
   assert.equal((await f.database.query("SELECT 1 FROM shepherd_history_outbox")).rows.length, 0);
+});
+
+test("secondary lookup independently enforces the named pin and fenced lead epoch", async t => {
+  const f = await secondaryFixture(t);
+  const { wakeTool } = await import("../src/mcp/chatgpt-events/shepherd-wake.js");
+  const service = new ChatEvents(f.database, KEYRING, f.clock, true, undefined, f.shepherds);
+  const { alias } = await f.deliver("secondary proof");
+
+  // Exercise lookup directly. The RPC router and configuration parser
+  // normally reject these cases before the grant-locked lookup sees them.
+  const read = async (name: string, id: string) => {
+    const context = { oauth: await f.connection(), workspace: { relaycastWorkspaceId: f.messaging.relayWorkspaceId } };
+    const session = secondaryHash(name);
+    assert.ok(session);
+    return wakeTool(service, context as Parameters<typeof wakeTool>[1], session,
+      "get_event", { eventId: alias }, false, { kind: "secondary", id });
+  };
+  // An unfenced lead and observer share the unversioned audience. The
+  // exact pin and proof alone must not suffice for an unfenced lead.
+  f.binding.mode = "lead";
+  assert.equal((await read("secondary", f.pin)).isError, true);
+
+  // A different live named session for the same participant also has a
+  // valid grant, but it is not the configured automation transport.
+  f.binding.mode = "observe";
+  const other = randomUUID();
+  await f.database.query(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
+    SELECT $1, grant_id, $2, participant_id, now(), now() FROM mcp_chat_identities WHERE id=$3`,
+    [other, secondaryHash("another-secondary"), f.binding.identityId]);
+  assert.equal((await read("another-secondary", other)).isError, true);
+  const allowed = await read("secondary", f.pin);
+  assert.ok(allowed.structuredContent && "data" in allowed.structuredContent);
+  assert.equal(allowed.structuredContent.data.text, "secondary proof");
+});
+
+test("fenced lead secondary can only read its exact current wake, even with prior reply consent", async t => {
+  const f = await secondaryFixture(t);
+  const old = await f.deliver("observer callback");
+  f.binding.mode = "lead";
+  f.binding.writerEpoch = "1";
+  await f.deny("secondary", "get_event", { eventId: old.alias });
+  const { alias, canonical, reply } = await f.deliver("lead callback");
+  const before = f.world.messages.size;
+  await f.deny("peer", "get_event", { eventId: alias });
+  await f.deny("secondary", "get_event", { eventId: canonical });
+  f.binding.wakeOnlyIdentityId = randomUUID();
+  await f.deny("secondary", "get_event", { eventId: alias });
+  f.binding.wakeOnlyIdentityId = f.pin;
+  const event = await f.get(alias, "secondary");
+  assert.equal(event.data.text, "lead callback");
+  assert.equal(event.replyMode, "notes-only");
+  assert.equal(event.trustedSender, false);
+  assert.equal(event.wakeReply, undefined);
+  await f.deny("work", "get_event", { eventId: alias });
+  await f.deny("secondary", "send_relay_message", { ...reply, automatic_event_id: event.eventId });
+  await f.deny("secondary", "send_relay_message", { to: "test-peer", text: "manual" });
+  await f.deny("secondary", "triage_shepherd_event", { eventId: event.eventId });
+  await f.deny("secondary", "shepherd_ledger", { action: "list" });
+  await f.deny("secondary", "shepherd_worker", { action: "status", taskId: randomUUID(), revision: 0 });
+  for (const name of ["get_recent_events", "shepherd_status", "list_relay_identities"])
+    await f.deny("secondary", name, {});
+  assert.equal(f.world.messages.size, before);
+  const [row] = (await f.database.query(
+    "SELECT wake_read_at, wake_reply_reserved_at FROM mcp_chat_events WHERE id=$1", [canonical])).rows;
+  assert.ok(row!.wake_read_at);
+  assert.equal(row!.wake_reply_reserved_at, null);
+  f.binding.writerEpoch = "2";
+  await f.deny("secondary", "get_event", { eventId: alias });
 });
 
 test("rotating shepherd wake accepts only one pinned secondary proof with no interactive access", async t => {

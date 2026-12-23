@@ -210,8 +210,11 @@ export async function providerFixture(t: test.TestContext, postgresUrl?: string)
   const sub = (name: string, args: Record<string, unknown>, path: string, session?: string) => f.rpc("events/subscribe",
     { name, arguments: args, delivery: { url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET } }, session);
   const post = async (body: object): Promise<[number, unknown]> => {
+    // Simulated outages can leave the local socket idle between provider
+    // deliveries. Close after each POST so a stale socket cannot reset the
+    // next request. Never retry a potentially accepted delivery.
     const response = await fetch(f.base + PROVIDER_EVENTS_PATH, { method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` }, body: JSON.stringify(body) });
+      headers: { connection: "close", "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` }, body: JSON.stringify(body) });
     return [response.status, await response.json()];
   };
   return { ...f, sub, post };

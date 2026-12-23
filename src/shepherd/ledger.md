@@ -1,5 +1,11 @@
 # Repo shepherd ledger
 
+For the offline [writer fence rehearsal](../../docs/shepherd-effect-fence.md),
+a configured `writerEpoch` disables manual dispatch, caller-supplied delivery
+receipts, `check.followedUp` and all native worker operations. Keep these
+bindings off live systems. Only server-verified follow-ups on existing
+assignment threads are eligible in that rehearsal.
+
 `relay_tasks` is the workspace task tree. Each managed task has one
 `shepherd_tasks` extension for work identity, checkpoints and workflow state.
 Keep task titles, expected outcomes, next steps and results suitable for
@@ -273,3 +279,35 @@ is the last observed failure, not proof of current CI status. A recorded
 event cannot open another item after closure. No body, branch text, sender, proof or private
 event ID is copied. Wake access grants no general ledger operations, launches,
 assignments or provider writes.
+
+### PR label evidence
+
+For open pull requests, `shepherd_changes` reports `mergeHold`. True means GitHub
+returned the label `merge-train:hold`. False excludes only that label at scan
+time. A null or absent field means unknown. The scanner examines up to 50
+labels and stores no label text. An incomplete page can establish a hold but
+cannot clear one. Held or unknown labels exclude readiness candidates.
+An observed block invalidates readiness for the matching open review. A later
+clear scan cannot restore an earlier acceptance. Check the exact live head,
+other holds, approval scope and required checks separately before landing.
+
+### Unread GitHub review alerts
+
+A delivered callback can expire unread. On a pinned PR workflow the first
+reconciliation pass groups these stalls by PR, review or comment kind and
+GitHub object ID, including discussion after a merge. Each ten-minute interval
+can produce one observation-only alert with up to 40 references. An edit
+supersedes the prior version of the same object. Synthetic alerts carry no
+original text or callback proof. A reference can appear once more after
+30 minutes only if the original summary was delivered and expired unread on
+the current pinned route. First reports take priority. A read summary, a
+pending send and an uncertain delivery do not produce another notification.
+Keep the ten-minute minimum between batches even if a sweep starts early.
+The receipt hashes in retained alerts mean the references were queued. They
+do not establish that a human or chat read or resolved them.
+
+Use the pinned GitHub reader to inspect current reviews, inline comments or
+issue comments by ID and verify thread disposition separately. If a record
+has changed or disappeared, record the uncertainty. Never infer approval or
+replay a message from an alert. No historical content is reconstructed after
+journal retention or subscription removal.

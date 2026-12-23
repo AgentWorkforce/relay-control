@@ -1,5 +1,9 @@
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
+import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
+import type { WagIntrospectionCredentials } from "./wag/introspection-credentials.js";
+import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
+import type { WorkloadRevocation } from "./wag/store.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -493,6 +497,10 @@ export function createApp(input: {
    * the config, and null while SESSION_AUDIENCE_FENCES_ENABLED is off.
    */
   sessionAudienceEngine?: AudienceEngine | null;
+  workloadOAuth?: WagOAuth;
+  workloadIntrospectionCredentials?: WagIntrospectionCredentials;
+  workloadSpawnBroker?: WagSpawnBroker;
+  revokeWorkloadSpawn?: (input: WorkloadRevocation) => Promise<boolean>;
   config: SelfhostConfig;
   store: ControlPlaneStore;
   flows?: FlowsStore | (() => FlowsStore);
@@ -1062,6 +1070,7 @@ export function createApp(input: {
     },
   }) : null;
   const DESKTOP_MCP_RATE = { limit: 30, windowMs: 60_000 };
+  const WORKLOAD_REVOKE_RATE = { limit: 60, windowMs: 60_000 };
   const AGENT_NAMES_RATE = { limit: 60, windowMs: 60_000 };
   function rateLimit(
     response: ServerResponse,
@@ -2506,6 +2515,30 @@ export function createApp(input: {
       return;
     }
 
+    const workloadOAuth = input.workloadOAuth;
+    if (workloadOAuth) {
+      const metadata = method === "GET" ? workloadOAuth.metadata(publicPath) : null;
+      if (metadata) return json(response, 200, metadata);
+      if (method === "POST" && publicPath === workloadOAuth.tokenPath) {
+        if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/x-www-form-urlencoded") {
+          request.resume();
+          return json(response, 400, workloadOAuthError("invalid_request"), true);
+        }
+        const quota = limiter.consume(`workload-exchange:${request.socket.remoteAddress ?? "unknown"}`, 300, 60_000);
+        if (!quota.allowed) {
+          request.resume();
+          return json(response, 429, { error: "temporarily_unavailable" }, true);
+        }
+        const form = new URLSearchParams(await bodyText(request, MAX_WAG_FORM_BYTES));
+        try {
+          const result = await workloadOAuth.token(form);
+          return json(response, "error" in result ? 400 : 200, result, true);
+        } catch {
+          return json(response, 503, { error: "temporarily_unavailable" }, true);
+        }
+      }
+    }
+
     // The sessions pipeline and relayfile verify relaycontrol access tokens here.
     // Internal only: never reachable through the /cloud alias.
     if (method === "POST" && publicPath === HISTORY_CHECK) {
@@ -2516,7 +2549,7 @@ export function createApp(input: {
     if (method === "POST" && publicPath === INTROSPECT_PATH) {
       const outcome = await handleIntrospection(
         config, store, request, undefined, admin?.apiTokens, flowRelayfileCredentials, relayLaunchCredentialStore, introspectionHold,
-        relayHostedCredentialStore,
+        relayHostedCredentialStore, input.workloadOAuth?.authority, input.workloadIntrospectionCredentials,
       );
       if (outcome.status === 200) json(response, 200, outcome.body, true);
       else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);
@@ -2564,6 +2597,69 @@ export function createApp(input: {
       requestObject,
       json,
     })) {
+      return;
+    }
+
+    if (method === "POST" && publicPath === WORKLOAD_GRANT_PATH && input.workloadSpawnBroker && relayNodeCredentialStore) {
+      const token = bearer(request);
+      const principal = token ? await apiTokens.authenticateRelayNode(token) : null;
+      if (!principal) {
+        request.resume();
+        return json(response, 401, { error: "token_invalid" }, true);
+      }
+      rateLimit(response, `workload-grant:${principal.tokenId}`, RELAY_NODE_RATE_LIMIT, "rate_limited", "Workload grant rate limited");
+      if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+        request.resume();
+        return json(response, 415, { error: "unsupported_media_type" }, true);
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(await bodyText(request, 4096));
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        return json(response, 400, { error: "invalid_request" }, true);
+      }
+      try {
+        const result = await input.workloadSpawnBroker(principal, relayNodeCredentialStore, body);
+        return json(response, result.status, result.body, true);
+      } catch (error) {
+        console.warn("[selfhost-api] workload grant unavailable", error instanceof TypeError ? "TypeError" : "Error");
+        return json(response, 503, { error: "temporarily_unavailable" }, true);
+      }
+    }
+
+    const workloadSpawn = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/workloads\/by-spawn\/([^/]+)$/);
+    if (workloadSpawn && method === "DELETE" && input.revokeWorkloadSpawn) {
+      const header = bearer(request);
+      if (!header && !(publicPath.startsWith("/cloud/") && controlSessionToken(request.headers.cookie))) {
+        throw new HttpError(401, "unauthorized", "Authentication required");
+      }
+      if (!header && !cookieDeleteAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      // Session authentication supplies the current workspace and role. The
+      // Relaycast-key reader can provision a binding, which a revoke never needs.
+      const auth = await authenticate(request);
+      if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
+      const { principal } = auth;
+      if (principal.workspaceId !== workloadSpawn[0]!) {
+        throw new HttpError(404, "workspace_not_found", "Workspace not found");
+      }
+      if (principal.role !== "owner" && principal.role !== "admin") {
+        throw new HttpError(403, "forbidden", "Workspace admin role required");
+      }
+      if (!principal.scopes.includes(ACCOUNT_SCOPE) || principal.pendingHandoff || principal.handoff || principal.provisionedByTokenId || principal.nonPersonalSignIn) {
+        throw new HttpError(403, "insufficient_scope", "A human account session is required to revoke workload authorization");
+      }
+      rateLimit(response, `workload-revoke:${principal.workspaceId}:${principal.userId}`, WORKLOAD_REVOKE_RATE, "rate_limited", "Workload revocation rate limited");
+      const spawnId = workloadSpawn[1]!;
+      if (!isUuid(spawnId) || !await input.revokeWorkloadSpawn({
+        workspaceId: principal.workspaceId, organizationId: principal.organizationId, actorUserId: principal.userId, spawnId,
+      })) {
+        throw new HttpError(404, "workload_not_found", "Workload spawn not found");
+      }
+      response.writeHead(204, { "cache-control": "no-store" });
+      response.end();
       return;
     }
 
