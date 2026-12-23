@@ -4,7 +4,11 @@ set -euo pipefail
 lane=$1
 jobs=$2
 [[ $(id -u) = 1000 && $PWD = /work && $jobs =~ ^[1-8]$ ]]
-[[ $(node --version) = v22.* ]]
+# The trusted host maps the committed engine to a fixed expression before
+# either lane starts. Check the operator-selected image before extraction.
+runtime=$(node --version)
+[[ $runtime =~ ${REVIEW_NODE_PATTERN:?} ]] || exit 1
+unset REVIEW_NODE_PATTERN
 mkdir /work/home /work/source /work/npm
 cp -R /opt/review-npm/_cacache /work/npm/
 cd /work/source

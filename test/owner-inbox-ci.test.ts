@@ -270,3 +270,32 @@ test("cloud import scope survives deleted base refs and runs on missing history"
   assert.equal(decide("b".repeat(40), "docs/guide.md"), "run=true");
   assert.equal(decide("", "docs/guide.md"), "run=true");
 });
+
+test("parity uses the committed Control engine and restores Node 22 for Cloud", t => {
+  const { steps } = parse(readFileSync(new URL("../.github/workflows/owner-inbox-parity.yml", import.meta.url), "utf8")).jobs.parity;
+  const i = steps.findIndex((step: { id?: string }) => step.id === "control_runtime");
+  assert.ok(i > 0);
+  const change = (version: number | string) => ({
+    uses: "actions/setup-node@v4", if: "steps.control_runtime.outputs.use24 == 'true'", with: { "node-version": version },
+  });
+  assert.deepEqual(steps[i + 1], change(">=24.5.0 <25"));
+  assert.match(steps[i + 2].run, /cd "\$CONTROL_DIR"/);
+  assert.deepEqual(steps[i + 3], change(22));
+  assert.match(steps[i + 4].run, /cd "\$CLOUD_DIR"/);
+  const dir = mkdtempSync(join(tmpdir(), "control-runtime-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const output = join(dir, "result");
+  function select(engine: string, locked = engine) {
+    writeFileSync(output, "");
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ engines: { node: engine } }));
+    writeFileSync(join(dir, "package-lock.json"), JSON.stringify({ packages: { "": { engines: { node: locked } } } }));
+    const result = spawnSync("bash", ["-ec", steps[i].run], {
+      env: { PATH: process.env.PATH, CONTROL_DIR: dir, GITHUB_OUTPUT: output },
+    });
+    return [result.status, readFileSync(output, "utf8").trim()];
+  }
+  assert.deepEqual(select(">=22"), [0, "use24=false"]);
+  assert.deepEqual(select(">=24.5.0"), [0, "use24=true"]);
+  assert.deepEqual(select(">=24.5.0", ">=22"), [1, ""]);
+  assert.deepEqual(select(">=24"), [1, ""]);
+});
