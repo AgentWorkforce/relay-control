@@ -296,3 +296,10 @@ export async function verifyUnreadWake(t: test.TestContext, postgresUrl?: string
   const progress = (await f.tool("relay_events_status", {}, "work")).wake_progress;
   assert.deepEqual(progress, { unread: 0, read: 1, replyAccepted: 0, replyUnknown: 0, stalled: 0 });
 }
+
+export const eventEnvelope = (workspaceId: string, over: Record<string, unknown> = {}) => ({
+  version: 2, catalogVersion: "test-publisher", name: "github.pull_request", provider: "github", eventType: "pull_request.opened",
+  workspaceId, sourceId: "github:delivery-1", deliveryId: "delivery-1", occurredAt: null,
+  fields: { repo: "Acme/Repo", pullNumber: 10, event: "pull_request", action: "opened", actor: "developer", title: "Change", url: null },
+  summary: 'developer opened pull request Acme/Repo#10 "Change"', ...over,
+});
