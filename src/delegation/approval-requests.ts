@@ -30,7 +30,8 @@ export const APPROVAL_REQUEST_DEFAULT_MINUTES = 60;
 export const APPROVAL_REQUEST_MAX_MINUTES = APPROVAL_MAX_MS / 60_000;
 export const APPROVAL_REQUEST_NOTE_MAX = 500;
 export const APPROVAL_REQUEST_ID = /^apq_[A-Za-z0-9]{8,64}$/u;
-export const approvalDelegateeAddress = z.string().max(255).regex(/^[^\s@]+@[^\s@]+$/u);
+/** Agent and machine names may contain `@`; the address resolver reads every separator and refuses an ambiguous one. */
+export const approvalDelegateeAddress = z.string().max(512).regex(/^\S+@\S+$/u);
 type ApprovalDelegatee = { agentId: string; address: string };
 
 export const approvalRequestInputSchema = z.object({

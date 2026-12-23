@@ -604,7 +604,10 @@ delegates/approvals` would. The requester never mints anything.
 5. The acting agent polls `get_owner_approval_request {request_id}`. Before each
    exact action it calls `redeem_owner_approval` with that `request_id`, or uses
    the same `approval_id` through the Desktop bearer redeem route. A named
-   hosted participant may pass its own name in `as`.
+   hosted participant may pass its own name in `as`, except to redeem an approval
+   that names it in `for_agent`: that needs the MCP session joined as the agent,
+   or its OAuth grant. `for_agent` refuses a scoped spawned worker, which cannot
+   redeem.
    Each successful redeem consumes that action only. With
    `for_agent`, redemption requires the named agent's token and records the
    `delegatee` audit path. An agent-bound approval uses direct Relay

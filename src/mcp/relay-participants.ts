@@ -154,6 +154,8 @@ export const DESKTOP_REPLY_GUIDANCE = "Desktop is linked. Check Desktop for a cu
  * The single not-found answer of get_owner_approval_request. It carries the
  * recovery step for a hosted agent that reconnected to a new MCP session.
  */
+const DELEGATEE_NEEDS_OWN_SESSION = "This approval names an acting agent, so only that agent's own MCP session can redeem it. "
+  + "Redeem it from the session that joined as that agent; `as` cannot select it. Nothing was redeemed.";
 export const APPROVAL_REQUEST_NOT_FOUND = "No approval request with that id was made by you to your owner in this workspace. If you reconnected to a new session, poll again with as set to the hosted name you made the request as.";
 export const DEDUPE_KIND_CONFLICT = "dedupe_kind_conflict: An open request of a different kind (approval, question or escalation kind) already holds this dedupe_key. Nothing was requested.";
 export const RESERVED_DEDUPE_KEY = "reserved_dedupe_key: dedupe_key values starting stalled_task: or unconfirmed_delivery: are reserved for task escalations of that kind (file_task_escalation). Use another key. Nothing was requested.";
@@ -2433,7 +2435,8 @@ function createRelayService(context: McpContext) {
             identity.gated && gate ? { via: gate, credential: identity.gated.token } : directory());
           const binding = target && target.status !== "released" && isListedRelayAgent(target) && target.id !== identity.agentId
             ? await resolveBinding(database, workspaceId, relayWorkspaceId, target.id, false) : null;
-          if (!binding || binding.userId !== owner || binding.name !== target?.name ||
+          // A scoped spawned worker (docs/scoped-spawned-owner-requests.md) can neither poll nor redeem for this.
+          if (!binding || binding.source === "spawn" || binding.userId !== owner || binding.name !== target?.name ||
               (binding.address && binding.address !== parsed.data.for_agent)) {
             throw new requests.ApprovalRequestRefused("invalid_delegatee", "Use the exact address of another agent belonging to your owner in this workspace");
           }
@@ -2482,6 +2485,11 @@ function createRelayService(context: McpContext) {
       const request = await approvalRequests.readApprovalRequest(database, { workspaceId, ownerUserId,
         requestId: input.request_id, requesterAgentId: agentId });
       if (!request) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
+      // `as` picks any of this person's hosted participants, so the filer could name the acting agent. An approval
+      // bound to that agent needs its own session; an OAuth grant acts only as its approved agent or verified run.
+      if (request.delegatee?.agent_id === agentId && hosted && !oauth && (!sessionHash || hosted.row.sessionHash !== sessionHash)) {
+        throw new RelayToolError(DELEGATEE_NEEDS_OWN_SESSION);
+      }
       if (request.status !== "approved" || !request.approval_id) return { ok: false as const, reason: "no_approval" as const };
       if (!context.redeemOwnerApproval) return { ok: false as const, reason: "unavailable" as const };
       return context.redeemOwnerApproval({ recipientAgentId: agentId, recipientToken: token,

@@ -6,6 +6,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { copilotDesktopSetup, MCP_PATH } from "./support/copilot-desktop.js";
 import { request } from "./support/harness.js";
 import { setDelegationLogSinkForTesting } from "../src/delegation/observe.js";
+import { approvalDelegateeAddress } from "../src/delegation/approval-requests.js";
 import { APPROVAL_REQUEST_NOT_FOUND } from "../src/mcp/relay-participants.js";
 import type { SqlExecutor } from "../src/database.js";
 import { encryptSecret } from "../src/crypto.js";
@@ -529,6 +530,78 @@ test("one owner decision lets only the named acting agent redeem each staging ga
   assert.deepEqual(structured(await f.call("redeem_owner_approval", confirmedRedeem)), { ok: false, reason: "no_approval" });
   assert.deepEqual(structured(await other.callTool({ name: "redeem_owner_approval", arguments: confirmedRedeem })),
     { ok: true, consumed: true, environment: "staging" });
+});
+
+async function actingAgent(t: TestContext, f: Awaited<ReturnType<typeof setup>>, name: string) {
+  const client = new Client({ name: "acting-agent-test", version: "1" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${f.env.origin}${MCP_PATH}`),
+    { requestInit: { headers: { authorization: `Bearer ${f.cliToken}` } } }));
+  t.after(() => client.close());
+  structured(await client.callTool({ name: "join_relay", arguments: { name } }));
+  const agent = f.env.world.agents.get(name)!;
+  return { agent, address: `${name}@cloud-${agent.id}`,
+    call: (tool: string, args: Record<string, unknown>) => client.callTool({ name: tool, arguments: args }) };
+}
+
+test("the filer cannot redeem an acting agent's approval by selecting that agent with as", async t => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "lead-bot" }));
+  const actor = await actingAgent(t, f, "acting-agent");
+  const asked = await f.ask({ actions: [PLAIN_MERGE], for_agent: actor.address });
+  const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(decided.status, 200, decided.raw);
+  const redeem = { request_id: asked.request_id, action: PLAIN_MERGE, as: "acting-agent" };
+  assert.match(toolError(await f.call("redeem_owner_approval", redeem)), /only that agent's own MCP session/);
+  assert.equal((await f.env.database.query("SELECT 1 FROM delegation_action_consumptions WHERE approval_id = $1",
+    [decided.body.approval_id])).rows.length, 0);
+  // The agent's own session may still name itself.
+  assert.equal(structured(await actor.call("redeem_owner_approval", redeem)).ok, true);
+});
+
+test("a lapsed standing grant does not block a fresh owner approval; a revoked one does", async t => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "lead-bot" }));
+  const actor = await actingAgent(t, f, "acting-agent");
+  const grant = (agent: { id: string; name: string }, status: string) => f.env.database.query(
+    `INSERT INTO delegation_grants (id, workspace_id, organization_id, owner_user_id, delegate_agent_id,
+       delegate_agent_name, scopes, expires_at, created_auth_method, created_at, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, now() - interval '1 hour', 'session', now() - interval '2 hours', $8)`,
+    [`dgr_${randomUUID().replaceAll("-", "")}`, f.env.workspaceId, f.env.orgId, f.env.ownerId, agent.id, agent.name,
+      JSON.stringify([{ class: "merge", targets: ["*"] }]), status]);
+  const clear = () => f.env.database.query("DELETE FROM delegation_grants WHERE workspace_id = $1", [f.env.workspaceId]);
+  const lead = f.env.world.agents.get("lead-bot")!;
+  for (const { agent, call, forAgent } of [{ agent: lead, call: f.call, forAgent: undefined },
+    { agent: actor.agent, call: actor.call, forAgent: actor.address }]) {
+    for (const [status, expected] of [["active", true], ["expired", true], ["revoked", false]] as const) {
+      await clear();
+      await grant(agent, status);
+      const asked = await f.ask({ actions: [PLAIN_MERGE], ...(forAgent ? { for_agent: forAgent } : {}) });
+      const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+      assert.equal(decided.status, 200, decided.raw);
+      const redeemed = structured(await call("redeem_owner_approval", { request_id: asked.request_id, action: PLAIN_MERGE }));
+      assert.equal(redeemed.ok, expected, `${agent.name} ${status}: ${JSON.stringify(redeemed)}`);
+      if (!expected) assert.equal(redeemed.reason, "revoked");
+    }
+  }
+});
+
+test("an acting agent is refused at filing when it is a scoped spawned worker, and may have several @ in its address", async t => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "lead-bot" }));
+  assert.equal(approvalDelegateeAddress.safeParse("builder@dev@office").success, true);
+  for (const bad of ["builder", "@office", "builder@", "build er@office"]) {
+    assert.equal(approvalDelegateeAddress.safeParse(bad).success, false, bad);
+  }
+  const worker = f.env.world.addAgent("spawned-worker");
+  const address = `spawned-worker@cloud-${worker.id}`;
+  await f.env.database.query(
+    `INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
+       request_hash, agent_name, cli, node_id, state, worker_id, worker_address, audit)
+     SELECT $1, $2, $3, 'authority', relaycast_workspace_id, 'actor', 'idem', 'request', $4, 'claude', 'node-1', 'ready', $5, $6, '[]'::jsonb
+       FROM workspaces WHERE id = $2`,
+    [randomUUID(), f.env.workspaceId, f.env.ownerId, worker.name, worker.id, address]);
+  assert.match(toolError(await f.call("request_owner_approval", { actions: [PLAIN_MERGE], for_agent: address })), /^invalid_delegatee/);
+  assert.equal((await f.env.database.query("SELECT 1 FROM delegation_approval_requests")).rows.length, 0);
 });
 
 test("pre-environment request and approval rows resolve to this control plane", async (t) => {

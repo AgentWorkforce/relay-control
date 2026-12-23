@@ -2252,7 +2252,9 @@ async function redeemApprovedRequest(deps: DelegationDeps, input: RedeemInput, a
     const prove = trustProver(deps, workspace, true);
     const found = liveGrant(await grantsFor(deps.database, workspace.id, approval.owner_user_id, input.recipientAgentId), now);
     if (typeof found === "string") {
-      if (found !== "not_delegate") refuse(found);
+      // A revoked grant ends the agent's authority. A lapsed one no longer governs it, so the bindings
+      // decide now, else the owner's own decision on this request, as for an agent with no grant.
+      if (found === "revoked") refuse(found);
       grant = await ruleBackedGrant(deps, workspace, prove, approval.owner_user_id, input.recipientAgentId);
     } else grant = found;
     if (grant) {
