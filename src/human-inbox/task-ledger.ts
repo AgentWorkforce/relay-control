@@ -271,13 +271,16 @@ export async function withTaskView<T extends { request_id: string; status: strin
 /**
  * A dedupe hit as the caller sees it. The caller's own item: its full view.
  * Another identity's item: only routing facts and lineage, never its text,
- * actions or requester, so dedupe is no cross-agent read path.
+ * actions or requester, so dedupe is no cross-agent read path. A replay can
+ * reach a settled item, so the free-text note on its resolution is withheld too.
  */
 export function dedupedView<T extends { request_id: string; kind: string; status: string; severity: string;
   created_at: string | null; expires_at: string | null; task?: TaskBlock }>(view: T, ownItem: boolean):
   (T | Pick<T, "kind" | "request_id" | "status" | "severity" | "created_at" | "expires_at" | "task">) & { deduplicated: true } {
-  return ownItem ? { ...view, deduplicated: true } : { kind: view.kind, request_id: view.request_id, status: view.status,
-    severity: view.severity, created_at: view.created_at, expires_at: view.expires_at, task: view.task, deduplicated: true };
+  if (ownItem) return { ...view, deduplicated: true };
+  const task = view.task?.resolution ? { ...view.task, resolution: { ...view.task.resolution, reason_detail: null } } : view.task;
+  return { kind: view.kind, request_id: view.request_id, status: view.status,
+    severity: view.severity, created_at: view.created_at, expires_at: view.expires_at, task, deduplicated: true };
 }
 
 /**
