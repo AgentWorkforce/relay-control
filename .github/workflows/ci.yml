@@ -5,7 +5,8 @@ on:
   push:
     branches: [main]
 
-# Only supersede older builds of the same PR. Every main commit keeps its run.
+# Never cancel the entire main run. Check the tip before joining a shared
+# job queue, including for delayed push events. Keep PR cancellation separate.
 concurrency:
   group: control-ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -27,7 +28,7 @@ jobs:
   # green ancestor so failed or still-queued code never earns a docs-only skip.
   # Missing history, API errors and empty diffs all take the full path.
   changes:
-    name: Detect docs-only change
+    name: Check main tip and classify changes
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
@@ -35,6 +36,7 @@ jobs:
       actions: read
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      main_queue: ${{ steps.tip.outputs.main_queue }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -74,13 +76,45 @@ jobs:
           echo "Docs-only: skipping the Node shards and PostgreSQL jobs."
           echo "docs_only=true" >> "$GITHUB_OUTPUT"
 
+      # Last step before queue admission. Before this point every push has
+      # its own run. If the API is unavailable, run in isolation. Re-runs
+      # always bypass this check and use their own group, even on an old SHA.
+      - name: Admit first-attempt main jobs only for the observed tip
+        id: tip
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          if ! tip=$(gh api "repos/$REPOSITORY/git/ref/heads/main" --jq .object.sha) || ! [[ "$tip" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Tip unavailable. Running outside the shared queue."
+            exit 0
+          fi
+          if [[ "$tip" != "$SHA" ]]; then
+            echo "::error::Superseded main push. Re-run this workflow for independent proof of this SHA."
+            exit 1
+          fi
+          echo "main_queue=true" >> "$GITHUB_OUTPUT"
+
+  # Each costly lane keeps its running job and at most one pending main
+  # job. The tip lookup and admission are not atomic. A newer push can
+  # arrive in between. Re-run a displaced tip to obtain green proof.
+  # Check run_attempt again for partial retries reusing changes outputs.
   owner-inbox-parity:
+    needs: changes
+    concurrency:
+      group: control-ci-parity-${{ github.run_attempt == '1' && needs.changes.outputs.main_queue == 'true' && 'main' || github.run_id }}
+      cancel-in-progress: false
     if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
     uses: ./.github/workflows/owner-inbox-parity.yml
     secrets: inherit
   tests:
     name: Node tests (${{ matrix.shard }})
     needs: changes
+    concurrency:
+      group: control-ci-node-${{ matrix.shard }}-${{ github.run_attempt == '1' && needs.changes.outputs.main_queue == 'true' && 'main' || github.run_id }}
+      cancel-in-progress: false
     if: needs.changes.outputs.docs_only != 'true'
     strategy:
       fail-fast: false
@@ -162,6 +196,9 @@ jobs:
     # own fresh database, since some migrate into the public schema and require it empty.
     name: PostgreSQL suites
     needs: changes
+    concurrency:
+      group: control-ci-pg-${{ github.run_attempt == '1' && needs.changes.outputs.main_queue == 'true' && 'main' || github.run_id }}
+      cancel-in-progress: false
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -208,6 +245,9 @@ jobs:
     # apt repository (apt.postgresql.org), which still publishes every supported major.
     name: Cloud import verifier harness (PostgreSQL)
     needs: changes
+    concurrency:
+      group: control-ci-import-${{ github.run_attempt == '1' && needs.changes.outputs.main_queue == 'true' && 'main' || github.run_id }}
+      cancel-in-progress: false
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25

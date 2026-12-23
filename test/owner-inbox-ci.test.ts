@@ -16,6 +16,43 @@ test("only a newer PR run can supersede CI for the same PR", () => {
 
 const heavyJobs = ["tests", "postgres-suites", "cloud-import-harness"];
 
+test("first attempts share only per-lane main queues, never interrupting a running job", () => {
+  assert.equal(workflow.jobs.changes.outputs.main_queue, "${{ steps.tip.outputs.main_queue }}");
+  assert.equal(workflow.jobs.changes.concurrency, undefined);
+  assert.equal(workflow.jobs.verify.concurrency, undefined);
+  const lanes = { "owner-inbox-parity": "parity", tests: "node-${{ matrix.shard }}",
+    "postgres-suites": "pg", "cloud-import-harness": "import" };
+  for (const [id, lane] of Object.entries(lanes)) {
+    assert.deepEqual(workflow.jobs[id].concurrency, {
+      group: "control-ci-" + lane + "-${{ github.run_attempt == '1' && needs.changes.outputs.main_queue == 'true' && 'main' || github.run_id }}",
+      "cancel-in-progress": false,
+    });
+  }
+});
+
+test("late main pushes fail before queue admission, unknown tips run in isolation", (t) => {
+  const step = workflow.jobs.changes.steps.at(-1);
+  assert.equal(step.id, "tip");
+  assert.equal(step.if, "github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'");
+  assert.equal(step.env.SHA, "${{ github.sha }}");
+  const root = mkdtempSync(join(tmpdir(), "ci-tip-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const output = join(root, "output");
+  const sha = "a".repeat(40);
+  function admit(tip: string, code = 0) {
+    writeFileSync(output, "");
+    const probe = spawnSync("bash", ["-ec", [
+      'gh() { [[ "$*" == "api repos/o/r/git/ref/heads/main --jq .object.sha" ]] || return 1; echo "$tip"; return "$code"; }',
+      step.run,
+    ].join("\n")], { env: { SHA: sha, REPOSITORY: "o/r", GITHUB_OUTPUT: output, tip, code: String(code) } });
+    return [probe.status, readFileSync(output, "utf8").trim()];
+  }
+  assert.deepEqual(admit(sha), [0, "main_queue=true"]);
+  assert.deepEqual(admit("b".repeat(40)), [1, ""]);
+  assert.deepEqual(admit(""), [0, ""]);
+  assert.deepEqual(admit(sha, 1), [0, ""]);
+});
+
 test("only the Node shards and PostgreSQL jobs skip for a docs-only change", () => {
   for (const id of heavyJobs) {
     assert.equal(workflow.jobs[id].needs, "changes", id);
@@ -23,7 +60,7 @@ test("only the Node shards and PostgreSQL jobs skip for a docs-only change", () 
   }
   assert.equal(workflow.jobs.changes.outputs.docs_only, "${{ steps.scope.outputs.docs_only }}");
   assert.equal(workflow.jobs.changes["runs-on"], workflow.jobs.verify["runs-on"]);
-  assert.equal(workflow.jobs["owner-inbox-parity"].needs, undefined);
+  assert.equal(workflow.jobs["owner-inbox-parity"].needs, "changes");
 });
 
 test("required verification fails closed for every dependency except fork parity and docs-only skips", () => {
