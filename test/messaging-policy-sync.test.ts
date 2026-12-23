@@ -40,7 +40,9 @@ async function fakeEngine(t: TestContext) {
   /** Keys in `keys` that are observer tokens: GET /v1/workspace reads, full-key routes refuse. */
   const observers = new Set<string>();
   const calls: Call[] = [];
-  const state = { missingRoute: false, delayMs: 0, failStatus: 0, always409: false, unmarkedObservers: false, probeMissing: false };
+  const state = { missingRoute: false, delayMs: 0, failStatus: 0, always409: false, unmarkedObservers: false, probeMissing: false,
+    /** Another writer stores this generation just before the next PUT is handled (then it resets). */
+    raceGeneration: 0 };
   const server = createServer(async (req: IncomingMessage, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -87,6 +89,10 @@ async function fakeEngine(t: TestContext) {
       return;
     }
     const workspace = decodeURIComponent(match[1]!);
+    if (req.method === "PUT" && state.raceGeneration) {
+      stored.set(workspace, { generation: state.raceGeneration, mode: "enforce", fingerprint: "racer", body: {} as MessagingPolicyPushBody });
+      state.raceGeneration = 0;
+    }
     const current = stored.get(workspace);
     if (req.method === "GET") {
       send(200, { ok: true, data: { generation: current?.generation ?? 0, mode: current?.mode ?? "off" } });
@@ -100,7 +106,7 @@ async function fakeEngine(t: TestContext) {
     const fingerprint = JSON.stringify(body);
     if (state.always409) {
       send(409, { ok: false, error: { code: "stale_generation", message: "stale",
-        details: { generation: body.generation, mode: "enforce" } } });
+        details: { generation: current?.generation ?? 0, mode: current?.mode ?? "off" } } });
       return;
     }
     if (current && current.generation >= body.generation) {
@@ -208,7 +214,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
     database.query("UPDATE workspace_messaging_policy_sync SET next_attempt_at = NULL WHERE workspace_id = $1", [workspaceId]);
   const syncRow = async (workspaceId: string) => (await database.query<Record<string, any>>(
     `SELECT relaycast_workspace_id, acked_generation::int AS acked_generation, acked_mode, last_error, failures,
-            next_attempt_at, lease_id, lease_until, verified_relaycast_workspace_id, engine_checked_relaycast_workspace_id,
+            next_attempt_at, lease_id, lease_until, verified_relaycast_workspace_id, sent_generation::int AS sent_generation, engine_checked_relaycast_workspace_id,
             adopt_engine_policy, owned_agents, ambiguous_agents
        FROM workspace_messaging_policy_sync WHERE workspace_id = $1`, [workspaceId])).rows[0] as Record<string, any>;
   const retirements = async () => (await database.query<Record<string, any>>(
@@ -366,8 +372,9 @@ test("initial push after a settings write, no re-push without a change, then pus
   assert.equal(puts.length, 1, "the PATCH kicked one push");
   assert.equal(puts[0]!.path, path(a.relaycastId));
   // The key was checked first, with the workspace's own key.
-  assert.deepEqual(env.engine.calls.slice(0, 3).map((c) => `${c.method} ${c.path}`),
-    ["GET /v1/workspace", "GET /v1/observer-tokens/control_messaging_policy_key_check", `PUT ${path(a.relaycastId)}`]);
+  // The key was checked, then the engine read (nothing there yet), then the PUT.
+  assert.deepEqual(env.engine.calls.slice(0, 4).map((c) => `${c.method} ${c.path}`),
+    ["GET /v1/workspace", "GET /v1/observer-tokens/control_messaging_policy_key_check", `GET ${path(a.relaycastId)}`, `PUT ${path(a.relaycastId)}`]);
   const first = puts[0]!.body!;
   assert.equal(first.mode, "audit");
   assert.equal(first.relaycastWorkspaceId, a.relaycastId);
@@ -684,7 +691,7 @@ test("409 on a Relaycast workspace never pushed from here: foreign_policy, no bu
   await env.setMode(a.workspaceId, "audit");
   await env.sync!.idle();
   const before = await env.generation(a.workspaceId);
-  assert.equal(env.engine.putsTo(a.relaycastId).length, 1);
+  assert.equal(env.engine.putsTo(a.relaycastId).length, 0, "the engine read before the PUT found it");
   assert.equal(env.engine.stored.get(a.relaycastId)!.generation, 100);
   assert.ok(before < 100, "the generation did not move past the engine's");
   const row = await env.syncRow(a.workspaceId);
@@ -704,7 +711,7 @@ test("409 on a Relaycast workspace never pushed from here: foreign_policy, no bu
   const healed = await env.syncRow(a.workspaceId);
   assert.equal(healed.acked_generation, 101);
   assert.equal(healed.adopt_engine_policy, false, "adoption is for one push");
-  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.stale"));
+  assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.foreign"));
   const audit = await env.database.query("SELECT 1 FROM admin_audit_events WHERE action = 'messaging_policy.sync.adopt' AND workspace_id = $1", [a.workspaceId]);
   assert.equal(audit.rows.length, 1);
 });
@@ -714,9 +721,11 @@ test("409 on a workspace pushed from here: its own lost push is moved past once;
   const { a } = env;
   await env.setMode(a.workspaceId, "audit");
   await env.sync!.idle();
-  // The same generation with another body (a push Control did not record), or a newer one.
+  // Its own push whose acknowledgement was lost: sent (recorded before the PUT) but never acked,
+  // and the engine holds that generation with another body.
   const current = await env.generation(a.workspaceId);
   await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 1 WHERE workspace_id = $1", [a.workspaceId]);
+  await env.database.query("UPDATE workspace_messaging_policy_sync SET sent_generation = $2 WHERE workspace_id = $1", [a.workspaceId, current + 1]);
   env.engine.preset(a.relaycastId, current + 1, "audit");
   await env.pass();
   assert.equal(env.engine.stored.get(a.relaycastId)!.generation, current + 2);
@@ -750,6 +759,141 @@ test("a 409 that keeps coming is retried once, then left to the backoff", async 
   assert.equal(await env.generation(a.workspaceId), generation + 1);
   assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "backing_off");
   assert.equal(env.engine.puts().length, puts + 2);
+});
+
+test("a foreign policy at a lower generation is never overwritten: never pushed here", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'audit', 21) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'audit', generation = 21",
+    [a.workspaceId]);
+  env.engine.preset(a.relaycastId, 1, "enforce");
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal(env.engine.puts().length, 0);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "enforce");
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.last_error, "foreign_policy");
+  assert.equal(row.acked_generation, null);
+});
+
+test("a foreign policy at a lower generation is never overwritten: written after this Control's acknowledged push", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'audit', 2) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'audit', generation = 2",
+    [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "pushed");
+  assert.equal((await env.syncRow(a.workspaceId)).acked_generation, 2);
+  // Another writer stores 4; Control moves to 4 (a 409 would look like its own).
+  env.engine.preset(a.relaycastId, 4, "enforce");
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = 4 WHERE workspace_id = $1", [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal(env.engine.puts().length, 1);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, 4);
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "foreign_policy");
+  // Control above the other writer (no 409 would ever come): still not overwritten.
+  await env.due(a.workspaceId);
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = 6 WHERE workspace_id = $1", [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal(env.engine.puts().length, 1);
+  assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "enforce");
+  assert.equal((await env.syncRow(a.workspaceId)).sent_generation, 2, "nothing more was recorded as sent");
+});
+
+test("a foreign policy at a lower generation is never overwritten: acknowledged elsewhere, then rebound onto it", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'audit', 10) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'audit', generation = 10",
+    [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "pushed");
+  assert.equal((await env.syncRow(a.workspaceId)).acked_generation, 10);
+  // Rebound onto a Relaycast workspace where someone else already stored a policy, lower than 10.
+  engineKeyMoves(env, "rk_acme", "rw_acme_new");
+  env.engine.preset("rw_acme_new", 3, "enforce");
+  const moved = await env.call(BOOTSTRAP, "PUT", `/api/v1/organizations/${a.id}/workspaces/${a.workspaceId}`, { relaycastWorkspaceId: "rw_acme_new" });
+  assert.equal(moved.status, 200, moved.raw);
+  // The rebind kicks the worker.
+  await waitFor(async () => (await env.syncRow(a.workspaceId)).last_error === "foreign_policy");
+  await env.sync!.idle();
+  assert.equal(env.engine.putsTo("rw_acme_new").length, 0, "what was acknowledged on the old id does not count here");
+  assert.equal(env.engine.stored.get("rw_acme_new")!.mode, "enforce");
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "foreign_policy");
+});
+
+test("a lease taken over during the engine read: nothing is recorded as sent, and nothing is sent", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'audit', 3) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'audit', generation = 3",
+    [a.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "pushed");
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = 4 WHERE workspace_id = $1", [a.workspaceId]);
+  const reads = () => env.engine.calls.filter((c) => c.method === "GET" && c.path === path(a.relaycastId)).length;
+  const before = reads();
+  env.engine.state.delayMs = 300;
+  const run = syncWorkspaceMessagingPolicy(env.deps, a.workspaceId);
+  await waitFor(() => reads() > before);
+  await env.database.query("UPDATE workspace_messaging_policy_sync SET lease_id = gen_random_uuid() WHERE workspace_id = $1", [a.workspaceId]);
+  assert.equal(await run, "busy");
+  env.engine.state.delayMs = 0;
+  assert.equal(env.engine.puts().length, 1, "no PUT without the lease");
+  assert.equal((await env.syncRow(a.workspaceId)).sent_generation, 3);
+});
+
+test("another writer between the engine read and the PUT: the 409 is foreign, and the sent record is put back", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  const acked = (await env.syncRow(a.workspaceId)).acked_generation as number;
+  await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 1 WHERE workspace_id = $1", [a.workspaceId]);
+  env.engine.state.raceGeneration = acked + 9;
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal(env.engine.stored.get(a.relaycastId)!.generation, acked + 9);
+  assert.equal(env.engine.puts().length, 2, "one PUT, refused; no second one past the racer");
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.last_error, "foreign_policy");
+  assert.equal(row.sent_generation, acked, "the refused generation is not counted as sent");
+  assert.equal(await env.generation(a.workspaceId), acked + 1, "no generation moved past the racer");
+});
+
+test("a workspace stopped on a foreign policy is read back on its next attempt, without waiting for the reconcile interval", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  const acked = (await env.syncRow(a.workspaceId)).acked_generation as number;
+  env.engine.preset(a.relaycastId, acked + 2, "audit");
+  // A run without the worker's memory reads the engine back and finds another writer.
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "foreign_policy");
+  // The worker read the engine minutes ago by its own clock; a stopped workspace is read again anyway.
+  env.engine.preset(a.relaycastId, acked, "enforce");
+  await env.due(a.workspaceId);
+  await env.pass();
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, null);
+});
+
+test("rebound during the PUT: not acknowledged, and the engine workspace just pushed is retired one above", async (t) => {
+  const env = await setup(t);
+  const { a } = env;
+  await env.database.query(
+    "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'enforce', 5) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'enforce', generation = 5",
+    [a.workspaceId]);
+  env.engine.state.delayMs = 200;
+  const run = syncWorkspaceMessagingPolicy(env.deps, a.workspaceId);
+  await waitFor(() => env.engine.puts().length === 1);
+  await env.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rw_elsewhere' WHERE id = $1", [a.workspaceId]);
+  const outcome = await run;
+  env.engine.state.delayMs = 0;
+  assert.equal(outcome, "unbound");
+  const pushed = env.engine.puts()[0]!.body!.generation;
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.acked_generation, null);
+  assert.equal(row.lease_id, null);
+  assert.deepEqual((await env.retirements()).map((r) => [r.relaycast_workspace_id, r.generation, r.reason]),
+    [[a.relaycastId, pushed + 1, "rebound"]]);
 });
 
 test("an identical replay of an acknowledged generation is accepted without a new generation", async (t) => {
@@ -1016,7 +1160,7 @@ test("a replica that lost its lease records neither a failure nor a release", as
     "UPDATE workspace_messaging_policy_sync SET lease_id = $2, lease_until = now() + interval '1 minute' WHERE workspace_id = $1",
     [a.workspaceId, other]);
   assert.equal(await slow, "failed");
-  assert.equal(env.engine.puts().length, 1, "it did reach the engine");
+  assert.ok(env.engine.calls.some((c) => c.method === "GET" && c.path === path(a.relaycastId)), "it did reach the engine");
   const row = await env.syncRow(a.workspaceId);
   assert.equal(row.lease_id, other);
   assert.equal(row.failures, 0);

@@ -22,6 +22,12 @@ CREATE TABLE IF NOT EXISTS workspace_messaging_policy_sync (
   -- sha256 of the attested agent-to-person mapping that push carried.
   acked_agents_digest text,
   acked_at timestamptz,
+  -- The generation of the last PUT sent, written under the lease before it is
+  -- sent, and the Relaycast workspace it went to. An engine generation at or
+  -- below max(acked, sent) is this Control's own; anything above is another
+  -- writer's.
+  sent_generation bigint CHECK (sent_generation IS NULL OR sent_generation > 0),
+  sent_relaycast_workspace_id text,
   -- The Relaycast workspace the engine confirmed the workspace's own stored key
   -- belongs to (GET /v1/workspace with that key). Nothing is pushed to any
   -- other id.

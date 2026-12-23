@@ -405,6 +405,8 @@ type SyncRow = {
   acked_generation: string | null;
   acked_mode: MessagingMode | null;
   acked_agents_digest: string | null;
+  sent_generation: string | null;
+  sent_relaycast_workspace_id: string | null;
   verified_relaycast_workspace_id: string | null;
   engine_checked_relaycast_workspace_id: string | null;
   adopt_engine_policy: boolean;
@@ -415,6 +417,7 @@ type SyncRow = {
 };
 
 const SYNC_COLUMNS = `relaycast_workspace_id, acked_generation::text AS acked_generation, acked_mode, acked_agents_digest,
+  sent_generation::text AS sent_generation, sent_relaycast_workspace_id,
   verified_relaycast_workspace_id, engine_checked_relaycast_workspace_id, adopt_engine_policy, last_error, failures,
   (next_attempt_at IS NULL OR next_attempt_at <= now()) AS due, (lease_until IS NOT NULL AND lease_until >= now()) AS leased`;
 
@@ -629,8 +632,6 @@ export async function syncWorkspaceMessagingPolicy(
   const pushedHere = sync?.acked_generation != null && sync.relaycast_workspace_id === relaycastWorkspaceId;
   const acked = pushedHere ? Number(sync!.acked_generation) : null;
   let task: "push" | "off_check" | "shared" | "foreign" | "clear" | null = null;
-  /** The engine's generation, when the operator adopted a policy the engine holds that is ahead of ours. */
-  let engineAhead: number | null = null;
   if (look.bound > 1) {
     // Two Control workspaces would overwrite each other's policy on one engine workspace.
     task = "shared";
@@ -653,8 +654,8 @@ export async function syncWorkspaceMessagingPolicy(
           // Behind what it acknowledged (an engine reset or restore): push it again.
           task = "push";
         } else if (sync!.adopt_engine_policy) {
+          // The operator adopted it: the push's engine read moves past it.
           task = "push";
-          engineAhead = status.generation;
         } else {
           // Ahead, or the same generation with another mode: another writer. Left to the operator.
           task = "foreign";
@@ -759,7 +760,6 @@ export async function syncWorkspaceMessagingPolicy(
       // off is the operator's call: adopt, then the push turns it off past its generation.
       deps.log?.("messaging_policy.sync.engine_not_off", { workspace_id: workspaceId, engine_generation: status.generation, engine_mode: status.mode });
       if (!adopted) return await fail("foreign_policy");
-      engineAhead = status.generation;
     }
 
     let mapping: AttestedAgentOwners;
@@ -773,9 +773,27 @@ export async function syncWorkspaceMessagingPolicy(
     if (pushedHere && read.policy.generation <= acked! && digest !== state.acked_agents_digest) {
       await bounded(database, (tx) => bumpMessagingGeneration(tx, workspaceId));
     }
-    if (engineAhead !== null) await bounded(database, (tx) => bumpPast(tx, workspaceId, engineAhead!));
+    /**
+     * The highest generation this Control may have stored on this engine workspace: what it
+     * acknowledged there and what it last sent there. The engine holding more is another writer.
+     */
+    const sentHere = state.sent_relaycast_workspace_id === relaycastWorkspaceId && state.sent_generation != null
+      ? Number(state.sent_generation) : 0;
+    const ours = Math.max(pushedHere ? acked! : 0, sentHere);
 
     for (let attempt = 0; ; attempt += 1) {
+      // Read the engine before every PUT: a policy above `ours` was written by someone else, and
+      // a PUT above it would overwrite it without any 409.
+      const engineNow = await engine.get(relaycastWorkspaceId);
+      if (engineNow.kind === "error") return await errorOf(engineNow);
+      if (engineNow.generation > ours) {
+        if (!adopted) {
+          deps.log?.("messaging_policy.sync.foreign", { workspace_id: workspaceId, engine_generation: engineNow.generation, ours });
+          return await fail("foreign_policy");
+        }
+        // Adopted: move past it.
+        await bounded(database, (tx) => bumpPast(tx, workspaceId, engineNow.generation));
+      }
       let snapshot: MessagingPolicySnapshot | null;
       try {
         snapshot = await messagingPolicySnapshot(database, workspaceId,
@@ -790,18 +808,45 @@ export async function syncWorkspaceMessagingPolicy(
       const body = messagingPolicyPushBody({ ...snapshot, relaycastWorkspaceId }, mapping.owners);
       const breach = engineLimitBreach(body);
       if (breach) return await fail("over_limit", { status: null, code: breach });
+      // Record what is about to be sent, under the lease, before it is sent.
+      const { rows: recorded } = await guarded(
+        `UPDATE workspace_messaging_policy_sync
+            SET sent_generation = $3, sent_relaycast_workspace_id = $4, updated_at = now()
+          WHERE workspace_id = $1 AND lease_id = $2 RETURNING 1`,
+        [snapshot.generation, relaycastWorkspaceId]);
+      if (recorded.length === 0) return "busy"; // the lease was lost: send nothing
       const result = await engine.put(relaycastWorkspaceId, body);
       if (result.kind === "ok") {
-        await guarded(
+        // Acknowledged only while the workspace is still bound there.
+        const { rows: acked } = await guarded(
           `UPDATE workspace_messaging_policy_sync
               SET acked_generation = CASE WHEN relaycast_workspace_id = $3 THEN GREATEST(COALESCE(acked_generation, 0), $4) ELSE $4 END,
                   relaycast_workspace_id = $3, acked_mode = $5, acked_agents_digest = $6, acked_at = now(),
                   engine_checked_relaycast_workspace_id = $3, adopt_engine_policy = false, owned_agents = $7, ambiguous_agents = $8,
                   last_attempt_at = now(), last_error = NULL, failures = 0, next_attempt_at = NULL,
                   lease_id = NULL, lease_until = NULL, updated_at = now()
-            WHERE workspace_id = $1 AND lease_id = $2`,
+            WHERE workspace_id = $1 AND lease_id = $2
+              AND EXISTS (SELECT 1 FROM workspaces WHERE id = $1 AND relaycast_workspace_id = $3)
+           RETURNING 1`,
           [relaycastWorkspaceId, snapshot.generation, snapshot.mode, digest, body.agents.length, mapping.ambiguous],
         );
+        if (acked.length === 0) {
+          const bound = await bounded(database, (tx) => messagingWorkspace(tx, workspaceId));
+          if (bound?.relaycastWorkspaceId !== relaycastWorkspaceId && snapshot.mode !== "off") {
+            // Rebound or deleted during the PUT: that engine workspace now holds a policy nobody here
+            // owns. Retire it one above what was just pushed.
+            await bounded(database, (tx) => tx.query(
+              `INSERT INTO messaging_policy_retirements (relaycast_workspace_id, generation, workspace_id, reason)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (relaycast_workspace_id) DO UPDATE
+                 SET generation = GREATEST(messaging_policy_retirements.generation, EXCLUDED.generation), next_attempt_at = NULL`,
+              [relaycastWorkspaceId, snapshot!.generation + 1, workspaceId, bound ? "rebound" : "deleted"]));
+            deps.log?.("messaging_policy.sync.rebound_during_push", { workspace_id: workspaceId, generation: snapshot.generation });
+            if (bound) await release();
+            return "unbound";
+          }
+          return "busy"; // the lease was lost
+        }
         memo.set(workspaceId, { ownersAt: Date.now(), reconciledAt: Date.now() });
         deps.log?.("messaging_policy.sync.pushed", {
           workspace_id: workspaceId, generation: snapshot.generation, mode: snapshot.mode, replayed: result.replayed,
@@ -810,18 +855,17 @@ export async function syncWorkspaceMessagingPolicy(
         return result.replayed ? "replayed" : "pushed";
       }
       if (result.kind === "error") return await errorOf(result);
-      // 409 stale_generation: the engine holds this generation with another body, or a newer one.
+      // 409 stale_generation: the engine refused this generation, so it does not hold this push.
+      // Put the record of what was sent back to what it was.
+      await guarded(
+        `UPDATE workspace_messaging_policy_sync SET sent_generation = $3, sent_relaycast_workspace_id = $4, updated_at = now()
+          WHERE workspace_id = $1 AND lease_id = $2`,
+        [sentHere > 0 ? sentHere : null, sentHere > 0 ? relaycastWorkspaceId : null]);
       if (attempt > 0) return await fail("stale_generation", { status: 409 });
-      const status = await engine.get(relaycastWorkspaceId);
-      // The higher of what the 409 and a fresh read say the engine holds.
-      const held = status.kind === "ok" ? Math.max(status.generation, result.generation ?? 0) : result.generation;
-      if (held === null) return status.kind === "error" ? await errorOf(status) : await fail("stale_generation", { status: 409 });
-      // Moving past a policy another writer may own is the operator's call (POST .../sync/adopt). It
-      // is one when this Control never pushed to that Relaycast workspace, or when the engine is ahead
-      // of every generation this Control ever made. The same generation with another body is this
-      // Control's own push whose acknowledgement was lost.
-      const ours = pushedHere && held <= snapshot.generation;
-      if (!adopted && !ours && held > 0) return await fail("foreign_policy", { status: 409 });
+      const held = result.generation ?? engineNow.generation;
+      // At or below `ours` it is this Control's own earlier push (a lost acknowledgement, the same
+      // generation with another body). Above it someone wrote between the read and the PUT.
+      if (!adopted && held > ours) return await fail("foreign_policy", { status: 409 });
       deps.log?.("messaging_policy.sync.stale", { workspace_id: workspaceId, generation: snapshot.generation, engine_generation: held });
       await bounded(database, (tx) => bumpPast(tx, workspaceId, Math.max(held, snapshot!.generation)));
     }
