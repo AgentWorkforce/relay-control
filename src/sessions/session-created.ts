@@ -27,7 +27,7 @@ function isCalendarInstant(value: string): boolean {
   const parts = value.slice(0, 19).split(/[-T:]/).map(Number);
   if (parts.length !== 6) return false;
   const [year, month, day, hour, minute, second] = parts as [number, number, number, number, number, number];
-  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return false;
+  if (year < 1 || month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return false;
   return day <= new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
 
