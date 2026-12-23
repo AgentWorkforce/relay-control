@@ -208,7 +208,14 @@ The self-hosted twin of Cloud's approver registry (cloud#6709). An approver
 is an owner-made grant with `kind: "approver"`, created through `POST
 /delegates` like any grant (human-only, for the owner's own bound agent):
 
-- `delegate_address` pins it to the exact `name@host` the agent is bound at
+- A principal-aware client sends the selected `delegate_principal_id` alongside
+  `delegate_agent_id`. Control resolves the owner binding in this workspace
+  and checks the exact live registration's server-issued `principal_id`.
+  A missing or conflicting principal refuses the request even if an address
+  matches. The address is display-only on this path. Code-owner checks still
+  apply. Control cannot issue an approver grant, and reports a null principal
+  on existing legacy approver grants.
+- For a legacy request without a principal, `delegate_address` pins it to the exact `name@host` the agent is bound at
   now, alongside its immutable agent id; any other address is `403
   identity_mismatch`. A claimed agent has no address, so it cannot be an
   approver.
@@ -229,6 +236,16 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   owner with `_` or `.`, a `.` or `..` repository name) is never on the
   approver repository list, so it is `400 approver_repo_not_allowed` before
   the code-owner check (see the write-time limits below).
+- **The Approvers section.** Cloud lists eligible agents and connected
+  repositories for release grants. On a self-hosted install, relay-web
+  asks Control for candidates before it can submit a grant. For a verified
+  workspace member, `GET /delegates/approver-candidates` returns
+  `404 approver_grants_unavailable`. The dashboard reports that this
+  install cannot grant approvers. The lookup creates no agent binding.
+  A direct `POST /delegates` with `kind: "approver"` that passes the
+  address, class and repository checks still gets `403 not_code_owner`.
+  Existing grants can still be listed and revoked subject to the usual
+  permissions.
 - Every refused approver grant is logged as `delegation.refused` with op
   `approver_grant` and only ids and a reason: `identity_unpinnable` (a
   claimed agent, no address), `identity_mismatch`,
@@ -267,7 +284,7 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   (`APPROVER_ALLOWED_PATHS`, `APPROVER_PROTECTED_PATHS`), and the
   protected paths include CODEOWNERS, the approval rules, `.github/`,
   `.claude/`, migrations, merge-train and delegation code. relay-control
-  reads no GitHub state for delegation, so none of those can be checked:
+  reads no commits or changed files from GitHub, so none of those can be checked:
   an approver's redeem of a PR target (merge, pr_ops) or of a release
   whose target names a commit answers `condition_unavailable` (Cloud
   refuses the PR targets as `unattributable_target`). Any other action,
@@ -394,7 +411,7 @@ CODEOWNERS standing use the PR part.
   redeem answers `consumed`.
 - **Redeem:** opening a PR redeems. A branch push is always
   `condition_unavailable` here: Cloud checks the live default branch and
-  protection first, and relay-control reads no GitHub state.
+  protection first, which relay-control does not read.
 - No preset and no legacy rule covers it: name it in a custom role or a grant.
 
 ### config_change (§5.1, §5.3)
@@ -448,20 +465,39 @@ re-checked on every redeem and never consumed. Control:
 - re-checks revocation, the delegate's binding, scope, policy and expiry;
 - evaluates conditions:
   - `not_before` is checked here.
-  - `ci_green`, `head_sha`, `reviews_approved` and `mergeable` need the PR's
-    GitHub state, which relay-control does not read, so they **fail closed**
-    with `condition_unavailable`. (Cloud's `ci_green`, for reference: each
-    required check name needs at least one result, and every check run and
-    commit status under that name must pass.)
+  - `ci_green`, `head_sha`, `reviews_approved` and `mergeable` are read live
+    from GitHub, as Cloud (`src/delegation/conditions.ts`), and never cached:
+    through the workspace's GitHub connection when it has one, else the public
+    API (public repositories only, and 60 requests an hour for each egress
+    address; one redeem with every condition makes about 10).
+    - `ci_green`: each check the base branch requires has a passing result on
+      the head, and every result under its name passes. With none required,
+      something was reported and all of it passes. Results on the PR's test
+      merge commit must pass too.
+    - `reviews_approved`: at least `min` people approved the current head, each
+      an owner, member or collaborator and not a bot, and nobody's latest review
+      requests changes.
+    - `mergeable`: GitHub says so. While it is still computing, the condition
+      is unmet; try again.
+  - A condition that could not be read **fails closed** and does not consume:
+    - `github_no_access`: GitHub refused the read. The repository is private and
+      the workspace has no GitHub connection, the connection does not cover it
+      or lacks a permission, or (public API only) approvals exist but GitHub
+      hides whether the reviewers are members. Fix the connection.
+    - `github_unavailable`: an outage, a timeout (10 seconds for all requests),
+      a rate limit, or a connection that could not give a token. Retry; if it
+      persists, see `step` in the `delegation.dependency_failed` log line.
+    - `condition_unavailable`: the PR moved while it was read. Retry.
   - An unmet condition answers `condition_unmet` with `unmet` and does not
     consume the approval.
 
 The commit-point checks below run again before consuming, and a single-use
 action is consumed by one atomic insert in the same transaction, so a replay
 or a race with a revocation, a narrowing or a policy change is refused. The answer is
-`{ok:true, consumed}` or `{ok:false, reason, unmet?}`. Cloud also returns
-`checked.head_sha` for PR targets; relay-control never does, because it does
-not read GitHub (PR conditions are `condition_unavailable`).
+`{ok:true, consumed, checked?}` or `{ok:false, reason, unmet?}`.
+`checked.head_sha` is the PR head the GitHub conditions were judged on: merge
+exactly that commit. It is absent when no GitHub condition was checked (Cloud
+returns it for every PR target).
 
 ### Commit-point checks
 
@@ -807,7 +843,7 @@ dry_run?}`. Control checks, in order:
    - expiry;
    - the gate owner's standing (§5.4; the gate's owner stands where a
      recipient's owner would);
-   - conditions (`not_before`; GitHub conditions are `condition_unavailable`).
+   - conditions (`not_before`, and the GitHub conditions read live, as at redeem).
 
    Right after the action is found, a `release` is bound to the run's commit,
    as Cloud: the target's sha (the last segment for land and iOS, the source
@@ -879,7 +915,7 @@ dry_run?}`. Control checks, in order:
 `{ok:true, consumed:false, dry_run:true}` or `{ok:false, reason, dry_run:true}`.
 
 HTTP status, as Cloud: 200 for a redeem or any dry run; otherwise 401
-(`oidc_invalid`), 503 (`unavailable`, `condition_unavailable`: retry) or 403
+(`oidc_invalid`), 503 (`unavailable`, `condition_unavailable`, `github_unavailable`: retry) or 403
 (every other reason: final). The body is the same either way. A consuming
 redeem locks the approval `FOR NO KEY UPDATE`, so redeems of one approval run
 one at a time; a dry run takes no locks (it answers from the fresh re-read). `gate_unknown`, like `oidc_invalid`,
@@ -997,9 +1033,9 @@ A binding acts through system grants, exactly like the legacy rule did.
 | Standard | pr_ops, merge, deploy, destructive, secret_change | merge, deploy, destructive, secret_change | none |
 | Read-only | pr_ops | none | pr_ops `comment` only |
 
-**Required conditions fail closed here.** relay-control reads no GitHub
-state, so `ci_green` and `mergeable` answer `condition_unavailable` at
-redeem. A Trusted merge therefore cannot be redeemed through relay-control.
+**Required conditions** (`ci_green`, `mergeable`) are read live from GitHub at
+every redeem, whatever the approval named, and fail closed when they cannot be
+(see Redeem). A Trusted merge therefore redeems only while both hold.
 
 **Precedence.** The most specific binding wins, and nothing is unioned:
 1. an explicit grant;
@@ -1291,7 +1327,7 @@ minted approval (`ON DELETE SET NULL`).
 - **Gate-only installs:** attest, redeem and claims answer `unavailable`, and
   prompt-delegates returns an empty list. Desktop identities there carry
   relaygate ids.
-- **No GitHub reads:** CODEOWNERS standing and GitHub conditions fail closed
+- **No CODEOWNERS or commit reads:** CODEOWNERS standing, approver redeems and branch pushes fail closed
   (see above).
 - **Not built yet:**
   - owner notices for each use;

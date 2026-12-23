@@ -4,6 +4,8 @@ This server-side module uses existing authenticated Relay MCP connections. The a
 
 ## Bind an existing assistant
 
+Control hosts this contract itself behind the `assistants` feature: see [assistant-partner-api.md](assistant-partner-api.md). The rest of this page is for a host that embeds it.
+
 The trusted host constructs one AssistantRelay per application and environment. Supply workspaceAssistants(db, publicOrigin, host) as its resolver. The host maps an authenticated application actor to a consenting Relay owner and workspace. Resolve the private inbox client and roster address by the immutable remote agent ID in that workspace. Never give the partner access to this client, the owner's DM history or the owner methods. Use a dedicated private inbox identity separate from the partner. Do not accept identity mapping or a client URL from request parameters.
 
 | Provider | Owner selects | Delivery |

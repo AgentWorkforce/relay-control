@@ -38,9 +38,8 @@ export const CONNECTOR_KINDS = ["grok-bot", "chatgpt", "cursor-cloud", "muse", "
 export const PR_OPS_OPS = ["close", "reopen", "rerun_ci", "comment", "label", "unlabel", "request_review"] as const;
 export type PrOp = (typeof PR_OPS_OPS)[number];
 /**
- * Conditions a binding can require: only those with no parameter. relay-control
- * reads no GitHub state, so at redeem these answer condition_unavailable
- * (evaluateConditions). A binding that requires them fails closed here.
+ * Conditions a binding can require: only those with no parameter. They are read
+ * live from GitHub at every redeem (conditions.ts) and fail closed when they cannot be.
  */
 export const REQUIRED_CONDITION_TYPES = ["ci_green", "mergeable"] as const;
 /**

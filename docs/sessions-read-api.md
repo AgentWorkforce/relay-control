@@ -128,6 +128,14 @@ minutes, never past the upstream expiry minus 60 s) and renew it on its own
 refresh lineage. On a 401 the cached token is dropped and Control requests a
 new pair once; a second 401 is an upstream error.
 
+Each proxied read (GET and batched POST reads, and session access calls) is
+aborted after `SELFHOST_SESSION_READ_TIMEOUT_MS` milliseconds, default 15000,
+allowed from 1000 to 58000; a value outside that range refuses startup. A read
+that runs past it answers as temporarily unavailable. Set it above the read
+API's own deadline for large sessions, and below any idle timeout in front of
+Control. A POST caller that names its own deadline keeps it. Read token mints
+and live streams are not affected.
+
 ### `POST /api/v1/workspaces/{ws}/relayhistory/session`
 
 - `mode: "read"`: the read API handoff, with the same credentials as
@@ -286,8 +294,9 @@ against AWS before an operator sets `SELFHOST_HISTORY_UPLOAD_DIRECT=on`; run
 
 The read API serves the recall contract that `src/sessions/routes.ts`
 proxies: `GET /v1/sessions`, `/v1/sessions/activity`,
-`/v1/sessions/:id/events`, `/v1/events?session=&q=`, `/v1/sessions/:id/turns`,
-`/timing`, `/metadata`, `/catalog`, `/v1/sessions/titles`,
+`/v1/sessions/:id/events`, `/v1/sessions/:id/live` (server-sent events),
+`/v1/events?session=&q=`, `/v1/sessions/:id/turns`,
+`/timing`, `/metadata`, `/catalog`, `/summary`, `/v1/sessions/titles`,
 `/v1/delivery/records`. Every read is a GET with the read token as `Bearer`
 and `workspace=` set to the authorized workspace; the response must attest the
 workspace through `X-Relayhistory-Workspace-Id`.
@@ -321,20 +330,51 @@ routes (`/cloud/api/v1/workspaces/{ws}/sessions...`):
 | 400 on an agent-filter read | A nested `error.code` beginning with `agent_` is preserved as a 400 refusal; its explanatory reason and message are not forwarded. Other 400s remain upstream failures. |
 | 404 on catalog (unknown session) | 200 empty catalog `{catalog:null,parents:[],children:[],commitLinks:[],truncated:false}` |
 | 404 on timing | 200 `{timing:null}` |
+| 404 on summary | 200 `{summary:{status:"empty",kind:"short",state:null}, title}` |
+| 501 or 404 on the summary route's titles read | the summary as without it, with `title: null` |
 | 401 | cached token dropped, one new handoff and retry |
 | 410 | `410 {"error":"cursor_expired"}`: the client restarts from the first page |
-| 503 (dormant or refusing) | `503 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":503}`, retryable; the cached token is kept |
-| other failures | `502 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":<status>}`; no retry, no upstream body |
+| 503 (dormant or refusing, for example a fenced or buffered session) | `503 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":503}`, retryable. A validated upstream error code can also appear as `reason`. The cached token is kept. A numeric (delta-seconds, at most 6 digits) upstream `Retry-After` is passed through. All other forms are dropped. |
+| read timed out before headers or while reading a body (including 501, agent-filter 400 and 503 errors) | `503 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":null}`, retryable, without `Retry-After` |
+| missing or different workspace attestation | `502 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":<status>}`. No upstream body or `Retry-After` |
+| other failures (including an unreachable read API) | `502 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":<status or null>}`. No retry, upstream body or `Retry-After` |
+
+The six-digit limit applies to dashboard reads. Live stream refusals retain
+their separate four-digit limit.
+
+### Summary title
+
+`GET .../sessions/{id}/summary?source&kind=short` answers
+`{summary, title}`. `summary` is unchanged. `title` is the session's cached
+brief title from `/v1/sessions/titles?key=<source>:<id>` (read API
+`READ_API_BRIEF_TITLES_WORKSPACES`, migration 20261105043000), read at the
+same time as the summary on the same read token. The read API serves the latest stored
+title whatever the brief's status or freshness, so it can come with an
+`empty` summary, it is not guaranteed to reflect the latest revisions, and it
+may be a migrated legacy title; no generation time comes with it. It is
+`null` when there is none, when the titles read answers 501 (including a
+workspace off the titles allowlist) or 404, or when `source` is not a harness
+name. The summary's own outcome is decided first. A malformed or unattested
+titles page is a 502, and other titles failures answer as the summary's
+would (503 retryable, otherwise 502). The MCP `get_session_summary` tool is
+unchanged.
 
 Handoff failures report `stage: "exchange"` the same way. Redirects are
 refused and never followed. The MCP shared-sessions tools report a 501 as an
 unsupported view, a 410 as an explicit restart instruction, and any other
 non-200 read as their usual "unavailable" tool error.
 
+There is one session reader here, so Control has no "empty within this
+workspace" marker. Every read is already scoped to the authorized workspace
+and an empty page is answered as an empty page.
+
 `SESSION_READ_API_MCP_READS=true` additionally gives MCP its own per-user read
-pair through Control (see the README); without it MCP reads use the same
-dashboard path above. Both paths use the read API, so cursors stay valid
-whichever one is selected.
+pair through Control for native user sessions (see the README). By default
+MCP reads use the same dashboard path above. Both paths use the read API, so cursors stay valid
+whichever one is selected. `SESSION_READ_API_POINT_SUMMARY_WORKSPACE`, when set
+to one workspace UUID, selects the per-user pair for that workspace's native
+MCP point summaries only. Staff, Desktop and OAuth grants always use the
+workspace reader (see [Authority and failures](session-summaries.md#authority-and-failures)).
 
 ## Session access
 
@@ -368,6 +408,18 @@ Surfaces:
 | `reset_session_access` | `POST .../access/reset` | `POST /v1/sessions/{id}/access/reset` |
 | `get_session_access_history` | `GET .../access/history?after=&limit=` | `GET /v1/sessions/{id}/access/history` |
 |  | `GET`, `POST` and `DELETE .../access/groups` | the current ACL, after publishing the workspace directory |
+
+The card (`get_session_access` and `GET .../access`) also carries `viewer`,
+the caller's own powers on it, from relaygate's card `actor` (relaygate #78):
+`admin` (change, reset and read history), `owner` (narrow, and share by read
+with workspace groups and people) or `narrower` (a workspace owner or admin:
+only remove or reduce grants). It is null when relaygate does not say, or
+names anything else; a client then keeps its earlier behaviour. Write answers
+do not carry it. It is not a history row's `actor`, the person who made a
+change. Over MCP only `admin` can change access: `set_session_access` names no
+workspace directory, so relaygate refuses an owner's change, and relaygate
+grants the narrower power only to a desktop or browser sign-in, never to
+reader kind `mcp`. An owner shares from the dashboard or desktop.
 
 ### Share a session with a workspace group
 
@@ -462,6 +514,29 @@ agent identity token. A cookie-carried PATCH or POST needs an allowed Origin
 
 Changing access:
 
+- A dashboard PATCH from anyone relaygate does not confirm as a session access
+  administrator names the caller's authenticated workspace (`workspaceId`)
+  and the workspace directory version Control has just published
+  (`expectedDirectoryVersion`), the same way a group share does. Relaygate
+  lets the session owner and a `sessionAccessNarrowers` member (with the usual
+  policy, a workspace owner or admin) change access only with both, and a
+  narrower may only narrow: remove or reduce per-person and group grants and
+  clear mode bits. Neither is taken from the client: a body naming either is
+  400 `invalid_request`. Control first reads the card, then makes the same
+  administrator check as the read audit export (the admin-only
+  `GET /v1/sessions/{id}/access/history`, one row). A confirmed
+  administrator's change is sent without either field, so it binds the
+  session to no workspace. No answer to that check (lost, 401 or 5xx) is 503
+  `session_access_unavailable` and nothing is published or written; any other
+  answer names them. A caller refused the
+  card publishes nothing. One who sees the card publishes the directory before
+  relaygate decides the change, so a refused widening has still published it.
+  A workspace without a directory gets an empty one, as for the Private
+  audience. A newer directory is 409 `directory_stale`; a directory that
+  cannot be published is 503 `session_access_unavailable`; in both the session
+  is not changed. A session relaygate cannot attest in this workspace, or one
+  bound to another, is 400 `invalid_request` with a message saying so. A
+  narrower's reset and history read are 403 `not_access_admin`.
 - `mode` is three digits (owner, group, other), each 0, 2, 4 or 6. `"000"`
   with `r` entries restricts reading to those entries.
 - `members` (emails) and `groups` (`{gid, perm}`), when given, **replace** the
@@ -531,6 +606,19 @@ a 404, a timeout, an error, an id past the bound) is treated as unreadable.
   deadline. A connection that does not read with a person's read token gets
   no session ids. This applies to owners and admins too: a claim is the
   agent's own declaration, never verified ownership, so no agent is exempt.
+- MCP `list_relay_agents`: every agent stays listed. An agent's
+  `session_id` (declared in its metadata, or synced from Desktop's
+  `native_session_id`) is shown for the caller's own agents (`is_mine`), and
+  for any other agent only when the same check as `list_team_activity` proves
+  the caller can read that session. Otherwise the agent is listed exactly as
+  it would be with no session: `session_id` and `session_attribution` are
+  null, `session_kind` is the kind its metadata records (or null), and
+  `session_unavailable_reason` is what a sessionless agent gets (null, or
+  `enrichment_failed` / `ambiguous_sync` from the Desktop lookup), so nothing
+  says a session was hidden. Only the returned page is checked: at most 40 ids, 4 at a
+  time, within 5 seconds. A connection that does not read with a person's read
+  token gets no session ids for other people's agents, and a failed check
+  hides the id.
 - Read audit export ([shared-session-read-audit.md](shared-session-read-audit.md#per-session-access)):
   an exporter that is not a session access administrator gets session ids and
   owners only for sessions it can read.

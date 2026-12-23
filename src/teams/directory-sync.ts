@@ -1,4 +1,5 @@
 import type { Database, SqlExecutor } from "../database.js";
+import { removeGuestsFromDirectoryInTx } from "../group-directory/store.js";
 
 /**
  * Team → workspace directory synchronization (docs/team-scoped-sessions.md).
@@ -12,7 +13,8 @@ import type { Database, SqlExecutor } from "../database.js";
  *   in organization_team_assignments) plus its extra access members;
  * - the internal-members group: every non-guest member of the organization.
  *
- * Guests are never enrolled. A team's group is created once and never reused:
+ * Guests are never enrolled, and a guest found in the directory is removed from
+ * it (every group, manual ones too). A team's group is created once and never reused:
  * archiving the team retires its group (Relaygate keeps the gid tombstoned) and
  * the mapping row stays, so a later team never inherits it. Groups that no team
  * maps to (named groups an administrator made) are left alone.
@@ -39,6 +41,23 @@ export type TeamSyncResult = {
 
 const NAME_MAX = 80;
 
+/**
+ * What a workspace created from now on gets, written as an explicit row at
+ * creation (src/workspace-create.ts): "things should just work without making
+ * a team".
+ */
+export const NEW_WORKSPACE_AUDIENCE: WorkspaceAudienceSettings = { teamSync: true, defaultAudience: "single_team" };
+
+/**
+ * A workspace without a row was made before team sync was on by default. It
+ * reads as off, and the as-of decision gives its sessions private
+ * (`no_setting_history`), so nothing accepted before an operator turns it on
+ * is ever widened. Turning it on is an explicit PATCH that writes the row, or
+ * the opt-in backfill (SELFHOST_TEAM_SYNC_BACKFILL), which writes only a
+ * workspace with no row.
+ */
+const NO_ROW: WorkspaceAudienceSettings = { teamSync: false, defaultAudience: "single_team" };
+
 export async function workspaceAudienceSettings(db: SqlExecutor, workspaceId: string): Promise<WorkspaceAudienceSettings> {
   const { rows } = await db.query<{ team_sync: boolean; default_audience: DefaultAudience }>(
     "SELECT team_sync, default_audience FROM workspace_session_audience WHERE workspace_id = $1",
@@ -46,24 +65,67 @@ export async function workspaceAudienceSettings(db: SqlExecutor, workspaceId: st
   );
   return rows[0]
     ? { teamSync: rows[0].team_sync, defaultAudience: rows[0].default_audience }
-    : { teamSync: false, defaultAudience: "single_team" };
+    : { ...NO_ROW };
 }
 
+/**
+ * Write a workspace's settings; its history trigger records the change at this
+ * instant. With `onlyIfUnset` it writes only a workspace that has no row (it
+ * never chose either way) and answers null, writing nothing, when a row is
+ * there: the team-sync backfill (src/teams/team-sync-backfill.ts). That is one
+ * `ON CONFLICT DO NOTHING` insert, so a choice committed or in flight from
+ * another writer always wins over it, and two concurrent callers write once.
+ */
 export async function setWorkspaceAudienceSettings(
   db: SqlExecutor,
   workspaceId: string,
   settings: Partial<WorkspaceAudienceSettings>,
-): Promise<WorkspaceAudienceSettings> {
-  await db.query(
-    `INSERT INTO workspace_session_audience (workspace_id, team_sync, default_audience)
-     VALUES ($1, coalesce($2::boolean, false), coalesce($3::text, 'single_team'))
-     ON CONFLICT (workspace_id) DO UPDATE SET
+): Promise<WorkspaceAudienceSettings>;
+export async function setWorkspaceAudienceSettings(
+  db: SqlExecutor,
+  workspaceId: string,
+  settings: Partial<WorkspaceAudienceSettings>,
+  options: { onlyIfUnset: true },
+): Promise<WorkspaceAudienceSettings | null>;
+export async function setWorkspaceAudienceSettings(
+  db: SqlExecutor,
+  workspaceId: string,
+  settings: Partial<WorkspaceAudienceSettings>,
+  options: { onlyIfUnset?: boolean } = {},
+): Promise<WorkspaceAudienceSettings | null> {
+  // The first row for a workspace that had none starts from what no row reads
+  // as (off), so changing only the default audience never turns sync on.
+  const conflict = options.onlyIfUnset
+    ? "DO NOTHING"
+    : `DO UPDATE SET
        team_sync = coalesce($2::boolean, workspace_session_audience.team_sync),
        default_audience = coalesce($3::text, workspace_session_audience.default_audience),
-       updated_at = now()`,
-    [workspaceId, settings.teamSync ?? null, settings.defaultAudience ?? null],
+       updated_at = now()`;
+  const { rows } = await db.query(
+    `INSERT INTO workspace_session_audience (workspace_id, team_sync, default_audience)
+     VALUES ($1, coalesce($2::boolean, $4::boolean), coalesce($3::text, $5::text))
+     ON CONFLICT (workspace_id) ${conflict}
+     RETURNING workspace_id`,
+    [workspaceId, settings.teamSync ?? null, settings.defaultAudience ?? null, NO_ROW.teamSync, NO_ROW.defaultAudience],
   );
+  if (options.onlyIfUnset && rows.length === 0) return null;
   return workspaceAudienceSettings(db, workspaceId);
+}
+
+/**
+ * The workspaces each directory renewal visits: every enabled directory, and
+ * every workspace with team sync on. A new workspace has sync on but no
+ * directory until its first sync, which creates the directory head and the
+ * internal-members group; without the second half it would never be synced.
+ */
+export async function directoryRenewalWorkspaceIds(db: SqlExecutor): Promise<string[]> {
+  const { rows } = await db.query<{ workspace_id: string }>(
+    `SELECT workspace_id FROM workspace_directory_heads
+     UNION
+     SELECT workspace_id FROM workspace_session_audience WHERE team_sync
+     ORDER BY workspace_id`,
+  );
+  return rows.map((row) => row.workspace_id);
 }
 
 /** A display name that fits the directory's 80-character, unique-among-active rule. */
@@ -100,7 +162,7 @@ async function createGroup(tx: SqlExecutor, workspaceId: string, base: string): 
 export async function syncTeamDirectory(
   db: Database,
   workspaceId: string,
-  options: { queryTimeoutMs?: number } = {},
+  options: { queryTimeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<TeamSyncResult> {
   return db.transaction(async (tx) => {
     if (options.queryTimeoutMs !== undefined) {
@@ -139,6 +201,9 @@ export async function syncTeamDirectory(
 
     await tx.query("INSERT INTO workspace_directory_heads (workspace_id) VALUES ($1) ON CONFLICT DO NOTHING", [workspaceId]);
     await tx.query("SELECT version FROM workspace_directory_heads WHERE workspace_id = $1 FOR UPDATE", [workspaceId]);
+    // Guests leave the directory entirely, manual groups included, not only the
+    // synced groups below (a demotion already does this; this repairs a stray row).
+    await removeGuestsFromDirectoryInTx(tx, workspaceId);
 
     // The internal-members group, created once, and again if it was retired.
     const member = (await tx.query<{ group_id: string; active: boolean | null }>(
@@ -252,7 +317,7 @@ export async function syncTeamDirectory(
       [workspaceId],
     );
     return { synced: true, teamGroups, retiredGroups, memberGroupId };
-  });
+  }, options.signal);
 }
 
 /** Directory groups this sync manages in the workspace; administrators may not edit them by hand. */

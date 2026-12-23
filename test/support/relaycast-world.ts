@@ -82,8 +82,8 @@ export function createRelaycastWorld(roster: unknown[]) {
   function syncRoster(): void {
     roster.splice(0, roster.length, ...[...agents.values()].map(rosterEntry));
   }
-  function addAgent(name: string, metadata: Record<string, unknown> = {}): Agent {
-    const agent = { id: `ag_${next()}`, name, type: "agent", metadata, token: `at_${name}_${next()}`, status: "online" };
+  function addAgent(name: string, metadata: Record<string, unknown> = {}, type = "agent"): Agent {
+    const agent = { id: `ag_${next()}`, name, type, metadata, token: `at_${name}_${next()}`, status: "online" };
     agents.set(name, agent);
     syncRoster();
     return agent;
@@ -340,7 +340,7 @@ export function createRelaycastWorld(roster: unknown[]) {
     }
     if (method === "GET" && path === "/v1/dm/conversations" && caller) {
       return ok(conversations.filter(item => item.participants.includes(caller.name)).map(item => ({
-        id: item.id, type: "1:1", participants: item.participants.map(agent_name => ({ agent_name })) })));
+        id: item.id, type: "1:1", participants: item.participants.map(agent_name => ({ agent_name, agent_id: agents.get(agent_name)?.id })) })));
     }
     if ((match = /^\/v1\/dm\/([^/]+)\/messages$/.exec(path)) && method === "GET" && caller) {
       const conversation = conversations.find(item => item.id === match![1] && item.participants.includes(caller.name));

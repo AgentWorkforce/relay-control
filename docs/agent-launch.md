@@ -9,6 +9,62 @@ unchanged. The feature is off by default; with it off the tools are not
 registered and `describe_capabilities` reports `can_launch: false` with the
 setting that enables it.
 
+## Model and reasoning effort
+
+Use `model_options_by_harness` in `list_relay_spawn_targets` to find the
+available settings. Each listed CLI accepts `model` and its `reasoning_efforts`
+list gives the recognized levels. The older `model_options_supported` flag
+covers only Claude and Codex. Both `spawn_relay_agent` and `spawn_relay_task_agent`
+accept either field independently. Omit a field to keep the harness default.
+
+```json
+{ "cli": "claude", "model": "fable", "reasoning_effort": "high" }
+```
+
+```json
+{ "cli": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "ultra" }
+```
+
+```json
+{ "cli": "opencode", "model": "openai/gpt-5", "reasoning_effort": "high" }
+```
+
+Model IDs start with an ASCII letter or digit and have at most 128 characters.
+Dots, underscores and hyphens are allowed. Except for Codex, IDs may also
+contain colons, slashes and the at sign. Only Claude accepts the `[1m]` suffix.
+On the [native Relay node](https://github.com/AgentWorkforce/relay/pull/2522),
+OpenCode uses `provider/model` and treats effort as a variant. Grok, Muse
+and Antigravity (`agy`) use launch flags. Devin needs a session that offers
+the requested effort. The native node blocks managed Factory Droid launches
+until it can isolate MCP startup. The service follows the target's declarations
+so a node that resolves the isolation issue can offer Droid without a server change.
+
+An empty effort list allows model-only overrides. Malformed or duplicate
+declarations put the CLI in `invalid_model_options`. Overrides for that CLI
+are refused even when the legacy flag is present. Check node registration
+for duplicate capabilities or unknown effort values.
+
+Unsupported target selections return `spawn_model_options_unsupported`.
+Actual availability depends on the model and account.
+Relay forwards the selector
+without checking the provider catalog. Launch receipts and status show
+`requested_model` and `requested_reasoning_effort` when set. Readiness
+confirms the launch only. Check the provider for the actual settings.
+Relay does not retry with a different model on a launch error.
+
+For `spawn_relay_agent`, retry a lost response with the same key and
+identical options. Use a fresh key only for a separate launch. During
+rollback keep a compatible MCP endpoint serving retries until all override
+requests are accounted for. An older endpoint cannot recover a lost
+receipt by replaying a request with fields it does not recognize.
+
+For `spawn_relay_task_agent`, the task supplies the key. A bound task
+returns its existing launch state. Only the original launch authority gets
+`spawn_model_options_conflict` for conflicting explicit overrides. Other
+authorized callers always receive the same limited state for a valid retry,
+regardless of whether the requested options match. No retry starts another agent. Create a
+new task or use a separate direct launch to change settings.
+
 ## Who can launch
 
 - A **current workspace owner or admin**. The role is read again on every MCP

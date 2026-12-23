@@ -7,7 +7,6 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { createApp } from "../src/app.js";
 import { loadSpawnMemoryPolicy, type SelfhostConfig } from "../src/config.js";
 import { NO_FEATURES } from "../src/features.js";
-import { migrate } from "../src/migrations.js";
 import type { McpContext } from "../src/mcp/context.js";
 import { LaunchRetirement } from "../src/mcp/launch-retirement.js";
 import { launcherName, ownerHash } from "../src/mcp/relay-participants.js";
@@ -18,7 +17,8 @@ import { taskService } from "../src/mcp/relay-tasks.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { copilotDesktopSetup, identitiesPath } from "./support/copilot-desktop.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
-import { PGliteDatabase, request } from "./support/harness.js";
+import { request } from "./support/harness.js";
+import { freshMigratedDatabase } from "./support/migrated-database.js";
 
 /** SELFHOST_FEATURES=launch: the agent launch MCP tools (docs/agent-launch.md). */
 
@@ -123,8 +123,7 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
       (headers.get("authorization") ?? "").replace(/^Bearer /, ""), body, headers.get("idempotency-key"));
     return handled ? json(handled.status, handled.body) : json(404, { ok: false, error: { code: "not_found" } });
   }) as typeof fetch;
-  const database = new PGliteDatabase();
-  await migrate(database);
+  const database = await freshMigratedDatabase();
   const config: SelfhostConfig = {
     databaseUrl: "unused-in-test",
     publicBaseUrl: PUBLIC_ORIGIN,
@@ -1432,6 +1431,9 @@ test("Relay tasks deny excluded targets before binding and replay one receipt ac
   const launchTask=(target_node:string)=>client.callTool({name:"spawn_relay_task_agent",arguments:{task_id:task.id,target_node,cli:"codex"}});
   assert.equal((await launchTask("node-2")).isError,true);
   assert.equal((await env.database.query("SELECT id FROM relay_spawns")).rows.length,0);
+  const invalid = await client.callTool({ name: "spawn_relay_task_agent",
+    arguments: { task_id: task.id, target_node: "node-1", cli: "opencode", model: "missing-provider" } });
+  assert.equal((invalid.structuredContent as Record<string, any>).error.code, "invalid_input");
   const first=data(await launchTask("node-1"));
   assert.equal(first.task.spawn_id,first.spawn.spawn_id);
   assert.equal(first.task.status,"in_progress");
@@ -1439,9 +1441,16 @@ test("Relay tasks deny excluded targets before binding and replay one receipt ac
   const headers={authorization:"Bearer "+env.ownerToken,"content-type":"application/json"};
   const replay=await fetch(base+"/tasks/"+task.id+"/spawn",{method:"POST",headers,body:JSON.stringify({target_node:"node-1",cli:"codex"})});
   assert.equal(replay.status,200);
+  const guess = await fetch(base+"/tasks/"+task.id+"/spawn", { method: "POST", headers,
+    body: JSON.stringify({ target_node: "node-1", cli: "codex", model: "gpt-6.3-astra" }) });
+  assert.equal(guess.status, 200);
+  assert.deepEqual((await guess.json() as Record<string, any>).spawn, (await replay.clone().json() as Record<string, any>).spawn);
   assert.equal((await fetch(base+"/tasks/"+task.id+"/spawn",{headers})).status,403);
   assert.equal((await fetch(base+"/tasks/"+task.id+"/release",{method:"POST",headers})).status,403);
   assert.equal((await replay.json() as Record<string,any>).spawn.spawn_id,first.spawn.spawn_id);
+  const conflict = await client.callTool({ name: "spawn_relay_task_agent",
+    arguments: { task_id: task.id, target_node: "node-1", cli: "codex", model: "gpt-6.3-astra" } });
+  assert.equal((conflict.structuredContent as Record<string, any>).error.code, "spawn_model_options_conflict");
   assert.equal(env.world.bodies.filter(b=>b.path==="/v1/actions/spawn/invoke").length,1);
   data(await client.callTool({name:"update_relay_task",arguments:{task_id:task.id,revision:first.task.revision,status:"done",owner:{kind:"person",user_id:env.ownerId}}}));
   await env.database.query("UPDATE relay_spawns SET state='released' WHERE id=$1",[first.spawn.spawn_id]);
@@ -2215,4 +2224,75 @@ test("owner left: a launch already past its role check is not reserved once the 
   assert.equal((await store.reserve(row)).created, true);
   await env.remove();
   await assert.rejects(store.reserve({ ...row, id: randomUUID(), idempotencyHash: randomUUID() }), /owner|admin/i);
+});
+
+test("per-agent model selection requires a capable target and reaches the launch unchanged", async (t) => {
+  const env = await setup(t);
+  const target = node("node-1", "studio-desktop");
+  env.world.nodes.set(FIRST_KEY, [target]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const spawn = (extra: Record<string, unknown>) => client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", extra) });
+  const options = { cli: "claude", model: "fable", reasoning_effort: "high" };
+  const refused = await spawn(options);
+  assert.equal((refused.structuredContent as Record<string, any>).error.code, "spawn_model_options_unsupported");
+  target.capabilities.push({ name: "relay:spawn-model-options:v1" });
+  const targets = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: {} })).targets;
+  assert.equal(targets[0].model_options_supported, true);
+  for (const change of [{ model: "--help" }, { model: "x y" }, { reasoning_effort: "ultra" }, { cli: "grok" }])
+    assert.equal((await spawn({ ...options, ...change })).isError, true);
+  env.world.spawnOutcome.mode = "pending";
+  const receipt = data(await spawn(options));
+  assert.equal(receipt.status, "accepted");
+  assert.equal(receipt.requested_model, "fable");
+  assert.equal(receipt.requested_reasoning_effort, "high");
+  assert.equal(data(await spawn(options)).spawn_id, receipt.spawn_id);
+  assert.equal((await spawn({ ...options, reasoning_effort: "max" })).isError, true);
+  const calls = env.world.bodies.filter(body => body.path === "/v1/actions/spawn/invoke");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.body!.input.model, "fable");
+  assert.equal(calls[0]!.body!.input.reasoning_effort, "high");
+});
+
+test("per-harness declarations gate each model and effort before dispatch", async (t) => {
+  const env = await setup(t);
+  const harnesses = ["opencode", "grok", "muse", "agy", "devin", "droid", "claude"];
+  const target = node("node-1", "studio-desktop", { harnesses });
+  target.capabilities.push({ name: "relay:spawn-model-options:v1" });
+  env.world.nodes.set(FIRST_KEY, [target]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  env.world.spawnOutcome.mode = "pending";
+  const spawn = (cli: string, effort: string) => client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("node-1", { cli, name: "agent-" + cli, idempotency_key: "launch-key-" + cli,
+      model: cli === "opencode" ? "router/org/m" : "m", reasoning_effort: effort }) });
+  assert.equal((await spawn("grok", "high")).isError, true);
+  assert.equal((await spawn("claude", "ultra")).isError, true);
+  target.capabilities.push({ name: "spawn:claude" });
+  assert.equal((await spawn("claude", "high")).isError, true);
+  target.capabilities.pop();
+  for (const cap of target.capabilities) {
+    if ("metadata" in cap && cap.name === "spawn:claude")
+      Object.assign(cap.metadata.configured, { model_options: { version: 1, reasoning_efforts: ["high", "turbo"] } });
+  }
+  assert.equal((await spawn("claude", "high")).isError, true);
+  for (const cap of target.capabilities) {
+    if ("metadata" in cap) Object.assign(cap.metadata.configured, { model_options: { version: 1, reasoning_efforts: [cap.name === "spawn:claude" ? "ultra" : "high"] } });
+  }
+  const [listed] = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: {} })).targets;
+  for (const cli of harnesses) {
+    const effort = cli === "claude" ? "ultra" : "high";
+    assert.deepEqual(listed.model_options_by_harness[cli], { reasoning_efforts: [effort] });
+    assert.equal((await spawn(cli, "low")).isError, true);
+    const result = data(await spawn(cli, effort));
+    assert.equal(result.requested_reasoning_effort, effort);
+  }
+  const { task } = data(await client.callTool({ name: "create_relay_task", arguments: { title: "Review" } }));
+  const args = { task_id: task.id, target_node: "node-1", cli: "grok", model: "grok-4.5", reasoning_effort: "high" };
+  const taskResult = data(await client.callTool({ name: "spawn_relay_task_agent", arguments: args }));
+  assert.equal(taskResult.spawn.status, "accepted");
+  const calls = env.world.bodies.filter(body => body.path === "/v1/actions/spawn/invoke");
+  assert.equal(calls.length, harnesses.length + 1);
+  assert.equal(calls.at(-1)!.body!.input.model, args.model);
+  assert.equal(calls.at(-1)!.body!.input.reasoning_effort, args.reasoning_effort);
 });

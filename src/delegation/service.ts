@@ -29,7 +29,6 @@ import {
   isUndelegableSetting,
   CLAIM_TTL_MS,
   DEFAULT_TIER_O_CLASSES,
-  GITHUB_CONDITIONS,
   HIGH_RISK_CLASSES,
   highRisk,
   ownerApprovalSchema,
@@ -52,6 +51,8 @@ import {
 } from "./scope.js";
 import { ACTION_CLASSES } from "./scope.js";
 import { parsePushTarget } from "./push-target.js";
+import { evaluateConditions } from "./conditions.js";
+import type { GithubReader } from "./github.js";
 import {
   PR_OPS_OPS, PRINCIPAL_KINDS, REQUIRED_CONDITION_TYPES, ROLES, coversNothing, decide, grantedTierO, requiredConditionsOf, sameScopes,
   systemScopes, systemScopesCover, type Authority, type BindingFields, type BindingView, type Decision, type PrOp,
@@ -119,6 +120,8 @@ export type DelegationDeps = {
   /** Server-held key for quote digests (§8); never exported. */
   quoteKey: Buffer;
   now: () => Date;
+  /** A GitHub reader for one redeem's PR conditions, through the workspace's connection. Absent: they fail closed. */
+  github?: (workspaceId: string) => GithubReader;
   /** The stored ownership records the trust rule's chain is walked over (default: SQL on `database`). */
   trustReader?: TrustReader;
 };
@@ -363,7 +366,7 @@ export function grantView(row: GrantRow, now = new Date()) {
     revoked_reason: row.revoked_reason,
     trust_rule_id: row.trust_rule_id ?? null,
     trust_path: row.trust_path ?? null,
-    ...(isApproverGrant(row) ? { kind: "approver" as const, delegate_address: row.delegate_address ?? null,
+    ...(isApproverGrant(row) ? { kind: "approver" as const, delegate_principal_id: null, delegate_address: row.delegate_address ?? null,
       github_logins: row.approver_github_logins ?? [] } : {}),
   };
 }
@@ -1399,6 +1402,22 @@ async function proveRecipient(deps: DelegationDeps, input: RecipientInput): Prom
 }
 
 /**
+ * A Desktop caller's own agent: the recipient proof attest, redeem and
+ * prompt-delegates use. The agent's binding must be the caller's and its
+ * Relaycast token must authenticate as that exact agent. Null on any refusal,
+ * so a foreign agent and a missing one look the same.
+ */
+export async function proveCallerAgent(deps: DelegationDeps, input: RecipientInput): Promise<AgentBinding | null> {
+  if (deps.gateOnly || !input.workspace.relaycastWorkspaceId) return null;
+  try {
+    return await proveRecipient(deps, input);
+  } catch (error) {
+    if (error instanceof Refusal) return null;
+    throw error;
+  }
+}
+
+/**
  * The ownership-chain reader of one attest, redeem or prompt-delegates call
  * (`cache`): an agent's chain is walked once per call, shared by the rule
  * fallback, the binding re-check and the relation; a failed read is not kept.
@@ -1870,6 +1889,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
   messageId: string;
   accept: AcceptMode;
   authMethod: string;
+  traceId?: string;
   /** Re-proves the caller's bearer; given a transaction, under a share lock on its session row. */
   stillAuthorized?: (executor?: SqlExecutor) => Promise<boolean>;
 }): Promise<DelegationVerdict> {
@@ -2128,7 +2148,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
     // message-existence oracle. It is logged (class and SQLSTATE only).
     const reason: ReasonCode = error instanceof Refusal ? error.reason : "unavailable";
     if (!(error instanceof Refusal)) {
-      logUnavailable("attest", error, { workspaceId: workspace.id, approvalId: context.approvalId ?? null,
+      logUnavailable("attest", error, { workspaceId: workspace.id, traceId: input.traceId, approvalId: context.approvalId ?? null,
         grantId: context.grantId ?? null });
     }
     // A refusal before the caller's recipient is proven (delegation off, no
@@ -2152,13 +2172,16 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
       quoteHash: context.quote ? quoteDigest(deps.quoteKey, workspace.id, context.quote) : null,
     })).catch((auditError: unknown) => logAuditWriteFailed("attest", auditError, { workspaceId: workspace.id,
       approvalId: context.approvalId ?? null, grantId: context.grantId ?? null, event: "approval.refused", reason }));
-    logRefused("attest", { workspaceId: workspace.id, reason, ...refusalStep(error) });
+    logRefused("attest", { workspaceId: workspace.id, traceId: input.traceId, reason, ...refusalStep(error),
+      ...(reason === "unavailable" ? { signerConfigured: Boolean(deps.signer), gateOnly: Boolean(deps.gateOnly) } : {}) });
     return { verdict: "none", reason };
   }
 }
 
 export type RedeemResult =
-  | { ok: true; consumed: boolean; environment: ApprovalEnvironment; approver?: ApproverClaim }
+  | { ok: true; consumed: boolean; environment: ApprovalEnvironment; approver?: ApproverClaim;
+      /** The PR head the GitHub conditions were judged on, when there were any. */
+      checked?: { head_sha: string } }
   | { ok: false; reason: ReasonCode; environment?: ApprovalEnvironment; target_environment?: ApprovalEnvironment;
       unmet?: Condition[] };
 
@@ -2248,12 +2271,14 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
     if (!await standingFor(deps.database, workspace.id, standingInput)) refuse("recipient_policy");
     const singleUse = approval.single_use || highRisk(action!);
     if (singleUse && await actionConsumed(deps.database, approval.id, action!)) refuse("consumed");
-    // Whether a branch is the default or protected is GitHub state, which relay-control does not read: a branch
+    // Whether a branch is the default or protected is GitHub state, which no reader here checks: a branch
     // push fails closed. Opening a PR changes no branch, so it redeems.
     if (action!.class === "push" && parsePushTarget(action!.target)?.op !== "pr_open") refuse("condition_unavailable");
-    const conditions = evaluateConditions(checkedConditions, now);
-    if (conditions.kind === "unavailable") refuse("condition_unavailable");
+    const { github } = deps;
+    const conditions = await evaluateConditions(action!, checkedConditions, github && (() => github(workspace.id)), now);
+    if (conditions.kind === "unavailable") return refuse(conditions.reason);
     if (conditions.kind === "unmet") throw new ConditionUnmet(conditions.unmet);
+    const checked = conditions.headSha ? { checked: { head_sha: conditions.headSha } } : {};
     if (!await memberRole(deps.database, workspace.id, input.callerUserId) ||
         (input.stillAuthorized && !await input.stillAuthorized())) refuse("not_pending");
     const proof = grant ? await reliedProof(prove, grant) : null;
@@ -2313,10 +2338,10 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
         await recordDelegationAudit(tx, { workspaceId: workspace.id, event: "approval.redeemed",
           actorUserId: input.callerUserId, authMethod: input.authMethod, ownerUserId: approval.owner_user_id,
           grantId: grant?.id ?? null, approvalId: approval.id, recipientAgentId: input.recipientAgentId,
-          data: { action: input.action, consumed: singleUse, conditions: checkedConditions, tier: "O",
+          data: { action: input.action, consumed: singleUse, conditions: checkedConditions, ...checked, tier: "O",
             path: "requester_self", request_id: request!.id, environment } });
       });
-    return { ok: true, consumed: singleUse, environment };
+    return { ok: true, consumed: singleUse, environment, ...checked };
   } catch (error) {
     const reason: ReasonCode = error instanceof ConditionUnmet ? "condition_unmet"
       : error instanceof Refusal ? error.reason : "unavailable";
@@ -2337,19 +2362,6 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
       ...(reason === "wrong_environment" ? { target_environment: input.targetEnvironment ?? issuingApprovalEnvironment() } : {}),
       ...(unmet ? { unmet } : {}) };
   }
-}
-
-/**
- * §5.5 conditions at redeem. `not_before` is checked here. The GitHub
- * conditions need the PR's state through a GitHub reader relay-control does
- * not have for delegation, so they fail closed with `condition_unavailable`.
- */
-export function evaluateConditions(conditions: readonly Condition[], now: Date):
-  { kind: "met" } | { kind: "unmet"; unmet: Condition[] } | { kind: "unavailable" } {
-  if (!conditions.length) return { kind: "met" };
-  if (conditions.some(condition => GITHUB_CONDITIONS.has(condition.type))) return { kind: "unavailable" };
-  const unmet = conditions.filter(condition => condition.type === "not_before" && now.getTime() < Date.parse(condition.at));
-  return unmet.length ? { kind: "unmet", unmet } : { kind: "met" };
 }
 
 /**
@@ -2415,8 +2427,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
     if (acting) refuse(acting);
     // A binding's required conditions (Trusted: ci_green and mergeable on a
     // merge) are checked with the action's own conditions, whatever the
-    // approval named. relay-control reads no GitHub state, so they answer
-    // condition_unavailable here: a binding that requires them fails closed.
+    // approval named.
     const required: RequiredCondition[] = grant!.trust_rule_id ? requiredConditionsOf(grant!.scopes, action!.class) : [];
     const checkedConditions: Condition[] = [...(action!.conditions ?? []),
       ...required.filter(condition => !(action!.conditions ?? []).some(own => own.type === condition.type)) as Condition[]];
@@ -2433,12 +2444,14 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
     }
     const singleUse = approval!.single_use || highRisk(action!);
     if (singleUse && await actionConsumed(deps.database, approval!.id, action!)) refuse("consumed");
-    // Whether a branch is the default or protected is GitHub state, which relay-control does not read: a branch
+    // Whether a branch is the default or protected is GitHub state, which no reader here checks: a branch
     // push fails closed. Opening a PR changes no branch, so it redeems.
     if (action!.class === "push" && parsePushTarget(action!.target)?.op !== "pr_open") refuse("condition_unavailable");
-    const conditions = evaluateConditions(checkedConditions, now);
-    if (conditions.kind === "unavailable") refuse("condition_unavailable");
+    const { github } = deps;
+    const conditions = await evaluateConditions(action!, checkedConditions, github && (() => github(workspace.id)), now);
+    if (conditions.kind === "unavailable") return refuse(conditions.reason);
     if (conditions.kind === "unmet") throw new ConditionUnmet(conditions.unmet);
+    const checked = conditions.headSha ? { checked: { head_sha: conditions.headSha } } : {};
     if (!await memberRole(deps.database, workspace.id, input.callerUserId)) refuse("not_pending", "recheck_membership");
     if (input.stillAuthorized && !await input.stillAuthorized()) refuse("not_pending", "recheck_session");
     // The lookups above take time: the membership, policy, grant and approval
@@ -2478,7 +2491,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
         workspaceId: workspace.id, event: "approval.redeemed", actorUserId: input.callerUserId,
         authMethod: input.authMethod, ownerUserId: approval!.owner_user_id, grantId: grant!.id,
         approvalId: input.approvalId, recipientAgentId: input.recipientAgentId,
-        data: { action: input.action, consumed: singleUse, conditions: checkedConditions,
+        data: { action: input.action, consumed: singleUse, conditions: checkedConditions, ...checked,
           environment: approvalEnvironment(approval!.environment),
           // Who minted the approval: a delegated (Tier D) approval is traceable to its grant and delegate.
           tier: approval!.tier, minter: { grant_id: grant!.id, delegate_agent_id: grant!.delegate_agent_id,
@@ -2488,7 +2501,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
     });
     const approver = approverClaim(grant!);
     return { ok: true, consumed: singleUse, environment: approvalEnvironment(approval!.environment),
-      ...(approver ? { approver } : {}) };
+      ...(approver ? { approver } : {}), ...checked };
   } catch (error) {
     const reason: ReasonCode = error instanceof ConditionUnmet ? "condition_unmet"
       : error instanceof Refusal ? error.reason : "unavailable";

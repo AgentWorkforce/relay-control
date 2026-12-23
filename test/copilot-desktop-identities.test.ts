@@ -68,7 +68,7 @@ test("desktop identities round-trip and advertise copilot_session_attestation", 
     assert.equal(listed.status, 200);
     assert.deepEqual(listed.body, {
       identities: [{ agent_id: chat.id, linked_mcp: null, linked_at: null }],
-      capabilities: { native_session_identity: 1, codex_active_sender: 1, spawned_native_session_identity: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1, antigravity_session_identity: 1, claude_attestation_handoff: 1,
+      capabilities: { native_session_identity: 1, provider_native_session_identity: 1, claude_active_alias: 1, codex_active_sender: 1, spawned_native_session_identity: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1, antigravity_session_identity: 1, claude_attestation_handoff: 1,
         claude_attestation_async_handoff: 1 },
     });
   }
@@ -126,7 +126,7 @@ test("a signed Copilot call joins and sends as the verified desktop identity; th
   const sent = await rpc(env.origin, secret, await call("send_relay_message", { to: "peer", text: "hello from copilot" }), `/cloud${MCP_PATH}`);
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
   assert.notEqual(sent.body.result.isError, true, JSON.stringify(sent.body.result));
-  assert.equal(sent.body.result.structuredContent.reply_guidance, "replies will be injected into your session by Agent Relay Desktop");
+  assert.equal(sent.body.result.structuredContent.reply_guidance, "Desktop is linked. Check Desktop for a current receiver for this chat. A supported active receiver can inject replies. If Desktop reports the receiver unavailable, injection is unavailable. Missing or stale receiver evidence leaves injection unconfirmed.");
   const conversation = env.world.conversations.find((row) => row.participants.includes("peer"));
   assert.deepEqual(conversation?.participants.slice().sort(), ["copilot-chat", "peer"]);
   const dm = env.world.bodies.find((row) => row.method === "POST" && row.path === "/v1/dm");

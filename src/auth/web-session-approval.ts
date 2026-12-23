@@ -2,7 +2,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { normalizeUserCode } from "../crypto.js";
 import { recordAudit } from "../admin/audit.js";
-import { PERSON_APPROVALS_PER_WINDOW, WEB_SESSION_APPROVALS_PER_WINDOW } from "./web-session-limits.js";
+import { lockOrganization, lockUser } from "../tenancy.js";
+import { PERSON_APPROVALS_PER_WINDOW } from "./web-session-limits.js";
 
 /**
  * approve_relay_device: a Claude Code on the web session approves its own
@@ -33,8 +34,9 @@ import { PERSON_APPROVALS_PER_WINDOW, WEB_SESSION_APPROVALS_PER_WINDOW } from ".
  *
  * The grant is exactly what the approval page grants a device (DEVICE_SCOPES
  * at poll), in the OAuth connection's own workspace, while the person is a
- * member there. It is single use within the TTL and capped per session and
- * per person. Revoking the approving OAuth grant revokes the device session
+ * member there. Each person can approve once per web session during the
+ * refresh window, subject to a daily per-person cap. Revoking the approving
+ * OAuth grant revokes the device session
  * (src/mcp/oauth/revocations.ts).
  */
 
@@ -43,7 +45,7 @@ export const CLAUDE_WEB_SESSION_ID = /^cse_[A-Za-z0-9]{8,64}$/;
 export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** `approved_via` of a request approve_relay_device approved. */
 export const WEB_SESSION_APPROVAL_CHANNEL = "mcp_web_session";
-export { PERSON_APPROVALS_PER_WINDOW, WEB_SESSION_APPROVALS_PER_WINDOW };
+export { PERSON_APPROVALS_PER_WINDOW };
 export const DEVICE_APPROVAL_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
 /** Advisory-lock class for device approval (RFC 8628); the two-key form stays out of other features' keys. */
@@ -52,7 +54,7 @@ const LOCK_CLASS = 8628;
 export type WebSessionApprovalRefusal =
   | "invalid_user_code" | "not_found" | "expired" | "already_decided"
   | "web_session_missing" | "device_not_bound" | "web_session_mismatch"
-  | "web_session_limit" | "person_limit" | "web_session_contested" | "web_session_signed_in"
+  | "person_limit" | "web_session_contested" | "web_session_signed_in"
   | "workspace_mismatch" | "not_member" | "conflict" | "connector_revoked";
 
 export type WebSessionApprovalResult =
@@ -123,7 +125,7 @@ export async function approveDeviceForWebSession(database: Database, input: {
   /** A token-level OAuth consent proof; missing means not personal. */
   approverPersonalSignIn?: boolean;
   sharePersonalOriginAvailable?: (executor: Pick<SqlExecutor, "query">) => Promise<boolean>;
-  /** Runs first inside the approval transaction; throws when the caller's credential is no longer live. */
+  /** Runs after the tenancy locks inside the approval transaction; throws when the caller's credential is no longer live. */
   fence?: (tx: SqlExecutor) => Promise<void>;
   now?: () => Date;
 }): Promise<WebSessionApprovalResult> {
@@ -135,15 +137,15 @@ export async function approveDeviceForWebSession(database: Database, input: {
   const now = input.now?.() ?? new Date();
 
   type Row = {
-    id: string; status: string; expires_at: Date | string; client_name: string | null;
+    id: string; status: string; expires_at: Date | string; expired: boolean; client_name: string | null;
     web_session_id: string | null; web_session_contested_at: Date | string | null; requested_workspace_id: string | null;
   };
   const read = async (executor: Pick<SqlExecutor, "query">) => (await executor.query<Row>(
-    `SELECT id, status, expires_at, client_name, web_session_id, web_session_contested_at, requested_workspace_id
+    `SELECT id, status, expires_at, expires_at <= clock_timestamp() AS expired, client_name, web_session_id, web_session_contested_at, requested_workspace_id
        FROM device_authorizations WHERE user_code = $1`, [userCode])).rows[0];
   const existing = await read(database);
   if (!existing) return refused("not_found");
-  const lapsed = new Date(existing.expires_at).getTime() <= now.getTime();
+  const lapsed = existing.expired || new Date(existing.expires_at).getTime() <= now.getTime();
   if (existing.status === "pending" && lapsed) return refused("expired");
   if (existing.status !== "pending") return refused(existing.status === "expired" ? "expired" : "already_decided");
   if (!existing.web_session_id) return refused("device_not_bound");
@@ -156,32 +158,45 @@ export async function approveDeviceForWebSession(database: Database, input: {
   const outcome = await database.transaction(async (tx) => {
     const personalColumns = await input.sharePersonalOriginAvailable?.(tx) ?? false;
     // The OAuth grant must still be live (user and organization locks), then
-    // session, then person: serializes starts, approvals and both caps.
+    // session, then person: serializes starts, approvals and the person cap.
+    // Tenancy locks first (user, then organization), as organization
+    // departure and the OAuth fence take them, so a departure that deleted
+    // the membership row and waits on this grant cannot deadlock with us.
+    // The fence takes them too; advisory locks are reentrant in a session.
+    await lockUser(tx, input.userId);
+    await lockOrganization(tx, input.organizationId);
     if (input.fence) await input.fence(tx);
     if (!await lockLiveOauthGrant(tx, input.oauthGrantId)) return "connector_revoked" as const;
     await lockWebSession(tx, webSessionId);
     await lockApprover(tx, input.userId);
-    // Any request this person approved for the session within the refresh
-    // window, whatever happened to it since (collected, lapsed, or voided by
-    // a connector revocation, which leaves approved_via set). A manual denial
-    // has no approved_via and does not count.
-    const signedIn = await tx.query<{ id: string }>(
-      `SELECT id FROM device_authorizations
-        WHERE web_session_id = $1 AND approved_by_user_id = $2 AND approved_at > $3
-          AND (status IN ('approved', 'consumed') OR (status = 'denied' AND approved_via IS NOT NULL))
-        LIMIT 1`,
-      [webSessionId, input.userId, new Date(now.getTime() - input.signedInWindowMs)],
+    // Membership deletion cascades to device rows. The approval audit is
+    // independent of membership and records only a hash of the public web
+    // session ID. Count a device once even when both records are present.
+    // A manual approval prevents another sign-in but never spends the MCP cap.
+    const history = await tx.query<{ signed_in: boolean; approvals: string | number }>(
+      `WITH approvals AS (
+         SELECT id::text AS device, web_session_id = $2 AS same_session,
+                approved_via IS NOT NULL AS automated, approved_at AS approved
+           FROM device_authorizations
+          WHERE approved_by_user_id = $1::uuid AND approved_at > LEAST($3::timestamptz, $4::timestamptz)
+            AND (status IN ('approved','consumed') OR (status IN ('denied','expired') AND approved_via IS NOT NULL))
+         UNION ALL
+         SELECT split_part(split_part(target, ' ', 1), ':', 2),
+                split_part(target, 'web_session:', 2) = $5,
+                action = 'device.approve_from_web_session', created_at
+           FROM admin_audit_events
+          WHERE actor_kind = 'user' AND actor_id = $1::uuid::text
+            AND action IN ('device.approve_from_web_session', 'device.approve_bound_manually')
+            AND created_at > LEAST($3::timestamptz, $4::timestamptz)
+       )
+       SELECT COALESCE(bool_or(same_session AND approved > $3), false) AS signed_in,
+              count(DISTINCT device) FILTER (WHERE automated AND approved > $4) AS approvals
+         FROM approvals`,
+      [input.userId, webSessionId, new Date(now.getTime() - input.signedInWindowMs),
+        new Date(now.getTime() - DEVICE_APPROVAL_WINDOW_MS), shortHash(webSessionId)],
     );
-    if (signedIn.rows[0]) return "web_session_signed_in" as const;
-    const windowStart = new Date(now.getTime() - DEVICE_APPROVAL_WINDOW_MS);
-    const perSession = await tx.query<{ count: string | number }>(
-      `SELECT count(*) AS count FROM device_authorizations
-        WHERE web_session_id = $1 AND approved_via IS NOT NULL AND approved_at > $2`, [webSessionId, windowStart]);
-    if (Number(perSession.rows[0]?.count ?? 0) >= WEB_SESSION_APPROVALS_PER_WINDOW) return "web_session_limit" as const;
-    const perPerson = await tx.query<{ count: string | number }>(
-      `SELECT count(*) AS count FROM device_authorizations
-        WHERE approved_by_user_id = $1 AND approved_via IS NOT NULL AND approved_at > $2`, [input.userId, windowStart]);
-    if (Number(perPerson.rows[0]?.count ?? 0) >= PERSON_APPROVALS_PER_WINDOW) return "person_limit" as const;
+    if (history.rows[0]!.signed_in) return "web_session_signed_in" as const;
+    if (Number(history.rows[0]!.approvals) >= PERSON_APPROVALS_PER_WINDOW) return "person_limit" as const;
     // Membership in the connection's workspace, in its organization, read under a share lock.
     const member = await tx.query<{ id: string }>(
       `SELECT w.id FROM workspaces w
@@ -191,6 +206,9 @@ export async function approveDeviceForWebSession(database: Database, input: {
       [input.workspaceId, input.userId, input.organizationId],
     );
     if (!member.rows[0]) return "not_member" as const;
+    // PostgreSQL can evaluate an UPDATE predicate before waiting for a
+    // concurrent row lock. Acquire it first, then compare with the live clock.
+    await tx.query("SELECT id FROM device_authorizations WHERE id = $1 FOR UPDATE", [existing.id]);
     const updated = await tx.query<{ id: string }>(
       `UPDATE device_authorizations
           SET status = 'approved', approved_at = $2, approved_by_user_id = $3,
@@ -199,7 +217,7 @@ export async function approveDeviceForWebSession(database: Database, input: {
               desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
               updated_at = $2
               ${personalColumns ? ", approved_by_personal_sign_in = $9" : ""}
-        WHERE id = $1 AND status = 'pending' AND expires_at > $2
+        WHERE id = $1 AND status = 'pending' AND expires_at > $2 AND expires_at > clock_timestamp()
           AND web_session_id = $8 AND web_session_contested_at IS NULL
         RETURNING id`,
       [existing.id, now, input.userId, input.organizationId, input.workspaceId,
@@ -222,7 +240,7 @@ export async function approveDeviceForWebSession(database: Database, input: {
   if (outcome !== "lost") return refused(outcome);
   // The conditioned write lost. Name the cause only when it is known.
   const current = await read(database);
-  if (current && current.status === "pending" && new Date(current.expires_at).getTime() <= now.getTime()) return refused("expired");
+  if (current && current.status === "pending" && (current.expired || new Date(current.expires_at).getTime() <= now.getTime())) return refused("expired");
   if (current && current.status !== "pending") return refused("already_decided");
   if (current?.web_session_contested_at) return refused("web_session_contested");
   return refused("conflict");

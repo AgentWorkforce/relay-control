@@ -1,14 +1,16 @@
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE } from "../auth/ios-native-proof.js";
+import { choiceIdSchema } from "../human-inbox/choices.js";
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
 import { ownerInbox, inboxClientBinding } from "../human-inbox/requests.js";
 import { ackInputSchema, claimInputSchema, claimTaskEvents, ackTaskEvents, dismissInputSchema, feedInputSchema, feedTaskEvents,
   controllerOwners, escalationInputSchema, grantTaskController, listTaskControllers, replayInputSchema, replayTaskEvents, resolveInputSchema,
   resolveOwnerRequest, revokeTaskController, taskControllerInputSchema, type TaskActor } from "../human-inbox/task-ledger.js";
 import { InboxError, INBOX_REQUEST_ID, INBOX_CONFIRMATION_ID, type InboxActor } from "../human-inbox/engine.js";
-import { answerInputSchema, answerQuestion, fileTaskEscalation, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
+import { answerInputSchema, answerQuestion, fileTaskEscalation, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired,
+  InboxQuestionOwnerUnavailable, openQuestion, questionIdSchema, questionInputSchema, readQuestion } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { cookieRequestAllowed } from "../auth/device-approval.js";
+import { cookieRequestAllowed, RateLimiter } from "../auth/device-approval.js";
 import { bearer } from "../auth/bearer.js";
 import { controlSessionToken } from "../auth/session-cookie.js";
 import { hashSecret, type EncryptionKeyring } from "../crypto.js";
@@ -76,6 +78,7 @@ import {
   mintId,
   newClaimCode,
   promptDelegates,
+  proveCallerAgent,
   QUOTE_RETENTION_DAYS,
   QUOTE_RETENTION_MAX_DAYS,
   recordDelegationAudit,
@@ -131,6 +134,7 @@ import { secureEqual } from "../crypto.js";
 
 const CLAIM_COMPLETE_RATE = { limit: 20, windowMs: 60_000 };
 const AGENT_ROUTE_RATE = { limit: 120, windowMs: 60_000 };
+const ATTEST_REFUSAL_LOG_RATE = { limit: 30, windowMs: 60_000 };
 const MAX_AUDIT_EVENTS = 1000;
 const GRANT_ID = /^grt_[A-Za-z0-9]{8,64}$/u;
 
@@ -142,6 +146,8 @@ export type DelegationRoutesInput = {
   /** Server-held key for keyed quote digests (§8). */
   quoteKey: Buffer;
   relaycast: RelaycastClient;
+  /** Gate-only installs: a client bound to relaygate, whose whoami proves an rg_ agent token. */
+  relaygate?: RelaycastClient;
   signer: DelegationSigner | null;
   gateOnly: boolean;
   browserOrigins: readonly string[];
@@ -154,6 +160,8 @@ export type DelegationRoutesInput = {
   workflowOidc: WorkflowOidcVerifier;
   /** GitHub's REST API (gate repository resolution at registration). */
   githubFetch?: typeof fetch;
+  /** PR conditions at redeem; absent, they answer condition_unavailable. */
+  github?: DelegationDeps["github"];
   /** The workspace's GitHub connection token for this person, or null when it has none. */
   githubToken?: (workspaceId: string, userId: string | null) => Promise<string | null>;
   /* null: the workspace has no GitHub connection (the public API may be asked); throws GithubUnavailable on an outage. */
@@ -224,6 +232,7 @@ const scopesSchema = z.array(scopeSchema).min(1).max(ACTION_CLASSES.length)
 /** A GitHub login: 1 to 39 letters, digits or single hyphens, not starting or ending with one; an app's bot login ends in `[bot]`. */
 const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\[bot\])?$/u;
 const createGrantBody = z.object({
+  delegate_principal_id: z.string().regex(/^prn_[0-9]{1,20}$/u).optional(),
   delegate_agent_id: z.string().min(1).max(200),
   scopes: scopesSchema,
   expires_at: rfc3339.optional(),
@@ -239,12 +248,12 @@ const createGrantBody = z.object({
   github_logins: z.array(z.string().regex(GITHUB_LOGIN)).max(10).optional(),
 }).strict().superRefine((body, ctx) => {
   if (body.kind === "approver") {
-    if (!body.delegate_address) ctx.addIssue({ code: "custom", path: ["delegate_address"], message: "an approver is pinned to its exact address" });
+    if (!body.delegate_principal_id && !body.delegate_address) ctx.addIssue({ code: "custom", path: ["delegate_address"], message: "an approver requires a principal or legacy address pin" });
     if (!body.github_logins?.length) {
       ctx.addIssue({ code: "custom", path: ["github_logins"], message: "an approver needs at least one GitHub login, so it never approves its own PRs" });
     }
-  } else if (body.delegate_address !== undefined || body.github_logins !== undefined) {
-    ctx.addIssue({ code: "custom", path: ["kind"], message: "delegate_address and github_logins are for kind approver only" });
+  } else if (body.delegate_principal_id !== undefined || body.delegate_address !== undefined || body.github_logins !== undefined) {
+    ctx.addIssue({ code: "custom", path: ["kind"], message: "principal, address and GitHub login pins are for kind approver only" });
   }
 });
 const patchGrantBody = z.object({
@@ -339,6 +348,7 @@ const recipientFields = {
   recipient_agent_id: z.string().min(1).max(200),
   recipient_token: z.string().min(12).max(512),
 };
+const ATTESTATION_TRACE = /^[0-9a-f]{32}$/u;
 const attestBody = z.object({
   ...recipientFields,
   message_id: z.string().min(1).max(200),
@@ -494,14 +504,37 @@ export function isDelegationPath(path: string): boolean {
   return path === DELEGATION_JWKS_PATH || path === `/cloud${DELEGATION_JWKS_PATH}` || ORG_POLICY_PATH.test(path)
     || /^\/api\/v1\/workspaces\/[^/]+\/messaging\/owner-input\/attest$/.test(path)
     || path === TRUST_BACKFILL_PATH || path === ROLE_SEED_PATH || path === ROLE_QUIESCE_PATH
-    || /^\/api\/v1\/workspaces\/[^/]+\/(delegates(\/.*)?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.test(path);
+    || /^\/api\/v1\/workspaces\/[^/]+\/(delegates(\/.*)?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.test(path)
+    || OWNER_QUESTION_SOCKET_PATH.test(path);
 }
+
+/**
+ * The owner-question socket (relay-node; Cloud's twin, cloud#7058, at the same
+ * path and shape). The signed-in Desktop's verified bearer is the owner; the
+ * body names the calling registration with {agent_id, agent_token}, which must
+ * be the caller's own agent (the token is never logged or stored). One POST:
+ * create with question fields, read with request_id, or cancel with
+ * request_id and cancel: true.
+ */
+const OWNER_QUESTION_SOCKET_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/owner-questions$/;
+/** relay-node polls each open question every few seconds; several can be open at once. */
+const OWNER_QUESTION_SOCKET_RATE = { limit: 600, windowMs: 60_000 };
+const socketAgent = {
+  agent_id: z.string().min(1).max(200),
+  agent_token: z.string().min(1).max(4096).regex(/^[^\s\p{Cc}]+$/u),
+};
+const ownerQuestionSocketBody = z.union([
+  questionInputSchema.extend({ inbox_version: z.literal(1).default(1), ...socketAgent }).strict(),
+  z.object({ request_id: questionIdSchema, cancel: z.literal(true), ...socketAgent }).strict(),
+  z.object({ request_id: questionIdSchema, ...socketAgent }).strict(),
+]);
 
 export function createDelegationHandler(input: DelegationRoutesInput) {
   const now = input.now ?? (() => new Date());
+  const attestRefusalLogs = new RateLimiter(() => now().getTime());
   const deps: DelegationDeps = {
     database: input.database, relaycast: input.relaycast, signer: input.signer, gateOnly: input.gateOnly, now,
-    quoteKey: input.quoteKey,
+    quoteKey: input.quoteKey, ...(input.github ? { github: input.github } : {}),
   };
 
   /**
@@ -557,10 +590,20 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
    * credential was issued for (as every other relay-control workspace route
    * requires), or 403 forbidden.
    */
-  async function memberWorkspace(principal: Principal, workspaceId: string) {
-    if (principal.workspaceId !== workspaceId) return fail("forbidden", "Forbidden", 403);
-    const workspace = await input.workspaceForUser(workspaceId, principal.userId).catch(() => null);
-    if (!workspace || workspace.organizationId !== principal.organizationId) return fail("forbidden", "Forbidden", 403);
+  async function memberWorkspace(principal: Principal, workspaceId: string,
+    observe?: { refused: (reason: string) => void; unavailable: (error: unknown) => void }) {
+    if (principal.workspaceId !== workspaceId) {
+      observe?.refused("desktop_workspace_scope_mismatch");
+      return fail("forbidden", "Forbidden", 403);
+    }
+    const workspace = await input.workspaceForUser(workspaceId, principal.userId).catch((error: unknown) => {
+      observe?.unavailable(error);
+      return fail("forbidden", "Forbidden", 403);
+    });
+    if (!workspace || workspace.organizationId !== principal.organizationId) {
+      observe?.refused("desktop_workspace_membership_unverified");
+      return fail("forbidden", "Forbidden", 403);
+    }
     return workspace;
   }
 
@@ -621,15 +664,91 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
   }
 
   /** Attest, redeem, prompt-delegates: the recipient owner's Desktop-verified bearer (Cloud's desktopBearer). */
-  async function desktopCaller(request: IncomingMessage, workspaceId: string) {
+  async function desktopCaller(request: IncomingMessage, workspaceId: string, traceId?: string) {
+    const trace = traceId ? { workspaceId: UUID.test(workspaceId) ? workspaceId : null, traceId } : undefined;
+    function canLog(bearerClass: "unrecognized" | "recognized"): boolean {
+      const { limit, windowMs } = ATTEST_REFUSAL_LOG_RATE;
+      // Separate fixed buckets keep unauthenticated traffic from spending the
+      // budget for recognized sessions. Caller-supplied fields never define a bucket.
+      return attestRefusalLogs.consume(bearerClass, limit, windowMs).allowed;
+    }
+    function logRefusal(reason: string, bearerClass: "unrecognized" | "recognized"): void {
+      if (trace && canLog(bearerClass)) logRefused("attest", { ...trace, reason });
+    }
+
+    const token = bearer(request);
+    if (!token) {
+      logRefusal("desktop_bearer_required", "unrecognized");
+      return fail("unauthorized", "Unauthorized", 401);
+    }
+    const principal = await input.authenticateAccessToken(token);
+    if (!principal) {
+      logRefusal("desktop_bearer_unverified", "unrecognized");
+      return fail("unauthorized", "Unauthorized", 401);
+    }
+    if (!desktopVerified(await sessionFacts(token), true)) {
+      logRefusal("desktop_signin_unverified", "recognized");
+      return fail("forbidden", "Forbidden", 403);
+    }
+    const workspace = await memberWorkspace(principal, workspaceId, trace ? {
+      refused: (reason) => logRefusal(reason, "recognized"),
+      unavailable: (error) => {
+        if (canLog("recognized")) {
+          logUnavailable("attest", error, { ...trace, reason: "desktop_workspace_lookup_unavailable" });
+        }
+      },
+    } : undefined);
+    return { principal, workspace,
+      stillAuthorized: async (executor?: SqlExecutor) => desktopVerified(await sessionFacts(token, executor, Boolean(executor)), true) };
+  }
+
+  /**
+   * The owner-inbox Desktop routes: the same Desktop-verified bearer as
+   * desktopCaller, with membership read without provisioning a Relaycast
+   * binding, so a gate-only install answers too.
+   */
+  async function desktopInboxCaller(request: IncomingMessage, workspaceId: string) {
     const token = bearer(request);
     if (!token) return fail("unauthorized", "Unauthorized", 401);
     const principal = await input.authenticateAccessToken(token);
     if (!principal) return fail("unauthorized", "Unauthorized", 401);
     if (!desktopVerified(await sessionFacts(token), true)) fail("forbidden", "Forbidden", 403);
-    const workspace = await memberWorkspace(principal, workspaceId);
-    return { principal, workspace,
+    await memberWorkspaceId(principal, workspaceId);
+    return { principal,
       stillAuthorized: async (executor?: SqlExecutor) => desktopVerified(await sessionFacts(token, executor, Boolean(executor)), true) };
+  }
+
+  /**
+   * The requester is the caller's own agent, proven by its token. A Relaycast
+   * install uses the attestation proof (proveCallerAgent: the caller's binding
+   * and a token that authenticates as exactly that agent). A gate-only install
+   * holds rg_ tokens Relaycast does not accept: the agent must be one of the
+   * caller's synced Desktop identities, and relaygate's whoami must name that
+   * agent id and name (and the caller, when relaygate reports a user). Null is
+   * any refusal, so a foreign agent and a missing one look the same; an
+   * upstream outage throws.
+   */
+  async function proveInboxRequester(principal: Principal, workspaceId: string, agentId: string, token: string):
+    Promise<{ agentId: string; name: string } | null> {
+    if (!input.gateOnly) {
+      const workspace = await memberWorkspace(principal, workspaceId);
+      const bound = await proveCallerAgent(deps, { workspace, callerUserId: principal.userId, recipientAgentId: agentId, recipientToken: token });
+      return bound && { agentId: bound.agentId, name: bound.name };
+    }
+    if (!input.relaygate) throw new Error("relaygate client is not configured");
+    const rows = (await input.database.query<{ agent_name: string }>(
+      `SELECT agent_name FROM desktop_relay_identities WHERE workspace_id = $1 AND user_id = $2 AND agent_remote_id = $3`,
+      [workspaceId, principal.userId, agentId])).rows;
+    if (rows.length !== 1) return null;
+    let who: Awaited<ReturnType<RelaycastClient["whoami"]>>;
+    try {
+      who = await input.relaygate.whoami(token);
+    } catch (error) {
+      if (error instanceof RelaycastCallError && [401, 403, 404].includes(error.status)) return null;
+      throw error;
+    }
+    if (who.agentId !== agentId || who.name !== rows[0]!.agent_name || (who.userId !== null && who.userId !== principal.userId)) return null;
+    return { agentId, name: who.name };
   }
 
   /**
@@ -829,6 +948,65 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       input.json(response, 200, policy, true);
       return true;
     }
+    const socketQuestion = OWNER_QUESTION_SOCKET_PATH.exec(path);
+    if (socketQuestion) {
+      // Cloud's owner-question socket route (cloud#7058), byte-for-byte in shape: {data: view} or {error: {code, message}}.
+      const reply = (status: number, body: unknown) => { input.json(response, status, body, true); return true; };
+      const refuse = (code: string, message: string, status: number) => reply(status, { error: { code, message } });
+      if (method !== "POST") return refuse("method_not_allowed", "Method not allowed", 405);
+      let workspaceId: string;
+      try {
+        workspaceId = decodeURIComponent(socketQuestion[1]!);
+      } catch {
+        return refuse("invalid_request", "Malformed path", 400);
+      }
+      const caller = await desktopInboxCaller(request, workspaceId);
+      input.rateLimit(response, `owner-question-socket:${caller.principal.userId}`, OWNER_QUESTION_SOCKET_RATE);
+      const parsed = ownerQuestionSocketBody.safeParse(await readJson(request));
+      if (!parsed.success) {
+        return refuse("invalid_owner_question", "Supply a question, severity and key; or a request_id to read; or a request_id with cancel: true.", 400);
+      }
+      const { agent_id: agentId, agent_token: agentToken, ...body } = parsed.data;
+      let agent: { agentId: string; name: string } | null;
+      try {
+        agent = await proveInboxRequester(caller.principal, workspaceId, agentId, agentToken);
+      } catch (error) {
+        logUnavailable("owner_question", error, { workspaceId });
+        return refuse("unavailable", "Workspace messaging is unavailable.", 503);
+      }
+      if (!agent) return refuse("invalid_agent", "The agent credential does not match this workspace and agent.", 403);
+      // The Desktop session is re-proven under the owner's membership lock before anything is written or read.
+      const owner = { workspaceId, ownerUserId: caller.principal.userId,
+        verifyCustody: (tx: SqlExecutor) => caller.stillAuthorized(tx) };
+      try {
+        if ("question" in body) {
+          return reply(200, { data: await openQuestion(input.database, owner, { agentId: agent.agentId, name: agent.name }, body, input.now) });
+        }
+        if ("cancel" in body) {
+          const configuredOrigin = input.browserOrigins[0];
+          if (!configuredOrigin) return refuse("unavailable", "The owner inbox is unavailable.", 503);
+          const actor: InboxActor = { kind: "requester", authMethod: "desktop_agent", client: inboxClientBinding(bearer(request) ?? ""),
+            agentId: agent.agentId, authorize: async tx => caller.stillAuthorized(tx as SqlExecutor) };
+          await ownerInbox(input.database, configuredOrigin, input.now).cancel(owner, body.request_id, actor);
+        }
+        const found = await readQuestion(input.database, owner, agent.agentId, body.request_id, input.now);
+        if (!found) return refuse("not_found", "Owner question not found.", 404);
+        if (found.status === "cancelled" && !("cancel" in body)) return refuse("question_cancelled", "The owner question was cancelled.", 410);
+        return reply(200, { data: found });
+      } catch (error) {
+        if (error instanceof InboxError) {
+          if (error.status === 429) response.setHeader("retry-after", "60");
+          return refuse(error.code, error.code === "invalid_choices"
+            ? "Invalid choices: send 2-10 choices with unique ids and inbox_version 1; multi_select and allow_other need choices."
+            : error.code === "not_found" ? "Owner question not found." : "The owner inbox refused the question.", error.status);
+        }
+        if (error instanceof InboxKeyConflict) return refuse("idempotency_conflict", "This key was used for a different question, severity, choices, source or lifetime.", 409);
+        if (error instanceof InboxMembershipGone || error instanceof InboxQuestionOwnerUnavailable) {
+          return refuse("owner_unavailable", "An eligible owner is unavailable for this question.", 403);
+        }
+        throw error;
+      }
+    }
     const match = /^\/api\/v1\/workspaces\/([^/]+)\/(delegates(?:\/(.*))?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.exec(path);
     if (!match) return false;
     let workspaceId: string;
@@ -850,7 +1028,9 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     }
     if (match[2]!.startsWith("messaging/delegation")) {
       if (method !== "POST") fail("method_not_allowed", "Method not allowed", 405);
-      const caller = await desktopCaller(request, workspaceId);
+      const trace = request.headers["x-agent-relay-attestation-trace"];
+      const traceId = !match[4] && typeof trace === "string" && ATTESTATION_TRACE.test(trace) ? trace : undefined;
+      const caller = await desktopCaller(request, workspaceId, traceId);
       input.rateLimit(response, `delegation-attest:${caller.principal.userId}`, AGENT_ROUTE_RATE);
       const common = { workspace: caller.workspace, callerUserId: caller.principal.userId };
       if (match[4] === "/prompt-delegates") {
@@ -877,7 +1057,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const body = parse(attestBody, await readJson(request), "Invalid request");
       json(200, await attestDelegation(deps, { ...common, recipientAgentId: body.recipient_agent_id,
         recipientToken: body.recipient_token, messageId: body.message_id, accept: body.accept ?? "code_owners",
-        authMethod: "desktop_bearer", stillAuthorized: caller.stillAuthorized }));
+        authMethod: "desktop_bearer", traceId, stillAuthorized: caller.stillAuthorized }));
       return true;
     }
 
@@ -1050,7 +1230,8 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
         if (parts.length === 1 && method === "GET") json(200, await service.get(owner, requestId, actor));
         else if (parts.length === 2 && parts[1] === "confirmations" && method === "POST") {
           const body = parse(z.object({ decision: z.enum(["approve", "deny", "answer"]), action_digest: z.string().regex(/^[a-f0-9]{64}$/u),
-            answer: z.string().trim().min(1).max(4000).optional() }).strict(), await readJson(request), "Invalid confirmation");
+            answer: z.string().trim().min(1).max(4000).optional(), choice_id: choiceIdSchema.optional(),
+            choice_ids: z.array(choiceIdSchema).min(1).max(10).optional() }).strict(), await readJson(request), "Invalid confirmation");
           json(201, await service.prepare(owner, requestId, actor, body));
         } else if (parts.length === 2 && parts[1] === "dismiss" && method === "POST") {
           // The owner clears a card without deciding it. Nothing is approved or answered.
@@ -1240,9 +1421,11 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
 
       const questionId = sub.slice("inbox/questions/".length);
       if (!questionIdSchema.safeParse(questionId).success) fail("not_found", "Question not found", 404);
-      const { answer } = parse(answerInputSchema, await readJson(request), "Invalid answer");
-      const result = await answerQuestion(input.database, owner, questionId, answer, authMethod, input.now).catch((error: unknown) => {
+      const body = parse(answerInputSchema, await readJson(request), "Invalid answer");
+      const result = await answerQuestion(input.database, owner, questionId, body, authMethod, input.now).catch((error: unknown) => {
         if (error instanceof InboxKeyConflict) return fail("already_answered", "This question was already answered", 409);
+        if (error instanceof InboxError) return fail(error.code, error.code === "invalid_choice"
+          ? "Pick one of this question's choice_ids (several only when multi_select; free text only when allow_other)" : "Invalid answer", error.status);
         if (error instanceof InboxQuestionExpired) {
           logRefused("owner_question", { reason: "expired", requestId: questionId });
           return fail("expired", "This question has expired", 409);
@@ -1295,12 +1478,19 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       // Every refused approver grant is logged (delegation.refused, op approver_grant): ids and reasons only, as Cloud.
       const refuseApprover = (reason: string, extra: Record<string, string> = {}) =>
         logRefused("approver_grant", { workspaceId: workspace.id, reason, agentId: binding!.agentId, ...extra });
-      if (approver && !binding!.address) {
+      if (approver && body.delegate_principal_id) {
+        const live = await input.relaycast.getRosterAgent(workspace.relaycastApiKey, binding!.name);
+        if (!live || live.id !== binding!.agentId || live.name !== binding!.name || live.status === "released" ||
+            live.principalId !== body.delegate_principal_id) {
+          refuseApprover("identity_mismatch");
+          fail("identity_mismatch", "The owner-bound agent does not have the selected Relay principal", 403);
+        }
+      } else if (approver && !binding!.address) {
         // A claimed agent carries no address, so it cannot be pinned.
         refuseApprover("identity_unpinnable");
         fail("identity_mismatch", "An approver must be an agent Control knows the exact address of (a desktop or hosted identity); a claimed agent has none", 403);
       }
-      if (approver && binding!.address !== approver.address) {
+      if (approver && !body.delegate_principal_id && binding!.address !== approver.address) {
         refuseApprover("identity_mismatch");
         fail("identity_mismatch", "delegate_address is not the address this agent is bound at", 403);
       }
@@ -2430,11 +2620,15 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       if (response.headersSent) throw error;
       // DelegationHttpError, and the app's rate limiter (429 rate_limited).
       const known = error as { status?: unknown; code?: unknown; message?: unknown };
+      // The owner-question socket keeps Cloud's envelope ({error: {code, message}}) for every failure, auth and limits included.
+      const socket = OWNER_QUESTION_SOCKET_PATH.test(path);
       if (error instanceof DelegationHttpError || (typeof known?.status === "number" && typeof known.code === "string")) {
-        input.json(response, known.status as number, { error: String(known.message), code: known.code }, true);
+        input.json(response, known.status as number, socket ? { error: { code: known.code, message: String(known.message) } }
+          : { error: String(known.message), code: known.code }, true);
         return true;
       }
-      input.json(response, 503, { error: "Delegation is unavailable", code: "unavailable" }, true);
+      input.json(response, 503, socket ? { error: { code: "unavailable", message: "The owner inbox is unavailable." } }
+        : { error: "Delegation is unavailable", code: "unavailable" }, true);
       return true;
     }
   };

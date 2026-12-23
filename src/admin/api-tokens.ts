@@ -146,7 +146,7 @@ const SELF_MINTED = `EXISTS (SELECT 1 FROM admin_audit_events a
  * a member, whichever way the membership ended. An admin-minted one belongs to
  * the workspace.
  */
-const LIVE_RELAY_NODE_TOKEN = `t.purpose = '${RELAY_NODE_PURPOSE}' AND t.revoked_at IS NULL
+export const LIVE_RELAY_NODE_TOKEN = `t.purpose = '${RELAY_NODE_PURPOSE}' AND t.revoked_at IS NULL
    AND (t.expires_at IS NULL OR t.expires_at > now())
    AND (EXISTS (SELECT 1 FROM organization_memberships m
                  WHERE m.organization_id = w.organization_id AND m.user_id = t.created_by_user_id AND m.role <> 'guest')

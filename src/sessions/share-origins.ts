@@ -17,5 +17,8 @@ export function sessionShareDashboardUrl(config: SelfhostConfig, requestHost = "
     new URL(candidate.apiOrigin).host.toLowerCase() === host);
   if (!site) return config.dashboardUrl;
   const primary = new URL(config.dashboardUrl);
-  return new URL(`${primary.pathname}${primary.search}`, site.dashboardOrigin).toString();
+  const dashboard = new URL(site.dashboardOrigin);
+  dashboard.pathname = primary.pathname;
+  dashboard.search = primary.search;
+  return dashboard.toString();
 }

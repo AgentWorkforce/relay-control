@@ -1,0 +1,10 @@
+{
+  "reference": {"repository":"AgentWorkforce/cloud","pullRequest":7199,"commit":"d1465ba09ce4ba1498fd406207cb463658a89e71","package":"@relayfile/mcp-events@0.3.1"},
+  "cases": [
+    {"name":"github.branch","arguments":{"repo":"https://github.com/AgentWorkforce/relay-app/","branchPrefix":" refs/heads/review/* "},"filters":{"repo":"agentworkforce/relay-app","branchPrefix":"review/"}},
+    {"name":"github.branch","arguments":{"repo":"ACME/Repo"},"filters":{"repo":"acme/repo"}},
+    {"name":"github.branch","arguments":{"repo":"acme/repo","branch":"refs/heads/Review/foo","actions":["updated","created","updated"]},"filters":{"repo":"acme/repo","branch":"Review/foo","actions":["created","updated"]}},
+    {"name":"github.issue","arguments":{"repo":"ACME/Repo","issueNumber":"7","labels":["Bug"," bug ","DOCS"],"actions":["opened","labeled","opened"]},"filters":{"repo":"acme/repo","issueNumber":7,"actions":["labeled","opened"],"labels":["bug","docs"]}},
+    {"name":"github.issue","arguments":{"repo":"https://github.com/acme/repo/"},"filters":{"repo":"acme/repo"}}
+  ]
+}

@@ -1,4 +1,4 @@
-import { IOS_NATIVE_CLIENT, IOS_NATIVE_CLIENT_NAME, IOS_NATIVE_INBOX_SCOPE, matchesIosDeviceVerifier, validIosDeviceChallenge } from "./auth/ios-native-proof.js";
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_CLIENT_NAME, IOS_NATIVE_DEVICE_CLIENT_NAME, IOS_NATIVE_INBOX_SCOPE, iosInboxOnlySession, matchesIosDeviceVerifier, validIosDeviceChallenge } from "./auth/ios-native-proof.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { recordAudit, type AuditActor } from "./admin/audit.js";
 import { ProvisionError, type RelaycastProvisioner } from "./identity/bootstrap.js";
@@ -18,8 +18,9 @@ import {
   type WebSessionApprovalResult,
 } from "./auth/web-session-approval.js";
 import { closeOpenTeamAssignmentInTx } from "./teams/store.js";
+import { removeFromOrganizationDirectoriesInTx } from "./group-directory/store.js";
 import { lockRelaycastWorkspace } from "./relaycast-workspace-lock.js";
-import { insertWorkspace } from "./workspace-create.js";
+import { insertWorkspace, type NewWorkspaceOptions } from "./workspace-create.js";
 import { retireWorkspaceIdentitiesInTx } from "./replicas/service.js";
 import { DASHBOARD_DEVICE_CLIENT, isDeviceReservedClientName } from "./reserved-client-names.js";
 import {
@@ -69,8 +70,34 @@ export const DESKTOP_WORKSPACES_SCOPE = "desktop:workspaces";
 export { DASHBOARD_DEVICE_CLIENT };
 /** Browser sign-in sessions: no rth:acquire, plus "account". */
 const ACCOUNT_SCOPES = [...BROWSER_SESSION_SCOPES, ACCOUNT_SCOPE];
+
+/**
+ * A token_sessions row (unaliased) that a browser sign-in issued, for
+ * browser sign-out ($3 = ACCOUNT_SCOPES). There is no kind column, so this
+ * needs both a first-party browser label and no device marker:
+ * - label: "relay-dashboard" (GET /login, a reserved device client name) or
+ *   "Browser sign-in (...)" (OIDC, Microsoft, password, email link, Cloud
+ *   bridge); a workspace switch keeps the label;
+ * - scopes within the browser set (cli:auth rth:read rth:sync, plus account
+ *   once issued after DG-001), so a pre-account browser session still counts
+ *   but no CLI or Desktop token (rth:acquire, desktop:workspaces), MCP or iOS
+ *   credential does;
+ * - no Desktop handoff, enrollment key or Desktop client telemetry.
+ */
+const BROWSER_SESSION_SQL = `(label = '${DASHBOARD_DEVICE_CLIENT}' OR label LIKE 'Browser sign-in (%')
+            AND scopes <@ $3::text[]
+            AND desktop_exchange_challenge IS NULL
+            AND provisioned_by_token_id IS NULL
+            AND client_version IS NULL AND client_platform IS NULL`;
 /** Desktop sessions: device scopes (with rth:acquire) plus "desktop:workspaces". */
 const DESKTOP_SCOPES = [...DEVICE_SCOPES, DESKTOP_WORKSPACES_SCOPE];
+/**
+ * Consented, S256-verified ios_native device grants: the ordinary device
+ * scopes (workspace, messaging, sessions, work groups, tasks, push), plus the
+ * Owner Inbox marker the native Inbox adapter requires alongside its exact
+ * live proof (src/delegation/routes.ts iosNativeVerified).
+ */
+const IOS_NATIVE_SCOPES = [...DEVICE_SCOPES, IOS_NATIVE_INBOX_SCOPE];
 /**
  * Control's own short-lived token for relaygate's POST /v1/check on a gate-only
  * launch: no scopes at all (relaygate's check needs none, so the token is
@@ -294,16 +321,24 @@ export class ControlPlaneStore {
     readonly database: Database,
     private readonly encryptionKeyring: EncryptionKeyring,
     private readonly devicePollIntervalSeconds = 5,
-    options: { tenancy?: TenancyMode; relaycastProvisioner?: RelaycastProvisioner | null; originNow?: () => number } = {},
+    options: {
+      tenancy?: TenancyMode;
+      relaycastProvisioner?: RelaycastProvisioner | null;
+      originNow?: () => number;
+      /** How a workspace this store creates starts (src/workspace-create.ts). */
+      newWorkspace?: NewWorkspaceOptions;
+    } = {},
   ) {
     this.tenancy = options.tenancy ?? "single";
     this.relaycastProvisioner = options.relaycastProvisioner ?? null;
+    this.newWorkspace = options.newWorkspace ?? {};
     this.originNow = options.originNow ?? Date.now;
   }
 
   /** SELFHOST_TENANCY: the request-time gate that replaced the schema singleton (0014). */
   readonly tenancy: TenancyMode;
   private readonly relaycastProvisioner: RelaycastProvisioner | null;
+  private readonly newWorkspace: NewWorkspaceOptions;
   private readonly originNow: () => number;
   private sharePersonalOriginRequired = false;
   private originColumnsPresent = false;
@@ -512,7 +547,7 @@ export class ControlPlaneStore {
         name,
         relaycastWorkspaceId,
         relaycastApiKeyCiphertext: encryptSecret(apiKey, this.encryptionKeyring.active),
-      });
+      }, this.newWorkspace);
     });
     return { id, organizationId: input.organizationId, name, relaycastWorkspaceId };
   }
@@ -944,6 +979,12 @@ export class ControlPlaneStore {
       }
       if (input.role !== "owner" && input.role !== "admin") await retireCapyBindingsInTx(tx,{organizationId:input.organizationId,userId:user.id},"capy_member_demoted");
       const was = existing.rows[0];
+      if (was && (input.role === "guest" || was.role === "guest")) {
+        // Guests are never directory members. Becoming one leaves every group of
+        // every workspace (explicitly, not only through the row replaced below),
+        // and a guest made a member again starts with none: they are re-added.
+        await removeFromOrganizationDirectoriesInTx(tx, { organizationId: input.organizationId, userId: user.id });
+      }
       if (input.role === "guest" && was) {
         // Making someone a guest is a removal that keeps the person on the list:
         // deleting the row ends everything that cascades from membership (their
@@ -1690,6 +1731,8 @@ export class ControlPlaneStore {
     desktopBrowserCredentialHash?: string;
     desktopConsentHost?: string | null;
     iosBrowserAccessToken?: string;
+    /** The submission came from the page that disclosed device access (IOS_NATIVE_DEVICE_CONSENT). */
+    iosDeviceConsent?: boolean;
   }): Promise<"native_consent_required" | "wrong_client_kind" | "workspace_mismatch" | "approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member" | "session_revoked"> {
     const userCode = normalizeUserCode(input.userCode);
     if (!userCode) return "not_found";
@@ -1769,22 +1812,36 @@ export class ControlPlaneStore {
           grant.requested_workspace_id !== workspace.id) return "not_member";
       const desktopHost = input.approve && input.desktopBrowser && grant.desktop_proof_required &&
         input.desktopConsentHost === grant.desktop_host_name ? grant.desktop_host_name : null;
-      const result = await tx.query<{ id: string }>(
+      const result = await tx.query<{ id: string; web_session_id: string | null }>(
         `UPDATE device_authorizations
             SET status = $2, approved_at = now(), approved_by_user_id = $3,
                 organization_id = $4, workspace_id = $5, updated_at = now(),
                 desktop_host_name = CASE WHEN desktop_proof_required THEN $6 ELSE desktop_host_name END,
                 desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
-                ios_consented_at = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved' THEN clock_timestamp() END
-                ${personalColumns ? ", approved_by_personal_sign_in = $8" : ""}
+                ios_consented_at = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved' THEN clock_timestamp() END,
+                -- Records that the person approved the device-access consent
+                -- page (NULL for an Inbox-only submission: the start name stays).
+                client_name = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved' AND $8::text IS NOT NULL
+                  THEN $8::text ELSE client_name END
+                ${personalColumns ? ", approved_by_personal_sign_in = $9" : ""}
           WHERE user_code = $1 AND status = 'pending' AND expires_at > clock_timestamp()
             AND (client_kind IS DISTINCT FROM 'ios_native' OR $2 = 'denied' OR
               ($7::boolean AND (requested_workspace_id IS NULL OR requested_workspace_id = $5)))
-          RETURNING id`,
+          RETURNING id, web_session_id`,
         [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id,
-          desktopHost, nativeApproval, ...(personalColumns ? [approverPersonal] : [])],
+          desktopHost, nativeApproval, nativeApproval && input.iosDeviceConsent ? IOS_NATIVE_DEVICE_CLIENT_NAME : null,
+          ...(personalColumns ? [approverPersonal] : [])],
       );
       if (!result.rows[0]) return "already_decided";
+      if (input.approve && result.rows[0].web_session_id) {
+        // Preserve the signed-in check if departure later deletes the device.
+        await recordAudit(tx, {
+          organizationId: workspace.organization_id, workspaceId: workspace.id,
+          actor: { kind: "user", userId: input.userId },
+          action: "device.approve_bound_manually",
+          target: `device:${result.rows[0].id} web_session:${shortHash(result.rows[0].web_session_id)}`,
+        });
+      }
       if (nativeApproval) {
         const liveBrowser = await tx.query(`SELECT id FROM token_sessions
           WHERE id=$1 AND user_id=$2 AND access_token_hash=$3 AND revoked_at IS NULL
@@ -1821,16 +1878,26 @@ export class ControlPlaneStore {
         await lockUser(tx, proofOwner.user_id);
         await this.lockSessionParents(tx, [proofOwner.organization_id], [proofOwner.workspace_id]);
       }
-      // Lock order is grant, then device row, as connector revocation takes
-      // them (revokeMcpOAuthGrantRows locks the grant, then updates device
-      // rows). Read which grant approved this request without a lock, share-
-      // lock it first, then lock the row and check the grant is unchanged.
-      // The opposite order deadlocks a poll against a concurrent revocation.
-      const link = await tx.query<{ grant_id: string | null }>(
-        "SELECT approved_by_oauth_grant_id AS grant_id FROM device_authorizations WHERE device_code_hash = $1",
+      // Lock order is user and organization (the tenancy advisory locks),
+      // then grant, then device row, as organization departure and connector
+      // revocation take them: departure locks the user and organization,
+      // deletes the membership row, then revokes grants; revocation locks the
+      // grant, then updates device rows. Issuing tokens checks the membership
+      // (and its insert's keys) after this, so without the tenancy locks a
+      // poll holding the grant would wait on a departing membership row
+      // while the departure waits on the grant: a deadlock. Read who approved
+      // this request and through which grant without a lock, take the locks
+      // in order, then lock the row and check nothing changed.
+      const link = await tx.query<{ grant_id: string | null; user_id: string | null; organization_id: string | null }>(
+        `SELECT approved_by_oauth_grant_id AS grant_id, approved_by_user_id AS user_id, organization_id
+           FROM device_authorizations WHERE device_code_hash = $1`,
         [hashSecret(deviceCode)],
       );
       const linkedGrant = link.rows[0]?.grant_id ?? null;
+      if (linkedGrant && link.rows[0]?.user_id && link.rows[0]?.organization_id) {
+        await lockUser(tx, link.rows[0].user_id);
+        await lockOrganization(tx, link.rows[0].organization_id);
+      }
       const grantLive = linkedGrant ? await lockLiveOauthGrant(tx, linkedGrant) : true;
       const found = await tx.query<{
         id: string;
@@ -1926,7 +1993,9 @@ export class ControlPlaneStore {
       // approval that landed between the unlocked read and the row lock has a
       // grant this transaction did not lock: refuse rather than mint past it.
       if (iosNative && (!row.ios_consented_at || row.approved_by_oauth_grant_id)) return fail("invalid_grant");
-      if (row.approved_by_oauth_grant_id !== linkedGrant) return fail("authorization_pending");
+      if (row.approved_by_oauth_grant_id !== linkedGrant ||
+          (linkedGrant && (link.rows[0]?.user_id !== row.approved_by_user_id ||
+            link.rows[0]?.organization_id !== row.organization_id))) return fail("authorization_pending");
       if (row.approved_by_oauth_grant_id && !grantLive) {
         await tx.query("UPDATE device_authorizations SET status = 'denied', updated_at = now() WHERE id = $1 AND status = 'approved'", [row.id]);
         return fail("access_denied");
@@ -1939,7 +2008,11 @@ export class ControlPlaneStore {
       }, {
         scopes: client === "browser"
           ? (row.client_name === DASHBOARD_DEVICE_CLIENT ? ACCOUNT_SCOPES : BROWSER_SESSION_SCOPES)
-          : iosNative ? [IOS_NATIVE_INBOX_SCOPE] : DEVICE_SCOPES,
+          : iosNative
+            // Only a grant approved on the page that disclosed device access
+            // gets it; one approved under the Inbox-only page stays Inbox-only.
+            ? (row.client_name === IOS_NATIVE_DEVICE_CLIENT_NAME ? IOS_NATIVE_SCOPES : [IOS_NATIVE_INBOX_SCOPE])
+            : DEVICE_SCOPES,
         ...(row.desktop_proof_required && row.desktop_host_name
           ? { desktopHostName: row.desktop_host_name, desktopVerified: true } : {}),
         nonPersonalSignIn: row.approved_by_personal_sign_in !== true,
@@ -1978,10 +2051,13 @@ export class ControlPlaneStore {
     // Guests are denied by default: a caller that passes allowGuest must
     // confine them itself (src/auth/guest-access.ts).
     if (principal?.role === "guest" && !options.allowGuest) return null;
-    // Inbox-only credentials must opt into a matching authority adapter.
-    // Legacy person routes otherwise treat every authenticated owner/admin
-    // as an account-capable session, even when no CLI scope was issued.
-    if (principal?.scopes.includes(IOS_NATIVE_INBOX_SCOPE) && !options.allowIosNative) return null;
+    // Inbox-only credentials (issued under the Inbox-only consent) must opt
+    // into a matching authority adapter. Legacy person routes otherwise treat
+    // every authenticated owner/admin as an account-capable session, even
+    // when no CLI scope was issued. A native session issued under the device
+    // consent carries the device scopes and authenticates like one; Owner
+    // Inbox admission stays with the native adapter's exact live proof.
+    if (principal && iosInboxOnlySession(principal.scopes) && !options.allowIosNative) return null;
     if (principal) this.notifyAuthenticated(principal);
     return principal;
   }
@@ -2684,6 +2760,65 @@ export class ControlPlaneStore {
   }
 
   /**
+   * POST /cloud/api/auth/logout: ends the one browser session whose access
+   * token the cookie carries. The row holds both the access and the refresh
+   * hash, so both die together; the person's other sessions (other browsers,
+   * CLI, Desktop, MCP grants) are untouched.
+   *
+   * Only a browser session is revoked (BROWSER_SESSION_SQL). A CLI, Desktop,
+   * enrollment or other token presented as the cookie is left alone, so a
+   * page cannot end a person's other devices by planting their token.
+   *
+   * The person's user lock is taken before the revoke, the lock the Cloud
+   * bridge sign-in holds while it reads the signed-out fence: a bridge
+   * sign-in either commits before this sign-out or sees its fence.
+   *
+   * Returns null when the token names no live browser session (already
+   * signed out, unknown, forged, or not a browser session).
+   */
+  async revokeBrowserSession(accessToken: string): Promise<{
+    sessionId: string;
+    userId: string;
+    organizationId: string;
+    workspaceId: string;
+  } | null> {
+    const hash = hashSecret(accessToken);
+    return this.database.transaction(async (tx) => {
+      const owner = await tx.query<{ user_id: string }>(
+        "SELECT user_id FROM token_sessions WHERE access_token_hash = $1 AND revoked_at IS NULL",
+        [hash],
+      );
+      const userId = owner.rows[0]?.user_id;
+      if (!userId) return null;
+      await lockUser(tx, userId);
+      const result = await tx.query<{ id: string; user_id: string; organization_id: string; workspace_id: string }>(
+        `UPDATE token_sessions
+            SET revoked_at = now(), revoked_reason = 'signed_out', updated_at = now()
+          WHERE access_token_hash = $1 AND user_id = $2 AND revoked_at IS NULL
+            AND ${BROWSER_SESSION_SQL}
+          RETURNING id, user_id, organization_id, workspace_id`,
+        [hash, userId, ACCOUNT_SCOPES],
+      );
+      const row = result.rows[0];
+      if (!row) return null;
+      await revokeSessionDeviceCredentials(tx, [row.id]);
+      await recordAudit(tx, {
+        organizationId: row.organization_id,
+        workspaceId: row.workspace_id,
+        actor: { kind: "user", userId: row.user_id },
+        action: "session.signed_out",
+        target: `session=${row.id}`,
+      });
+      return {
+        sessionId: row.id,
+        userId: row.user_id,
+        organizationId: row.organization_id,
+        workspaceId: row.workspace_id,
+      };
+    });
+  }
+
+  /**
    * Revokes every live session of a person (browser, CLI and Desktop token
    * sessions, and MCP OAuth grants) and deletes the Desktop relay identity
    * tokens they synced, e.g. after a password reset. Workspace API keys
@@ -2904,6 +3039,7 @@ export class ControlPlaneStore {
     const issued = await this.database.transaction((tx) =>
       this.issueTokens(tx, { ...input, label: "relay-launch-check" }, {
         scopes: LAUNCH_CHECK_SCOPES,
+        useTransactionTime: true,
         accessTtlMs: LAUNCH_CHECK_TTL_MS,
         refreshTtlMs: LAUNCH_CHECK_TTL_MS,
       }),
@@ -2921,6 +3057,7 @@ export class ControlPlaneStore {
     },
     options: {
       scopes: readonly string[];
+      useTransactionTime?: true;
       accessTtlMs?: number;
       refreshTtlMs?: number;
       tokenFamilyId?: string;
@@ -2933,8 +3070,8 @@ export class ControlPlaneStore {
     },
   ): Promise<IssuedTokens> {
     const personalColumns = await this.sharePersonalOriginAvailable(tx);
-    const context = await tx.query<{ valid: boolean }>(
-      `SELECT true AS valid
+    const context = await tx.query<{ valid: boolean; issued_at: Date | string }>(
+      `SELECT true AS valid, now() AS issued_at
          FROM organizations o
          JOIN organization_memberships m
            ON m.organization_id = o.id AND m.user_id = $2
@@ -2951,8 +3088,11 @@ export class ControlPlaneStore {
     const sessionId = randomUUID();
     const accessToken = opaqueToken("sh_at_");
     const refreshToken = opaqueToken("sh_rt_");
-    const accessExpires = new Date(Date.now() + (options.accessTtlMs ?? ACCESS_TOKEN_TTL_MS));
-    const refreshExpires = new Date(Date.now() + (options.refreshTtlMs ?? REFRESH_TOKEN_TTL_MS));
+    // A launch check is measured from token_sessions.created_at, which
+    // defaults to PostgreSQL transaction time even after a slow admission.
+    const issuedAt = options.useTransactionTime ? new Date(context.rows[0].issued_at).getTime() : Date.now();
+    const accessExpires = new Date(issuedAt + (options.accessTtlMs ?? ACCESS_TOKEN_TTL_MS));
+    const refreshExpires = new Date(issuedAt + (options.refreshTtlMs ?? REFRESH_TOKEN_TTL_MS));
     await tx.query(
       `INSERT INTO token_sessions
         (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,

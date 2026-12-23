@@ -176,6 +176,7 @@ paths:
     post:
       operationId: workspaceSkipVoiceStart
       summary: Exchange a WebRTC offer for a Relay agent voice session
+      description: Unknown fields are ignored. An unrecognized or null voice or persona falls back to the default rather than being refused. Each history turn keeps its newest 2000 Unicode code points.
       security: [{bearerAuth: []}]
       requestBody:
         required: true
@@ -187,9 +188,9 @@ paths:
               properties:
                 sdp: {type: string, maxLength: 65536}
                 agent: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'}
-                persona: {type: string, enum: [standard, pirate, noir, hype, narrator]}
-                voice: {type: string, enum: [alloy, ash, ballad, beacon, bossa, cedar, cinder, coral, delta, echo, gleam, marin, meridian, quartz, ripple, sage, shida, shimmer, stone, tempo, verse, vesper, willow]}
-                history: {type: array, maxItems: 20, items: {type: object, required: [role, text], properties: {role: {enum: [user, assistant]}, text: {type: string, maxLength: 2000}}}}
+                persona: {anyOf: [{enum: [standard, pirate, noir, hype, narrator]}, {type: [string, 'null'], description: Any other value falls back to the default}]}
+                voice: {anyOf: [{enum: [alloy, ash, ballad, beacon, bossa, cedar, cinder, coral, delta, echo, gleam, marin, meridian, quartz, ripple, sage, shida, shimmer, stone, tempo, verse, vesper, willow]}, {type: [string, 'null'], description: Any other value falls back to the default}]}
+                history: {type: [array, 'null'], maxItems: 20, items: {type: object, required: [role, text], properties: {role: {enum: [user, assistant]}, text: {type: string, maxLength: 16000}}}}
       responses:
         "201": {description: JSON sessionId, SDP answer and remainingSeconds}
         "429": {description: Concurrent call or monthly voice limit reached}
@@ -421,8 +422,8 @@ paths:
           description: Method not allowed
   /internal/v1/mcp/events/provider:
     post:
-      summary: Enqueue a verified GitHub or Slack event for hosted MCP
-      description: The trusted publisher verifies the provider delivery and resolves the Control workspace. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
+      summary: Enqueue a verified provider event for hosted MCP
+      description: The trusted publisher verifies the provider delivery and names the workspace. Version 2 carries any event in the provider event catalogue, already normalized. The two shapes without a version are kept until the publisher sends version 2. The complete JSON envelope is limited to depth 64 from root depth zero; deeper values receive 400 invalid_request. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
       requestBody:
         required: true
         content:
@@ -430,9 +431,41 @@ paths:
             schema:
               oneOf:
                 - type: object
+                  required: [version, catalogVersion, name, provider, workspaceId, sourceId, occurredAt, fields, summary]
+                  properties:
+                    version: { type: integer, enum: [2] }
+                    catalogVersion: { type: string, minLength: 1, maxLength: 128, description: "The publisher's event catalogue version. A difference is logged, never refused." }
+                    name: { type: string, minLength: 1, maxLength: 128, description: "Catalogue event name, for example github.pull_request." }
+                    provider: { type: string, minLength: 1, maxLength: 64 }
+                    eventType: { type: string }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, the same id prefixed with rw_, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
+                    connectionId: { type: string, description: "Informational. Never compared with a subscription." }
+                    providerAccountId: { type: string, minLength: 1, maxLength: 256, description: "The provider's own id for the installation (GitHub installation id, Slack team id). Finds the connection that connectionId filters name." }
+                    sourceId: { type: string, minLength: 1, maxLength: 512, description: "Dedupe identity, the same for retries and for every ingress route." }
+                    deliveryId: { type: string }
+                    occurredAt: { type: [string, "null"], format: date-time, description: "The normalized occurrence time, or null to use Control's stored initial arrival. For github.workflow_run this is the completion snapshot updated_at proxy, caller time or null; never a commit or run-start time." }
+                    fields:
+                      type: object
+                      maxProperties: 32
+                      description: "Filterable and display fields, sent in the wake payload. At most 8 KiB in total, 1024 bytes per string, 128 items per list and 256 bytes per list item. A longer string in a field no filter reads is left out and data.truncated is set to true; in a field a filter reads it is refused. The names agent, summary, text and truncated are reserved."
+                      additionalProperties:
+                        oneOf:
+                          - { type: [string, number, boolean, "null"] }
+                          - { type: array, maxItems: 128, items: { type: string } }
+                    summary: { type: string, minLength: 1, description: "Cut to 200 characters, which sets data.truncated." }
+                    truncated: { type: boolean, description: "True when the publisher left out or cut something in fields or summary. Sent to the chat as data.truncated, which Control also sets when it shortens the event itself, and left out otherwise. Does not count towards the limits." }
+                    detail: { type: object, description: "Returned by get_event only. At most 64 KiB." }
+                    recordRef:
+                      type: object
+                      description: "Where the full provider record is. Returned by get_event only. For github.workflow_run preserve the published repository/run/attempt work identity; sourceId separately identifies the delivery observation."
+                      properties:
+                        id: { type: string, maxLength: 512 }
+                        url: { type: string, maxLength: 4096, description: "At most 4096 UTF-16 code units." }
+                        path: { type: string, maxLength: 4096 }
+                - type: object
                   required: [workspaceId, name, eventType, payload]
                   properties:
-                    workspaceId: { type: string, format: uuid }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, the same id prefixed with rw_, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
                     name: { type: string, enum: [github.pull_request] }
                     eventType: { type: string }
                     payload: { type: object }
@@ -440,7 +473,7 @@ paths:
                 - type: object
                   required: [workspaceId, name, connectionId, record]
                   properties:
-                    workspaceId: { type: string, format: uuid }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, the same id prefixed with rw_, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
                     name: { type: string, enum: [slack.message.created] }
                     connectionId: { type: string }
                     record:
@@ -463,8 +496,9 @@ paths:
                   queued: { type: integer, minimum: 0 }
         "400": { description: Invalid envelope }
         "401": { description: Publisher authentication failed }
-        "404": { description: Provider events are disabled }
-        "413": { description: Envelope too large }
+        "404": { description: "Provider events are disabled (not_found), or workspaceId does not match exactly one workspace (workspace_not_found)" }
+        "409": { description: "This server's catalogue does not have the event yet (unknown_event). Retry with backoff." }
+        "413": { description: "Envelope too large, or a version 2 event over a limit (event_too_large, with the limit)" }
   /.well-known/oauth-protected-resource/cloud/api/v1/mcp/relay-events:
     get:
       operationId: mcpChatGptRelayEventsMetadata
@@ -1545,6 +1579,40 @@ paths:
           description: Not a workspace the person belongs to
         "429":
           description: Rate limited
+  /cloud/api/auth/logout:
+    post:
+      security:
+        - cookieAuth: []
+        - {}
+      operationId: signOutBrowser
+      description: >-
+        Signs this browser out. Requires a same-origin request with
+        Content-Type application/json (the body is ignored). Revokes the
+        browser session the /cloud cookie carries (its access and refresh
+        token, revoked_reason signed_out, audited as session.signed_out) and
+        clears the cookie. A CLI, Desktop, handoff or enrollment token sent as
+        the cookie is not revoked. The person's other browsers, CLI, Desktop
+        and MCP sessions are untouched. Idempotent: no cookie, or one already
+        signed out, also answers 204 with the cleared cookie. The answer never
+        waits on the upstream Relaycast revoke.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "204":
+          description: >-
+            Signed out. Set-Cookie clears agent_relay_session on Path=/cloud
+            (Max-Age=0; Secure; HttpOnly; SameSite=Lax); Cache-Control no-store.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+        "401":
+          description: A bearer token was sent; this route takes only the browser cookie
+        "403":
+          description: csrf_rejected (cross-origin, no same-origin proof, or not application/json)
   /api/v1/auth/device/start:
     post:
       security: []
@@ -2464,6 +2532,37 @@ paths:
       responses:
         "200": { description: "`{ events: [{ viewerUserId, viewerName, subjectUserId, subjectName, days, page, createdAt }] }`" }
         "403": { description: "`forbidden` or `feature_not_enabled`" }
+  /api/v1/organizations/{organizationId}/usage/teams:
+    get:
+      operationId: getOrganizationUsageTeams
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      description: |
+        Owner-only usage per team (docs/usage.md, "Teams"). Requires both
+        `teams` and `usage_people`. Rows are team, crossTeam, noTeam,
+        unattributed and notResolved; their sessions sum to the total. Every
+        served report writes a `usage.teams.viewed` audit row.
+      parameters:
+        - { name: organizationId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: days, in: query, required: false, schema: { type: integer, enum: [7, 30, 90], default: 30 } }
+      responses:
+        "200": { description: "`{ teams: { range, teamAsOf, rows[], total, source, truncated, unavailable } }`" }
+        "400": { description: "`days` is not 7, 30 or 90, or another query parameter was given" }
+        "401": { description: "Authentication required" }
+        "403": { description: "`forbidden` (not an owner) or `feature_not_enabled` (`teams` or `usage_people`)" }
+        "404": { description: "Unknown organization or credential bound to another organization" }
+  /api/v1/organizations/{organizationId}/usage/teams/audit:
+    get:
+      operationId: getOrganizationUsageTeamsAudit
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      description: Owner-only list of the latest 200 Teams usage report views.
+      parameters:
+        - { name: organizationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "`{ events: [{ viewerUserId, viewerName, days, createdAt }] }`" }
+        "400": { description: Any query parameter }
+        "401": { description: "Authentication required" }
+        "403": { description: "`forbidden` or `feature_not_enabled`" }
+        "404": { description: "Unknown organization or credential bound to another organization" }
   /api/v1/organizations/{organizationId}/fleet:
     get:
       operationId: getOrganizationFleet
@@ -3884,6 +3983,204 @@ paths:
         "404": { description: Workspace not found or not the token's workspace }
         "429": { description: "`rate_limited`" }
         "502": { description: "`workspace_leaders_unavailable`: the Relaycast engine is unreachable or failed" }
+  /api/v1/workspaces/{workspaceId}/messaging-scope/me:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: getMyMessagingScope
+      description: |
+        The caller's own "who can message my agents" setting and its effective scope (the narrower of
+        it and the workspace default). Any member, owner or admin; guests get 403 `guest_forbidden`.
+        Settings only: nothing enforces them yet. See docs/messaging-scope.md.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: The caller's setting
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessagingScopeMe" }
+        "401": { description: Missing, invalid, bootstrap or non-user token }
+        "403": { description: "`guest_forbidden` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+    put:
+      operationId: putMyMessagingScope
+      description: |
+        Set the caller's own scope. `allow` (only with `only`) names internal members of the same
+        organization, matched case-insensitively and deduplicated, at most 50; the caller's own id is
+        dropped. Audited as `messaging_scope.set`; an unchanged setting writes nothing. Cookie callers
+        must send JSON from an allowed Origin. See docs/messaging-scope.md.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [scope]
+              properties:
+                scope: { type: string, enum: [everyone, teams, only] }
+                allow: { type: array, maxItems: 200, items: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The stored setting
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessagingScopeMe" }
+        "400": { description: "`invalid_request` (shape, unknown field, allow without `only`, more than 50 people) or `invalid_allow` (not an internal member of this organization)" }
+        "401": { description: Missing, invalid, bootstrap or non-user token }
+        "403": { description: "`guest_forbidden`, `csrf_rejected` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+  /api/v1/workspaces/{workspaceId}/messaging-policy:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: getMessagingPolicy
+      description: |
+        The workspace's messaging rollout mode, default scope and policy generation. Any member, or
+        the bootstrap bearer. The bootstrap bearer and the workspace's owners and admins also get
+        `sync`, the state of the push to the Relaycast engine (SELFHOST_MESSAGING_POLICY_SYNC); members
+        never do. See docs/messaging-scope.md.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: The policy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessagingPolicy" }
+        "401": { description: Missing or invalid token }
+        "403": { description: "`guest_forbidden` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+    patch:
+      operationId: patchMessagingPolicy
+      description: |
+        `defaultScope`: workspace owner/admin or the bootstrap bearer. `mode`: the bootstrap bearer
+        only (owner/admin get 403 `operator_only`, and the whole body is refused). Each changed field is
+        audited (`messaging_policy.default_scope.set`, `messaging_policy.mode.set`) and the generation
+        advances once. Cookie callers must send JSON from an allowed Origin. The answer carries `sync`
+        as GET does. See docs/messaging-scope.md.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                defaultScope: { type: string, enum: [everyone, teams] }
+                mode: { type: string, enum: ["off", audit, enforce] }
+      responses:
+        "200":
+          description: The policy after the change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessagingPolicy" }
+        "400": { description: "`invalid_request`" }
+        "401": { description: Missing or invalid token }
+        "403": { description: "`forbidden` (member), `operator_only` (mode), `guest_forbidden`, `csrf_rejected` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+  /api/v1/workspaces/{workspaceId}/messaging-policy/sync/adopt:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      operationId: adoptEngineMessagingPolicy
+      description: |
+        The bootstrap bearer only. Lets the next push of this workspace's policy move past a policy
+        the Relaycast engine already holds that this Control did not write (sync `lastError`
+        `foreign_policy`), once, and clears the backoff so it is tried now. Audited as
+        `messaging_policy.sync.adopt`. Answers as GET /messaging-policy does for the operator. See
+        docs/messaging-scope.md, "Sync to the engine".
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The policy, with `sync` (`adoptPending` true until the next push)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessagingPolicy" }
+        "401": { description: Missing or invalid token }
+        "403": { description: "`operator_only` (any other caller), `guest_forbidden` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found }
+  /api/v1/workspaces/{workspaceId}/messaging-policy/guest-grants:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listMessagingGuestGrants
+      description: Owner/admin. The live grants that let a guest message one person's agents. See docs/messaging-scope.md.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Live grants, by guest then person
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grants]
+                properties:
+                  grants: { type: array, items: { $ref: "#/components/schemas/MessagingGuestGrant" } }
+        "401": { description: Missing, invalid, bootstrap or non-user token }
+        "403": { description: "`forbidden`, `guest_forbidden` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+  /api/v1/workspaces/{workspaceId}/messaging-policy/guest-grants/{guestId}/{personId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: guestId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: personId, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      operationId: putMessagingGuestGrant
+      description: |
+        Owner/admin. Let the guest message the person's agents. Idempotent (`created: false` for an
+        existing grant). Audited as `messaging_guest_grant.add`. A cookie call needs an allowed Origin.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: The grant
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant, created]
+                properties:
+                  grant: { $ref: "#/components/schemas/MessagingGuestGrant" }
+                  created: { type: boolean }
+        "400": { description: "`invalid_request` (not user ids) or `invalid_grant` (not a guest, or not an internal member, of this organization)" }
+        "401": { description: Missing, invalid, bootstrap or non-user token }
+        "403": { description: "`forbidden`, `guest_forbidden`, `csrf_rejected` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+    delete:
+      operationId: deleteMessagingGuestGrant
+      description: Owner/admin. Revoke the grant. Audited as `messaging_guest_grant.revoke` when one was removed.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Whether a grant was removed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked: { type: boolean }
+        "400": { description: "`invalid_request`" }
+        "401": { description: Missing, invalid, bootstrap or non-user token }
+        "403": { description: "`forbidden`, `guest_forbidden`, `csrf_rejected` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
   /.well-known/relay-delegation-keys.json:
     get:
       operationId: getDelegationKeys
@@ -5180,16 +5477,18 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [answer]
+              minProperties: 1
+              description: "A free-text answer, or for a structured question choice_ids (several only with multi_select) and/or typed answer (allow_other only)."
               properties:
                 answer: { type: string, minLength: 1, maxLength: 4000 }
+                choice_ids: { type: array, minItems: 1, maxItems: 10, items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" } }
       responses:
         "200":
           description: Answer saved
           content:
             application/json:
               schema: { $ref: "#/components/schemas/HumanInboxQuestion" }
-        "400": { description: Invalid answer }
+        "400": { description: "Invalid answer, or invalid_choice: the selection does not fit the question" }
         "401": { description: Missing or invalid credential }
         "403": { description: Human credential, workspace membership or browser origin check refused }
         "404": { description: Question unavailable to this owner }
@@ -5434,7 +5733,7 @@ paths:
           description: >-
             A redeem (`ok: true`), or any dry run (report-only), with its verdict. Status codes fail closed for a
             plain `curl -f` step, as Cloud: a refusal is 401 (`oidc_invalid`), 503 (`unavailable`,
-            `condition_unavailable`: retry) or 403 (every other reason: final), with the same body.
+            `condition_unavailable`, `github_unavailable`: retry) or 403 (every other reason: final), with the same body.
           content:
             application/json:
               schema:
@@ -5462,7 +5761,7 @@ paths:
         "401": { description: "`unauthorized`: no bearer; or a refusal `{ok:false, reason:\"oidc_invalid\"}`" }
         "403": { description: "A final refusal `{ok:false, reason}` (not a dry run)" }
         "429": { description: "`rate_limited`" }
-        "503": { description: "`unavailable`, or a retryable refusal `{ok:false, reason}` (`unavailable`, `condition_unavailable`)" }
+        "503": { description: "`unavailable`, or a retryable refusal `{ok:false, reason}` (`unavailable`, `condition_unavailable`, `github_unavailable`)" }
   /api/v1/workspaces/{workspaceId}/delegates/audit:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -5814,14 +6113,15 @@ paths:
         `target_environment` receives `wrong_environment`; omitting it means
         the issuing control plane's environment.
         Re-checks revocation, binding, scope and expiry, then evaluates the
-        action's conditions: `not_before` here; GitHub conditions (`ci_green`,
-        `head_sha`, `reviews_approved`, `mergeable`) are
-        `condition_unavailable` on relay-control. An unmet condition answers
+        action's conditions. GitHub conditions (`ci_green`, `head_sha`,
+        `reviews_approved`, `mergeable`) are read live through the workspace's
+        GitHub connection, else the public API. One that could not be read
+        does not consume: `github_no_access` (GitHub refused; fix the
+        connection), `github_unavailable` (retry) or `condition_unavailable`
+        (the PR moved meanwhile; retry). An unmet condition answers
         `condition_unmet` with `unmet` and does not consume. A single-use
         action is consumed atomically; a second redeem of it is `consumed`.
-        `checked.head_sha` (the PR head Cloud checked) is never returned by
-        relay-control: it does not read GitHub, so a PR-condition redeem is
-        `condition_unavailable` instead.
+        `checked.head_sha` is the PR head the GitHub conditions were judged on.
       security:
         - bearerAuth: []
       requestBody:
@@ -5859,7 +6159,7 @@ paths:
                       environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                       checked:
                         type: object
-                        description: Cloud only, for PR targets. relay-control never returns it.
+                        description: Present when a GitHub condition was checked.
                         properties:
                           head_sha: { type: string, pattern: "^[0-9a-f]{40}$" }
                   - type: object
@@ -5986,6 +6286,91 @@ paths:
         "401": { description: "`unauthorized`" }
         "403": { description: "`forbidden` or `csrf_rejected`" }
         "404": { description: "`not_found`: no quote of the caller's for that message" }
+  /api/v1/workspaces/{workspaceId}/messaging/owner-questions:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      operationId: ownerQuestionSocket
+      tags: [Owner delegates]
+      description: |
+        relay-node's owner-question socket (Cloud serves the same path and
+        shape). The bearer is the Desktop sign-in session, Desktop-verified as
+        for attestation (a headless Desktop signed in with a consented
+        enrollment key is accepted, as there); a plain CLI login, a workspace
+        API token or an agent token is 403. Every body names the calling
+        registration with `agent_id` and `agent_token`, which must be the
+        caller's own agent, else 403 `invalid_agent`: on a Relaycast install
+        its binding is the caller's and the token authenticates as exactly
+        that agent; on a gate-only install it is one of the caller's synced
+        Desktop identities and relaygate's whoami for the `rg_` token names it
+        (and the caller, when relaygate reports a user). A verification
+        outage is 503. The token is never logged or stored.
+
+        The body chooses the operation: question fields create (or replay,
+        with the same key and body) a question in the caller's inbox;
+        `request_id` reads it (requester-scoped; a cancelled question is 410);
+        `request_id` with `cancel: true` withdraws it. `inbox_version`
+        defaults to 1.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  title: Create
+                  additionalProperties: false
+                  required: [agent_id, agent_token, question, severity, idempotency_key]
+                  properties:
+                    agent_id: { type: string, minLength: 1, maxLength: 200 }
+                    agent_token: { type: string, minLength: 1, maxLength: 4096 }
+                    question: { type: string, minLength: 1, maxLength: 4000 }
+                    severity: { type: string, enum: [blocking, urgent, normal] }
+                    idempotency_key: { type: string, minLength: 1, maxLength: 128 }
+                    inbox_version: { type: integer, enum: [1], default: 1 }
+                    expires_in_minutes: { type: integer, minimum: 1, maximum: 1440 }
+                    choices: { type: array, minItems: 2, maxItems: 10, items: { $ref: "#/components/schemas/OwnerQuestionChoice" } }
+                    multi_select: { type: boolean }
+                    allow_other: { type: boolean }
+                    source: { $ref: "#/components/schemas/OwnerQuestionSource" }
+                - type: object
+                  title: Read
+                  additionalProperties: false
+                  required: [agent_id, agent_token, request_id]
+                  properties:
+                    agent_id: { type: string, minLength: 1, maxLength: 200 }
+                    agent_token: { type: string, minLength: 1, maxLength: 4096 }
+                    request_id: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" }
+                - type: object
+                  title: Cancel
+                  additionalProperties: false
+                  required: [agent_id, agent_token, request_id, cancel]
+                  properties:
+                    agent_id: { type: string, minLength: 1, maxLength: 200 }
+                    agent_token: { type: string, minLength: 1, maxLength: 4096 }
+                    request_id: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" }
+                    cancel: { type: boolean, enum: [true] }
+      responses:
+        "200":
+          description: The question
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: "#/components/schemas/HumanInboxQuestion" }
+        "400": { description: "invalid_owner_question, invalid_choices or invalid_expiry", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "401": { description: Missing or invalid bearer }
+        "403": { description: "Not a Desktop-verified session; invalid_agent; owner_unavailable", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "404": { description: Not this agent's question, content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "405": { description: Not POST }
+        "409": { description: "idempotency_conflict; or already_decided / expired on cancel", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "410": { description: question_cancelled (read only), content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "429": { description: Pending-question, creation-rate or request rate limit }
+        "503": { description: "unavailable: agent verification or the owner inbox is unavailable", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
   /api/v1/workspaces/{workspaceId}/messaging/delegation/prompt-delegates:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -6203,7 +6588,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/WorkspacePolicy" }
         "400": { description: "`invalid_policy` (unknown field, section, tier or key; bad type or range; key in both tiers; capture key in defaults; `admin_senders`; non person-only consent key) or malformed If-Match" }
-        "403": { description: "Owner/admin role required, cross-origin cookie request, or `operator_controls_not_entitled`" }
+        "403": { description: "Owner/admin role required, cross-origin cookie request, `operator_controls_not_entitled`, or `operator_organization_only` (periodic_publish_seconds outside the operator organization)" }
         "404": { description: Organization not found }
         "409": { description: "`revision_mismatch`: If-Match is not the current workspace revision" }
     delete:
@@ -6931,6 +7316,18 @@ paths:
         generation timestamp; Control never generates text or supplies defaults.
         The direct read API uses the caller token without login or fallback and
         must attest the authorized workspace in X-Relayhistory-Workspace-Id.
+
+        `title` is the session's cached brief title, read beside the summary
+        from the backend's `GET /v1/sessions/titles?key={source}:{sessionId}`.
+        It is the latest stored brief title whatever that brief's freshness,
+        so it can accompany an `empty` summary and is not guaranteed to
+        reflect the session's latest revisions (it may also be a migrated
+        legacy title). No generation time is available for it. It is `null`
+        when the backend has no title, or does not serve titles for this
+        workspace (501, for example off its titles allowlist) or at all
+        (404); the summary is unaffected. A malformed or unattested titles
+        page fails the request (502), and an unavailable one answers as the
+        summary would (503).
       parameters:
         - name: source
           in: query
@@ -6941,13 +7338,17 @@ paths:
           schema: { type: string, enum: [short], default: short }
       responses:
         "200":
-          description: Recorded summary or explicit empty/unsupported state
+          description: Recorded summary or explicit empty/unsupported state, and the brief title
           content:
             application/json:
               schema:
                 type: object
-                required: [summary]
+                required: [summary, title]
                 properties:
+                  title:
+                    description: Cached brief title (1-90 characters, trimmed); not guaranteed current. Null when none or not served.
+                    type: [string, "null"]
+                    maxLength: 90
                   summary:
                     oneOf:
                       - type: object
@@ -7090,14 +7491,16 @@ paths:
         user who owns the session, to read this card. An administrator may
         manage a session they cannot read. Anyone else gets 403 whether or not
         the session exists. Per-person entries name current members by email and name; a user
-        who is no longer a member is `member: false`.
+        who is no longer a member is `member: false`. `viewer` is the caller's
+        own powers on this card, from relaygate's `actor`, so a client offers
+        only what relaygate will accept; null when relaygate does not say.
       responses:
         "200":
           description: OK
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SessionAccessAnswer"
+                $ref: "#/components/schemas/SessionAccessCard"
         "400": { $ref: "#/components/responses/SessionAccessFailure" }
         "403": { $ref: "#/components/responses/SessionAccessFailure" }
         "404": { $ref: "#/components/responses/SessionAccessFailure" }
@@ -7671,12 +8074,12 @@ paths:
         Control mints a person-bound rth:read token for exactly this {user,
         organization, workspace} (the session-read handoff, cached per caller
         session) and calls the Reader with
-        `GET /v1/session-intel/work-groups?workspace=<resolved id>[&cursor=]`.
+        `GET /v1/session-intel/work-groups?workspace=<resolved id>[&contract=2][&cursor=]`.
         The caller's own bearer never reaches the Reader, and the caller
         never receives a Reader token. Tenancy comes from the resolved
         workspace only: a `workspace` query parameter is ignored. A reply
         without `X-Relayhistory-Workspace-Id` equal to the workspace, or a page
-        that is not contract `session-intel-work-groups/1` for this workspace,
+        that does not match the requested version and resolved workspace,
         is refused as 502, as is one missing `snapshotId`, `asOf`,
         `sourceCoverage`, `groups` or `nextCursor`. There is no fallback to a
         broader read.
@@ -7691,12 +8094,21 @@ paths:
         the `session_access` capability must be on. A direct Reader without
         relaygate and with reader_kind minting disabled can opt in using
         SESSION_READ_DIRECT_WORK_GROUPS=true. This enables only work-group
-        reads and leaves the session_access capability unchanged.
+        reads and leaves the session_access capability unchanged. For a
+        direct Reader, Control checks team sync before the read and again
+        before returning a page. If team sync is active or its setting cannot
+        be verified, both versions return 501 with reason team_scoped_sessions
+        and no page data.
 
         A 200 is the Reader's page as sent. Every error uses
         `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501
         carries a reason. Replies carry Cache-Control: private, no-store.
       parameters:
+        - name: contract
+          in: query
+          required: false
+          description: Omit for v1. Request 2 on every v2 page. Only a first-page 501 with reason param_contract permits a fresh unversioned traversal. Never carry a cursor between versions.
+          schema: { type: string, enum: ["2"] }
         - name: cursor
           in: query
           required: false
@@ -7704,7 +8116,7 @@ paths:
           schema: { type: string, minLength: 1, maxLength: 2048 }
       responses:
         "200":
-          description: One page of work groups, contract `session-intel-work-groups/1`, exactly as the Reader sent it.
+          description: One page of work groups in the requested version, as the Reader sent it.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionIntelWorkGroupsPage" }
@@ -7739,8 +8151,8 @@ paths:
             (`work_group_viewer_scope_unavailable`,
             `work_group_cursor_unavailable`, ...); otherwise it is
             `work_groups_not_configured`, which also answers when this
-            route or the Reader is not configured here or the Reader answers
-            404.
+            route or the Reader is not configured here or a legacy v1 read returns
+            404. For v2, an ambiguous Reader 404 returns 502 upstream_failed.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkGroupsError" }
@@ -9579,6 +9991,43 @@ paths:
       responses:
         "204": { description: Revoked }
         "404": { description: "token_not_found: not the caller's own live relay-node token; not_found: not a gate-only install" }
+  /relay-node/v1/workloads/grant:
+    post:
+      operationId: relayNodeWorkloadGrant
+      tags: [relay-node]
+      summary: Issue a resource-bound WAG for the authenticated node's ready spawn.
+      security: [{ relayNodeBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [worker_id, resource]
+              oneOf:
+                - required: [spawn_id]
+                - required: [invocation_id]
+              additionalProperties: false
+              properties:
+                spawn_id: { type: string, format: uuid }
+                invocation_id: { type: string, description: The authenticated node's invocation ID. }
+                worker_id: { type: string, description: The immutable worker ID bound to the spawn. }
+                resource: { type: string, format: uri }
+      responses:
+        "200":
+          description: Short-lived signed assertion for the configured authorization server.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [assertion, expires_in]
+                properties:
+                  assertion: { type: string }
+                  expires_in: { type: integer, maximum: 120 }
+        "400": { description: Invalid grant request }
+        "401": { $ref: "#/components/responses/RelayNodeTokenInvalid" }
+        "403": { description: Node binding, workload or resource refused }
+        "503": { description: The workload authority is unavailable }
   /relay-node/v1/workspace:
     get:
       operationId: relayNodeWorkspace
@@ -9988,6 +10437,101 @@ paths:
           description: Missing or wrong introspection secret
         "404":
           description: Introspection is not enabled
+  /internal/v1/auth/capture-policy:
+    post:
+      tags: [internal]
+      operationId: lookupCapturePolicy
+      security:
+        - introspectAuth: []
+      description: |
+        For the sessions pipeline only: each person's current organization role
+        and capture policy exactly as introspection serves it to that role, or
+        null for someone who is not a member (docs/capture-policy.md, "Capture
+        policy lookup"). Used for presigned direct-to-S3 uploads, which carry no
+        bearer. Never cached. Not served under /cloud.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [members]
+              properties:
+                members:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: object
+                    required: [user, org]
+                    properties:
+                      user: { type: string, format: uuid }
+                      org: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The same entries in order, each with the role and the served policy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [members]
+                properties:
+                  members:
+                    type: array
+                    items:
+                      type: object
+                      required: [user, org, role, capture_policy]
+                      properties:
+                        user: { type: string, format: uuid }
+                        org: { type: string, format: uuid }
+                        role: { type: [string, "null"], enum: [owner, admin, member, guest, null] }
+                        capture_policy:
+                          oneOf:
+                            - $ref: "#/components/schemas/CapturePolicy"
+                            - type: "null"
+        "400":
+          description: Malformed body
+        "401":
+          description: Missing or wrong introspection secret
+        "404":
+          description: Introspection is not enabled
+  /oauth/workload/token:
+    post:
+      tags: [auth]
+      operationId: exchangeWorkloadAuthorizationGrant
+      security: []
+      description: >
+        Exchanges one signed draft-carleton-workload-authz-grant-02 assertion
+        for a short-lived access token bound to the exact resource URI.
+        Available when a workload authorization authority is configured.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type, assertion, resource]
+              properties:
+                grant_type: { const: "urn:ietf:params:oauth:grant-type:jwt-bearer" }
+                assertion: { type: string, maxLength: 8192 }
+                resource: { type: string, format: uri }
+                scope: { type: string }
+      responses:
+        "200":
+          description: Resource-bound access token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in, scope]
+                properties:
+                  access_token: { type: string, pattern: "^relay_wat_[A-Za-z0-9_-]{43}$" }
+                  token_type: { const: Bearer }
+                  expires_in: { type: integer, minimum: 1, maximum: 120 }
+                  scope: { type: string }
+        "400": { description: OAuth token request or grant refused }
+        "429": { description: Exchange quota exceeded }
+        "503": { description: Authorization authority unavailable }
   /internal/v1/auth/introspect:
     post:
       tags: [internal]
@@ -10068,6 +10612,13 @@ paths:
         and `node_name` of the launch, `scopes` `["relay:agent:enrol"]`,
         `token_id` the credential id, `iat` the mint time and `exp` its expiry
         (10 minutes later).
+
+        Workload access tokens (`relay_wat_`) are accepted only when the WAG
+        authority is configured. Their audience is the exact resource URI.
+        An active answer has principal_type `relay_workload` and carries the
+        issuer, workload subject and spawn plus the bound owner, workspace,
+        agent ID, scopes, and expiry. Workload credentials carry no machine
+        or user session authority.
       requestBody:
         required: true
         content:
@@ -10100,6 +10651,25 @@ paths:
             application/json:
               schema:
                 oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [active, iss, sub, principal_type, owner_id, workspace, relaycast_workspace, relaycast_agent, spawn_id, permission_tier, scopes, aud, exp]
+                    properties:
+                      active: { const: true }
+                      iss: { type: string, format: uri }
+                      sub: { type: string, format: uuid }
+                      principal_type: { const: relay_workload }
+                      owner_id: { type: string, format: uuid }
+                      workspace: { type: string, format: uuid }
+                      relaycast_workspace: { type: string }
+                      relaycast_agent: { type: string }
+                      spawn_id: { type: string, format: uuid }
+                      permission_tier: { type: string }
+                      scopes:
+                        type: array
+                        items: { type: string }
+                      aud: { type: string, format: uri }
+                      exp: { type: integer }
                   - type: object
                     additionalProperties: false
                     required: [active, sub, email, principal_type, agent_name, machine_id, org, workspace, cloud_relay_workspace_id, role, scopes, aud, iat, exp, token_id, capture_policy]
@@ -10490,6 +11060,96 @@ paths:
         "401": { $ref: "#/components/responses/DesktopFeedUnauthorized" }
         "403":
           description: wrong_credential (a publisher or install token)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DesktopFeedError" }
+        "429": { $ref: "#/components/responses/DesktopFeedRateLimited" }
+  /api/v1/desktop/site-downloads:
+    get:
+      tags: [Desktop feed]
+      operationId: listDesktopFeedSiteDownloads
+      summary: Anonymous downloads of the site-wide Desktop profiles
+      description: |
+        No credential; any credential sent is ignored. Lists each profile in
+        SELFHOST_DESKTOP_FEED_SITE_PROFILES that is registered by its
+        configured owning organization, with its
+        current stable and beta release (null when none): version, notes,
+        the signed envelope and every asset with an anonymous
+        `download_path` on the same mount as the request (`/cloud/api/...`
+        when requested under `/cloud`, else `/api/...`). No other profile is
+        read. Rate limited per client IP with the unauthenticated budget,
+        separate from the download budget. With no site-wide profile the
+        list is empty; with the feed off the route is 404.
+      security: []
+      responses:
+        "200":
+          description: The site-wide profiles
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DesktopFeedSiteDownloads" }
+        "429": { $ref: "#/components/responses/DesktopFeedRateLimited" }
+  /api/v1/desktop/site-downloads/{profile}/assets/{assetId}:
+    get:
+      tags: [Desktop feed]
+      operationId: downloadDesktopFeedSiteAsset
+      summary: Anonymously download one published asset of a site-wide profile
+      description: |
+        No credential; any credential sent is ignored. When the asset's
+        release signed the storage host into `download_hosts`, 302 to a
+        presigned GET URL valid 5 minutes; otherwise, or when presigning
+        fails, streamed from the site with the Range, If-Range and ETag rules of
+        GET /api/v1/desktop/feed/assets/{assetId}. A profile that is not
+        site-wide, unknown or unregistered, and an asset id that is unknown,
+        a draft's or another profile's, are 403 `not_entitled`. Rate limited
+        per client IP (stream starts and stream concurrency budgets, separate
+        from the catalog budget).
+        Audited with actor kind `anonymous`.
+      security: []
+      parameters:
+        - name: profile
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[a-z0-9]{1,32}$" }
+        - $ref: "#/components/parameters/DesktopFeedAssetId"
+        - name: Range
+          in: header
+          required: false
+          schema: { type: string, pattern: "^bytes=[0-9]*-[0-9]*$" }
+        - name: If-Range
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: The whole asset
+          headers:
+            Content-Length: { schema: { type: integer } }
+            Accept-Ranges: { schema: { const: bytes } }
+            ETag: { schema: { type: string, pattern: "^\"[0-9a-f]{64}\"$" } }
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "206":
+          description: One byte range
+          headers:
+            Content-Range: { schema: { type: string, pattern: "^bytes [0-9]+-[0-9]+/[0-9]+$" } }
+            Content-Length: { schema: { type: integer } }
+            ETag: { schema: { type: string, pattern: "^\"[0-9a-f]{64}\"$" } }
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "302":
+          description: Redirect to a presigned object-storage URL valid 5 minutes
+          headers:
+            Location: { schema: { type: string, format: uri } }
+        "400": { $ref: "#/components/responses/DesktopFeedBadRequest" }
+        "403":
+          description: not_entitled
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DesktopFeedError" }
+        "416":
+          description: range_not_satisfiable
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DesktopFeedError" }
@@ -13510,6 +14170,39 @@ paths:
         "403": { description: Invalid, used or ineligible claim }
         "429": { description: Claim rate limited }
         "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/api/v1/connect/desktop-seats:
+    post:
+      operationId: claimConnectSeatForDesktop
+      summary: Agent Relay Desktop takes over the MCP seat that wakes one of its chats.
+      description: >-
+        A Connect wake notice names only the room. Desktop answers it by claiming the seat whose wake address is
+        the chat the notice was addressed to, then polls the room with the returned control-room-v1 bearer and
+        injects each message into that chat. Each claim issues a new bearer and revokes the previous one; the
+        chat's MCP binding keeps working. The address must be the caller's synced Desktop identity from this
+        source in the bearer's workspace. A missing or foreign identity or seat reads as 404.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [connect_id, address, source_id]
+              properties:
+                connect_id: { type: string, format: uuid }
+                address: { type: string, maxLength: 512 }
+                source_id: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "200": { description: "The seat: connect_id, role, agent_name, seat_token (rc_seat_), expires_at, protocol control-room-v1, link, and notice_sender_id: the Relaycast agent id that this workspaces Connect notices come from (null before the first notice). Desktop acts only on a notice from that exact sender." }
+        "400": { description: connect_invalid_request }
+        "401": { description: A bearer is required }
+        "403": { description: Not the exchanged Agent Relay Desktop (cli:auth) sign-in }
+        "404": { description: connect_not_found; no such seat for this chat }
+        "409": { description: connect_seat_required; the chat holds more than one seat in the room }
+        "410": { description: connect_ended or connect_expired }
+        "429": { description: Claim rate limited }
+        "503": { description: connect_unavailable or connect_busy; retry }
 components:
   securitySchemes:
     flowBrokerAuth:
@@ -13753,7 +14446,14 @@ components:
         created_at: { type: string, format: date-time }
         expires_at: { type: [string, "null"], format: date-time }
         question: { type: string }
-        answer: { type: [string, "null"], description: Human-owner projection only; review consent never grants answer sharing. }
+        choices: { type: [array, "null"], minItems: 2, maxItems: 10, items: { $ref: "#/components/schemas/OwnerQuestionChoice" }, description: Ordered options for a structured question; null for free text. Shown in every projection. }
+        multi_select: { type: boolean, description: The owner may pick more than one choice. }
+        allow_other: { type: boolean, description: The owner may type a free-text answer. }
+        source: { oneOf: [{ $ref: "#/components/schemas/OwnerQuestionSource" }, { type: "null" }] }
+        answer: { type: [string, "null"], description: "Human-owner projection only; review consent never grants answer sharing. For a structured answer, the chosen labels then any typed text, joined with a comma and a space." }
+        choice_ids: { type: [array, "null"], items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "The chosen IDs of an answered structured question, in the question's order (empty when the owner only typed text); null otherwise. Human-owner and requester projections only." }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: "The first of choice_ids, when any (#466 compatibility)." }
+        other: { type: string, description: Free text the owner typed on an allow_other question. }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
         environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$", description: Effective environment for an approval request; included in its confirmation digest. }
         single_use: { type: boolean }
@@ -13944,8 +14644,10 @@ components:
       required: [decision, action_digest]
       properties:
         decision: { type: string, enum: [approve, deny, answer] }
-        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
-        answer: { type: string, minLength: 1, maxLength: 4000 }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$", description: The request item's digest. }
+        answer: { type: string, minLength: 1, maxLength: 4000, description: "Free text: the whole answer to a free-text question, or the typed answer on an allow_other question." }
+        choice_ids: { type: array, minItems: 1, maxItems: 10, items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "Chosen IDs for a structured question; several only with multi_select. A structured answer needs choice_ids, answer (allow_other) or, with multi_select, both." }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: Single-choice alias of choice_ids; send one or the other. }
     OwnerInboxConfirm:
       type: object
       additionalProperties: false
@@ -13961,7 +14663,10 @@ components:
         confirmation_token: { type: string, pattern: "^[a-f0-9]{64}$" }
         expires_at: { type: string, format: date-time }
         decision: { type: string, enum: [approve, deny, answer] }
-        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$", description: "Confirm with this digest. A structured answer binds the selection: SHA-256 of the compact JSON [\"owner-inbox-v1-choice\", item_digest, id] for one choice, [\"owner-inbox-v1-other\", item_digest, text] for typed text alone, else [\"owner-inbox-v1-choices\", item_digest, ids, text|null]." }
+        choice_ids: { type: array, items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "The selection this card binds: the chosen IDs in the question's order (empty when the owner only typed text)." }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: "The first of choice_ids, when any." }
+        other: { type: string, description: Free text the owner typed on an allow_other question. }
         request: { $ref: "#/components/schemas/OwnerInboxItem" }
     DelegationActionClass:
       type: string
@@ -13969,7 +14674,7 @@ components:
     DelegationReason:
       type: string
       enum: [not_enabled, not_delegate, no_approval, out_of_scope, wrong_environment, expired, revoked, recipient_policy, tier_o_required,
-        consumed, not_pending, unavailable, condition_unmet, condition_unavailable, predates_grant, gate_unknown, oidc_invalid,
+        consumed, not_pending, unavailable, condition_unmet, condition_unavailable, predates_grant, github_no_access, github_unavailable, gate_unknown, oidc_invalid,
         gate_mismatch, target_prefix, sha_mismatch, repository_mismatch, gate_owner_unqualified, identity_mismatch,
         protected_path, self_approval, unattributed_commit, unattributable_target]
     DelegationCondition:
@@ -14085,11 +14790,15 @@ components:
       required: [delegate_agent_id, scopes]
       properties:
         delegate_agent_id: { type: string, minLength: 1, maxLength: 200 }
+        delegate_principal_id:
+          type: string
+          pattern: '^prn_[0-9]{1,20}$'
+          description: Approvers only. Expected Relaycast principal of the owner-bound agent in this workspace. Control verifies the expectation against the live agent record.
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
         kind: { type: string, enum: [delegate, approver] }
-        delegate_address: { type: string, minLength: 3, maxLength: 512, description: "Required for kind approver: the exact address the agent is bound at." }
+        delegate_address: { type: string, minLength: 3, maxLength: 512, description: "Legacy approver pin when delegate_principal_id is omitted. Display only when a principal is supplied." }
         github_logins: { type: array, maxItems: 10, items: { type: string }, description: "Required (at least one) for kind approver; lowercased and deduplicated. An app login may end in [bot]." }
     DelegateGrantPatch:
       type: object
@@ -14099,6 +14808,34 @@ components:
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+    OwnerQuestionSocketError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+    OwnerQuestionChoice:
+      type: object
+      additionalProperties: false
+      required: [id, label]
+      properties:
+        id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
+        label: { type: string, minLength: 1, maxLength: 200 }
+        description: { type: string, minLength: 1, maxLength: 500 }
+    OwnerQuestionSource:
+      type: object
+      additionalProperties: false
+      required: [harness]
+      description: Display-only context about the asking harness session. It grants nothing and is not verified.
+      properties:
+        harness: { type: string, minLength: 1, maxLength: 32 }
+        session_id: { type: string, minLength: 1, maxLength: 128 }
+        tool: { type: string, minLength: 1, maxLength: 64 }
+        cwd_label: { type: string, minLength: 1, maxLength: 200 }
     HumanInboxQuestion:
       type: object
       required: [kind, request_id, requester, question, severity, status, answer, created_at, answered_at]
@@ -14112,9 +14849,16 @@ components:
             agent_id: { type: string }
             name: { type: string }
         question: { type: string }
+        choices: { type: [array, "null"], minItems: 2, maxItems: 10, items: { $ref: "#/components/schemas/OwnerQuestionChoice" }, description: Ordered options for a structured question; null for free text. Shown in every projection. }
+        multi_select: { type: boolean, description: The owner may pick more than one choice. }
+        allow_other: { type: boolean, description: The owner may type a free-text answer. }
+        source: { oneOf: [{ $ref: "#/components/schemas/OwnerQuestionSource" }, { type: "null" }] }
         severity: { type: string, enum: [blocking, urgent, normal] }
         status: { type: string, enum: [pending, answered, expired, cancelled] }
-        answer: { type: [string, "null"] }
+        answer: { type: [string, "null"], description: "For a structured answer, the chosen labels then any typed text, joined with a comma and a space." }
+        choice_ids: { type: [array, "null"], items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "The chosen IDs of an answered structured question, in the question's order (empty when the owner only typed text); null otherwise. Human-owner and requester projections only." }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: "The first of choice_ids, when any (#466 compatibility)." }
+        other: { type: string, description: Free text the owner typed on an allow_other question. }
         created_at: { type: string, format: date-time }
         answered_at: { type: [string, "null"], format: date-time }
         task: { $ref: "#/components/schemas/OwnerInboxTask" }
@@ -14150,6 +14894,9 @@ components:
         grant_id: { type: string }
         owner_id: { type: string }
         delegate_agent_id: { type: string }
+        delegate_principal_id:
+          type: [string, "null"]
+          description: Present on approver grants. Existing address-pinned grants return null. This install cannot issue approver grants.
         scopes: { type: array, items: { $ref: "#/components/schemas/DelegationGrantScope" } }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
         expires_at: { type: string, format: date-time }
@@ -14650,16 +15397,22 @@ components:
     SessionIntelWorkGroupsPage:
       type: object
       description: |
-        The sessions pipeline's work-groups page, owned by relayhistory-pipeline
-        (`src/shared/work-groups/work-groups-v1.schema.json`). Control checks
-        only `contract` and `workspace` and passes the rest through unchanged.
+        The sessions pipeline owns work-group projection. Control validates the envelope, workspace and cursor
+        version before forwarding group contents unchanged.
       required: [contract, workspace, snapshotId, asOf, sourceCoverage, groups, nextCursor]
       properties:
-        contract: { type: string, enum: ["session-intel-work-groups/1"] }
+        contract: { type: string, enum: ["session-intel-work-groups/1", "session-intel-work-groups/2"] }
         workspace: { type: string, description: The resolved workspace id. }
         snapshotId: { type: string }
         asOf: { type: string, format: date-time }
         sourceCoverage: { type: array, items: { type: object } }
+        labels:
+          description: Required on v2 pages.
+          type: object
+          required: [state]
+          additionalProperties: false
+          properties:
+            state: { type: string, enum: ["on", "off"] }
         groups: { type: array, items: { type: object } }
         nextCursor: { type: [string, "null"] }
     WorkGroupsError:
@@ -14965,12 +15718,34 @@ components:
       properties:
         locked: { $ref: "#/components/schemas/WorkspacePolicyTier" }
         defaults: { $ref: "#/components/schemas/WorkspacePolicyTier" }
+    WorkspacePolicyCaptureLocked:
+      type: object
+      additionalProperties: false
+      description: >-
+        The capture settings (CaptureSettings) plus the v2-only capture keys. A v2-only
+        key is stored in workspace_settings and never appears in the v1 capture policy,
+        its revision or the upload revision check.
+      properties:
+        sharing_mode: { type: string, enum: [all, new, selected] }
+        upload_control: { type: string, enum: [operator, user] }
+        oops_window_seconds: { type: integer, minimum: 0, maximum: 86400 }
+        user_retroactive_delete: { type: boolean }
+        periodic_publish_seconds:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            v2 only. Seconds Agent Relay Desktop waits between collector passes once
+            active sessions are caught up. Absent is the only "off"; 0 is refused.
+            Writable only in the operator organization (else 403 operator_organization_only);
+            shown on the organization route for it, and not yet served on access/me or the
+            enrollment key exchange (docs/workspace-policy.md, "v2-only capture keys").
     WorkspacePolicyCaptureSection:
       type: object
       additionalProperties: false
       required: [locked, defaults]
       properties:
-        locked: { $ref: "#/components/schemas/CaptureSettings" }
+        locked: { $ref: "#/components/schemas/WorkspacePolicyCaptureLocked" }
         defaults:
           type: object
           additionalProperties: false
@@ -15010,6 +15785,66 @@ components:
             join: { $ref: "#/components/schemas/WorkspacePolicySection" }
             delivery: { $ref: "#/components/schemas/WorkspacePolicySection" }
             analytics: { $ref: "#/components/schemas/WorkspacePolicySection" }
+    MessagingScopeMe:
+      type: object
+      required: [scope, allow, effectiveScope, defaultScope, updatedAt]
+      properties:
+        scope: { type: string, enum: [everyone, teams, only] }
+        allow: { type: array, items: { type: string, format: uuid } }
+        effectiveScope: { type: string, enum: [everyone, teams, only] }
+        defaultScope: { type: string, enum: [everyone, teams] }
+        updatedAt: { type: [string, "null"], format: date-time }
+    MessagingPolicy:
+      type: object
+      required: [mode, defaultScope, generation, updatedAt]
+      properties:
+        mode: { type: string, enum: ["off", audit, enforce] }
+        defaultScope: { type: string, enum: [everyone, teams] }
+        generation: { type: integer, minimum: 0 }
+        updatedAt: { type: [string, "null"], format: date-time }
+        sync:
+          description: |
+            The bootstrap bearer and workspace owners and admins only: what the Relaycast engine last
+            acknowledged for this workspace (docs/messaging-scope.md, "Sync to the engine").
+          type: object
+          additionalProperties: false
+          required: [enabled, relaycastWorkspaceId, verifiedRelaycastWorkspaceId, ackedGeneration, ackedMode, lastPushAt, lastAttemptAt, lastError, failures, nextAttemptAt, ownedAgents, ambiguousAgents, adoptPending, sharedBinding]
+          properties:
+            enabled: { type: boolean, description: SELFHOST_MESSAGING_POLICY_SYNC }
+            relaycastWorkspaceId: { type: [string, "null"], description: The Relaycast workspace the acknowledged push went to }
+            verifiedRelaycastWorkspaceId:
+              type: [string, "null"]
+              description: The Relaycast workspace the engine confirmed the workspace's stored key belongs to; nothing is pushed to any other
+            ackedGeneration: { type: [integer, "null"], minimum: 1, description: "null: never pushed" }
+            ackedMode: { type: [string, "null"], enum: ["off", audit, enforce, null] }
+            lastPushAt: { type: [string, "null"], format: date-time }
+            lastAttemptAt: { type: [string, "null"], format: date-time }
+            lastError:
+              type: [string, "null"]
+              description: |
+                null after a successful push. Otherwise a code, optionally followed by `:` and the engine's
+                error code or the broken cap: `engine_not_found` (404: an engine older than relaycast#787 or
+                an unknown Relaycast workspace), `unauthorized`, `rejected`, `unavailable`, `timeout`,
+                `unreachable`, `stale_generation`, `foreign_policy` (the engine holds a policy this Control
+                did not write; see .../sync/adopt), `key_mismatch` or `key_rejected` (the stored key does
+                not belong to the bound Relaycast workspace, or is an observer token:
+                `:observer_token`, `:not_workspace_key`), `shared_binding`, `over_limit` (`:people`, `:allow`,
+                `:allow_total`, `:teams`, `:teams_total`, `:guest_grants`, `:agents`, `:generation`, `:relaycast_workspace_id`, `:id`,
+                `:body_bytes`) or `snapshot_failed`.
+            failures: { type: integer, minimum: 0, description: Consecutive failed attempts }
+            nextAttemptAt: { type: [string, "null"], format: date-time, description: "Backing off until then; null: due" }
+            ownedAgents: { type: [integer, "null"], minimum: 0, description: "Agents with one attested owner in the last push; null: never pushed" }
+            ambiguousAgents: { type: [integer, "null"], minimum: 0, description: "Agent ids sources gave to different people, left unowned, in the last push" }
+            adoptPending: { type: boolean, description: "The operator allowed the next push to move past the engine's policy" }
+            sharedBinding: { type: boolean, description: "Another Control workspace is bound to the same Relaycast workspace, so neither is synced (shared_binding)" }
+    MessagingGuestGrant:
+      type: object
+      required: [guestId, personId, grantedBy, createdAt]
+      properties:
+        guestId: { type: string, format: uuid }
+        personId: { type: string, format: uuid }
+        grantedBy: { type: [string, "null"], format: uuid }
+        createdAt: { type: string, format: date-time }
     WorkspaceLeaders:
       type: object
       additionalProperties: false
@@ -15053,7 +15888,7 @@ components:
               type: object
               additionalProperties: false
               properties:
-                locked: { $ref: "#/components/schemas/CaptureSettings" }
+                locked: { $ref: "#/components/schemas/WorkspacePolicyCaptureLocked" }
                 defaults: { type: object, maxProperties: 0 }
             spawn: { $ref: "#/components/schemas/WorkspacePolicyInputSection" }
             join: { $ref: "#/components/schemas/WorkspacePolicyInputSection" }
@@ -16910,6 +17745,27 @@ components:
       properties:
         access:
           $ref: "#/components/schemas/SessionAccessPolicy"
+    SessionAccessCard:
+      type: object
+      required: [access, viewer]
+      properties:
+        access:
+          $ref: "#/components/schemas/SessionAccessPolicy"
+        viewer:
+          type: [string, "null"]
+          enum: [admin, owner, narrower, null]
+          description: |
+            The caller's own powers on this session's access, as relaygate
+            reports them (its card's `actor`; not a history row's `actor`).
+            `admin` is a session access administrator (an installation
+            operator, `sessionAccessAdmins`): change, reset and read the
+            history. `owner` is the session's owner: narrow it and share it by
+            read with workspace groups and people, but not reset it or read
+            the history. `narrower` is a workspace owner or admin: only remove
+            or reduce grants and clear group or other bits. null when
+            relaygate did not say (an older relaygate) or named anything
+            else; a client treats it as unknown and keeps its earlier
+            behaviour. Only the card carries it: write answers do not.
     SessionGroupShareChange:
       type: object
       additionalProperties: false
@@ -17664,6 +18520,8 @@ components:
           type: integer
           const: 1
           description: A renamed Codex chat may sync one codex_sender beside its original codex registration for the same thread and source. The original remains native authority; DM tools verify the current sender separately.
+        provider_native_session_identity: { type: integer, const: 1 }
+        claude_active_alias: { type: integer, const: 1 }
         claude_session_attestation: { type: integer, const: 1 }
         copilot_session_attestation: { type: integer, const: 1 }
         cursor_session_attestation:
@@ -17708,6 +18566,7 @@ components:
                 properties:
                   kind: { type: string, enum: [codex, codex_sender, grok, pi, claude, copilot, cursor, antigravity, opencode], description: codex_sender is sync-only and requires exactly one codex registration with the same id in this snapshot. It cannot be selected by MCP call metadata. }
                   id: { type: string, description: A UUID, or `ses_...` for opencode. }
+        claude_attestation_version: { type: integer, const: 2 }
         attestation_key:
           type: object
           additionalProperties: false
@@ -17721,6 +18580,7 @@ components:
       required: [synced, identities]
       properties:
         synced: { type: integer }
+        claude_attestation_version: { type: integer, const: 2 }
         skipped:
           type: array
           items:
@@ -17807,6 +18667,58 @@ components:
                 type: string
                 pattern: -beta\.
       description: The signed document; mirrors docs/specs/desktop-feed-manifest.schema.json (kept identical by test/desktop-feed-contract.test.ts).
+    DesktopFeedSiteDownloads:
+      type: object
+      additionalProperties: false
+      required: [profiles]
+      properties:
+        profiles:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, asset_prefix, channels]
+            properties:
+              id: { type: string, pattern: "^[a-z0-9]{1,32}$" }
+              asset_prefix: { type: string }
+              channels:
+                type: object
+                additionalProperties: false
+                required: [stable, beta]
+                properties:
+                  stable: { oneOf: [{ type: "null" }, { $ref: "#/components/schemas/DesktopFeedSiteRelease" }] }
+                  beta: { oneOf: [{ type: "null" }, { $ref: "#/components/schemas/DesktopFeedSiteRelease" }] }
+    DesktopFeedSiteRelease:
+      type: object
+      additionalProperties: false
+      required: [version, published_at, notes, key_id, assets, envelope]
+      properties:
+        version: { type: string }
+        published_at: { type: string }
+        notes: { type: string }
+        key_id: { type: string }
+        assets:
+          type: array
+          items: { $ref: "#/components/schemas/DesktopFeedSiteAsset" }
+        envelope: { $ref: "#/components/schemas/DesktopFeedEnvelope" }
+    DesktopFeedSiteAsset:
+      description: A manifest asset plus the anonymous download path for it.
+      type: object
+      additionalProperties: false
+      required: [id, name, platform, arch, kind, size, sha256, download_path]
+      properties:
+        id: { type: string, pattern: "^a_[0-9A-Za-z]{1,64}$" }
+        name: { type: string }
+        platform: { type: string }
+        arch: { type: string }
+        os_floor: { type: integer }
+        kind: { type: string }
+        size: { type: integer, minimum: 0 }
+        sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+        download_path:
+          description: Root-relative, on the mount the catalog was requested on (`/cloud/api/...` via `/cloud`, else `/api/...`).
+          type: string
+          pattern: "^(/cloud)?/api/v1/desktop/site-downloads/[a-z0-9]{1,32}/assets/a_[0-9A-Za-z]{1,64}$"
     DesktopFeedAsset:
       x-status: proposed
       type: object

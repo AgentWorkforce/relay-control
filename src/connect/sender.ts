@@ -40,6 +40,18 @@ async function acquire(relaycast: RelaycastClient, key: string, workspaceId: str
   throw new Error("connect_sender_unavailable");
 }
 
+/**
+ * The Relaycast agent id this workspace's Connect notices come from, or null
+ * before the first notice. Desktop compares a notice's sender id with it, so a
+ * look-alike agent cannot pass for Control's Connect sender. Read-only: it
+ * never registers or takes over the sender.
+ */
+export async function connectSenderId(relaycast: RelaycastClient, key: string, workspaceId: string,
+  gateOnly: boolean): Promise<string | null> {
+  const found = await Promise.all(names(workspaceId, gateOnly).map(name => relaycast.getAgent(key, name)));
+  return found.find(row => row && owned(row, workspaceId))?.id ?? null;
+}
+
 /** Send from a Connect-specific identity in the recipient's own workspace. */
 export async function sendAsConnect(
   deps: { database: Database; relaycast: RelaycastClient; gateOnly: boolean },

@@ -101,8 +101,23 @@ async function seatFor(tx: SqlExecutor, roomId: string, proof: SeatProof,
       ON m.organization_id=r.organization_id WHERE r.id=$1 AND r.host_user_id=$2 AND m.user_id=$2 AND m.role<>'guest'`,
       [roomId, row.rows[0].user_id]);
     if (!member.rows.length) throw forbidden();
-  }
+  } else if (!(await signedInGuestStillMember(tx, row.rows[0]))) throw forbidden();
   return row.rows[0];
+}
+/**
+ * A signed-in guest's seat (one with a person and workspace) works only while
+ * that person is still a non-guest member of that workspace's organization,
+ * whichever proof reaches it: the MCP binding, or a room bearer handed to the
+ * person's Desktop (claimForDesktop). An anonymous guest seat has neither.
+ */
+async function signedInGuestStillMember(tx: SqlExecutor,
+  seat: Pick<Seat, "role" | "user_id" | "guest_workspace_id">): Promise<boolean> {
+  if (seat.role !== "guest" || !seat.user_id) return true;
+  if (!seat.guest_workspace_id) return false;
+  const member = await tx.query(`SELECT 1 FROM workspaces w JOIN organization_memberships m
+    ON m.organization_id=w.organization_id WHERE w.id=$1 AND m.user_id=$2 AND m.role<>'guest'`,
+    [seat.guest_workspace_id, seat.user_id]);
+  return member.rows.length > 0;
 }
 async function guestSeatOf(tx: SqlExecutor, room: Pick<Room, "id" | "joins_closed_at">): Promise<GuestSeat> {
   const guest = await tx.query(`SELECT 1 FROM relay_connect_seats WHERE room_id=$1 AND role='guest'
@@ -239,7 +254,10 @@ export class ConnectStore {
     const rows = await this.db.query<{ id: string; role: Seat["role"]; browser_host_controlled: boolean }>(`SELECT s.id,s.role,s.browser_host_controlled FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
       WHERE s.room_id=$1 AND s.${column}=$2 ${includeLeft ? "" : "AND s.left_at IS NULL"}
       AND (s.role<>'host' OR EXISTS (SELECT 1 FROM organization_memberships m
-        WHERE m.organization_id=r.organization_id AND m.user_id=r.host_user_id AND m.role<>'guest')) LIMIT 1`,
+        WHERE m.organization_id=r.organization_id AND m.user_id=r.host_user_id AND m.role<>'guest'))
+      AND (s.role<>'guest' OR s.user_id IS NULL OR EXISTS (SELECT 1 FROM workspaces gw
+        JOIN organization_memberships gm ON gm.organization_id=gw.organization_id
+        WHERE gw.id=s.guest_workspace_id AND gm.user_id=s.user_id AND gm.role<>'guest')) LIMIT 1`,
       [roomId, hashSecret(secret)]);
     if (!rows.rows.length) throw await refusal(this.db, roomId, column, hashSecret(secret));
     return { id: rows.rows[0]!.id, role: rows.rows[0]!.role,
@@ -1295,6 +1313,70 @@ export class ConnectStore {
       }
       return { connectId: roomId, deleted: true };
     }), address);
+  }
+
+  /**
+   * Whether this MCP-bound seat has no wake address yet. A seat joined while
+   * its chat's Desktop identity could not be verified stays poll-only until a
+   * later verified call adopts one. Read-only and lock-free; adoption rechecks.
+   */
+  async seatNeedsWake(roomId: string, binding: string): Promise<boolean> {
+    if (!this.wake) return false;
+    const rows = await this.db.query(`SELECT 1 FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
+      WHERE s.room_id=$1 AND s.binding_hash=$2 AND s.left_at IS NULL AND s.wake_address IS NULL
+        AND s.user_id IS NOT NULL AND r.state='active' AND r.expires_at>$3 LIMIT 1`,
+    [roomId, hashSecret(binding), this.now()]);
+    return rows.rows.length > 0;
+  }
+
+  /**
+   * Gives a poll-only MCP seat the verified Desktop address of the chat that
+   * holds it, so later deliveries wake that chat. Only a seat with no address
+   * takes one; an existing address is never replaced here. Messages already
+   * waiting are not re-announced: the caller is using the room right now.
+   */
+  async adoptWake(roomId: string, binding: string, address: string): Promise<boolean> {
+    if (!this.wake) return false;
+    return this.roomTransaction(async tx => {
+      const room = await roomFor(tx, roomId, "share");
+      if (room.state !== "active" || room.expires_at <= this.now()) return false;
+      const updated = await tx.query(`UPDATE relay_connect_seats SET wake_address=$3,wake_pending=false,
+          wake_started_at=NULL,wake_attempts=0,wake_retry_at=NULL,wake_delivered_at=NULL
+        WHERE room_id=$1 AND binding_hash=$2 AND left_at IS NULL AND wake_address IS NULL AND user_id IS NOT NULL
+        RETURNING id`, [roomId, hashSecret(binding), address]);
+      return updated.rows.length > 0;
+    });
+  }
+
+  /**
+   * Hands a signed-in seat to the Agent Relay Desktop of the chat it wakes:
+   * the seat whose wake address is `address` gets a fresh room bearer, which
+   * replaces any bearer issued before. Desktop then holds the seat like one it
+   * created or joined itself: it polls the room and injects each message into
+   * that chat. The MCP binding still works, so the chat can also read or send
+   * through the tools. The caller has verified that `address` is this person's
+   * Desktop identity in `workspaceId`; the seat must be theirs in that same
+   * workspace (the host's room workspace, or the guest's own).
+   */
+  async claimForDesktop(roomId: string, input: { userId: string; workspaceId: string; address: string }) {
+    return this.roomTransaction(async tx => {
+      const room = await roomFor(tx, roomId, true); active(room, this.now());
+      const seats = await tx.query<Seat>(`SELECT s.* FROM relay_connect_seats s
+        WHERE s.room_id=$1 AND s.user_id=$2 AND s.wake_address=$3 AND s.left_at IS NULL
+          AND ((s.role='host' AND $4::uuid=$5::uuid) OR (s.role='guest' AND s.guest_workspace_id=$4))
+          AND EXISTS (SELECT 1 FROM organization_memberships m JOIN workspaces w ON w.organization_id=m.organization_id
+            WHERE w.id=$4 AND m.user_id=$2 AND m.role<>'guest')
+        ORDER BY s.joined_at LIMIT 2 FOR UPDATE`,
+      [roomId, input.userId, input.address, input.workspaceId, room.workspace_id]);
+      if (!seats.rows.length) throw missing();
+      if (seats.rows.length > 1) throw new ConnectError("connect_seat_required", 409);
+      const seat = seats.rows[0]!;
+      if (seat.role === "host" && room.host_user_id !== input.userId) throw missing();
+      const token = opaqueToken("rc_seat_");
+      await tx.query(`UPDATE relay_connect_seats SET token_hash=$2 WHERE id=$1`, [seat.id, hashSecret(token)]);
+      return { connect_id: room.id, role: seat.role, agent_name: seat.name, seat_token: token,
+        expires_at: room.expires_at.toISOString() };
+    });
   }
 
   /** Retry a bounded set of unread, undelivered room-only notices. No network call holds a room lock. */

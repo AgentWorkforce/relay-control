@@ -1,6 +1,6 @@
 import { normalizeReadIncomplete, READ_INCOMPLETE_HEADER } from "./read-incomplete.js";
 import { createHash } from "node:crypto";
-import type { SelfhostConfig } from "../config.js";
+import { DEFAULT_SESSION_READ_TIMEOUT_MS, type SelfhostConfig } from "../config.js";
 import type { Principal } from "../store.js";
 import { ReadCursorExpiredError, UpstreamError } from "../relayhistory.js";
 import { requestReadSession, SessionReadError, type ReaderKind } from "../session-read.js";
@@ -53,6 +53,8 @@ function cacheFor(config: SelfhostConfig): Map<string, CachedToken> {
   }
   return cache;
 }
+
+export { cacheKey as historyReaderCacheKey };
 
 function cacheKey(identity: HistoryIdentity): string {
   // Keyed per token session too, so a History token minted for one access
@@ -125,8 +127,29 @@ async function readToken(
   const key = cacheKey(identity);
   const cached = cache.get(key);
   if (cached && cached.expiresAt > now) return cached.accessToken;
+  // Concurrent reads for one identity (the summary route reads a summary and
+  // a title together) share one handoff instead of minting a session each.
+  const pending = inflightFor(config);
+  const running = pending.get(key);
+  if (running) return running;
   // The expired pair is kept for its refresh token.
-  return nativeReadToken(config, identity, cache, key, now, cached);
+  const minting = nativeReadToken(config, identity, cache, key, now, cached)
+    .finally(() => {
+      if (pending.get(key) === minting) pending.delete(key);
+    });
+  pending.set(key, minting);
+  return minting;
+}
+
+const inflightMints = new WeakMap<SelfhostConfig, Map<string, Promise<string>>>();
+
+function inflightFor(config: SelfhostConfig): Map<string, Promise<string>> {
+  let pending = inflightMints.get(config);
+  if (!pending) {
+    pending = new Map();
+    inflightMints.set(config, pending);
+  }
+  return pending;
 }
 
 /** Mints (or reuses) this person's read token now, so concurrent reads that follow share one mint. */
@@ -134,8 +157,14 @@ export async function warmReadToken(config: SelfhostConfig, identity: HistoryIde
   await readToken(config, identity);
 }
 
+/** The deadline for one proxied session read (SELFHOST_SESSION_READ_TIMEOUT_MS). Not for token mints or live streams. */
+function sessionReadTimeoutMs(config: SelfhostConfig): number {
+  return config.sessionReadTimeoutMs ?? DEFAULT_SESSION_READ_TIMEOUT_MS;
+}
+
 export function forgetHistoryTokens(config: SelfhostConfig): void {
   tokenCaches.delete(config);
+  inflightMints.delete(config);
 }
 
 /** Which agent matching the backend applied; absent on a backend without prefix support. */
@@ -155,20 +184,70 @@ export type HistoryRead =
 
 export const UNSUPPORTED_BY_BACKEND = "unsupported_by_backend";
 
-export async function unsupportedReason(response: Response): Promise<string> {
-  const body: unknown = await response.json().catch(() => null);
+const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/u;
+const RETRY_SECONDS = /^\d{1,6}$/u;
+
+/**
+ * The error for a read API answer that is not ok (and not 401/404/410/501,
+ * which callers handle first). A 503 keeps its code and Retry-After, so a
+ * session that is still indexing (`session_partial`) reaches clients as a
+ * bounded retry rather than a plain outage. Only a code token and whole
+ * seconds are kept; nothing else from the body leaves here. Any other status
+ * releases the body and carries only its status.
+ */
+export async function upstreamReadFailure(response: Response, signal?: AbortSignal): Promise<UpstreamError> {
+  if (response.status !== 503) {
+    await response.body?.cancel().catch(() => {});
+    return new UpstreamError("read", response.status);
+  }
+  const code = await unsupportedReason(response, signal);
+  const retryAfter = response.headers.get("retry-after")?.trim() ?? "";
+  return new UpstreamError(
+    "read",
+    503,
+    undefined,
+    true,
+    code !== UNSUPPORTED_BY_BACKEND && FAILURE_CODE.test(code) ? code : null,
+    RETRY_SECONDS.test(retryAfter) ? retryAfter : null,
+  );
+}
+
+export async function unsupportedReason(response: Response, signal?: AbortSignal, requireNestedContractReason = false): Promise<string> {
+  const body: unknown = await response.json().catch((error: unknown) => {
+    if (signal && readTimedOut(error, signal)) throw new UpstreamError("read", undefined, undefined, true);
+    return null;
+  });
+  const reason = readErrorReason(body, response.status);
+  if (!requireNestedContractReason || response.status !== 501) return reason;
+  if (isRecord(body) && isRecord(body.error) &&
+    body.error.code === UNSUPPORTED_BY_BACKEND && body.error.reason === "param_contract") {
+    return "param_contract";
+  }
+  // Generic reason extraction also accepts top-level strings and codes.
+  // Those shapes cannot signal a contract downgrade.
+  return reason === "param_contract" ? UNSUPPORTED_BY_BACKEND : reason;
+}
+
+function readErrorReason(body: unknown, status: number): string {
   if (isRecord(body)) {
     if (nonEmptyString(body.reason)) return body.reason;
     // The native read API uses { error: { code, reason, message } }.
     if (isRecord(body.error)) {
       // Agent-filter 400s are classified by code, not by explanatory reason.
-      if (response.status === 400 && nonEmptyString(body.error.code)) return body.error.code;
+      if (status === 400 && nonEmptyString(body.error.code)) return body.error.code;
       if (nonEmptyString(body.error.reason)) return body.error.reason;
       if (nonEmptyString(body.error.code)) return body.error.code;
     }
     if (nonEmptyString(body.error)) return body.error;
   }
   return UNSUPPORTED_BY_BACKEND;
+}
+
+// Fetch can resolve before the body arrives. During body consumption
+// Node may surface an AbortError instead of the timeout signal's reason.
+function readTimedOut(error: unknown, signal: AbortSignal): boolean {
+  return error instanceof Error && (error.name === "TimeoutError" ||
+    (error.name === "AbortError" && signal.aborted && signal.reason?.name === "TimeoutError"));
 }
 
 /**
@@ -181,7 +260,7 @@ export async function readWorkspaceHistory(
   identity: HistoryIdentity,
   path: string,
   params: URLSearchParams,
-  options: { allowNotFound?: boolean; agentFilter?: boolean } = {},
+  options: { allowNotFound?: boolean; agentFilter?: boolean; requireNestedContractReason?: boolean } = {},
 ): Promise<HistoryRead> {
   const query = new URLSearchParams(params);
   query.delete("workspace");
@@ -195,23 +274,27 @@ export async function readWorkspaceHistory(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const accessToken = await readToken(config, identity);
     let response: Response;
+    const signal = AbortSignal.timeout(sessionReadTimeoutMs(config));
     try {
       response = await globalThis.fetch(url, {
         method: "GET",
         redirect: "error",
-        signal: AbortSignal.timeout(15_000),
+        signal,
         headers: {
           accept: "application/json",
           authorization: `Bearer ${accessToken}`,
         },
       });
     } catch (error) {
-      throw new UpstreamError("read", undefined, error instanceof Error ? error.message : undefined);
+      throw new UpstreamError("read", undefined, error instanceof Error ? error.message : undefined, readTimedOut(error, signal));
     }
     if (response.status === 401 && attempt === 0) {
       // A revoked or rotated read session: mint a fresh one once.
       await response.body?.cancel().catch(() => {});
-      cacheFor(config).delete(cacheKey(identity));
+      // A sibling read may have already replaced the rejected token.
+      const cache = cacheFor(config);
+      const key = cacheKey(identity);
+      if (cache.get(key)?.accessToken === accessToken) cache.delete(key);
       continue;
     }
     if (response.status === 404 && options.allowNotFound) {
@@ -220,29 +303,105 @@ export async function readWorkspaceHistory(
     }
     if (response.status === 501) {
       // json() consumes the body (or fails, which releases it).
-      return { status: "unsupported", reason: await unsupportedReason(response) };
+      return { status: "unsupported", reason: await unsupportedReason(response, signal, options.requireNestedContractReason) };
     }
     if (response.status === 400 && options.agentFilter) {
-      const code = await unsupportedReason(response);
+      const code = await unsupportedReason(response, signal);
       if (code.startsWith("agent_")) return { status: "agent_rejected", code };
       throw new UpstreamError("read", response.status);
     }
     if (!response.ok) {
-      // Includes a dormant read-API container (503 not_configured). The
-      // cached read token is kept: only a 401 evicts it.
-      await response.body?.cancel().catch(() => {});
-      if (response.status === 410) throw new ReadCursorExpiredError();
-      throw new UpstreamError("read", response.status, undefined, response.status === 503);
+      // Includes a dormant read-API container (503 not_configured) and a
+      // session still indexing (503 session_partial). The cached read token
+      // is kept: only a 401 evicts it.
+      if (response.status === 410) {
+        await response.body?.cancel().catch(() => {});
+        throw new ReadCursorExpiredError();
+      }
+      throw await upstreamReadFailure(response, signal);
     }
     if (response.headers.get(WORKSPACE_ATTESTATION_HEADER) !== identity.workspaceId) {
       await response.body?.cancel().catch(() => {});
       throw new UpstreamError("read", response.status, "RelayHistory did not attest the workspace");
     }
-    const body: unknown = await response.json().catch(() => null);
+    const body: unknown = await response.json().catch((error: unknown) => {
+      if (readTimedOut(error, signal)) throw new UpstreamError("read", undefined, undefined, true);
+      return null;
+    });
     if (!isRecord(body)) {
       throw new UpstreamError("read", response.status, "RelayHistory returned invalid JSON");
     }
     return { status: "ok", body: normalizeReadIncomplete(body, response.headers.get(READ_INCOMPLETE_HEADER)), agentMatch: response.headers.get(AGENT_MATCH_HEADER) };
+  }
+  throw new UpstreamError("read", 401);
+}
+
+/** Longest a relayed live stream may stay open; the read API ends each one itself after 30 seconds. */
+const LIVE_STREAM_MAX_MS = 60_000;
+/** The read API refused to open a stream: the caller keeps reading pages instead. */
+export type LiveRefusal = { status: 404 | 409 | 429 | 501 | 503; reason: string; retryAfter: string | null };
+
+/**
+ * Opens a session's live stream for one authorized workspace. Same token, origin and
+ * attestation rules as readWorkspaceHistory, except that the body is returned unread.
+ * `signal` ends the upstream read when the caller leaves.
+ */
+export async function openWorkspaceStream(
+  config: SelfhostConfig,
+  identity: HistoryIdentity,
+  path: string,
+  params: URLSearchParams,
+  signal: AbortSignal,
+): Promise<{ body: ReadableStream<Uint8Array> } | LiveRefusal> {
+  const query = new URLSearchParams(params);
+  query.set("workspace", identity.workspaceId);
+  const origin = config.relayhistoryUrl;
+  const url = new URL(`${path}?${query}`, `${origin}/`);
+  if (url.origin !== new URL(origin).origin || !url.pathname.startsWith("/v1/")) {
+    throw new UpstreamError("read", undefined, "RelayHistory read origin mismatch");
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const accessToken = await readToken(config, identity);
+    // The opening answer is bounded like any read; after it, only the stream's own limit applies.
+    const opening = new AbortController();
+    const timer = setTimeout(() => opening.abort(), 15_000);
+    let response: Response;
+    try {
+      response = await globalThis.fetch(url, {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.any([signal, opening.signal, AbortSignal.timeout(LIVE_STREAM_MAX_MS)]),
+        headers: { accept: "text/event-stream", authorization: `Bearer ${accessToken}` },
+      });
+    } catch (error) {
+      throw new UpstreamError("read", undefined, error instanceof Error ? error.message : undefined);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (response.status === 401 && attempt === 0) {
+      await response.body?.cancel().catch(() => {});
+      cacheFor(config).delete(cacheKey(identity));
+      continue;
+    }
+    if ([404, 409, 429, 501, 503].includes(response.status)) {
+      const retryAfter = response.headers.get("retry-after");
+      const reason = await unsupportedReason(response);
+      return {
+        status: response.status as LiveRefusal["status"],
+        // A code token only: nothing else of an upstream refusal reaches the caller.
+        reason: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unavailable",
+        retryAfter: retryAfter && /^\d{1,4}$/.test(retryAfter) ? retryAfter : null,
+      };
+    }
+    if (!response.ok || !response.body || !(response.headers.get("content-type") ?? "").startsWith("text/event-stream")) {
+      await response.body?.cancel().catch(() => {});
+      throw new UpstreamError("read", response.status);
+    }
+    if (response.headers.get(WORKSPACE_ATTESTATION_HEADER) !== identity.workspaceId) {
+      await response.body.cancel().catch(() => {});
+      throw new UpstreamError("read", response.status, "RelayHistory did not attest the workspace");
+    }
+    return { body: response.body };
   }
   throw new UpstreamError("read", 401);
 }
@@ -274,7 +433,7 @@ export async function postWorkspaceHistory(
       response = await globalThis.fetch(url, {
         method: "POST",
         redirect: "error",
-        signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
+        signal: AbortSignal.timeout(options.timeoutMs ?? sessionReadTimeoutMs(config)),
         headers: { accept: "application/json", "content-type": "application/json", authorization: `Bearer ${accessToken}` },
         body: JSON.stringify({ ...body, workspace: identity.workspaceId }),
       });
@@ -348,7 +507,7 @@ export async function accessViaDashboardReader(
       response = await globalThis.fetch(url, {
         method: request.method,
         redirect: "error",
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(sessionReadTimeoutMs(config)),
         headers: {
           accept: "application/json",
           authorization: `Bearer ${accessToken}`,

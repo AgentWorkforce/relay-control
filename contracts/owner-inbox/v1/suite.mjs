@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
 /** The same real-store transport matrix runs through both service adapters. */
 export async function runOwnerInboxDeliveryContract(f) {
@@ -27,7 +28,11 @@ export async function runOwnerInboxDeliveryContract(f) {
   await check("only configured mobile work is sent, with fixed strict hints",async()=>{
     const request=await pending();let calls=0;
     const sink=f.sink(f.decrypt,async(url,init)=>{
-      calls++;assert.equal(url,origin+"/v1/notifications/owner-inbox");assert.equal(init.redirect,"error");
+      calls++;assert.equal(url,origin+"/v1/notifications/owner-inbox");
+      // Never follow a redirect. Control (Node) refuses one with redirect "error"; Cloud's Worker cannot, since workerd
+      // rejects "error", so it fetches with "manual" and refuses any 3xx itself. Either way a redirect is never accepted
+      // (checked below).
+      assert.ok(init.redirect==="error"||init.redirect==="manual",`redirect mode ${init.redirect}`);
       assert.equal(init.headers.Authorization,`Bearer ${token}`);
       const body=JSON.parse(init.body);
       assert.deepEqual(Object.keys(body).sort(),["expires_at","idempotency_key","request_id"]);
@@ -181,6 +186,92 @@ export async function runOwnerInboxContract(f) {
     const reviewed=await f.get(q.request_id,"reviewer");assert.equal(reviewed.status,"answered");
     assert.equal(Object.hasOwn(reviewed,"answer"),false);
     assert.equal(JSON.stringify(reviewed).includes("private decision text"),false);
+  });
+  await check("structured choices bind the selected IDs and preserve owner privacy", async () => {
+    const choices = [{ id: "main", label: "Use main", description: "The default branch" }, { id: "next", label: "Use next" }];
+    const source = { harness: "claude", session_id: "sess-1", tool: "AskUserQuestion", cwd_label: "acme/web" };
+    const input = { inbox_version: 1, choices, source, idempotency_key: "choice-replay" };
+    await assert.rejects(f.question({ choices }), error("invalid_choices", 400));
+    await assert.rejects(f.question({ inbox_version: 1, choices: [choices[0], choices[0]] }), error("invalid_choices", 400));
+    await assert.rejects(f.question({ inbox_version: 1, choices: [choices[0]] }), error("invalid_choices", 400));
+    await assert.rejects(f.question({ inbox_version: 1, multi_select: true }), error("invalid_choices", 400));
+    await assert.rejects(f.question({ inbox_version: 1, allow_other: true }), error("invalid_choices", 400));
+    await assert.rejects(f.question({ inbox_version: 1, choices: [{ ...choices[0], description: "d".repeat(501) }, choices[1]] }), error("invalid_choices", 400));
+    await assert.rejects(f.question({ inbox_version: 1, choices, source: { session_id: "sess-1" } }), error("invalid_choices", 400));
+    const q = await f.question(input);
+    assert.equal((await f.question(input)).request_id, q.request_id);
+    for (const changed of [{ choices: choices.toReversed() }, { multi_select: true }, { allow_other: true }, { source: { ...source, cwd_label: "acme/api" } }]) {
+      await assert.rejects(f.question({ ...input, ...changed }), f.isQuestionConflict);
+    }
+    const item = await f.get(q.request_id, "owner");
+    assert.deepEqual(item.choices, choices); assert.deepEqual(item.source, source);
+    assert.equal(item.multi_select, false); assert.equal(item.allow_other, false);
+    const pending = await f.pollQuestion(q.request_id);
+    assert.deepEqual(pending.choices, choices); assert.equal(pending.choice_ids, null); assert.equal(Object.hasOwn(pending, "choice_id"), false);
+    await assert.rejects(f.prepare(q.request_id, "owner", "answer", item.action_digest, "Use main"), error("invalid_choice", 400));
+    await assert.rejects(f.prepare(q.request_id, "owner", "answer", item.action_digest, undefined, "absent"), error("invalid_choice", 400));
+    await assert.rejects(f.prepare(q.request_id, "owner", "answer", item.action_digest, "Use main", "main"), error("invalid_choice", 400));
+    await assert.rejects(f.prepare(q.request_id, "owner", "answer", item.action_digest, undefined, undefined, ["main", "next"]), error("invalid_choice", 400));
+    await assert.rejects(f.prepare(q.request_id, "owner", "deny", item.action_digest, undefined, "main"), error("invalid_decision", 400));
+    const first = await f.prepare(q.request_id, "owner", "answer", item.action_digest, undefined, "main");
+    const second = await f.prepare(q.request_id, "owner", "answer", item.action_digest, undefined, undefined, ["next"]);
+    assert.equal(first.choice_id, "main"); assert.deepEqual(first.choice_ids, ["main"]);
+    assert.equal(first.request.action_digest, item.action_digest);
+    assert.equal(first.action_digest, createHash("sha256").update(JSON.stringify(["owner-inbox-v1-choice", item.action_digest, "main"])).digest("hex"));
+    assert.notEqual(first.action_digest, second.action_digest);
+    await assert.rejects(f.confirm(q.request_id, "owner", { ...first, action_digest: second.action_digest }), error("stale_action", 409));
+    await f.setChoices(q.request_id, [{ ...choices[0], label: "Updated" }, choices[1]]);
+    await assert.rejects(f.confirm(q.request_id, "owner", first), error("stale_action", 409));
+    await f.setChoices(q.request_id, choices);
+    const settled = await f.confirm(q.request_id, "owner", first);
+    assert.equal(settled.choice_id, "main"); assert.deepEqual(settled.choice_ids, ["main"]);
+    assert.equal(settled.answer, "Use main");
+    const polled = await f.pollQuestion(q.request_id);
+    assert.equal(polled.choice_id, "main"); assert.deepEqual(polled.choice_ids, ["main"]);
+    assert.equal(polled.answer, "Use main"); assert.deepEqual(polled.source, source);
+    const reviewed = await f.get(q.request_id, "reviewer");
+    assert.deepEqual(reviewed.choices, choices);
+    for (const hidden of ["choice_id", "choice_ids", "answer", "other"]) assert.equal(Object.hasOwn(reviewed, hidden), false);
+    await assert.rejects(f.confirm(q.request_id, "owner", second), error("already_decided", 409));
+  });
+  await check("multi-select and free-text other settle the exact selection", async () => {
+    const choices = [{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }, { id: "c", label: "Gamma" }];
+    const multi = await f.question({ inbox_version: 1, choices, multi_select: true, allow_other: true });
+    const item = await f.get(multi.request_id, "owner");
+    assert.equal(item.multi_select, true); assert.equal(item.allow_other, true);
+    await assert.rejects(f.prepare(multi.request_id, "owner", "answer", item.action_digest, undefined, undefined, ["a", "a"]), error("invalid_choice", 400));
+    await assert.rejects(f.prepare(multi.request_id, "owner", "answer", item.action_digest, undefined, undefined, ["a", "zzz"]), error("invalid_choice", 400));
+    await assert.rejects(f.prepare(multi.request_id, "owner", "answer", item.action_digest), error("invalid_choice", 400));
+    // IDs settle in the question's order, whatever order the client sent.
+    const card = await f.prepare(multi.request_id, "owner", "answer", item.action_digest, "ship both", undefined, ["c", "a"]);
+    assert.deepEqual(card.choice_ids, ["a", "c"]); assert.equal(card.choice_id, "a"); assert.equal(card.other, "ship both");
+    const settled = await f.confirm(multi.request_id, "owner", card);
+    assert.deepEqual(settled.choice_ids, ["a", "c"]); assert.equal(settled.other, "ship both");
+    assert.equal(settled.answer, "Alpha, Gamma, ship both"); assert.equal(settled.choice_id, "a");
+    const polled = await f.pollQuestion(multi.request_id);
+    assert.deepEqual(polled.choice_ids, ["a", "c"]); assert.equal(polled.other, "ship both");
+
+    const single = await f.question({ inbox_version: 1, choices, allow_other: true });
+    const singleItem = await f.get(single.request_id, "owner");
+    await assert.rejects(f.prepare(single.request_id, "owner", "answer", singleItem.action_digest, "typed", "a"), error("invalid_choice", 400));
+    const typed = await f.prepare(single.request_id, "owner", "answer", singleItem.action_digest, "  my own answer ");
+    assert.deepEqual(typed.choice_ids, []); assert.equal(typed.other, "my own answer");
+    assert.notEqual(typed.action_digest, singleItem.action_digest);
+    const typedSettled = await f.confirm(single.request_id, "owner", typed);
+    assert.equal(typedSettled.answer, "my own answer"); assert.deepEqual(typedSettled.choice_ids, []);
+
+    // The owner's direct answer route takes the same {choice_ids?, answer?} body.
+    const direct = await f.question({ inbox_version: 1, choices, multi_select: true });
+    await assert.rejects(f.legacyAnswer(direct.request_id, { answer: "free text" }), error("invalid_choice", 400));
+    await assert.rejects(f.legacyAnswer(direct.request_id, { choice_ids: ["nope"] }), error("invalid_choice", 400));
+    const answered = await f.legacyAnswer(direct.request_id, { choice_ids: ["b", "a"] });
+    assert.deepEqual(answered.choice_ids, ["a", "b"]); assert.equal(answered.answer, "Alpha, Beta");
+    assert.deepEqual((await f.legacyAnswer(direct.request_id, { choice_ids: ["a", "b"] })).choice_ids, ["a", "b"]);
+    await assert.rejects(f.legacyAnswer(direct.request_id, { choice_ids: ["a"] }), f.isQuestionConflict);
+    const plain = await f.question({ inbox_version: 1 });
+    await assert.rejects(f.legacyAnswer(plain.request_id, { choice_ids: ["a"] }), error("invalid_choice", 400));
+    assert.equal((await f.legacyAnswer(plain.request_id, { answer: "plain" })).answer, "plain");
+    assert.equal((await f.pollQuestion(plain.request_id)).choice_ids, null);
   });
   await check("question lifetime migration",async()=>{
     const legacy=await f.question({});assert.equal(legacy.expires_at,null);
@@ -694,6 +785,39 @@ export async function runOwnerInboxTaskLedgerContract(f) {
     assert.equal((await f.claim(receiver)).deliveries.length,0);
     assert.equal((await f.feed(receiver)).events.length,0);
     await f.grant(receiver,"reconciler",null);
+  });
+  await check("a departed owner's deliveries never starve a controller and stay out of its feed",async()=>{
+    f.advance(3_600_000);await drain(receiver);
+    const before=(await f.feed(receiver,{limit:500})).next_cursor;
+    const gone=await f.departedOwner(),at=f.clock(),ws=f.owner.workspaceId,grant=`itc_departed_${serial}`;
+    // The departed owner's grant, events and due deliveries, all older than the live owner's next event.
+    await f.query(`INSERT INTO human_inbox_task_controllers(id,workspace_id,owner_user_id,agent_id,role,receive_events,granted_by_user_id,created_at)
+      VALUES($1,$2,$3,$4,'reconciler',true,$3,$5)`,[grant,ws,gone,receiver,at]);
+    const goneRequests=[],goneDeliveries=[];
+    for(let i=0;i<3;i++){
+      const n=serial*10+i,event=`hie_departed_${n}`,request=`huq_departed${String(n).padStart(8,"0")}`,delivery=`hid_${String(n).padStart(48,"0")}`;
+      await f.query(`INSERT INTO human_inbox_events(id,workspace_id,owner_user_id,request_id,type,payload,occurred_at)
+        VALUES($1,$2,$3,$4,'question.cancelled',$5::jsonb,$6)`,[event,ws,gone,request,JSON.stringify({event_id:event,request_id:request}),at]);
+      await f.query(`INSERT INTO human_inbox_event_deliveries(id,event_id,workspace_id,owner_user_id,subscriber_kind,subscriber_id,next_attempt_at,created_at)
+        VALUES($1,$2,$3,$4,'controller',$5,$6,$6)`,[delivery,event,ws,gone,receiver,at]);
+      goneRequests.push(request);goneDeliveries.push(delivery);
+    }
+    const q=await emit();
+    // A claim of one still reaches the live owner's event: the departed rows are dead-lettered, not left at the head.
+    const claimed=await f.claim(receiver,{limit:1});
+    assert.deepEqual(claimed.deliveries.map(d=>d.event.request_id),[q.request_id]);
+    assert.deepEqual([...claimed.dead_lettered].sort(),[...goneDeliveries].sort());
+    await f.ack(receiver,{lease_id:claimed.lease_id,delivery_ids:[claimed.deliveries[0].delivery_id],outcome:"delivered"});
+    assert.equal((await f.claim(receiver)).deliveries.length,0);
+    const reasons=(await f.audit()).filter(e=>e.event==="human_inbox.task_event_dead_lettered"&&goneDeliveries.includes(e.data.delivery_id));
+    assert.deepEqual(reasons.map(e=>e.data.reason),["owner_not_member","owner_not_member","owner_not_member"]);
+    // The controller feed skips the departed owner's events, and paging still moves past them.
+    const seen=[];
+    for(let cursor=before,more=true;more;){const page=await f.feed(receiver,{after:cursor,limit:1});
+      seen.push(...page.events.map(e=>e.event.request_id));cursor=page.next_cursor;more=page.more;}
+    assert.deepEqual(seen,[q.request_id]);
+    assert.ok((await f.feed("owner",{after:before,limit:500})).events.some(e=>e.event.request_id===q.request_id));
+    await f.query("UPDATE human_inbox_task_controllers SET revoked_at=$2,revoked_by_user_id=owner_user_id WHERE id=$1",[grant,at]);
   });
   await check("the feed is ordered, scoped and resumable",async()=>{
     const page=await f.feed("owner",{limit:500});

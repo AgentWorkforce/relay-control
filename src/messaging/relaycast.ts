@@ -1,4 +1,4 @@
-import { parseMessageDeliveries, type MessageDelivery } from "./delivery-status.js";
+import { parseSentDmDelivery, type SentDmDelivery, parseMessageDeliveries, type MessageDelivery } from "./delivery-status.js";
 
 export class RelaycastCallError extends Error {
   readonly code: string | null;
@@ -82,6 +82,40 @@ export type RosterAgent = RemoteAgent & {
   lastSeen: string | null;
 };
 
+/** The roster `type` (RosterAgent.kind) of a person's own agent, as the engine's PERSON_AGENT_TYPE. */
+export const PERSON_AGENT_KIND = "human";
+
+/**
+ * Whether `target` (`name@machine`) names `agent`, as the Relaycast engine's
+ * `machineMatches` reads it (packages/engine/src/engine/address.ts).
+ *
+ * A person agent's machine part is display only. Since engine 15 its messages
+ * carry the sender address `<person>@<device id>`, or `<person>@direct` for an
+ * unknown device, while its roster address is unchanged; the engine delivers
+ * an address to a person whatever its machine part, so any machine names it
+ * here too, provided the person is on a node (has a roster address).
+ * Every other agent must match its roster address exactly, so a stale machine
+ * is refused instead of reaching the agent somewhere else.
+ */
+export function addressNamesAgent(agent: Pick<RosterAgent, "name" | "kind" | "address">, target: string): boolean {
+  if (agent.address !== null && target === agent.address) return true;
+  if (agent.kind !== PERSON_AGENT_KIND || agent.address === null) return false;
+  return target.length > agent.name.length + 1 && target.startsWith(`${agent.name}@`);
+}
+
+/**
+ * The agent name of every `agent@machine` reading of `target`, as the engine's
+ * `addressSplits`: agent names and machines may both contain `@`, so each
+ * separator with text on both sides is a candidate split.
+ */
+export function addressAgentNames(target: string): string[] {
+  const names: string[] = [];
+  for (let at = target.indexOf("@"); at !== -1; at = target.indexOf("@", at + 1)) {
+    if (at > 0 && at < target.length - 1) names.push(target.slice(0, at));
+  }
+  return names;
+}
+
 /** The engine's workspace leaders setting: patterns plus the registered agents they match. */
 export type WorkspaceLeaders = { leaders: Array<{ name: string; agentId: string }>; patterns: string[] };
 
@@ -130,10 +164,49 @@ export type RelaySpawnTarget = {
   /** The raw node record, for the allowlisted placement reader. */
   raw: Record<string, unknown>;
   approvalProfilesSupported?: boolean;
+  /** True only when the node advertises RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY. */
+  modelOptionsSupported?: boolean;
+  invalidModelOptions?: string[];
+  modelOptionsByHarness?: Record<string, { reasoning_efforts: string[] }>;
   /** The node resolves an omitted profile as `RELAY_APPROVAL_DEFAULT_CAPABILITY` says. */
   approvalDefaultSupported?: boolean;
 };
 
+export const RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY = "relay:spawn-model-options:v1";
+export const RELAY_EFFORTS = ["none", "off", "dynamic", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
+
+// Only expose validated effort names. Ignore duplicate harness declarations.
+function modelDeclarations(capabilities: unknown[]) {
+  const declarations = new Map<string, { reasoning_efforts: string[] }>();
+  const seen = new Set<string>();
+  const invalid = new Set<string>();
+  for (const entry of capabilities) {
+    const capability = record(entry);
+    const name = typeof entry === "string" ? entry : capability?.name;
+    if (typeof name !== "string" || !isRelayHarnessCapability(name)) continue;
+    const cli = name.slice("spawn:".length);
+    if (seen.has(cli)) {
+      declarations.delete(cli);
+      invalid.add(cli);
+      continue;
+    }
+    seen.add(cli);
+    const configured = record(record(capability?.metadata)?.configured);
+    if (!configured || !Object.hasOwn(configured, "model_options")) continue;
+    const options = record(configured.model_options);
+    const efforts = options?.reasoning_efforts;
+    if (options?.version !== 1 || !Array.isArray(efforts) || efforts.length > RELAY_EFFORTS.length ||
+        !efforts.every(value => RELAY_EFFORTS.includes(value))) {
+      invalid.add(cli);
+      continue;
+    }
+    declarations.set(cli, { reasoning_efforts: [...new Set<string>(efforts)] });
+  }
+  return {
+    ...(declarations.size ? { modelOptionsByHarness: Object.fromEntries(declarations) } : {}),
+    ...(invalid.size ? { invalidModelOptions: [...invalid] } : {}),
+  };
+}
 export const RELAY_APPROVAL_PROFILE_CAPABILITY = "relay:spawn-approval-profile:v1";
 /**
  * The node resolves an omitted approval_profile itself: full access where its
@@ -329,6 +402,9 @@ function spawnTargetFrom(value: unknown): RelaySpawnTarget[] {
     maxAgents: node.max_agents as number,
     stale: node.live !== true || node.active_agents_stale === true || !reservedValid,
     raw: node,
+    ...modelDeclarations(node.capabilities),
+    ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY)
+      ? { modelOptionsSupported: true } : {}),
     ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_APPROVAL_PROFILE_CAPABILITY)
       ? { approvalProfilesSupported: true } : {}),
     ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_APPROVAL_DEFAULT_CAPABILITY)
@@ -494,7 +570,7 @@ export function createRelaycastClient(input: {
     async registerHuman(workspaceKey: string, name: string, owner: PersonOwner): Promise<RegisteredHuman> {
       const data = record(await call("POST", "/v1/agents", workspaceKey, {
         name,
-        type: "human",
+        type: PERSON_AGENT_KIND,
         auto_join_general: false,
         ...(owner.displayName ? { persona: owner.displayName } : {}),
         metadata: personMetadata(owner),
@@ -590,7 +666,7 @@ export function createRelaycastClient(input: {
     },
 
     async sendDirectMessage(input: {
-      token: string;
+      recipientId?: string; token: string;
       to: string;
       /**
        * An exact machine address. When set it is sent instead of `to`:
@@ -602,7 +678,7 @@ export function createRelaycastClient(input: {
       idempotencyKey: string;
       /** A delegate's owner_approval, sent beside the text exactly as given; Relaycast validates it. */
       ownerApproval?: Record<string, unknown>;
-    }): Promise<{ conversationId: string; message: DirectMessage }> {
+    }): Promise<{ conversationId: string; message: DirectMessage; delivery?: SentDmDelivery | null }> {
       const data = record(await labeled("send_dm", () => call(
         "POST",
         "/v1/dm",
@@ -621,6 +697,7 @@ export function createRelaycastClient(input: {
       const sender = text(message?.agent_name) ?? text(message?.sender);
       if (!conversationId || !messageId) throw new RelaycastCallError(200, "", true);
       return {
+        ...(input.recipientId ? { delivery: parseSentDmDelivery(data?.delivery, messageId, input.recipientId) ?? null } : {}),
         conversationId,
         message: {
           id: messageId,
@@ -631,14 +708,23 @@ export function createRelaycastClient(input: {
       };
     },
 
-    async listConversations(token: string): Promise<Conversation[]> {
-      const data = await labeled("list_conversations", () => call("GET", "/v1/dm/conversations", token));
+    async listConversations(token: string, exactPair?: readonly [{id:string; name:string}, {id:string; name:string}],
+      signal?: AbortSignal): Promise<Conversation[]> {
+      const data = await labeled("list_conversations", () => call("GET", "/v1/dm/conversations", token, undefined, undefined, false, signal));
       if (!Array.isArray(data)) throw new RelaycastCallError(200, "", true);
       return data.flatMap((item) => {
         const conversation = record(item);
         const id = text(conversation?.id);
         const type = text(conversation?.type) ?? text(conversation?.dm_type);
         if (!conversation || !id || (type && type !== "1:1")) return [];
+        // Automated replies require the original, immutable 1:1 participants.
+        // Never infer those from names or a filtered view of a group.
+        if (exactPair) {
+          const pair = conversation.participants;
+          if (type !== "1:1" || !Array.isArray(pair) || pair.length !== 2 ||
+              !exactPair.every(agent => pair.some(p => record(p)?.agent_id === agent.id &&
+                record(p)?.agent_name === agent.name))) return [];
+        }
         const participants = (Array.isArray(conversation.participants) ? conversation.participants : [])
           .map((participant) => text(record(participant)?.agent_name) ?? text(participant))
           .filter((name): name is string => Boolean(name));
@@ -649,12 +735,12 @@ export function createRelaycastClient(input: {
     async listMessages(
       token: string,
       conversationId: string,
-      options: { limit?: number; before?: string } = {},
+      options: { limit?: number; before?: string; signal?: AbortSignal } = {},
     ): Promise<{ messages: DirectMessage[]; hasEarlier: boolean }> {
       const limit = options.limit ?? 50;
       const query = new URLSearchParams({ limit: String(limit) });
       if (options.before) query.set("before", options.before);
-      const data = await labeled("list_messages", () => call("GET", `/v1/dm/${encodeURIComponent(conversationId)}/messages?${query}`, token));
+      const data = await labeled("list_messages", () => call("GET", `/v1/dm/${encodeURIComponent(conversationId)}/messages?${query}`, token, undefined, undefined, false, options.signal));
       if (!Array.isArray(data)) throw new RelaycastCallError(200, "", true);
       const messages = data.flatMap((item) => {
         const message = record(item);
@@ -731,13 +817,14 @@ export function createRelaycastClient(input: {
     },
 
     /** One agent by name with roster fields (address, status), or null. */
-    async getRosterAgent(workspaceKey: string, name: string): Promise<RosterAgent | null> {
+    async getRosterAgent(workspaceKey: string, name: string): Promise<(RosterAgent & { principalId?: string }) | null> {
       const data = await labeled("get_agent", () =>
         call("GET", `/v1/agents/${encodeURIComponent(name)}`, workspaceKey, undefined, undefined, true));
       if (data === null) return null;
       const agent = rosterFrom(data);
       if (!agent) throw new RelaycastCallError(502, "", true);
-      return agent;
+      const principal = record(data)?.principal_id;
+      return typeof principal === "string" ? { ...agent, principalId: principal } : agent;
     },
 
     /**
@@ -980,15 +1067,16 @@ export function createRelaycastClient(input: {
     },
 
     /** Only call after verifying the parent belongs to the caller's DM. */
-    async replyToMessage(input: { token: string; parentId: string; text: string; idempotencyKey: string }):
-      Promise<{ conversationId: string; message: DirectMessage }> {
+    async replyToMessage(input: { recipientId?: string; token: string; parentId: string; text: string; idempotencyKey: string; signal?: AbortSignal }):
+      Promise<{ conversationId: string; message: DirectMessage; delivery?: SentDmDelivery | null }> {
       const data = record(await labeled("reply_dm", () => call(
-        "POST", `/v1/messages/${encodeURIComponent(input.parentId)}/replies`, input.token, { text: input.text }, input.idempotencyKey,
+        "POST", `/v1/messages/${encodeURIComponent(input.parentId)}/replies`, input.token, { text: input.text }, input.idempotencyKey, false, input.signal,
       )));
       const id = text(data?.id);
       const conversationId = text(data?.conversation_id);
       if (!id || !conversationId) throw new RelaycastCallError(200, "", true);
       return {
+        ...(input.recipientId ? { delivery: parseSentDmDelivery(data?.delivery, id, input.recipientId) ?? null } : {}),
         conversationId,
         message: { id, sender: text(data?.agent_name) ?? "", text: text(data?.text) ?? input.text, createdAt: text(data?.created_at) },
       };
@@ -1174,7 +1262,7 @@ export function createRelaycastClient(input: {
      * requester (sent beside `input`, not inside it) is the verified desktop chat behind the
      * launch: Relaycast echoes it next to the caller and the node treats its DMs as native input.
      */
-    async spawnRelayAgent(token: string, input: { name: string; cli: string; task: string; target_node: string; worker_cwd?: string; approval_profile?: RelayApprovalProfile },
+    async spawnRelayAgent(token: string, input: { name: string; cli: string; task: string; target_node: string; worker_cwd?: string; model?: string; reasoning_effort?: string; approval_profile?: RelayApprovalProfile },
       idempotencyKey: string, requester?: { agentId: string; name: string }): Promise<RelaySpawnInvocation> {
       const data = await labeled("spawn_agent", () => call("POST", "/v1/actions/spawn/invoke", token,
         { input: { ...input, verify_ready: true },

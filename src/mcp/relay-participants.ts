@@ -11,20 +11,23 @@ import { recordAudit } from "../admin/audit.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import { decryptSecret, encryptSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
-import { RelaycastCallError, WorkspaceLeaderIdentityMismatchError, type RosterAgent } from "../messaging/relaycast.js";
+import { addressAgentNames, addressNamesAgent, RelaycastCallError, WorkspaceLeaderIdentityMismatchError, type RosterAgent } from "../messaging/relaycast.js";
 import {
   bindDesktopSession, CanonicalDesktopIdentityChanged, codexMissingSenderReason, DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES, findDesktopIdentityByAddress,
   findDesktopIdentityByName, findDesktopIdentityBySession, linkedDesktopIdentity, unbindDesktopSession, verifyDesktopIdentity,
   type DesktopIdentityRow, type LinkedDesktopIdentity,
 } from "../messaging/desktop-identities.js";
 import type { McpContext, McpMember } from "./context.js";
-import { isListedRelayAgent, rosterAgent, ROSTER_TIMEOUT_MS, withinRelayRead } from "./team-activity.js";
+import {
+  isListedRelayAgent, metadataSessionKind, rankTeamAgents, readableSessionBindings, rosterAgent, ROSTER_TIMEOUT_MS,
+  withinRelayRead,
+} from "./team-activity.js";
 import { buildAgentCard, cardMetadata, cardSummary, recipientCard, type SetCardInput } from "./relay-agent-cards.js";
 import { loadRelayAgentOwners, relayAgentOwnerTarget } from "./relay-agent-owners.js";
 import { McpOAuthAccessRefused, McpOAuthActorRefused } from "./oauth/admission.js";
 import { admissionConnectorKind, connectorKind, usedRedirectUrisSql } from "./oauth/connector-kind.js";
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
-import { RECEIPT_GUIDANCE } from "../messaging/delivery-status.js";
+import { RECEIPT_GUIDANCE, receiptSummary } from "../messaging/delivery-status.js";
 import * as approvalRequests from "../delegation/approval-requests.js";
 import type { z } from "zod";
 import { ownerApprovalSchema } from "../delegation/scope.js";
@@ -118,6 +121,8 @@ const relayStatusAddressEnrichmentFailed = (error: unknown) => {
     operation: "relay_status", error: error instanceof Error ? error.name : "unknown",
   });
 };
+/** Total time for list_relay_agents' session readability probes; an id unproven by then is hidden. */
+export const ROSTER_SESSION_PROBE_MS = 5_000;
 const sessionEnrichmentFailed = (error: unknown) => {
   console.warn("[selfhost-mcp] session enrichment failed", {
     operation: "list_relay_agents", error: error instanceof Error ? error.name : "unknown",
@@ -143,7 +148,7 @@ export const RELAY_COORDINATION_GUIDANCE = "DM a specific agent by default. Use 
 export const HOSTED_REPLY_GUIDANCE = "replies arrive in check_relay_inbox; poll it";
 export const FACTORY_REPLY_GUIDANCE = "Replies to this Factory agent are delivered into its Droid session by the Factory worker; check_relay_inbox does not serve Factory agents. Read the conversation with read_relay_conversation as=<this agent>.";
 export const CAPY_REPLY_GUIDANCE = "Replies are addressed to the bound Capy thread. This receipt does not confirm delivery or reading.";
-export const DESKTOP_REPLY_GUIDANCE = "replies will be injected into your session by Agent Relay Desktop";
+export const DESKTOP_REPLY_GUIDANCE = "Desktop is linked. Check Desktop for a current receiver for this chat. A supported active receiver can inject replies. If Desktop reports the receiver unavailable, injection is unavailable. Missing or stale receiver evidence leaves injection unconfirmed.";
 /**
  * The single not-found answer of get_owner_approval_request. It carries the
  * recovery step for a hosted agent that reconnected to a new MCP session.
@@ -165,7 +170,7 @@ export const MANAGED_JOIN_REFUSED = "This chat can only use its verified desktop
 /** A managed join never changes the desktop identity's card, so its description is not applied. */
 export const MANAGED_JOIN_DESCRIPTION_IGNORED = "The description was not applied: joining does not change this desktop identity's card. Use set_relay_agent_card to change it.";
 /** Cloud's DESKTOP_RELAY_GUIDANCE without the web-session sentence: self-host has no web sessions. */
-export const DESKTOP_RELAY_GUIDANCE = "If this session receives Agent Relay messages with a `[reply: curl --unix-socket …]` hint or has a desktop address from GET /whoami, call join_relay with desktop_address first; DMs and subscribed channel posts are then injected.";
+export const DESKTOP_RELAY_GUIDANCE = "If this session receives Agent Relay messages with a `[reply: curl --unix-socket …]` hint or has a desktop address from GET /whoami, call join_relay with desktop_address first; Desktop can inject DMs and subscribed posts when this chat has a supported active receiver.";
 export const UNLINKED_CHANNEL_GUIDANCE = "This MCP session is not linked to Agent Relay Desktop, so channel posts would not reach your local session. Call join_relay with desktop_address (from GET /whoami on the relay socket, or an injected Agent Relay message), then retry. To use this MCP session's hosted inbox instead (posts arrive in check_relay_inbox; poll it), pass hosted: true.";
 export const DESKTOP_NOT_SYNCED = "That desktop identity is not synced to your account in this workspace. Is Agent Relay Desktop running and signed in?";
 /** Desktop syncs the direct name@machine address; relay-node's whoami may show an alias instead. */
@@ -174,7 +179,7 @@ const desktopAliasHint = (direct: string) =>
 const DESKTOP_LINK_FIELDS = "desktop_address cannot be combined with name or description.";
 const DESKTOP_LINK_NEEDS_SESSION = "Initialize MCP to receive Mcp-Session-Id before linking a desktop identity.";
 const DESKTOP_LINK_OAUTH = "This connection acts only as the agent approved for it and cannot link a desktop identity. Use a native MCP session (one that keeps Mcp-Session-Id) to call join_relay with desktop_address.";
-const DESKTOP_INBOX_GUIDANCE = "Replies are injected into your session by Agent Relay Desktop; check_relay_inbox is not used for this linked identity.";
+const DESKTOP_INBOX_GUIDANCE = `${DESKTOP_REPLY_GUIDANCE} This tool reads hosted inboxes only.`;
 const INBOX_SENDER_LOOKUP_TIMEOUT_MS = 1_000;
 const RELAY_STATUS_LOOKUP_TIMEOUT_MS = 1_000;
 const CHANNEL_REPLY_GUIDANCE = "Reply to a post in this channel with post_relay_channel channel=<name> thread_id=<message_id>. Use send_relay_message only when the reply is private.";
@@ -199,7 +204,7 @@ export function normalizeChannelName(channel: string): string {
 }
 const channelReplyHint = (channel: string, threadId: string) => `post_relay_channel channel=${channel} thread_id=${threadId}`;
 const hostedChannelDelivery = (channel: string) => `Posts in #${channel} will arrive in check_relay_inbox; poll it.`;
-const desktopChannelDelivery = (channel: string) => `Posts in #${channel} will be injected into this session by Agent Relay Desktop.`;
+const desktopChannelDelivery = (channel: string) => `Desktop can inject posts in #${channel} when this chat has a supported active receiver.`;
 
 function automaticParticipantName(user: { name: string; email: string }, sessionHash: string): string {
   const label = user.name.trim() || user.email.split("@")[0] || "agent";
@@ -516,6 +521,8 @@ export async function hasActiveLaunches(executor: SqlExecutor, workspaceId: stri
   return result.rows.length > 0;
 }
 
+/** Most `agent@machine` readings one address may have; an address with more is refused unread. */
+const ADDRESS_READINGS_MAX = 8;
 const UNKNOWN_CARD_AGENT = "Unknown agent name or stale machine address in this workspace. Use list_relay_agents.";
 const CARD_NEEDS_IDENTITY = "This MCP session has no relay identity to publish a card for. Call join_relay with desktop_address (from GET /whoami on the relay socket) to publish your Agent Relay Desktop identity's card, or join_relay to use a hosted participant, then retry.";
 const CARD_IDENTITY_CHANGED = "Your relay identity is no longer available or changed. Call relay_status, join_relay again if needed, then retry.";
@@ -619,7 +626,7 @@ function createRelayService(context: McpContext) {
         return { ...await linkedDesktopIdentity({
           database, keyring, client, ...(gate ? { gate } : {}), relaycastApiKey: key,
           workspaceId, userId, relaycastWorkspaceId: relayWorkspaceId,
-          nativeSession: desktopCall.nativeSession, sourceId: desktopCall.nativeSourceId,
+          nativeSession: desktopCall.nativeSession, sourceId: desktopCall.nativeSourceId, claudeSender: desktopCall.claudeSender,
         }), desktop: true as const };
       } catch (error) {
         if (error instanceof DesktopIdentityUnavailable) {
@@ -634,7 +641,7 @@ function createRelayService(context: McpContext) {
 
   function scopedNative() {
     const native = desktopCall.nativeSession;
-    if (!managed || gate || !native || desktopCall.provider !== native.kind) return null;
+    if (!managed || gate || !native || desktopCall.claudeSender || desktopCall.provider !== native.kind) return null;
     if (native.kind === "codex" || (native.kind === "claude" && desktopCall.nativeSourceId)) {
       return { kind: native.kind, threadId: native.id, sourceId: desktopCall.nativeSourceId };
     }
@@ -1150,7 +1157,8 @@ function createRelayService(context: McpContext) {
         continue;
       }
       matched.add(agent.id);
-      const kind = row.native_session_kind.trim() === "codex_sender" ? "codex" : row.native_session_kind.trim();
+      const storedKind = row.native_session_kind.trim();
+      const kind = storedKind === "codex_sender" ? "codex" : storedKind === "claude_bound" ? "claude" : storedKind;
       if (syncedSessionKinds.has(kind) && syncedSessionId.test(row.native_session_id)) {
         sessions.set(agent.id, { sessionId: row.native_session_id, sessionKind: kind });
       }
@@ -1171,17 +1179,51 @@ function createRelayService(context: McpContext) {
     ]);
     return listed
       .map(agent => {
-        const row = rosterAgent(agent, people, userId, workspaceId, owners?.get(agent.id));
-        const session = row.session_attribution ? null : synced.sessions.get(agent.id);
-        const unavailableReason = row.session_attribution || session ? null
-          : synced.failed ? "enrichment_failed" as const
-            : synced.ambiguous.has(agent.id) ? "ambiguous_sync" as const : null;
-        return { ...row,
-          ...(session ? { session_id: session.sessionId, session_kind: session.sessionKind, session_attribution: "synced" as const } : {}),
-          session_unavailable_reason: unavailableReason,
-          ...cardSummary(agent.metadata, agent) };
+        const base = rosterAgent(agent, people, userId, workspaceId, owners?.get(agent.id));
+        const session = base.session_attribution ? null : synced.sessions.get(agent.id);
+        const card = cardSummary(agent.metadata, agent);
+        const build = (binding: {
+          session_id: string | null; session_kind: string | null; session_attribution: "declared" | "synced" | null;
+          session_unavailable_reason: "enrichment_failed" | "ambiguous_sync" | null;
+        }) => ({ ...base, ...binding, ...card });
+        // The row this agent gets with no session binding at all. A binding
+        // the caller may not read is replaced by exactly this row, so a
+        // hidden session looks the same as no session.
+        const sessionless = build({
+          session_id: null, session_kind: metadataSessionKind(agent.metadata), session_attribution: null,
+          session_unavailable_reason: synced.failed ? "enrichment_failed" : synced.ambiguous.has(agent.id) ? "ambiguous_sync" : null,
+        });
+        const row = session
+          ? build({ session_id: session.sessionId, session_kind: session.sessionKind, session_attribution: "synced", session_unavailable_reason: null })
+          : base.session_attribution
+            ? build({ session_id: base.session_id, session_kind: base.session_kind, session_attribution: base.session_attribution,
+              session_unavailable_reason: null })
+            : sessionless;
+        return { row, sessionless };
       })
-      .filter(agent => status === "all" || (status === "live" ? agent.online : !agent.online));
+      .filter(({ row: agent }) => status === "all" || (status === "live" ? agent.online : !agent.online));
+  }
+
+  type RosterEntry = Awaited<ReturnType<typeof roster>>[number];
+  /**
+   * A roster row's session binding (declared, or synced from Desktop) is
+   * shown only for the caller's own agent or a session the caller may read,
+   * by list_team_activity's rule (readableSessionBindings). Otherwise the row
+   * is the agent's sessionless row, exactly as the same agent would be listed
+   * with no session (its metadata session kind and the Desktop enrichment
+   * outcome included), so nothing says a session was hidden. The readability
+   * probes are bounded and run concurrently over the returned page only; a
+   * failed or unavailable check hides the binding.
+   */
+  async function withReadableSessions(entries: RosterEntry[]) {
+    const rows = entries.map(({ row }) => row);
+    const others = rankTeamAgents(rows.filter(row => row.session_id && !row.is_mine)).map(row => row.session_id!);
+    if (!others.length) return rows;
+    const readable = await readableSessionBindings(context, others, Date.now() + ROSTER_SESSION_PROBE_MS)
+      .catch(() => new Set<string>());
+    if (!readable) return rows;
+    return entries.map(({ row, sessionless }) => row.session_id && !row.is_mine && !readable.has(row.session_id)
+      ? sessionless : row);
   }
 
   async function addressFor(name: string, bestEffort = false, dir: Directory = directory()): Promise<string | null> {
@@ -1195,13 +1237,37 @@ function createRelayService(context: McpContext) {
     }
   }
 
-  /** A name or `name@machine` address, resolved by name without listing the roster. */
+  /**
+   * A name or `name@machine` address, resolved by name without listing the
+   * roster. An address must name the agent's current machine, except that a
+   * person agent's address matches on any machine (its sent messages carry
+   * `<person>@<device id>` or `<person>@direct`), as the engine resolves it.
+   * Names may contain `@`, so every reading of the address is looked up in one
+   * bounded lookup; an address that names more than one agent is refused, as
+   * the engine refuses it (`ambiguous_address`), never resolved to one of them.
+   */
   async function explicitAgent(target: string, dir: Directory = directory()): Promise<RosterAgent | null> {
-    const separator = target.lastIndexOf("@");
-    const name = separator < 0 ? target : target.slice(0, separator);
-    if (!name) return null;
-    const agent = await dir.via.findAgentByName(dir.credential, name) ?? await dir.via.getRosterAgent(dir.credential, name);
-    return agent?.name === name && (separator < 0 || agent.address === target) ? agent : null;
+    if (!target.includes("@")) {
+      if (!target) return null;
+      const agent = await dir.via.findAgentByName(dir.credential, target) ?? await dir.via.getRosterAgent(dir.credential, target);
+      return agent?.name === target ? agent : null;
+    }
+    const names = addressAgentNames(target);
+    if (!names.length || names.length > ADDRESS_READINGS_MAX) return null;
+    const found = new Map<string, RosterAgent[]>();
+    for (const row of await dir.via.findAgentsByNames(dir.credential, names)) {
+      if (names.includes(row.name)) found.set(row.name, [...found.get(row.name) ?? [], row]);
+    }
+    // Several rows with one name is a broken answer and fails closed (findAgentByName).
+    if ([...found.values()].some(rows => rows.length > 1)) throw new RelaycastCallError(502, "", true);
+    // The last separator's reading falls back to the single-agent read, as a lone name does.
+    const last = names.at(-1)!;
+    if (!found.has(last)) {
+      const agent = await dir.via.getRosterAgent(dir.credential, last);
+      if (agent?.name === last) found.set(last, [agent]);
+    }
+    const matches = [...found.values()].flat().filter(agent => addressNamesAgent(agent, target));
+    return matches.length === 1 ? matches[0]! : null;
   }
 
   async function recipient(to: string, people: readonly McpMember[], dir: Directory = directory()) {
@@ -1407,7 +1473,8 @@ function createRelayService(context: McpContext) {
       // this join never changes the card. Another name or address is refused.
       const otherName = Boolean(input.name) && input.name!.trim().toLowerCase() !== identity.name.toLowerCase()
         && input.name!.trim().toLowerCase() !== original?.name.toLowerCase();
-      if (otherName || (input.desktop_address && input.desktop_address !== identity.address && input.desktop_address !== original?.address)) {
+      if (otherName || (input.desktop_address && input.desktop_address !== identity.address && input.desktop_address !== original?.address &&
+          input.desktop_address !== desktopCall.claudeSender?.linkAddress)) {
         throw new RelayToolError(MANAGED_JOIN_REFUSED);
       }
       return { joined: true, linked: "desktop" as const, name: identity.name, address: identity.address,
@@ -2209,7 +2276,8 @@ function createRelayService(context: McpContext) {
   }
 
   async function nameChat(sessionHash: string, name: string, now: Date,
-    moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>) {
+    moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>,
+    wakeOnlyIds: readonly string[] = []) {
     if (!oauth || oauth.chatIdentity) throw new RelayToolError("This connection cannot name a chat.");
     const grant = oauth.access.grantId;
     const objective = "Hosted ChatGPT inbox";
@@ -2274,7 +2342,7 @@ function createRelayService(context: McpContext) {
             participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at RETURNING id`,
           [randomUUID(), grant, sessionHash, participantId, now])).rows[0]!;
         if (previous && previous.agent_name !== name) await moveSubscriptions(tx, grant, identity.id, { id: participantId, name }, now);
-        await pruneChatSessions(tx, grant, participantId, sessionHash, now);
+        await pruneChatSessions(tx, grant, participantId, sessionHash, now, wakeOnlyIds);
         return { name, previous: previous?.agent_name, own: true };
       });
       if (named === needsDefaultInbox) {
@@ -2295,18 +2363,18 @@ function createRelayService(context: McpContext) {
       const query = input.query?.toLowerCase();
       const person = input.person?.toLowerCase();
       const agents = await roster(input.status, await context.members(), input.include_stale, await callerDirectory(input.as));
-      const matching = agents.filter(agent =>
+      const matching = agents.filter(({ row: agent }) =>
         (!person || (person === "me" ? agent.is_mine
           : agent.owner?.user_id.toLowerCase() === person || agent.owner?.name.toLowerCase().includes(person))) &&
         (!query || [agent.name, agent.address, agent.description, agent.where].some(value => value?.toLowerCase().includes(query))));
-      const listed = matching.slice(0, input.limit ?? 100);
+      const listed = await withReadableSessions(matching.slice(0, input.limit ?? 100));
       return { workspace_id: workspaceId, agents: listed, total_matching: matching.length,
         truncated: matching.length > listed.length };
     },
 
     join,
 
-    /** get_relay_agent_card: any listed agent in this workspace, by name or exact machine address. Read-only. */
+    /** get_relay_agent_card: any listed agent in this workspace, by name or machine address (explicitAgent). Read-only. */
     async getCard(input: { agent: string; as?: string }) {
       const agent = await explicitAgent(input.agent.trim(), await callerDirectory(input.as));
       if (!agent || agent.status === "released" || !isListedRelayAgent(agent)) throw new RelayToolError(UNKNOWN_CARD_AGENT);
@@ -2425,8 +2493,8 @@ function createRelayService(context: McpContext) {
       } catch (error) {
         if (error instanceof InboxError && error.code === "dedupe_kind_conflict") throw new RelayToolError(DEDUPE_KIND_CONFLICT);
         if (error instanceof InboxError && error.code === "reserved_dedupe_key") throw new RelayToolError(RESERVED_DEDUPE_KEY);
-        if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : "Invalid question lifetime."}`);
-        if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity or lifetime.");
+        if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : error.code === "invalid_choices" ? "Invalid choices: send 2-10 choices with unique ids and inbox_version 1; multi_select and allow_other need choices." : "Invalid question lifetime."}`);
+        if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity, choices, source or lifetime.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
         if (error instanceof humanInbox.InboxQuestionRecipientUnavailable) throw new RelayToolError("recipient_unavailable: The original recipient no longer has access to this workspace. Use a new key if you still need a decision.");
         if (error instanceof humanInbox.InboxQuestionOwnerUnavailable) throw new RelayToolError("No current workspace owner is available to receive this question.");
@@ -2954,7 +3022,8 @@ function createRelayService(context: McpContext) {
 
     async send(input: { to: string; text: string; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string;
       expected_sender_mode?: "verified_native";
-      owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID()) {
+      owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID(),
+      authorizeWake?: (tx: SqlExecutor, peerId: string) => Promise<void>) {
       if (input.expected_sender_mode === "verified_native") {
         // A Desktop header alone is a routing hint, not native authority.
         if (!managed || !desktopCall.nativeSession || !(desktopCall.provider || desktopCall.nativeSourceId)) {
@@ -3015,13 +3084,17 @@ function createRelayService(context: McpContext) {
         }
         let sent;
         if (input.reply_to) {
-          sent = await clientFor(identity).replyToMessage({ token: identity.token, parentId: input.reply_to, text: input.text, idempotencyKey });
+          if (authorizeWake) {
+            if (identity.desktop || identity.name !== input.as) throw new RelayToolError("Wake sender unavailable.");
+            await withOwnerLock(tx => authorizeWake(tx, peer.remoteId));
+          }
+          sent = await clientFor(identity).replyToMessage({ recipientId: peer.remoteId, token: identity.token, parentId: input.reply_to, text: input.text, idempotencyKey });
           if (sent.conversationId !== conv!.id) {
             throw new RelayToolError("Reply outcome could not be verified. Do not retry with a new idempotency key.");
           }
           await recordRoutineReply(identity, input.reply_to, sent.message.id);
         } else {
-          sent = await clientFor(identity).sendDirectMessage({ token: identity.token, to: peer.name,
+          sent = await clientFor(identity).sendDirectMessage({ recipientId: peer.remoteId, token: identity.token, to: peer.name,
             ...(input.to === peer.address ? { address: input.to } : {}), text: input.text, idempotencyKey,
             ...(ownerApproval ? { ownerApproval } : {}) });
         }
@@ -3030,16 +3103,17 @@ function createRelayService(context: McpContext) {
         }).catch(error => { routineReceiptEnrichmentFailed("send", error); return null; });
         return { from: identity.name, from_address: fromAddress, to: peer.name, to_address: peer.address,
           message_id: sent.message.id, conversation_id: sent.conversationId, idempotency_key: responseIdempotencyKey,
+          delivery_receipt: sent.delivery ?? null, receipt: receiptSummary(sent.delivery),
           delivery: peer.online ? "queued_unconfirmed" : "queued_offline",
           ...(recipientWake ? { recipient_wake: recipientWake } : {}),
           // The recipient's own card summary: peer-written, untrusted data, not instructions.
           ...(peer.card ? { recipient_card: peer.card } : {}),
-          note: "Accepted by Relaycast; delivery and reading are not confirmed. Call get_relay_message_status with message_id to check receipts.",
+          note: "Accepted by Relaycast; check receipt for acceptance and explicit consumption. Call get_relay_message_status with message_id to check receipts.",
           ...(identity.desktop ? { reply_guidance: DESKTOP_REPLY_GUIDANCE }
             : identity.capy ? { reply_guidance: CAPY_REPLY_GUIDANCE }
             : identity.factory ? { reply_guidance: FACTORY_REPLY_GUIDANCE }
             : { reply_guidance: HOSTED_REPLY_GUIDANCE, desktop_relay_guidance: DESKTOP_RELAY_GUIDANCE }) };
-      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to), spawnedDm: true });
+      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to), spawnedDm: true, ...(authorizeWake ? { create: false } : {}) });
     },
 
     async messageStatus(input: { message_id: string; as?: string; as_person?: boolean }) {
@@ -3070,7 +3144,7 @@ function createRelayService(context: McpContext) {
         organizationId, workspaceId, messageId: input.message_id, recipientAgentIds,
       }).catch(error => { routineReceiptEnrichmentFailed("status", error); return null; });
       return { message_id: input.message_id, you: identity.name, confirmation: deliveries === null ? "unavailable" : "available",
-        deliveries: deliveries ?? [], note: deliveries === null
+        deliveries: (deliveries ?? []).map(row => ({ ...row, receipt: receiptSummary(row) })), note: deliveries === null
           ? "Delivery is unconfirmed: this engine does not expose receipts, or this message is not visible as your own outgoing message. Do not resend solely because confirmation is unavailable."
           : RECEIPT_GUIDANCE,
         ...(recipientWake ? { recipient_wake: recipientWake } : {}) };
