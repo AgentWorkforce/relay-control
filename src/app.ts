@@ -4632,7 +4632,9 @@ finally {button.disabled=false}
       const auth = await organizationAccess(request, organizationId, true);
       if (method === "GET") {
         // No workspace here, so admin_senders is never resolved.
-        json(response, 200, await readWorkspacePolicy(store.database, organizationId), true);
+        json(response, 200, await readWorkspacePolicy(store.database, organizationId, {
+          operatorOrganization: (await staffReadGrants.operatorOrganization()) === organizationId,
+        }), true);
         return;
       }
       if (!operatorControlsEntitled()) {
@@ -4656,6 +4658,8 @@ finally {button.disabled=false}
         expectedRevision,
         actor: auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
         action: method === "PUT" ? "workspace_policy.set" : "workspace_policy.cleared",
+        // v2-only capture keys (docs/workspace-policy.md): the operator organization only.
+        operatorOrganization: (await staffReadGrants.operatorOrganization()) === organizationId,
       });
       json(response, 200, policy, true);
       return;
