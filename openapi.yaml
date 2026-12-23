@@ -442,7 +442,7 @@ paths:
                     providerAccountId: { type: string, minLength: 1, maxLength: 256, description: "The provider's own id for the installation (GitHub installation id, Slack team id). Finds the connection that connectionId filters name." }
                     sourceId: { type: string, minLength: 1, maxLength: 512, description: "Dedupe identity, the same for retries and for every ingress route." }
                     deliveryId: { type: string }
-                    occurredAt: { type: [string, "null"], format: date-time }
+                    occurredAt: { type: [string, "null"], format: date-time, description: "The normalized occurrence time, or null to use Control's stored initial arrival. For github.workflow_run this is the completion snapshot updated_at proxy, caller time or null; never a commit or run-start time." }
                     fields:
                       type: object
                       maxProperties: 32
@@ -456,7 +456,7 @@ paths:
                     detail: { type: object, description: "Returned by get_event only. At most 64 KiB." }
                     recordRef:
                       type: object
-                      description: "Where the full provider record is. Returned by get_event only."
+                      description: "Where the full provider record is. Returned by get_event only. For github.workflow_run preserve the published repository/run/attempt work identity; sourceId separately identifies the delivery observation."
                       properties:
                         id: { type: string, maxLength: 512 }
                         url: { type: string, maxLength: 4096, description: "At most 4096 UTF-16 code units." }
