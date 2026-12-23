@@ -750,13 +750,13 @@ for(const origin of [null,"another-relay-workspace"]) test(`workspace isolation 
  assert.equal((await f.database.query("SELECT count(*)::int AS n FROM shepherd_wake_claims WHERE event_id=$1",[canonical])).rows[0]!.n,0);
 });
 
-async function reportFixture(t: test.TestContext) {
+async function reportFixture(t: test.TestContext, watch = {}) {
   const f = await rotatingWakeFixture(t);
   f.binding.mode = "lead";
   const peer = f.world.agents.get("test-peer")!;
   const ledger = async (command: Record<string, unknown>) =>
     (await f.tool("shepherd_ledger", command, "work")).task;
-  const task = await ledger({ action: "create", workKey: "receipt", title: "Progress", source: "request",
+  const task = await ledger({ action: "create", workKey: "receipt", ...watch, title: "Progress", source: "request",
     doneWhen: "Check independent evidence", nextStep: "Verify", owner: { id: peer.id, name: "test-peer" } });
   const taskId = task.id;
   const read = () => ledger({ action: "get", taskId });
@@ -776,8 +776,8 @@ async function reportFixture(t: test.TestContext) {
   return { ...f, ledger, taskId, peer, read, progress, reserve, sent, threaded };
 }
 
-async function assignmentFixture(t: test.TestContext) {
-  const f = await reportFixture(t);
+async function assignmentFixture(t: test.TestContext, watch = {}) {
+  const f = await reportFixture(t,watch);
   const worker = { id: f.peer.id, name: "test-peer" };
   f.binding.writerEpoch = "1";
   f.binding.assignmentWorkers = [worker];
@@ -873,6 +873,27 @@ test("writer assignment sends once under contention and keeps reminders and prog
   }, "peer");
   await f.worker.runOnce();
   assert.equal((await f.read()).state, "review");
+});
+
+test("writer assignment branch checks preserve silent-worker reminders", async t => {
+  const f = await assignmentFixture(t,{branch:"review/check"});
+  await f.tool("shepherd_assign",f.send,"work");
+  f.advance(16 * 60_000);
+  await new ShepherdReconciler(f.database,f.shepherds,undefined,f.worker.options).runOnce(f.clock());
+  const history = await f.database.query("SELECT details->>'reason' AS reason FROM shepherd_history WHERE task_id=$1 AND action='wake'",[f.taskId]);
+  assert.deepEqual(history.rows,[{reason:"check_branch"}]);
+  assert.equal((await f.read()).details.followUps,1);
+  assert.equal(f.responses().length,2);
+});
+
+test("writer assignment ignores earlier reports on the same worker DM root", async t => {
+  const f = await assignmentFixture(t);
+  const early = await f.deliver(f.progress(1,{status:"done"}),true,f.parentId);
+  await f.tool("shepherd_assign",f.send,"work");
+  await f.deny("work","shepherd_report",{eventId:early.canonical});
+  assert.equal((await f.read()).details.sequence,0);
+  await f.deliver(f.progress(1),true,f.parentId);
+  assert.equal((await f.read()).details.sequence,1);
 });
 
 test("writer assignment sweep settles a lost reply during freeze and sends nothing else", async t => {

@@ -1185,13 +1185,23 @@ export async function pilotReceiptCandidate(tx:SqlExecutor,s:LedgerScope,raw:unk
     pilotRoot:pilotText(r.id,r.details.generation,input.dispatchId)};
 }
 
+// A routine GitHub refresh does not count as hearing from a worker.
+// Preserve the watch reason on the wake while independently checking cadence.
+function canRemind(r: Row, action: string) {
+  if (action === "follow_up") return true;
+  const d = r.details;
+  return !!d.dispatch?.assignmentThread && (action === "check_branch" || action === "refresh_pull") &&
+    !d.pendingFollowUp && !d.hold && !d.ownerRequestId && !d.blocker && !d.reviewRequired &&
+    !d.staleBranch && !d.watchBlock && !d.unresolvedFeedback && r.ci_state !== "failing" && d.followUps < 2;
+}
+
 function candidate(r: Row, now: Date): FollowUp | undefined {
   const d = r.details;
   const dispatch = d.dispatch;
   if (dispatch?.kind !== "manual" || dispatch.state !== "sent" || !dispatch.receipt ||
       !/^[1-9]\d{0,19}$/.test(dispatch.receipt) || !r.owner_agent_id || !r.owner_agent_name ||
       r.status !== "in_progress" || !["waiting", "active"].includes(r.state) || d.hold ||
-      !r.next_check_at || +r.next_check_at > +now || reason(r, now) !== "follow_up") return;
+      !r.next_check_at || +r.next_check_at > +now || !canRemind(r, reason(r, now))) return;
   // An early explicit check is not permission to shorten the contact interval.
   if (!(nextContact(r) <= now)) return;
   if (!r.details.pilotStamp) return confirmedManual(r);
@@ -1297,12 +1307,12 @@ export async function sweepLedger(
     if (s.writerEpoch !== undefined && !await dispatchWriterActive(tx, s, r.id)) continue;
     const action = r.broken ? "integrity" : evidence(r).pending ? "check_owner_inbox" : reason(r, now);
     const eligible=r.details.pilotStamp ? pilotTask(s,r,now) : !s.workerPilot;
-    const target = eligible && followUps && action === "follow_up" ? candidate(r, now) : undefined;
+    const target = eligible && followUps && canRemind(r, action) ? candidate(r, now) : undefined;
     if (target) followUps?.push(target);
-    const item = { taskId: r.id, reason: target ? "check_follow_up" : action, revision: r.revision };
+    const item = { taskId: r.id, reason: target && action === "follow_up" ? "check_follow_up" : action, revision: r.revision };
     items.push(item);
     const contact = nextContact(r);
-    const next = eligible && followUps && action === "follow_up" && contact > now && contact < after(now, 60)
+    const next = eligible && followUps && canRemind(r, action) && contact > now && contact < after(now, 60)
       ? contact : after(now, 60);
     await tx.query("UPDATE shepherd_tasks SET next_wake_at=$2 WHERE task_id=$1", [r.id, next]);
     await audit(tx, s, r, now, action === "integrity" ? "integrity" : "wake", item);
