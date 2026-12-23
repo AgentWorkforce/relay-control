@@ -6,7 +6,8 @@ import { migrate } from "../src/migrations.js";
 import { hashSecret } from "../src/crypto.js";
 import { parseShepherds, type ShepherdBinding } from "../src/shepherd/bindings.js";
 import { advanceWriter, admitFollowUp, beginEffect, freezeWriter, installWriter, reserveEffect, settleEffect,
-  type Effect, type Writer } from "../src/shepherd/effect-fence.js";
+  requireDispatchWriter, recordVerifiedFollowUp, type Effect, type Writer } from "../src/shepherd/effect-fence.js";
+import { writerFunctions } from "./support/shepherd-writer-functions.js";
 import { PGliteDatabase } from "./support/harness.js";
 
 const authorized = async () => true;
@@ -52,6 +53,29 @@ test("writer epochs are explicit primary lead config only, never a client dispat
   for (const action of ["spawn","status","release"])
     await assert.rejects(runShepherdDispatch({} as never,parse({writerEpoch:"1"}),{...input,action},new Date()),
       /writer_transport_disabled/);
+});
+
+test("writer RPCs reject absent, ambiguous and nonboolean decisions without falling back", async () => {
+  const b = {...binding(),writerEpoch:"1"};
+  const writer = {binding:b,epoch:"1"};
+  const e = {...operation(),kind:"follow_up" as const};
+  for (const reply of [[],[false],[null],["true"],[1],[true,true]]) {
+    const calls:string[] = [];
+    const tx = {
+      query: async <T>(sql:string) => {
+        calls.push(sql);
+        return { rows:reply.map(allowed=>({allowed}) as T) };
+      },
+      exec: async () => assert.fail("unexpected operator statement"),
+    };
+    await assert.rejects(requireDispatchWriter(tx,b,e.taskId),/writer_fenced/);
+    await assert.rejects(admitFollowUp(tx,writer,e),/effect_denied/);
+    await assert.rejects(recordVerifiedFollowUp(tx,writer,e,"42"),/effect_fenced/);
+    assert.deepEqual(calls.map(sql=>sql.split("(")[0]),[
+      "SELECT shepherd_dispatch.check_writer", "SELECT shepherd_dispatch.reserve_reminder",
+      "SELECT shepherd_dispatch.record_verified",
+    ]);
+  }
 });
 
 test("effect fence refuses stale identities, changed intents and uncertain transfers", async t => {
@@ -121,6 +145,8 @@ const url = process.env.TEST_DATABASE_URL;
 test("Postgres serializes competing starts, freezes, receipts and activation", { skip: !url }, async t => {
   const db = new PostgresDatabase(url!);
   t.after(() => db.close());
+  assert.equal((await db.query("SELECT to_regclass('public.users') AS existing")).rows[0]!.existing,
+    null, "TEST_DATABASE_URL must name a fresh disposable database");
   const { w, b, reserve, settle } = await setup(db);
   // Pause after taking the task-side locks. A concurrent freeze commits first,
   // so successful task authorization can no longer allow this network call.
@@ -153,14 +179,17 @@ test("Postgres serializes competing starts, freezes, receipts and activation", {
     for (const r of results) if (r.status === "rejected") assert.match(String(r.reason), failure);
   }
   await oneWinner([installWriter(db, b), installWriter(db, b)], /writer_exists/);
+  await restrictedRuntime(db,b,other);
+  await db.transaction(tx=>writerFunctions(tx,b));
   const reminder = { ...operation(), kind: "follow_up" as const };
   const admit = (effect: Effect) => db.transaction(tx => admitFollowUp(tx,
     {binding:{...b,writerEpoch:"1"},epoch:"1"}, effect));
-  await oneWinner([admit(reminder), admit({...reminder,id:randomUUID()})], /unresolved_effect/);
+  await oneWinner([admit(reminder), admit({...reminder,id:randomUUID()})], /effect_denied/);
   const winner = (await db.query<{effect_id:string}>(
     "SELECT effect_id FROM shepherd_effects WHERE task_id=$1 AND state='sending'", [reminder.taskId])).rows;
   assert.equal(winner.length,1);
-  await settle({...reminder,id:winner[0]!.effect_id},"relay-reply:42");
+  await db.transaction(tx => recordVerifiedFollowUp(tx, {binding:{...b,writerEpoch:"1"},epoch:"1"},
+    {...reminder,id:winner[0]!.effect_id},"42"));
   await oneWinner([reserve(e), reserve(e)], /effect_exists/);
   let transportCalls = 0;
   const start = async () => { await beginEffect(db, w, e, authorized); transportCalls++; };
@@ -178,3 +207,88 @@ test("Postgres serializes competing starts, freezes, receipts and activation", {
   await assert.rejects(start(), /writer_fenced/);
   assert.equal(transportCalls, 1);
 });
+
+// Only after the empty database guard above. Roles, ACLs, functions and all
+// fixture operations below exist in one transaction that never commits.
+async function restrictedRuntime(db: Database, b: ShepherdBinding, other: ShepherdBinding) {
+  const runtime = "fixture_api_" + randomUUID().replaceAll("-","");
+  const owner = "fixture_fn_" + randomUUID().replaceAll("-","");
+  const rollback = Error("end synthetic role proof");
+  const pin = {...b,writerEpoch:"1"};
+  const w = {binding:pin,epoch:"1"};
+  const reminder = {...operation(),kind:"follow_up" as const};
+  // Even the table owner is refused if the function contract is missing.
+  await assert.rejects(db.transaction(tx=>requireDispatchWriter(tx,pin)),{code:"3F000"});
+  await assert.rejects(db.transaction(async tx => {
+    await tx.exec(`CREATE ROLE ${runtime} NOLOGIN NOINHERIT; CREATE ROLE ${owner} NOLOGIN NOINHERIT`);
+    await writerFunctions(tx,b,owner);
+    const asRuntime = async () => {
+      await tx.exec(`SET LOCAL ROLE ${runtime}`);
+      assert.equal((await tx.query("SELECT current_user AS actor")).rows[0]!.actor,runtime);
+    };
+    async function denied(work:()=>Promise<unknown>, code="42501") {
+      await tx.exec("SAVEPOINT denied");
+      await assert.rejects(work(),{code});
+      await tx.exec("ROLLBACK TO SAVEPOINT denied; RELEASE SAVEPOINT denied");
+    }
+    await tx.exec(`GRANT USAGE ON SCHEMA shepherd_dispatch TO ${runtime}`);
+    await asRuntime();
+    await denied(()=>requireDispatchWriter(tx,pin));
+    await denied(()=>admitFollowUp(tx,w,reminder));
+    await denied(()=>recordVerifiedFollowUp(tx,w,reminder,"42"));
+    await tx.exec(`RESET ROLE;
+      GRANT EXECUTE ON FUNCTION shepherd_dispatch.check_writer(uuid,text,bigint,text,uuid),
+        shepherd_dispatch.reserve_reminder(uuid,text,bigint,text,uuid,uuid,integer,text),
+        shepherd_dispatch.record_verified(uuid,text,bigint,text,uuid,uuid,integer,text,text) TO ${runtime}`);
+    await asRuntime();
+    for (const sql of [
+      "SELECT * FROM public.shepherd_writers", "SELECT * FROM public.shepherd_effects",
+      "UPDATE public.shepherd_writers SET frozen=false", "DELETE FROM public.shepherd_effects",
+      "UPDATE public.shepherd_effects SET state='not_sent'", "SELECT * FROM shepherd_dispatch.lanes",
+      "INSERT INTO public.shepherd_writers DEFAULT VALUES",
+    ]) await denied(()=>tx.exec(sql));
+    await denied(()=>reserveEffect(tx,w,reminder));
+    await denied(()=>settleEffect(tx,w,reminder,"not_sent","caller-override"));
+    await requireDispatchWriter(tx,pin);
+    await requireDispatchWriter(tx,pin,reminder.taskId);
+    for (const stale of [{...pin,identityId:randomUUID()}, {...pin,writerEpoch:"2"},
+      {...other,writerEpoch:"2"}]) { // valid writer, outside the approved lane
+      await assert.rejects(requireDispatchWriter(tx,stale),/writer_fenced/);
+      await assert.rejects(admitFollowUp(tx,{binding:stale,epoch:stale.writerEpoch},reminder),/effect_denied/);
+    }
+    await assert.rejects(admitFollowUp(tx,w,operation()),/effect_denied/);
+    await tx.exec("SAVEPOINT ledger");
+    await admitFollowUp(tx,w,reminder);
+    await tx.exec("ROLLBACK TO SAVEPOINT ledger; RELEASE SAVEPOINT ledger");
+    await admitFollowUp(tx,w,reminder);
+    await assert.rejects(requireDispatchWriter(tx,pin,reminder.taskId),/writer_fenced/);
+    await requireDispatchWriter(tx,pin,randomUUID());
+    await assert.rejects(admitFollowUp(tx,w,{...reminder,id:randomUUID()}),/effect_denied/);
+    await assert.rejects(recordVerifiedFollowUp(tx,w,reminder,"relay-reply:42"),/invalid/i);
+    for (const patch of [{generation:2},{taskId:randomUUID()},{id:randomUUID()},{target:"other"},
+      {payloadHash:hashSecret("other")}])
+      await assert.rejects(recordVerifiedFollowUp(tx,w,{...reminder,...patch},"42"),/effect_fenced/);
+    const second = {...operation(),kind:"follow_up" as const};
+    await admitFollowUp(tx,w,second);
+    await tx.exec("RESET ROLE");
+    await tx.query("UPDATE public.shepherd_writers SET frozen=true WHERE workspace_id=$1 AND repo_id=$2",
+      [b.workspaceId,b.repoId]);
+    await asRuntime();
+    await assert.rejects(requireDispatchWriter(tx,pin),/writer_fenced/);
+    await assert.rejects(admitFollowUp(tx,w,{...operation(),kind:"follow_up"}),/effect_denied/);
+    await assert.rejects(recordVerifiedFollowUp(tx,{...w,binding:{...pin,identityId:randomUUID()}},reminder,"42"),
+      /effect_fenced/);
+    await assert.rejects(recordVerifiedFollowUp(tx,{binding:{...pin,writerEpoch:"2"},epoch:"2"},reminder,"42"),
+      /effect_fenced/);
+    await recordVerifiedFollowUp(tx,w,reminder,"42");
+    await assert.rejects(recordVerifiedFollowUp(tx,w,reminder,"43"),/effect_fenced/);
+    await denied(()=>recordVerifiedFollowUp(tx,w,second,"42"),"23505");
+    await recordVerifiedFollowUp(tx,w,second,"43");
+    await tx.exec("RESET ROLE");
+    assert.deepEqual((await tx.query(`SELECT evidence_id FROM public.shepherd_effects
+      WHERE state='sent' AND workspace_id=$1 AND repo_id=$2 ORDER BY evidence_id`,[b.workspaceId,b.repoId])).rows,
+      [{evidence_id:"relay-reply:42"},{evidence_id:"relay-reply:43"}]);
+    throw rollback;
+  }),err=>err===rollback);
+  assert.equal((await db.query("SELECT 1 FROM pg_roles WHERE rolname IN ($1,$2)",[owner,runtime])).rows.length,0);
+}

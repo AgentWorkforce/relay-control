@@ -1,5 +1,5 @@
 import { pilotOpen, requirePilotWorker } from "./worker-pilot.js";
-import { admitFollowUp, settleEffect, type Effect } from "./effect-fence.js";
+import { admitFollowUp, recordVerifiedFollowUp, type Effect } from "./effect-fence.js";
 import { decryptSecret, hashSecret } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
 import type { ChatEventsWorker } from "../mcp/chatgpt-events/worker.js";
@@ -166,6 +166,6 @@ export async function deliverFollowUp(db: Database, transport: FollowUpTransport
     const at = now ?? new Date();
     if (item.recovery && !await authorized(tx, at)) return;
     await completeFollowUp(tx, b, item.taskId, attempt, id, at, item.revision + 1);
-    if (fence) await settleEffect(tx, fence.writer, fence.effect, "sent", "relay-reply:" + id);
+    if (fence) await recordVerifiedFollowUp(tx, fence.writer, fence.effect, id);
   });
 }

@@ -1,4 +1,5 @@
-import { advanceWriter, freezeWriter, installWriter } from "../src/shepherd/effect-fence.js";
+import { installTestWriter } from "./support/shepherd-writer-functions.js";
+import { advanceWriter, freezeWriter } from "../src/shepherd/effect-fence.js";
 import { parseShepherds } from "../src/shepherd/bindings.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -1035,7 +1036,7 @@ test("fenced lead enforces mixed-case UUID pins for generic sends and memory mut
   const deny = (args:Record<string,unknown>) => f.deny("work","shepherd_memory",args);
   await deny(remember);
   assert.deepEqual((await memory({action:"recall"})).memories,[]);
-  await installWriter(f.database,b);
+  await installTestWriter(f.database,b);
   const {revision} = (await memory(remember)).remembered;
   const forget = {action:"forget",key:remember.key,revision};
   b.writerEpoch = "2";
@@ -1087,7 +1088,7 @@ test("fenced lead recovers a previously accepted reply by reference without anot
   const f = await followUpFixture(t);
   f.binding.writerEpoch = "1";
   const writer = {binding:f.binding,epoch:"1"};
-  await installWriter(f.database,f.binding);
+  await installTestWriter(f.database,f.binding);
   f.world.failNext("POST", "/v1/messages/"+f.parent+"/replies", 503, {after:true});
   f.advance(15*60_000);
   await f.run();
@@ -1127,7 +1128,7 @@ test("fenced lead sends a verified follow-up only under the installed writer epo
   };
   f.advance(15*60_000);
   await retry(); // missing writer
-  await installWriter(f.database,f.binding);
+  await installTestWriter(f.database,f.binding);
   f.binding.writerEpoch = "2";
   await retry(); // wrong epoch
   f.binding.writerEpoch = "1";
@@ -1148,7 +1149,7 @@ test("fenced lead sends a verified follow-up only under the installed writer epo
 test("fenced lead holds an ambiguous send without unique evidence across reports, retries and handoff", async t => {
   const f = await followUpFixture(t);
   f.binding.writerEpoch = "1";
-  await installWriter(f.database,f.binding);
+  await installTestWriter(f.database,f.binding);
   f.world.failNext("POST", "/v1/messages/"+f.parent+"/replies", 503, {after:true});
   f.advance(15*60_000);
   await f.run();
@@ -1173,7 +1174,7 @@ test("fenced lead may settle a committed send during freeze, never transfer it e
   const f = await followUpFixture(t);
   f.binding.writerEpoch = "1";
   const writer = {binding:f.binding,epoch:"1"};
-  await installWriter(f.database,f.binding);
+  await installTestWriter(f.database,f.binding);
   let frozen = false;
   f.messaging.onRequest = async () => {
     if (!frozen && f.replies().length) {
@@ -1192,7 +1193,7 @@ test("fenced lead may settle a committed send during freeze, never transfer it e
 test("fenced lead refuses an unverified reply even on transport success", async t => {
   const f = await followUpFixture(t);
   f.binding.writerEpoch = "1";
-  await installWriter(f.database,f.binding);
+  await installTestWriter(f.database,f.binding);
   f.messaging.onRequest = async () => {
     const reply = f.replies()[0];
     if (reply) reply.text = "unrelated";
@@ -1213,7 +1214,7 @@ test("fenced lead refuses stale ledger edits and client-sent dispatch even with 
     doneWhen:"Proof",nextStep:"Inspect",owner:{id:f.peer.id,name:"test-peer"}};
   await f.deny("work","shepherd_ledger",input);
   assert.equal((await f.database.query("SELECT * FROM shepherd_tasks")).rows.length,1);
-  await installWriter(f.database,f.binding);
+  await installTestWriter(f.database,f.binding);
   const created = await f.ledger(input);
   assert.equal(created.owner_agent_id,f.peer.id);
   await f.deny("work","shepherd_ledger",{action:"reserve_dispatch",taskId:created.id,revision:created.revision});

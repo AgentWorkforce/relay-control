@@ -51,17 +51,21 @@ async function lock(tx: SqlExecutor, scope: string[], frozen: boolean | null) {
   if (!result.rows.length) throw Error("writer_fenced");
 }
 
-// Run after the ledger and task locks. Even if a racing report or manual
-// edit clears the visible reminder, an unresolved send must never be retried
-// under a fresh operation ID or assigned to another worker.
+// Runtime calls use a fixed schema, exact signatures and a single literal
+// true result. No fallback to operator SQL on a missing function or grant.
+function requireTrue(rows: { allowed: unknown }[], reason: string) {
+  if (rows.length !== 1 || rows[0]?.allowed !== true) throw Error(reason);
+}
+
+// Null means a lane-only check for memory edits or task creation. A supplied
+// task must pass its own unresolved-effect check under the same writer lock.
 export async function requireDispatchWriter(tx: Transaction, b: LedgerScope, taskId?: string) {
   if (b.writerEpoch === undefined) throw Error("writer_fenced");
   const scope = params({binding: b, epoch: b.writerEpoch});
-  await lock(tx, scope, false);
-  if (taskId && (await tx.query(
-    `SELECT 1 FROM shepherd_effects WHERE workspace_id=$1 AND repo_id=$2 AND task_id=$3
-      AND state IN ('reserved','sending') LIMIT 1`, [...scope.slice(0,2), taskId])).rows.length)
-    throw Error("unresolved_effect");
+  const {rows} = await tx.query<{ allowed: unknown }>(
+    `SELECT shepherd_dispatch.check_writer($1::uuid,$2::text,$3::bigint,$4::text,$5::uuid) AS allowed`,
+    [...scope, taskId === undefined ? null : uuid.parse(taskId)]);
+  requireTrue(rows, "writer_fenced");
 }
 
 // First installation only. Never upsert, reset, or reopen a previous epoch.
@@ -101,30 +105,44 @@ export async function advanceWriter(db: Database, writer: Writer, next: Shepherd
   });
 }
 
-// Follow-ups have no deferred queue. Their authorization, task reservation,
-// and sending admission commit together under the grant and ledger locks.
-// As with beginEffect, only a successful COMMIT permits one network call.
-export async function admitFollowUp(tx: Transaction, writer: Writer, e: Effect) {
-  if (e.kind !== "follow_up" || writer.binding.writerEpoch !== writer.epoch) throw Error("effect_denied");
-  const values = intent(e);
-  const scope = params(writer);
-  await requireDispatchWriter(tx, writer.binding, e.taskId);
-  await insertEffect(tx, scope, values, "sending");
+function reminderParams(writer: Writer, e: Effect) {
+  if (writer.binding.writerEpoch !== writer.epoch) throw Error("effect_denied");
+  const [id, task, generation, kind, digest] = intent(e);
+  if (kind !== "follow_up") throw Error("effect_denied");
+  return [...params(writer), task, id, generation, digest];
 }
 
+// The function locks the active writer, rejects pending operations on this
+// task and inserts directly as sending. Only confirmed COMMIT permits a DM.
+export async function admitFollowUp(tx: Transaction, writer: Writer, e: Effect) {
+  const {rows} = await tx.query<{ allowed: unknown }>(
+    `SELECT shepherd_dispatch.reserve_reminder(
+      $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::uuid,$7::integer,$8::text) AS allowed`,
+    reminderParams(writer,e));
+  requireTrue(rows, "effect_denied");
+}
+
+// Only the independent Relay receipt verification path calls this. There is
+// no runtime argument for outcome, caller-chosen namespace or manual override.
+export async function recordVerifiedFollowUp(tx: Transaction, writer: Writer, e: Effect, messageId: string) {
+  const receipt = "relay-reply:" + z.string().regex(/^[1-9][0-9]{0,19}$/).parse(messageId);
+  const {rows} = await tx.query<{ allowed: unknown }>(
+    `SELECT shepherd_dispatch.record_verified(
+      $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::uuid,$7::integer,$8::text,$9::text) AS allowed`,
+    [...reminderParams(writer,e), receipt]);
+  requireTrue(rows, "effect_fenced");
+}
+
+// Operator-only deferred effect primitives. These are never runtime fallbacks.
 // Pass the ledger transaction here so a reservation and its task commit together.
 export async function reserveEffect(tx: Transaction, writer: Writer, e: Effect) {
   const scope = params(writer);
   const values = intent(e);
   await lock(tx, scope, false);
-  await insertEffect(tx, scope, values, "reserved");
-}
-
-async function insertEffect(tx: Transaction, scope: string[], values: ReturnType<typeof intent>, state: "reserved" | "sending") {
   const result = await tx.query(
     `INSERT INTO shepherd_effects(workspace_id,repo_id,epoch,effect_id,task_id,generation,kind,intent_hash,state)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING RETURNING effect_id`,
-    [...scope.slice(0, 3), ...values, state]);
+    [...scope.slice(0, 3), ...values, "reserved"]);
   if (!result.rows.length) throw Error("effect_exists");
 }
 

@@ -52,6 +52,28 @@ or removal of the flag. Drain every previous writer before changing it.
   restriction would disrupt other chats. The shared tool catalog alone
   does not indicate call permission.
 
+## Restricted client contract
+
+Configured leads use only these functions in the existing grant and ledger
+transactions. All arguments have explicit PostgreSQL types. Each call
+requires exactly one row containing boolean true. Refusal, malformed
+responses, missing functions and permission errors abort the operation.
+There is no direct-table fallback.
+
+| Function in `shepherd_dispatch` | Arguments after workspace UUID, repo text, epoch bigint and writer hash text |
+| --- | --- |
+| `check_writer` | Task UUID, null only for task creation or repository memory changes |
+| `reserve_reminder` | Task UUID, effect UUID, generation integer and intent hash text |
+| `record_verified` | The reservation arguments and a verified `relay-reply:<decimal message ID>` text receipt |
+
+The test-only implementation in `test/support/shepherd-writer-functions.ts`
+models an owner-managed lane and trusts the synthetic Relay verifier for
+receipt content. It is **not** a deployment script or independent proof
+of live Relay delivery. The PostgreSQL suite uses a fresh disposable
+database, exercises two non-login roles inside a rollback-only transaction
+and verifies direct table access and operator actions are denied. The
+production schema and grants for these functions remain absent.
+
 ## Public staging runtime permission plan
 
 1. Keep both tables in `OWNER_ONLY_TABLES`. Never add them to the ordinary
@@ -59,10 +81,9 @@ or removal of the flag. Drain every previous writer before changing it.
    Verify the actual runtime role and role inheritance in a disposable clone.
 2. In a separate reviewed migration, expose only three fixed functions for
    checking the current writer and unresolved task, admitting a follow-up
-   and settling a verified sent follow-up. Replace the runtime's direct SQL
-   with calls in the same grant and ledger transactions. Use a dedicated
-   non-login function owner with the minimum column privileges, schema-qualified
-   objects and a fixed trusted search path. Revoke default PUBLIC execution
+   and settling a verified sent follow-up. Match the client contract above.
+   Use a dedicated non-login function owner with the minimum column
+   privileges, schema-qualified objects and a fixed trusted search path. Revoke default PUBLIC execution
    before commit. Grant only these function signatures to the staging runtime
    after explicit authorization. Restrict admitted lanes to the two approved
    workspace and repository pairs in owner-managed state.
