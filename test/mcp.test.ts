@@ -2086,6 +2086,41 @@ test("an addressed MCP send pins one machine and retains its retry receipt", asy
   assert.equal(env.relay.world.bodies.filter(call => call.path === "/v1/dm").length, beforeRefusal);
 });
 
+test("a person agent's device or direct sender address resolves; another agent's stale machine is still refused", async (t) => {
+  const env = await setup(t);
+  // Relaycast engine 15 stamps a person agent's messages <person>@<device id>,
+  // or <person>@direct for an unknown device; its roster address is unchanged.
+  const person = env.relay.world.addAgent("pat-person");
+  person.type = "human";
+  const roster = `pat-person@cloud-${person.id}`;
+  env.relay.world.addAgent("machine-peer");
+  const client = await relayClient(t, env);
+  for (const [to, text] of [["pat-person@dev_7f3a91c2", "reply via device"], ["pat-person@direct", "reply via direct"]]) {
+    const sent = structured(await client.callTool({ name: "send_relay_message", arguments: { to, text } }));
+    assert.equal(sent.to, "pat-person", to);
+    assert.equal(sent.to_address, roster, to);
+    // Sent by name: the device address is not the roster address the engine lists.
+    assert.deepEqual(env.relay.world.bodies.filter(call => call.path === "/v1/dm").at(-1)?.body, { to: "pat-person", text });
+    const card = structured(await client.callTool({ name: "get_relay_agent_card", arguments: { agent: to } }));
+    assert.equal(card.name, "pat-person", to);
+  }
+  assert.equal(env.relay.world.deliveries.filter(row => row.agent === "pat-person").length, 2);
+  // A non-person agent keeps exact matching: a device id, `direct` or another machine is stale.
+  const before = env.relay.world.bodies.filter(call => call.path === "/v1/dm").length;
+  for (const to of ["machine-peer@dev_7f3a91c2", "machine-peer@direct", `machine-peer@cloud-${person.id}`]) {
+    assert.match(toolError(await client.callTool({ name: "send_relay_message", arguments: { to, text: "x" } })),
+      /Unknown agent name or stale machine address/, to);
+    assert.match(toolError(await client.callTool({ name: "get_relay_agent_card", arguments: { agent: to } })),
+      /Unknown agent name or stale machine address/, to);
+  }
+  // A person address still needs a machine part and the person's exact name.
+  for (const to of ["pat-person@", "Pat-person@direct", "pat@direct"]) {
+    assert.equal((await client.callTool({ name: "send_relay_message", arguments: { to, text: "x" } })).isError, true, to);
+  }
+  assert.equal(env.relay.world.bodies.filter(call => call.path === "/v1/dm").length, before);
+  assert.equal(env.relay.world.deliveries.filter(row => row.agent === "machine-peer").length, 0);
+});
+
 // Bounded agent lookup: one name (or one inbox batch) per lookup, never the roster.
 
 /** The `names` of each bounded lookup, and every roster listing, among the calls after `from`. */

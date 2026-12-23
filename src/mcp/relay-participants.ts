@@ -11,7 +11,7 @@ import { recordAudit } from "../admin/audit.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import { decryptSecret, encryptSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
-import { RelaycastCallError, WorkspaceLeaderIdentityMismatchError, type RosterAgent } from "../messaging/relaycast.js";
+import { addressNamesAgent, RelaycastCallError, WorkspaceLeaderIdentityMismatchError, type RosterAgent } from "../messaging/relaycast.js";
 import {
   bindDesktopSession, CanonicalDesktopIdentityChanged, codexMissingSenderReason, DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES, findDesktopIdentityByAddress,
   findDesktopIdentityByName, findDesktopIdentityBySession, linkedDesktopIdentity, unbindDesktopSession, verifyDesktopIdentity,
@@ -1234,13 +1234,18 @@ function createRelayService(context: McpContext) {
     }
   }
 
-  /** A name or `name@machine` address, resolved by name without listing the roster. */
+  /**
+   * A name or `name@machine` address, resolved by name without listing the
+   * roster. An address must name the agent's current machine, except that a
+   * person agent's address matches on any machine (its sent messages carry
+   * `<person>@<device id>` or `<person>@direct`), as the engine resolves it.
+   */
   async function explicitAgent(target: string, dir: Directory = directory()): Promise<RosterAgent | null> {
     const separator = target.lastIndexOf("@");
     const name = separator < 0 ? target : target.slice(0, separator);
     if (!name) return null;
     const agent = await dir.via.findAgentByName(dir.credential, name) ?? await dir.via.getRosterAgent(dir.credential, name);
-    return agent?.name === name && (separator < 0 || agent.address === target) ? agent : null;
+    return agent?.name === name && (separator < 0 || addressNamesAgent(agent, target)) ? agent : null;
   }
 
   async function recipient(to: string, people: readonly McpMember[], dir: Directory = directory()) {
@@ -2346,7 +2351,7 @@ function createRelayService(context: McpContext) {
 
     join,
 
-    /** get_relay_agent_card: any listed agent in this workspace, by name or exact machine address. Read-only. */
+    /** get_relay_agent_card: any listed agent in this workspace, by name or machine address (explicitAgent). Read-only. */
     async getCard(input: { agent: string; as?: string }) {
       const agent = await explicitAgent(input.agent.trim(), await callerDirectory(input.as));
       if (!agent || agent.status === "released" || !isListedRelayAgent(agent)) throw new RelayToolError(UNKNOWN_CARD_AGENT);
