@@ -52,7 +52,9 @@ export const NEW_WORKSPACE_AUDIENCE: WorkspaceAudienceSettings = { teamSync: tru
  * A workspace without a row was made before team sync was on by default. It
  * reads as off, and the as-of decision gives its sessions private
  * (`no_setting_history`), so nothing accepted before an operator turns it on
- * is ever widened. Turning it on is an explicit PATCH that writes the row.
+ * is ever widened. Turning it on is an explicit PATCH that writes the row, or
+ * the opt-in backfill (SELFHOST_TEAM_SYNC_BACKFILL), which writes only a
+ * workspace with no row.
  */
 const NO_ROW: WorkspaceAudienceSettings = { teamSync: false, defaultAudience: "single_team" };
 
@@ -66,22 +68,47 @@ export async function workspaceAudienceSettings(db: SqlExecutor, workspaceId: st
     : { ...NO_ROW };
 }
 
+/**
+ * Write a workspace's settings; its history trigger records the change at this
+ * instant. With `onlyIfUnset` it writes only a workspace that has no row (it
+ * never chose either way) and answers null, writing nothing, when a row is
+ * there: the team-sync backfill (src/teams/team-sync-backfill.ts). That is one
+ * `ON CONFLICT DO NOTHING` insert, so a choice committed or in flight from
+ * another writer always wins over it, and two concurrent callers write once.
+ */
 export async function setWorkspaceAudienceSettings(
   db: SqlExecutor,
   workspaceId: string,
   settings: Partial<WorkspaceAudienceSettings>,
-): Promise<WorkspaceAudienceSettings> {
+): Promise<WorkspaceAudienceSettings>;
+export async function setWorkspaceAudienceSettings(
+  db: SqlExecutor,
+  workspaceId: string,
+  settings: Partial<WorkspaceAudienceSettings>,
+  options: { onlyIfUnset: true },
+): Promise<WorkspaceAudienceSettings | null>;
+export async function setWorkspaceAudienceSettings(
+  db: SqlExecutor,
+  workspaceId: string,
+  settings: Partial<WorkspaceAudienceSettings>,
+  options: { onlyIfUnset?: boolean } = {},
+): Promise<WorkspaceAudienceSettings | null> {
   // The first row for a workspace that had none starts from what no row reads
   // as (off), so changing only the default audience never turns sync on.
-  await db.query(
-    `INSERT INTO workspace_session_audience (workspace_id, team_sync, default_audience)
-     VALUES ($1, coalesce($2::boolean, $4::boolean), coalesce($3::text, $5::text))
-     ON CONFLICT (workspace_id) DO UPDATE SET
+  const conflict = options.onlyIfUnset
+    ? "DO NOTHING"
+    : `DO UPDATE SET
        team_sync = coalesce($2::boolean, workspace_session_audience.team_sync),
        default_audience = coalesce($3::text, workspace_session_audience.default_audience),
-       updated_at = now()`,
+       updated_at = now()`;
+  const { rows } = await db.query(
+    `INSERT INTO workspace_session_audience (workspace_id, team_sync, default_audience)
+     VALUES ($1, coalesce($2::boolean, $4::boolean), coalesce($3::text, $5::text))
+     ON CONFLICT (workspace_id) ${conflict}
+     RETURNING workspace_id`,
     [workspaceId, settings.teamSync ?? null, settings.defaultAudience ?? null, NO_ROW.teamSync, NO_ROW.defaultAudience],
   );
+  if (options.onlyIfUnset && rows.length === 0) return null;
   return workspaceAudienceSettings(db, workspaceId);
 }
 

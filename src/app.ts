@@ -1,5 +1,7 @@
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
+import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
+import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -72,8 +74,9 @@ import { accessAdministratorProbe, confirmsAccessAdministrator, sessionAccessCon
 import {
   PeopleInputError, PersonNotFoundError, peopleAudit, peopleReport, personSessions, recordPeopleView, UsagePeopleStore,
 } from "./usage/people.js";
+import { recordTeamsView, teamsAudit, teamsReport } from "./usage/teams.js";
 import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
-import { readWorkGroups, workGroupsCursor, workGroupsError, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
+import { readWorkGroups, workGroupsCursor, workGroupsError, workGroupsUnsupported, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
 import { safeRequestError, safeRequestTarget } from "./request-target.js";
 export { safeRequestPath } from "./request-target.js";
@@ -493,6 +496,8 @@ export function createApp(input: {
    * the config, and null while SESSION_AUDIENCE_FENCES_ENABLED is off.
    */
   sessionAudienceEngine?: AudienceEngine | null;
+  workloadOAuth?: WagOAuth;
+  workloadSpawnBroker?: WagSpawnBroker;
   config: SelfhostConfig;
   store: ControlPlaneStore;
   flows?: FlowsStore | (() => FlowsStore);
@@ -1804,10 +1809,9 @@ export function createApp(input: {
     })
     : null;
 
-  async function handle(request: IncomingMessage, response: ServerResponse, writeJson = json): Promise<void> {
+  async function handle(request: IncomingMessage, response: ServerResponse, url: URL, writeJson = json): Promise<void> {
     const json = writeJson;
     const method = request.method ?? "GET";
-    const url = new URL(request.url ?? "/", config.publicBaseUrl);
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
 
@@ -2507,6 +2511,30 @@ export function createApp(input: {
       return;
     }
 
+    const workloadOAuth = input.workloadOAuth;
+    if (workloadOAuth) {
+      const metadata = method === "GET" ? workloadOAuth.metadata(publicPath) : null;
+      if (metadata) return json(response, 200, metadata);
+      if (method === "POST" && publicPath === workloadOAuth.tokenPath) {
+        if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/x-www-form-urlencoded") {
+          request.resume();
+          return json(response, 400, workloadOAuthError("invalid_request"), true);
+        }
+        const quota = limiter.consume(`workload-exchange:${request.socket.remoteAddress ?? "unknown"}`, 300, 60_000);
+        if (!quota.allowed) {
+          request.resume();
+          return json(response, 429, { error: "temporarily_unavailable" }, true);
+        }
+        const form = new URLSearchParams(await bodyText(request, MAX_WAG_FORM_BYTES));
+        try {
+          const result = await workloadOAuth.token(form);
+          return json(response, "error" in result ? 400 : 200, result, true);
+        } catch {
+          return json(response, 503, { error: "temporarily_unavailable" }, true);
+        }
+      }
+    }
+
     // The sessions pipeline and relayfile verify relaycontrol access tokens here.
     // Internal only: never reachable through the /cloud alias.
     if (method === "POST" && publicPath === HISTORY_CHECK) {
@@ -2517,7 +2545,7 @@ export function createApp(input: {
     if (method === "POST" && publicPath === INTROSPECT_PATH) {
       const outcome = await handleIntrospection(
         config, store, request, undefined, admin?.apiTokens, flowRelayfileCredentials, relayLaunchCredentialStore, introspectionHold,
-        relayHostedCredentialStore,
+        relayHostedCredentialStore, input.workloadOAuth?.authority,
       );
       if (outcome.status === 200) json(response, 200, outcome.body, true);
       else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);
@@ -2566,6 +2594,34 @@ export function createApp(input: {
       json,
     })) {
       return;
+    }
+
+    if (method === "POST" && publicPath === WORKLOAD_GRANT_PATH && input.workloadSpawnBroker && relayNodeCredentialStore) {
+      const token = bearer(request);
+      const principal = token ? await apiTokens.authenticateRelayNode(token) : null;
+      if (!principal) {
+        request.resume();
+        return json(response, 401, { error: "token_invalid" }, true);
+      }
+      rateLimit(response, `workload-grant:${principal.tokenId}`, RELAY_NODE_RATE_LIMIT, "rate_limited", "Workload grant rate limited");
+      if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+        request.resume();
+        return json(response, 415, { error: "unsupported_media_type" }, true);
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(await bodyText(request, 4096));
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        return json(response, 400, { error: "invalid_request" }, true);
+      }
+      try {
+        const result = await input.workloadSpawnBroker(principal, relayNodeCredentialStore, body);
+        return json(response, result.status, result.body, true);
+      } catch (error) {
+        console.warn("[selfhost-api] workload grant unavailable", error instanceof TypeError ? "TypeError" : "Error");
+        return json(response, 503, { error: "temporarily_unavailable" }, true);
+      }
     }
 
     // Relay node broker (docs/relay-node-credential.md): a relay-node token
@@ -2649,6 +2705,7 @@ export function createApp(input: {
       requestObject,
       bearer,
       siteBaseUrl,
+      dashboardUrl: dashboardUrlFor,
       browserOrigins,
     })) {
       return;
@@ -3726,6 +3783,42 @@ finally {button.disabled=false}
       return;
     }
 
+    // Usage page Teams (docs/usage.md, "Teams"): owner-only, per team. Needs
+    // usage_people too: a team of one shows one person's figures.
+    const teamsUsageRoute = /^\/api\/v1\/organizations\/([^/]+)\/usage\/teams(?:\/(audit))?$/.exec(path);
+    if (teamsUsageRoute && method === "GET") {
+      let organizationId: string;
+      try {
+        organizationId = decodeURIComponent(teamsUsageRoute[1]!);
+      } catch {
+        throw new HttpError(400, "invalid_request", "Invalid organization id");
+      }
+      const auth = await organizationAccess(request, organizationId);
+      if (auth.kind !== "user" || await store.memberRole(organizationId, auth.principal.userId) !== "owner") {
+        throw new HttpError(403, "forbidden", "Organization owner role required");
+      }
+      requireFeature("teams");
+      requireFeature("usage_people");
+      if (teamsUsageRoute[2] === "audit") {
+        if ([...url.searchParams.keys()].length > 0) throw new HttpError(400, "invalid_request", "No parameters are accepted");
+        json(response, 200, { events: await teamsAudit(store.database, store, organizationId) }, true);
+        return;
+      }
+      let days: number;
+      try {
+        days = usageDays(url);
+      } catch (error) {
+        if (error instanceof UsageRangeError) throw new HttpError(400, "invalid_request", error.message);
+        throw error;
+      }
+      const owner = { userId: auth.principal.userId, token: auth.token, readerKind: readerKindOf(request) };
+      const teams = await teamsReport({ config, store, people, organizationId, owner, days, now: input.now?.() ?? new Date() });
+      // Every served report is audited, cached or not, before it leaves Control.
+      await recordTeamsView(store.database, { organizationId, viewerUserId: owner.userId, days });
+      json(response, 200, { teams }, true);
+      return;
+    }
+
     // Fleet view (docs/fleet.md): owners and admins, members with their
     // Desktop machines, policy state and (with usage_people) usage.
     const fleetRoute = /^\/api\/v1\/organizations\/([^/]+)\/fleet$/.exec(path);
@@ -4632,7 +4725,9 @@ finally {button.disabled=false}
       const auth = await organizationAccess(request, organizationId, true);
       if (method === "GET") {
         // No workspace here, so admin_senders is never resolved.
-        json(response, 200, await readWorkspacePolicy(store.database, organizationId), true);
+        json(response, 200, await readWorkspacePolicy(store.database, organizationId, {
+          operatorOrganization: (await staffReadGrants.operatorOrganization()) === organizationId,
+        }), true);
         return;
       }
       if (!operatorControlsEntitled()) {
@@ -4656,6 +4751,8 @@ finally {button.disabled=false}
         expectedRevision,
         actor: auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
         action: method === "PUT" ? "workspace_policy.set" : "workspace_policy.cleared",
+        // v2-only capture keys (docs/workspace-policy.md): the operator organization only.
+        operatorOrganization: (await staffReadGrants.operatorOrganization()) === organizationId,
       });
       json(response, 200, policy, true);
       return;
@@ -4882,7 +4979,12 @@ finally {button.disabled=false}
           if (browser && !cookieDeleteAllowed(request, browserOrigins)) return workGroupsError(403, "forbidden");
           if (principal.pendingHandoff) return workGroupsError(403, "forbidden");
           if (!principal.scopes.includes("rth:read")) return workGroupsError(403, "forbidden");
-          const cursor = workGroupsCursor(url.searchParams);
+          const contracts = url.searchParams.getAll("contract");
+          if (contracts.length && (contracts.length !== 1 || contracts[0] !== "2")) {
+            return workGroupsUnsupported("unsupported_contract");
+          }
+          const version = contracts.length ? 2 : 1;
+          const cursor = workGroupsCursor(url.searchParams, version);
           if (cursor === null) return workGroupsError(409, "stale_cursor");
           rateLimit(response, `work-groups:${principal.userId}:${workspace.id}`,
             { limit: 30, windowMs: 60_000 }, "rate_limited", "Too many work groups requests");
@@ -4891,7 +4993,7 @@ finally {button.disabled=false}
           const read = await readWorkGroups(config, {
             userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
             role: workspace.role, callerToken: access.token, readerKind: readerKindOf(request),
-          }, cursor, { teamScoped: async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync });
+          }, cursor, version, { teamScoped: async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync });
           if (read.status !== 200) return read;
           // The Reader cannot see a member removed (or a sign-in revoked)
           // while the read was in flight, so authorize again at the response
@@ -5240,6 +5342,19 @@ finally {button.disabled=false}
   }
 
   const handler = (request: IncomingMessage, response: ServerResponse): void => {
+    const target = request.url ?? "/";
+    let url: URL | undefined;
+    if (!/^[\\/]{2}/.test(target)) {
+      try {
+        url = new URL(target, config.publicBaseUrl);
+      } catch {
+        // Reject malformed targets below, including on Node 22.0.
+      }
+    }
+    if (!url) {
+      json(response, 400, { error: "invalid_request", message: "Invalid request target" }, true);
+      return;
+    }
     const safeTarget = safeRequestTarget(request.url, config.publicBaseUrl);
     // telemetry lane: aggregate usage per feature area (no bodies or queries).
     if (telemetry) {
@@ -5249,14 +5364,9 @@ finally {button.disabled=false}
         status: response.statusCode,
       }));
     }
-    let writeJson = json;
-    try {
-      const publicPath = new URL(request.url ?? "/", config.publicBaseUrl).pathname.replace(/\/+$/, "") || "/";
-      writeJson = credentialJsonWriter(normalizeRoutePath(publicPath), request.method ?? "GET", json);
-    } catch {
-      // Let handle's existing error path answer a malformed request URL.
-    }
-    void handle(request, response, writeJson).catch((error: unknown) => {
+    const publicPath = url.pathname.replace(/\/+$/, "") || "/";
+    const writeJson = credentialJsonWriter(normalizeRoutePath(publicPath), request.method ?? "GET", json);
+    void handle(request, response, url, writeJson).catch((error: unknown) => {
       const json = writeJson;
       const reportError = safeRequestError(error, safeTarget);
       if (response.headersSent) {

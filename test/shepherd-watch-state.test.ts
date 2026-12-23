@@ -1,7 +1,9 @@
+import { advanceWriter, freezeWriter, reserveEffect } from "../src/shepherd/effect-fence.js";
+import { installTestWriter } from "./support/shepherd-writer-functions.js";
 import { readinessBrief } from "../src/shepherd/brief.js";
 import { runLedger, sweepLedger } from "../src/shepherd/ledger.js";
 import type { PullProof } from "../src/shepherd/github.js";
-import { scanGithub, type WatchScan } from "../src/shepherd/watch.js";
+import { scanGithub, type WatchScan, type WatchItem } from "../src/shepherd/watch.js";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -84,6 +86,50 @@ test("GitHub watch preserves checkpoints, isolates repositories and rejects stal
   assert.equal((await batch(21,{},true))?.fault,null);
   assert.equal((await observations(db,b,{})).fault,null);
   assert.equal(+(await checkpoint(db,b))!.completed_at!,now+21);
+});
+
+test("fenced watch rolls back checkpoints and task changes until the writer and task are clear", async t => {
+  const {db,b} = await setup(t);
+  b.mode = "lead";
+  b.writerEpoch = "1";
+  b.wakeSubscriptionIds = ["sub_" + "a".repeat(32)];
+  await installTestWriter(db,b);
+  const writer = {binding:b,epoch:"1"};
+  const time = Date.now();
+  const old = "a".repeat(40);
+  const head = "b".repeat(40);
+  const item = {key:"pull:4",number:4,branch:"review/writer",head,base:"2".repeat(40),ci:"passing" as const,
+    failedChecks:[],requested:[],unresolved:0,stale:false,ready:true,errors:[]};
+  const scan = {items:[item],next:{},wrapped:true,errors:[]};
+  const created = await db.transaction(tx => runLedger(tx,b,{
+    action:"create",workKey:"writer",title:"Inspect",source:"issue",doneWhen:"verified",nextStep:"check",
+    branch:item.branch,pullNumber:item.number,head:old,
+  }, new Date(time)));
+  const taskId = (created.task as {id:string}).id;
+  const apply = (scope = b) => db.transaction(tx => saveBatch(tx,scope,new Date(time+1000),{scan}));
+  const state = async () => (await db.query(`SELECT t.revision,s.next_wake_at,s.details
+    FROM relay_tasks t JOIN shepherd_tasks s ON s.task_id=t.id WHERE t.id=$1`,[taskId])).rows;
+  const original = await state();
+  const unchanged = async () => {
+    assert.deepEqual(await state(),original);
+    assert.equal(await checkpoint(db,b),undefined);
+    assert.deepEqual((await observations(db,b,{})).items,[]);
+  };
+  await db.transaction(tx => reserveEffect(tx,writer,{taskId,id:randomUUID(),generation:1,kind:"assignment",
+    target:"worker",payloadHash:"c".repeat(64)}));
+  await assert.rejects(apply(), /writer_fenced/);
+  const sweep = await db.transaction(tx => sweepLedger(tx,b,new Date(time+86400000)));
+  assert.deepEqual(sweep.items,[]);
+  await unchanged();
+  await freezeWriter(db,writer);
+  await assert.rejects(apply(), /writer_fenced/);
+  await unchanged();
+  const next = await advanceWriter(db,writer,b);
+  await assert.rejects(apply(), /writer_fenced/);
+  await unchanged();
+  await apply({...b,writerEpoch:next});
+  assert.equal((await checkpoint(db,b))?.generation,"1");
+  assert.equal(((await state())[0]!.details as {head:string}).head,head);
 });
 
 test("verified watch invalidates only the live exact ledger claim and requires new evidence", async t => {
@@ -700,4 +746,109 @@ test("legacy open-only polling cannot erase a pending closure boundary",async t=
   assert.deepEqual(oldWrite?.closures?.pending,pending);
   assert.equal(oldWrite?.closures?.lagging,true);
   assert.equal((await readinessBrief(db,b,now)).github.coverage,"partial");
+});
+
+test("staging CI intake deduplicates verified regressions without assigning workers or copying remote text",async t=>{
+  const {db,b}=await setup(t);
+  const {loadMcpOAuthConfig}=await import("../src/mcp/oauth/config.js");
+  const {drainCiFailures,eligibleIntake}=await import("../src/shepherd/ci-intake.js");
+  const flag=(env:string,enabled?:string)=>loadMcpOAuthConfig({
+    SELFHOST_ENVIRONMENT:env,SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE:enabled,
+  },()=>undefined).stagingCiIntake;
+  assert.equal(flag("production",b.workspaceId),undefined);
+  assert.equal(flag("staging"),undefined);
+  assert.equal(flag("staging",b.workspaceId),b.workspaceId);
+  let time=Date.now();
+  for(const app of [false,true]){
+    const slug=app?"relay-app":"relay-control";
+    const pin={...b,repo:"AgentWorkforce/"+slug,repoId:app?"1455893451":"1450141592",
+      workflow:app?"branches" as const:"pulls" as const,agentName:"gpt-repo-"+slug+"-shepherd",
+      wakeSubscriptionIds:["sub_"+"a".repeat(32)]};
+    const branch="review/untrusted";
+    const item:WatchItem={key:app?"branch:"+branch:"pull:42",...(app?{landed:false}:{number:42}),
+      branch,head:"1".repeat(40),base:"2".repeat(40),ci:"failing",failedChecks:["untrusted"],
+      requested:[],unresolved:0,stale:false,ready:false,errors:[]};
+    const submit=async (delta:Partial<WatchItem>,enabled=true,prior?:Awaited<ReturnType<typeof checkpoint>>)=>{
+      const p=prior??await checkpoint(db,pin);
+      await db.transaction(tx=>saveBatch(tx,pin,new Date(++time),{prior:p,stagingCiIntake:enabled?b.workspaceId:undefined,
+        scan:{items:[{...item,...delta}],errors:[],wrapped:true,next:{}}}));
+      if(enabled)await db.transaction(tx=>drainCiFailures(tx,pin,new Date(time),b.workspaceId));
+      assert.equal(eligibleIntake(pin,randomUUID()),false);
+    };
+    const rows=async()=> (await db.query(`SELECT s.work_key,s.details,t.owner_agent_id,t.title
+      FROM shepherd_tasks s JOIN relay_tasks t ON t.id=s.task_id WHERE s.repo_id=$1`,[pin.repoId])).rows;
+    await submit({});
+    await submit({ci:"passing"});
+    await submit({},false);
+    await submit({ci:"pending"});
+    await submit({errors:["invalid"]});
+    assert.equal((await rows()).length,0);
+    const before=await checkpoint(db,pin);
+    await submit({});
+    await submit({head:"3".repeat(40)},true,before);
+    await submit({});
+    await submit({ci:"passing"});
+    await submit({});
+    const tasks=await rows();
+    assert.equal(tasks.length,1);
+    assert.equal(tasks[0]?.owner_agent_id,null);
+    assert.doesNotMatch(JSON.stringify(tasks),/untrusted/);
+    await submit({head:"4".repeat(40)});
+    assert.equal((await rows()).length,1);
+    if(app)await submit({head:"5".repeat(40),landed:true});
+    assert.equal((await rows()).length,1);
+    await submit(app?{key:"branch:review/new",branch:"review/new"}:{number:43,key:"pull:43"});
+    assert.equal((await rows()).length,2);
+    await db.transaction(tx=>runLedger(tx,pin,{action:"create",workKey:"incumbent",title:"Existing",
+      source:"watch",doneWhen:"verified",nextStep:"review",owner:{id:"existing",name:"incumbent"},
+      ...(app?{branch:"review/owned"}:{pullNumber:44})},new Date(++time)));
+    await submit(app?{key:"branch:review/owned",branch:"review/owned"}:{number:44,key:"pull:44"});
+    assert.equal((await rows()).length,3);
+  }
+});
+
+test("failed CI intake preserves pending overflow and never advances a task after recovery",async t=>{
+  const {db,b}=await setup(t);
+  const {drainCiFailures}=await import("../src/shepherd/ci-intake.js");
+  const pin={...b,repo:"AgentWorkforce/relay-control",repoId:"1450141592",agentName:"gpt-repo-relay-control-shepherd",
+    wakeSubscriptionIds:["sub_"+"a".repeat(32)]};
+  let time=Date.now();
+  const save=async(items:WatchItem[])=>{
+    const prior=await checkpoint(db,pin);
+    await db.transaction(tx=>saveBatch(tx,pin,new Date(++time),{prior,stagingCiIntake:b.workspaceId,
+      scan:{items,errors:[],wrapped:true,next:{}}}));
+  };
+  const drain=async (ws=b.workspaceId)=>db.transaction(tx=>drainCiFailures(tx,pin,new Date(time),ws));
+  const count=async()=>Number((await db.query("SELECT count(*) AS n FROM shepherd_tasks")).rows[0]?.n);
+  const items:WatchItem[]=Array.from({length:10},(_,n)=>({key:"pull:"+ (n+1),number:n+1,head:"a".repeat(40),
+    base:"b".repeat(40),branch:"feature",ci:"failing",failedChecks:[],requested:[],unresolved:0,stale:false,ready:false,errors:[]}));
+  await save([]);
+  await save(items);
+  await drain(randomUUID());
+  assert.equal(await count(),0);
+  await drain();
+  assert.equal(await count(),8);
+  const pending=(await db.query("SELECT ref_key FROM shepherd_observations WHERE evidence ? 'ciPending'")).rows;
+  assert.equal(pending.length,2);
+  const paused=await checkpoint(db,pin);
+  await db.transaction(tx=>saveBatch(tx,pin,new Date(++time),{prior:paused,scan:{items,errors:[],wrapped:true,next:{}}}));
+  assert.equal((await db.query("SELECT ref_key FROM shepherd_observations WHERE evidence ? 'ciPending'")).rows.length,2);
+  await save(items.map(i=>i.key===pending[0]?.ref_key?{...i,ci:"passing"}:i));
+  await drain();
+  await drain();
+  assert.equal(await count(),9);
+  const page=async(scan:WatchScan)=>{
+    const prior=await checkpoint(db,pin);
+    await db.transaction(tx=>saveBatch(tx,pin,new Date(++time),{prior,stagingCiIntake:b.workspaceId,scan}));
+    await drain();
+  };
+  await page({items:[{...items[0]!,head:"d".repeat(40)}],errors:["graphql_partial"],next:{},wrapped:true});
+  assert.equal((await checkpoint(db,pin))?.fault,"incomplete_github_read");
+  assert.equal(await count(),9);
+  await page({items:[],errors:["shepherd_repo_denied"],next:{},wrapped:false});
+  await page({items:[{...items[0]!,key:"pull:11",number:11,head:"c".repeat(40)}],errors:[],next:{after:"more"},wrapped:false});
+  assert.equal(await count(),9);
+  await page({items:[],errors:[],next:{},wrapped:true});
+  await drain();
+  assert.equal(await count(),10);
 });

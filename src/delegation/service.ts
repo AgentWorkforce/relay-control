@@ -366,7 +366,7 @@ export function grantView(row: GrantRow, now = new Date()) {
     revoked_reason: row.revoked_reason,
     trust_rule_id: row.trust_rule_id ?? null,
     trust_path: row.trust_path ?? null,
-    ...(isApproverGrant(row) ? { kind: "approver" as const, delegate_address: row.delegate_address ?? null,
+    ...(isApproverGrant(row) ? { kind: "approver" as const, delegate_principal_id: null, delegate_address: row.delegate_address ?? null,
       github_logins: row.approver_github_logins ?? [] } : {}),
   };
 }
@@ -1889,6 +1889,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
   messageId: string;
   accept: AcceptMode;
   authMethod: string;
+  traceId?: string;
   /** Re-proves the caller's bearer; given a transaction, under a share lock on its session row. */
   stillAuthorized?: (executor?: SqlExecutor) => Promise<boolean>;
 }): Promise<DelegationVerdict> {
@@ -2147,7 +2148,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
     // message-existence oracle. It is logged (class and SQLSTATE only).
     const reason: ReasonCode = error instanceof Refusal ? error.reason : "unavailable";
     if (!(error instanceof Refusal)) {
-      logUnavailable("attest", error, { workspaceId: workspace.id, approvalId: context.approvalId ?? null,
+      logUnavailable("attest", error, { workspaceId: workspace.id, traceId: input.traceId, approvalId: context.approvalId ?? null,
         grantId: context.grantId ?? null });
     }
     // A refusal before the caller's recipient is proven (delegation off, no
@@ -2171,7 +2172,8 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
       quoteHash: context.quote ? quoteDigest(deps.quoteKey, workspace.id, context.quote) : null,
     })).catch((auditError: unknown) => logAuditWriteFailed("attest", auditError, { workspaceId: workspace.id,
       approvalId: context.approvalId ?? null, grantId: context.grantId ?? null, event: "approval.refused", reason }));
-    logRefused("attest", { workspaceId: workspace.id, reason, ...refusalStep(error) });
+    logRefused("attest", { workspaceId: workspace.id, traceId: input.traceId, reason, ...refusalStep(error),
+      ...(reason === "unavailable" ? { signerConfigured: Boolean(deps.signer), gateOnly: Boolean(deps.gateOnly) } : {}) });
     return { verdict: "none", reason };
   }
 }

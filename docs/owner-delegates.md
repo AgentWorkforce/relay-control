@@ -208,7 +208,14 @@ The self-hosted twin of Cloud's approver registry (cloud#6709). An approver
 is an owner-made grant with `kind: "approver"`, created through `POST
 /delegates` like any grant (human-only, for the owner's own bound agent):
 
-- `delegate_address` pins it to the exact `name@host` the agent is bound at
+- A principal-aware client sends the selected `delegate_principal_id` alongside
+  `delegate_agent_id`. Control resolves the owner binding in this workspace
+  and checks the exact live registration's server-issued `principal_id`.
+  A missing or conflicting principal refuses the request even if an address
+  matches. The address is display-only on this path. Code-owner checks still
+  apply. Control cannot issue an approver grant, and reports a null principal
+  on existing legacy approver grants.
+- For a legacy request without a principal, `delegate_address` pins it to the exact `name@host` the agent is bound at
   now, alongside its immutable agent id; any other address is `403
   identity_mismatch`. A claimed agent has no address, so it cannot be an
   approver.
@@ -229,6 +236,16 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   owner with `_` or `.`, a `.` or `..` repository name) is never on the
   approver repository list, so it is `400 approver_repo_not_allowed` before
   the code-owner check (see the write-time limits below).
+- **The Approvers section.** Cloud lists eligible agents and connected
+  repositories for release grants. On a self-hosted install, relay-web
+  asks Control for candidates before it can submit a grant. For a verified
+  workspace member, `GET /delegates/approver-candidates` returns
+  `404 approver_grants_unavailable`. The dashboard reports that this
+  install cannot grant approvers. The lookup creates no agent binding.
+  A direct `POST /delegates` with `kind: "approver"` that passes the
+  address, class and repository checks still gets `403 not_code_owner`.
+  Existing grants can still be listed and revoked subject to the usual
+  permissions.
 - Every refused approver grant is logged as `delegation.refused` with op
   `approver_grant` and only ids and a reason: `identity_unpinnable` (a
   claimed agent, no address), `identity_mismatch`,

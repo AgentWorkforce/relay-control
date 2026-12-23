@@ -217,9 +217,8 @@ export async function providerFixture(t: test.TestContext, postgresUrl?: string)
   return { ...f, sub, post };
 }
 
-export async function shepherdFixture(t: test.TestContext, postgresUrl?: string) {
+export async function shepherdFixture(t: test.TestContext, postgresUrl?: string, agent = "gpt-repo-example") {
   const f = await providerFixture(t, postgresUrl);
-  const agent = "gpt-repo-example";
   await f.name("work", agent);
   const { enrollment } = await f.tool("relay_events_status", {}, "work");
   const [binding] = parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/repo", repoId: "42" }]));
@@ -228,8 +227,8 @@ export async function shepherdFixture(t: test.TestContext, postgresUrl?: string)
   return { ...f, agent, binding: binding!, subscription, reconciler: new ShepherdReconciler(f.database, f.shepherds) };
 }
 
-export async function rotatingWakeFixture(t: test.TestContext, postgresUrl?: string) {
-  const f = await shepherdFixture(t, postgresUrl);
+export async function rotatingWakeFixture(t: test.TestContext, postgresUrl?: string, agent?: string) {
+  const f = await shepherdFixture(t, postgresUrl, agent);
   f.binding.wakeSubscriptionIds = [f.subscription.id];
   await f.name("peer", "test-peer");
   const consent = (reply: boolean) => f.tool("answer_reply_question", {

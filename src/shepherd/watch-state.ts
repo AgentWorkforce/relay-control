@@ -1,9 +1,11 @@
+import { eligibleIntake, actionable } from "./ci-intake.js";
 import { closureStart, type ClosureBatch, type ClosureCheckpoint } from "./closures.js";
 import { z } from "zod";
 import { hashSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import type { ShepherdBinding } from "./bindings.js";
-import { invalidateWatchedHeads, watchReasons } from "./ledger.js";
+import { requireDispatchWriter } from "./effect-fence.js";
+import { invalidateWatchedHeads, lockLedger, watchReasons } from "./ledger.js";
 import type { WatchCursor, WatchScan } from "./watch.js";
 
 export const watchInput = z.strictObject({
@@ -42,10 +44,14 @@ export async function observations(tx:SqlExecutor,b:ShepherdBinding,input:unknow
     guidance:"Historical observations only. An absent ref is not a closure. Recheck head and live evidence before acting. A candidate never grants approval." };
 }
 
-export type WatchBatch = { closures?:ClosureBatch;prior?:Checkpoint;scan:WatchScan;startedAt?:Date;cycleStartedAt?:Date };
+export type WatchBatch = { stagingCiIntake?:string; closures?:ClosureBatch;prior?:Checkpoint;scan:WatchScan;startedAt?:Date;cycleStartedAt?:Date };
 // Must be called under the current grant and subscription lock. Compare the
 // persisted generation to discard late results from competing replicas.
-export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior,scan,closures,startedAt=now,cycleStartedAt=startedAt}:WatchBatch) {
+export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior,scan,closures,stagingCiIntake,startedAt=now,cycleStartedAt=startedAt}:WatchBatch) {
+  if (b.writerEpoch !== undefined) {
+    await lockLedger(tx,b);
+    await requireDispatchWriter(tx,b);
+  }
   const keys=scope(b);
   await tx.query(`INSERT INTO shepherd_watch(workspace_id,user_id,repo_id,workflow)
     VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,keys);
@@ -110,12 +116,14 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   if(valid.length){
     // A scan racing a task edit may only update the observation. Keep the
     // latest regression across green scans, outside the change fingerprint.
+    const intake=eligibleIntake(b,stagingCiIntake) && prior?.completed_at &&
+      !denied && firstVerifiedAt!==null;
     const records=valid.map(item=>{
       const {base,...facts}=item;
       const blocked=!item.terminal && b.workflow && watchReasons(item,b.workflow).length;
       const reopenedAfter=reopened.get(item.key);
       return {ref_key:facts.key, fingerprint:hashSecret(JSON.stringify(facts)),
-        evidence:{...item,reopenedAfter,...(item.terminal
+        evidence:{...item,reopenedAfter,...(intake && actionable(item,b) ? {ciPending:now.toISOString()} : {}),...(item.terminal
           ? {lastBlockedAt:Date.parse(item.terminal.closedAt)}
           : blocked || reopenedAfter ? {lastBlockedAt:+now} : {})}};
     });
@@ -127,7 +135,14 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
         verified_at=EXCLUDED.verified_at, changed_at=CASE WHEN o.fingerprint<>EXCLUDED.fingerprint
           OR EXCLUDED.evidence ? 'reopenedAfter'
         THEN EXCLUDED.verified_at ELSE o.changed_at END, fingerprint=EXCLUDED.fingerprint,
-        evidence=EXCLUDED.evidence || CASE
+        evidence=(CASE WHEN (EXCLUDED.evidence ? 'ciPending' OR o.evidence ? 'ciPending')
+          AND EXCLUDED.evidence->>'ci'='failing' AND NOT (EXCLUDED.evidence ? 'terminal')
+          AND EXCLUDED.evidence->>'landed' IS DISTINCT FROM 'true' AND NOT (o.evidence ? 'terminal')
+          AND NOT (EXCLUDED.evidence ? 'reopenedAfter') AND o.evidence->>'ci'='failing'
+          AND o.evidence->>'head'=EXCLUDED.evidence->>'head' AND o.evidence->>'landed' IS DISTINCT FROM 'true'
+        THEN (EXCLUDED.evidence-'ciPending') || CASE WHEN o.evidence ? 'ciPending'
+          THEN jsonb_build_object('ciPending',o.evidence->'ciPending') ELSE '{}'::jsonb END
+        ELSE EXCLUDED.evidence END) || CASE
           WHEN o.evidence ? 'reopenedAfter' AND NOT (EXCLUDED.evidence ? 'reopenedAfter')
             THEN jsonb_build_object('reopenedAfter',o.evidence->'reopenedAfter')
           ELSE '{}'::jsonb END || CASE

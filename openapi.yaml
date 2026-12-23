@@ -176,6 +176,7 @@ paths:
     post:
       operationId: workspaceSkipVoiceStart
       summary: Exchange a WebRTC offer for a Relay agent voice session
+      description: Unknown fields are ignored. An unrecognized or null voice or persona falls back to the default rather than being refused. Each history turn keeps its newest 2000 Unicode code points.
       security: [{bearerAuth: []}]
       requestBody:
         required: true
@@ -187,9 +188,9 @@ paths:
               properties:
                 sdp: {type: string, maxLength: 65536}
                 agent: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'}
-                persona: {type: string, enum: [standard, pirate, noir, hype, narrator]}
-                voice: {type: string, enum: [alloy, ash, ballad, beacon, bossa, cedar, cinder, coral, delta, echo, gleam, marin, meridian, quartz, ripple, sage, shida, shimmer, stone, tempo, verse, vesper, willow]}
-                history: {type: array, maxItems: 20, items: {type: object, required: [role, text], properties: {role: {enum: [user, assistant]}, text: {type: string, maxLength: 2000}}}}
+                persona: {anyOf: [{enum: [standard, pirate, noir, hype, narrator]}, {type: [string, 'null'], description: Any other value falls back to the default}]}
+                voice: {anyOf: [{enum: [alloy, ash, ballad, beacon, bossa, cedar, cinder, coral, delta, echo, gleam, marin, meridian, quartz, ripple, sage, shida, shimmer, stone, tempo, verse, vesper, willow]}, {type: [string, 'null'], description: Any other value falls back to the default}]}
+                history: {type: [array, 'null'], maxItems: 20, items: {type: object, required: [role, text], properties: {role: {enum: [user, assistant]}, text: {type: string, maxLength: 16000}}}}
       responses:
         "201": {description: JSON sessionId, SDP answer and remainingSeconds}
         "429": {description: Concurrent call or monthly voice limit reached}
@@ -2531,6 +2532,37 @@ paths:
       responses:
         "200": { description: "`{ events: [{ viewerUserId, viewerName, subjectUserId, subjectName, days, page, createdAt }] }`" }
         "403": { description: "`forbidden` or `feature_not_enabled`" }
+  /api/v1/organizations/{organizationId}/usage/teams:
+    get:
+      operationId: getOrganizationUsageTeams
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      description: |
+        Owner-only usage per team (docs/usage.md, "Teams"). Requires both
+        `teams` and `usage_people`. Rows are team, crossTeam, noTeam,
+        unattributed and notResolved; their sessions sum to the total. Every
+        served report writes a `usage.teams.viewed` audit row.
+      parameters:
+        - { name: organizationId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: days, in: query, required: false, schema: { type: integer, enum: [7, 30, 90], default: 30 } }
+      responses:
+        "200": { description: "`{ teams: { range, teamAsOf, rows[], total, source, truncated, unavailable } }`" }
+        "400": { description: "`days` is not 7, 30 or 90, or another query parameter was given" }
+        "401": { description: "Authentication required" }
+        "403": { description: "`forbidden` (not an owner) or `feature_not_enabled` (`teams` or `usage_people`)" }
+        "404": { description: "Unknown organization or credential bound to another organization" }
+  /api/v1/organizations/{organizationId}/usage/teams/audit:
+    get:
+      operationId: getOrganizationUsageTeamsAudit
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      description: Owner-only list of the latest 200 Teams usage report views.
+      parameters:
+        - { name: organizationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "`{ events: [{ viewerUserId, viewerName, days, createdAt }] }`" }
+        "400": { description: Any query parameter }
+        "401": { description: "Authentication required" }
+        "403": { description: "`forbidden` or `feature_not_enabled`" }
+        "404": { description: "Unknown organization or credential bound to another organization" }
   /api/v1/organizations/{organizationId}/fleet:
     get:
       operationId: getOrganizationFleet
@@ -6556,7 +6588,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/WorkspacePolicy" }
         "400": { description: "`invalid_policy` (unknown field, section, tier or key; bad type or range; key in both tiers; capture key in defaults; `admin_senders`; non person-only consent key) or malformed If-Match" }
-        "403": { description: "Owner/admin role required, cross-origin cookie request, or `operator_controls_not_entitled`" }
+        "403": { description: "Owner/admin role required, cross-origin cookie request, `operator_controls_not_entitled`, or `operator_organization_only` (periodic_publish_seconds outside the operator organization)" }
         "404": { description: Organization not found }
         "409": { description: "`revision_mismatch`: If-Match is not the current workspace revision" }
     delete:
@@ -7284,6 +7316,18 @@ paths:
         generation timestamp; Control never generates text or supplies defaults.
         The direct read API uses the caller token without login or fallback and
         must attest the authorized workspace in X-Relayhistory-Workspace-Id.
+
+        `title` is the session's cached brief title, read beside the summary
+        from the backend's `GET /v1/sessions/titles?key={source}:{sessionId}`.
+        It is the latest stored brief title whatever that brief's freshness,
+        so it can accompany an `empty` summary and is not guaranteed to
+        reflect the session's latest revisions (it may also be a migrated
+        legacy title). No generation time is available for it. It is `null`
+        when the backend has no title, or does not serve titles for this
+        workspace (501, for example off its titles allowlist) or at all
+        (404); the summary is unaffected. A malformed or unattested titles
+        page fails the request (502), and an unavailable one answers as the
+        summary would (503).
       parameters:
         - name: source
           in: query
@@ -7294,13 +7338,17 @@ paths:
           schema: { type: string, enum: [short], default: short }
       responses:
         "200":
-          description: Recorded summary or explicit empty/unsupported state
+          description: Recorded summary or explicit empty/unsupported state, and the brief title
           content:
             application/json:
               schema:
                 type: object
-                required: [summary]
+                required: [summary, title]
                 properties:
+                  title:
+                    description: Cached brief title (1-90 characters, trimmed); not guaranteed current. Null when none or not served.
+                    type: [string, "null"]
+                    maxLength: 90
                   summary:
                     oneOf:
                       - type: object
@@ -8026,12 +8074,12 @@ paths:
         Control mints a person-bound rth:read token for exactly this {user,
         organization, workspace} (the session-read handoff, cached per caller
         session) and calls the Reader with
-        `GET /v1/session-intel/work-groups?workspace=<resolved id>[&cursor=]`.
+        `GET /v1/session-intel/work-groups?workspace=<resolved id>[&contract=2][&cursor=]`.
         The caller's own bearer never reaches the Reader, and the caller
         never receives a Reader token. Tenancy comes from the resolved
         workspace only: a `workspace` query parameter is ignored. A reply
         without `X-Relayhistory-Workspace-Id` equal to the workspace, or a page
-        that is not contract `session-intel-work-groups/1` for this workspace,
+        that does not match the requested version and resolved workspace,
         is refused as 502, as is one missing `snapshotId`, `asOf`,
         `sourceCoverage`, `groups` or `nextCursor`. There is no fallback to a
         broader read.
@@ -8046,12 +8094,21 @@ paths:
         the `session_access` capability must be on. A direct Reader without
         relaygate and with reader_kind minting disabled can opt in using
         SESSION_READ_DIRECT_WORK_GROUPS=true. This enables only work-group
-        reads and leaves the session_access capability unchanged.
+        reads and leaves the session_access capability unchanged. For a
+        direct Reader, Control checks team sync before the read and again
+        before returning a page. If team sync is active or its setting cannot
+        be verified, both versions return 501 with reason team_scoped_sessions
+        and no page data.
 
         A 200 is the Reader's page as sent. Every error uses
         `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501
         carries a reason. Replies carry Cache-Control: private, no-store.
       parameters:
+        - name: contract
+          in: query
+          required: false
+          description: Omit for v1. Request 2 on every v2 page. Only a first-page 501 with reason param_contract permits a fresh unversioned traversal. Never carry a cursor between versions.
+          schema: { type: string, enum: ["2"] }
         - name: cursor
           in: query
           required: false
@@ -8059,7 +8116,7 @@ paths:
           schema: { type: string, minLength: 1, maxLength: 2048 }
       responses:
         "200":
-          description: One page of work groups, contract `session-intel-work-groups/1`, exactly as the Reader sent it.
+          description: One page of work groups in the requested version, as the Reader sent it.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionIntelWorkGroupsPage" }
@@ -8094,8 +8151,8 @@ paths:
             (`work_group_viewer_scope_unavailable`,
             `work_group_cursor_unavailable`, ...); otherwise it is
             `work_groups_not_configured`, which also answers when this
-            route or the Reader is not configured here or the Reader answers
-            404.
+            route or the Reader is not configured here or a legacy v1 read returns
+            404. For v2, an ambiguous Reader 404 returns 502 upstream_failed.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkGroupsError" }
@@ -9934,6 +9991,43 @@ paths:
       responses:
         "204": { description: Revoked }
         "404": { description: "token_not_found: not the caller's own live relay-node token; not_found: not a gate-only install" }
+  /relay-node/v1/workloads/grant:
+    post:
+      operationId: relayNodeWorkloadGrant
+      tags: [relay-node]
+      summary: Issue a resource-bound WAG for the authenticated node's ready spawn.
+      security: [{ relayNodeBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [worker_id, resource]
+              oneOf:
+                - required: [spawn_id]
+                - required: [invocation_id]
+              additionalProperties: false
+              properties:
+                spawn_id: { type: string, format: uuid }
+                invocation_id: { type: string, description: The authenticated node's invocation ID. }
+                worker_id: { type: string, description: The immutable worker ID bound to the spawn. }
+                resource: { type: string, format: uri }
+      responses:
+        "200":
+          description: Short-lived signed assertion for the configured authorization server.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [assertion, expires_in]
+                properties:
+                  assertion: { type: string }
+                  expires_in: { type: integer, maximum: 120 }
+        "400": { description: Invalid grant request }
+        "401": { $ref: "#/components/responses/RelayNodeTokenInvalid" }
+        "403": { description: Node binding, workload or resource refused }
+        "503": { description: The workload authority is unavailable }
   /relay-node/v1/workspace:
     get:
       operationId: relayNodeWorkspace
@@ -10401,6 +10495,43 @@ paths:
           description: Missing or wrong introspection secret
         "404":
           description: Introspection is not enabled
+  /oauth/workload/token:
+    post:
+      tags: [auth]
+      operationId: exchangeWorkloadAuthorizationGrant
+      security: []
+      description: >
+        Exchanges one signed draft-carleton-workload-authz-grant-02 assertion
+        for a short-lived access token bound to the exact resource URI.
+        Available when a workload authorization authority is configured.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type, assertion, resource]
+              properties:
+                grant_type: { const: "urn:ietf:params:oauth:grant-type:jwt-bearer" }
+                assertion: { type: string, maxLength: 8192 }
+                resource: { type: string, format: uri }
+                scope: { type: string }
+      responses:
+        "200":
+          description: Resource-bound access token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in, scope]
+                properties:
+                  access_token: { type: string, pattern: "^relay_wat_[A-Za-z0-9_-]{43}$" }
+                  token_type: { const: Bearer }
+                  expires_in: { type: integer, minimum: 1, maximum: 120 }
+                  scope: { type: string }
+        "400": { description: OAuth token request or grant refused }
+        "429": { description: Exchange quota exceeded }
+        "503": { description: Authorization authority unavailable }
   /internal/v1/auth/introspect:
     post:
       tags: [internal]
@@ -10481,6 +10612,13 @@ paths:
         and `node_name` of the launch, `scopes` `["relay:agent:enrol"]`,
         `token_id` the credential id, `iat` the mint time and `exp` its expiry
         (10 minutes later).
+
+        Workload access tokens (`relay_wat_`) are accepted only when the WAG
+        authority is configured. Their audience is the exact resource URI.
+        An active answer has principal_type `relay_workload` and carries the
+        issuer, workload subject and spawn plus the bound owner, workspace,
+        agent ID, scopes, and expiry. Workload credentials carry no machine
+        or user session authority.
       requestBody:
         required: true
         content:
@@ -10513,6 +10651,25 @@ paths:
             application/json:
               schema:
                 oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [active, iss, sub, principal_type, owner_id, workspace, relaycast_workspace, relaycast_agent, spawn_id, permission_tier, scopes, aud, exp]
+                    properties:
+                      active: { const: true }
+                      iss: { type: string, format: uri }
+                      sub: { type: string, format: uuid }
+                      principal_type: { const: relay_workload }
+                      owner_id: { type: string, format: uuid }
+                      workspace: { type: string, format: uuid }
+                      relaycast_workspace: { type: string }
+                      relaycast_agent: { type: string }
+                      spawn_id: { type: string, format: uuid }
+                      permission_tier: { type: string }
+                      scopes:
+                        type: array
+                        items: { type: string }
+                      aud: { type: string, format: uri }
+                      exp: { type: integer }
                   - type: object
                     additionalProperties: false
                     required: [active, sub, email, principal_type, agent_name, machine_id, org, workspace, cloud_relay_workspace_id, role, scopes, aud, iat, exp, token_id, capture_policy]
@@ -14633,11 +14790,15 @@ components:
       required: [delegate_agent_id, scopes]
       properties:
         delegate_agent_id: { type: string, minLength: 1, maxLength: 200 }
+        delegate_principal_id:
+          type: string
+          pattern: '^prn_[0-9]{1,20}$'
+          description: Approvers only. Expected Relaycast principal of the owner-bound agent in this workspace. Control verifies the expectation against the live agent record.
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
         kind: { type: string, enum: [delegate, approver] }
-        delegate_address: { type: string, minLength: 3, maxLength: 512, description: "Required for kind approver: the exact address the agent is bound at." }
+        delegate_address: { type: string, minLength: 3, maxLength: 512, description: "Legacy approver pin when delegate_principal_id is omitted. Display only when a principal is supplied." }
         github_logins: { type: array, maxItems: 10, items: { type: string }, description: "Required (at least one) for kind approver; lowercased and deduplicated. An app login may end in [bot]." }
     DelegateGrantPatch:
       type: object
@@ -14733,6 +14894,9 @@ components:
         grant_id: { type: string }
         owner_id: { type: string }
         delegate_agent_id: { type: string }
+        delegate_principal_id:
+          type: [string, "null"]
+          description: Present on approver grants. Existing address-pinned grants return null. This install cannot issue approver grants.
         scopes: { type: array, items: { $ref: "#/components/schemas/DelegationGrantScope" } }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
         expires_at: { type: string, format: date-time }
@@ -15233,16 +15397,22 @@ components:
     SessionIntelWorkGroupsPage:
       type: object
       description: |
-        The sessions pipeline's work-groups page, owned by relayhistory-pipeline
-        (`src/shared/work-groups/work-groups-v1.schema.json`). Control checks
-        only `contract` and `workspace` and passes the rest through unchanged.
+        The sessions pipeline owns work-group projection. Control validates the envelope, workspace and cursor
+        version before forwarding group contents unchanged.
       required: [contract, workspace, snapshotId, asOf, sourceCoverage, groups, nextCursor]
       properties:
-        contract: { type: string, enum: ["session-intel-work-groups/1"] }
+        contract: { type: string, enum: ["session-intel-work-groups/1", "session-intel-work-groups/2"] }
         workspace: { type: string, description: The resolved workspace id. }
         snapshotId: { type: string }
         asOf: { type: string, format: date-time }
         sourceCoverage: { type: array, items: { type: object } }
+        labels:
+          description: Required on v2 pages.
+          type: object
+          required: [state]
+          additionalProperties: false
+          properties:
+            state: { type: string, enum: ["on", "off"] }
         groups: { type: array, items: { type: object } }
         nextCursor: { type: [string, "null"] }
     WorkGroupsError:
@@ -15548,12 +15718,34 @@ components:
       properties:
         locked: { $ref: "#/components/schemas/WorkspacePolicyTier" }
         defaults: { $ref: "#/components/schemas/WorkspacePolicyTier" }
+    WorkspacePolicyCaptureLocked:
+      type: object
+      additionalProperties: false
+      description: >-
+        The capture settings (CaptureSettings) plus the v2-only capture keys. A v2-only
+        key is stored in workspace_settings and never appears in the v1 capture policy,
+        its revision or the upload revision check.
+      properties:
+        sharing_mode: { type: string, enum: [all, new, selected] }
+        upload_control: { type: string, enum: [operator, user] }
+        oops_window_seconds: { type: integer, minimum: 0, maximum: 86400 }
+        user_retroactive_delete: { type: boolean }
+        periodic_publish_seconds:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            v2 only. Seconds Agent Relay Desktop waits between collector passes once
+            active sessions are caught up. Absent is the only "off"; 0 is refused.
+            Writable only in the operator organization (else 403 operator_organization_only);
+            shown on the organization route for it, and not yet served on access/me or the
+            enrollment key exchange (docs/workspace-policy.md, "v2-only capture keys").
     WorkspacePolicyCaptureSection:
       type: object
       additionalProperties: false
       required: [locked, defaults]
       properties:
-        locked: { $ref: "#/components/schemas/CaptureSettings" }
+        locked: { $ref: "#/components/schemas/WorkspacePolicyCaptureLocked" }
         defaults:
           type: object
           additionalProperties: false
@@ -15696,7 +15888,7 @@ components:
               type: object
               additionalProperties: false
               properties:
-                locked: { $ref: "#/components/schemas/CaptureSettings" }
+                locked: { $ref: "#/components/schemas/WorkspacePolicyCaptureLocked" }
                 defaults: { type: object, maxProperties: 0 }
             spawn: { $ref: "#/components/schemas/WorkspacePolicyInputSection" }
             join: { $ref: "#/components/schemas/WorkspacePolicyInputSection" }
@@ -18328,6 +18520,8 @@ components:
           type: integer
           const: 1
           description: A renamed Codex chat may sync one codex_sender beside its original codex registration for the same thread and source. The original remains native authority; DM tools verify the current sender separately.
+        provider_native_session_identity: { type: integer, const: 1 }
+        claude_active_alias: { type: integer, const: 1 }
         claude_session_attestation: { type: integer, const: 1 }
         copilot_session_attestation: { type: integer, const: 1 }
         cursor_session_attestation:
@@ -18372,6 +18566,7 @@ components:
                 properties:
                   kind: { type: string, enum: [codex, codex_sender, grok, pi, claude, copilot, cursor, antigravity, opencode], description: codex_sender is sync-only and requires exactly one codex registration with the same id in this snapshot. It cannot be selected by MCP call metadata. }
                   id: { type: string, description: A UUID, or `ses_...` for opencode. }
+        claude_attestation_version: { type: integer, const: 2 }
         attestation_key:
           type: object
           additionalProperties: false
@@ -18385,6 +18580,7 @@ components:
       required: [synced, identities]
       properties:
         synced: { type: integer }
+        claude_attestation_version: { type: integer, const: 2 }
         skipped:
           type: array
           items:

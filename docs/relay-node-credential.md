@@ -288,3 +288,58 @@ until it re-enrols.
 | 400 `invalid_request` | `nodeToken` is sent (any value), or `nodeName` is missing or malformed |
 | 403 `node_claim_refused` | The node has not enrolled through this relay-control in this workspace, or the caller is not an organization member |
 | 409 `node_claim_refused` | Someone else owns the node, or it is owned through another workspace or relay |
+
+## Workload grant pilot
+
+Gate-only installs with token introspection can configure `RELAY_WAG_CONFIG_FILE`
+to enable a workload authorization server. The file contains one record per
+enabled workspace.
+
+```json
+[
+  {
+    "workspace_id": "00000000-0000-4000-8000-000000000001",
+    "kid": "local-pilot",
+    "signing_key_file": "/path/to/pilot-p256-private-key.pem",
+    "permission_tier": "message",
+    "resources": {
+      "https://relaycast.example.test/v1": ["relay:message:send"]
+    }
+  }
+]
+```
+
+Use a different P-256 key per workspace. `previous_keys` takes prior public
+ES256 JWKs during rotation. Keep private keys in the provisioned local signer
+files. The production key backend is a separate integration.
+
+The node presents its enrolled relay-node credential to
+`POST /relay-node/v1/workloads/grant` with the Control spawn ID or RelayCast
+invocation ID, the immutable worker ID, and the exact resource. Control requires
+a ready spawn bound to this enrollment. The node exchanges the returned
+assertion at `/oauth/workload/token` and keeps both values in the supervisor.
+Scope and ownership come from Control. See the
+[WAG proposal](https://github.com/AgentWorkforce/relay-control/pull/442).
+
+The enrolled node supervisor can request a grant for every eligible worker
+on that enrollment. It must isolate workers and keep the assertion and token
+out of child environments, logs and other workers' requests. Only the
+supervisor can enforce that local process boundary.
+
+Migration 0169 records the node credential row ID, API token ID and enrollment
+time at reservation, even with issuance disabled. These are identifiers, never
+bearer credentials. A missing or ambiguous enrollment leaves the reservation
+ineligible. Re-enrollment, token revocation or expiry invalidates the binding,
+including existing workload tokens. An old spawn cannot be adopted by a new
+enrollment. Relaunch with a new spawn ID after re-enrollment or a worker
+replacement. A changed worker ID on the same spawn cannot inherit the original
+subject or obtain a replacement subject. Pre-migration launches must also
+relaunch before using the pilot.
+
+The initial scope ceiling remains fixed on the subject. Renewal, exchange and
+introspection use its intersection with the current policy for the requested
+resource. Adding an unrelated scope does not change an existing subject's
+ceiling. A permission tier change requires a new launch.
+
+Keep the pilot disabled on shared installations until each resource verifier
+has its own audience-bound introspection credential.

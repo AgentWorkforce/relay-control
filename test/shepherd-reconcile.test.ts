@@ -8,11 +8,11 @@ import { checkpoint, observations, saveBatch } from "../src/shepherd/watch-state
 import { ShepherdReconciler } from "../src/shepherd/reconcile.js";
 import { PGliteDatabase } from "./support/harness.js";
 
-async function enroll(db:PGliteDatabase,repo="org/repo",repoId="45",sub="sub") {
+async function enroll(db:PGliteDatabase,repo="org/repo",repoId="45",sub="sub",agentName="shepherd") {
   const remote = repoId === "45" ? "remote-workspace" : "remote-workspace-" + repoId;
   const org = randomUUID(), client = "mcpc_" + randomUUID(), now = new Date();
   const b = parseShepherds(JSON.stringify([{ workspaceId:randomUUID(), userId:randomUUID(),
-    grantId:randomUUID(), participantId:randomUUID(), identityId:randomUUID(), agentName:"shepherd",
+    grantId:randomUUID(), participantId:randomUUID(), identityId:randomUUID(), agentName,
     agentId:"remote", repo, repoId }]))[0]!;
   await db.query("INSERT INTO users (id,email,name) VALUES ($1,$2,'User')",[b.userId,repoId+"@example.test"]);
   await db.query("INSERT INTO organizations (id,name) VALUES ($1,'Org')",[org]);
@@ -243,4 +243,90 @@ test("a later closure page failure retains earlier evidence without advancing co
   assert.equal(state?.fault,"incomplete_github_read");
   assert.equal((await observations(db,binding,{})).items?.length,1);
   assert.equal((await worker.runOnce(new Date(+now+660_000)))[0]?.queued,0);
+});
+
+test("an intake outage preserves both committed wake counts",async t=>{
+  const db=new PGliteDatabase();
+  t.after(()=>db.close());
+  await migrate(db);
+  const {b}=await enroll(db,"AgentWorkforce/relay-control","1450141592");
+  const binding={...b,mode:"observe" as const,workflow:"pulls" as const,agentName:"gpt-repo-relay-control-shepherd",
+    wakeSubscriptionIds:["sub_"+"a".repeat(32)]};
+  const worker=new ShepherdReconciler(db,[binding],undefined,undefined,b.workspaceId);
+  Object.assign(worker,{sweep:async()=>({health:"ok",queued:1}),poll:async()=>({health:"ok",queued:2})});
+  const outage=t.mock.method(db,"transaction",async()=>{throw new Error("intake unavailable");});
+  assert.deepEqual(await worker.runOnce(),[{health:"sweep_failed",queued:3}]);
+  assert.equal(outage.mock.callCount(),1);
+});
+
+test("the staging reconciler materializes one investigation across repeated failing polls",async t=>{
+  const db=new PGliteDatabase();
+  t.after(()=>db.close());
+  await migrate(db);
+  const sub="sub_"+"a".repeat(32);
+  const {b,now}=await enroll(db,"AgentWorkforce/relay-control","1450141592",sub,"gpt-repo-relay-control-shepherd");
+  const binding={...b,mode:"observe" as const,workflow:"pulls" as const,wakeSubscriptionIds:[sub]};
+  const head="a".repeat(40);
+  const page=(nodes:unknown[])=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});
+  const commit={oid:head,statusCheckRollup:{state:"FAILURE",contexts:page([{context:"lint",state:"FAILURE"}])}};
+  const pull={number:11,state:"OPEN",headRefName:"feature",headRefOid:head,baseRefOid:"b".repeat(40),
+    isDraft:false,mergeStateStatus:"CLEAN",mergeable:"MERGEABLE",reviewDecision:null,
+    commits:{nodes:[{commit}]},reviewRequests:page([]),reviewThreads:page([]),latestOpinionatedReviews:page([])};
+  let open=false;
+  const worker=new ShepherdReconciler(db,[binding],{
+    token:async()=>"test-installation-token",
+    fetchImpl:async (url,init)=>{
+      if(String(url)!=="https://api.github.com/graphql")
+        return Response.json({id:Number(b.repoId),node_id:"node",full_name:b.repo});
+      const nodes=open && !String(init?.body).includes("CLOSED,MERGED")?[pull]:[];
+      return Response.json({data:{node:{id:"node",nameWithOwner:b.repo,newest:{nodes},changes:page(nodes)}}});
+    },
+  },undefined,b.workspaceId);
+  for(const cycle of [0,1,2]){
+    open=cycle>0;
+    assert.equal((await worker.runOnce(new Date(+now+cycle*660000)))[0]?.health,"ok");
+    assert.equal((await db.query("SELECT task_id FROM shepherd_tasks")).rows.length,Number(open));
+  }
+});
+
+test("switching Control to review branches keeps PR checkpoints separate and never treats missing CI as green",async t=>{
+  const db=new PGliteDatabase();
+  t.after(()=>db.close());
+  await migrate(db);
+  const sub="sub_"+"a".repeat(32);
+  const {b,now}=await enroll(db,"AgentWorkforce/relay-control","1450141592",sub,"gpt-repo-relay-control-shepherd");
+  const pulls={...b,workflow:"pulls" as const,wakeSubscriptionIds:[sub]};
+  const branches={...pulls,workflow:"branches" as const};
+  await db.transaction(tx=>saveBatch(tx,pulls,now,{scan:{items:[],errors:[],wrapped:true,next:{}}}));
+  const prior=await checkpoint(db,pulls);
+  assert.ok(prior?.completed_at);
+  assert.equal(await checkpoint(db,branches),undefined);
+  const head="a".repeat(40), base="b".repeat(40);
+  const page=(nodes:unknown[])=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});
+  let failed=false;
+  const worker=new ShepherdReconciler(db,[branches],{
+    token:async()=>"test-installation-token",
+    fetchImpl:async (url,init)=>{
+      if (String(url)!=="https://api.github.com/graphql")
+        return Response.json({id:Number(b.repoId),node_id:"node",full_name:b.repo});
+      assert.doesNotMatch(String(init?.body),/CLOSED,MERGED/);
+      const target={oid:head,statusCheckRollup:failed
+        ? {state:"FAILURE",contexts:page([{context:"test",state:"FAILURE"}])} : null};
+      const compare={baseTarget:{oid:head},headTarget:{oid:base},aheadBy:0,behindBy:1};
+      const nodes=["review/candidate","archive/review/candidate"].map(name=>({prefix:"refs/heads/",name,target,compare}));
+      return Response.json({data:{node:{id:"node",nameWithOwner:b.repo,main:{target:{oid:base}},changes:page(nodes)}}});
+    },
+  },undefined,b.workspaceId);
+  for (const cycle of [0,1,2]) {
+    failed=cycle>0;
+    assert.equal((await worker.runOnce(new Date(+now+cycle*660000)))[0]?.health,"ok");
+    const watch=await observations(db,branches,{});
+    assert.equal(watch.fault,null);
+    assert.equal(watch.items?.length,1);
+    assert.equal(watch.items?.[0]?.ref_key,"branch:review/candidate");
+    assert.deepEqual((await db.query(`SELECT evidence->>'ci' AS ci,evidence->'ready' AS ready
+      FROM shepherd_observations WHERE workflow='branches'`)).rows,[{ci:failed?"failing":"unknown",ready:false}]);
+    assert.equal((await db.query("SELECT task_id FROM shepherd_tasks")).rows.length,Number(failed));
+    assert.deepEqual(await checkpoint(db,pulls),prior);
+  }
 });

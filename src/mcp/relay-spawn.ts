@@ -293,8 +293,14 @@ export function spawnStore(database: { query: SqlExecutor["query"]; transaction<
         }
         const inserted = await tx.query(
           `INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
-             request_hash, agent_name, cli, node_id, state, revision, audit)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, $13::jsonb) RETURNING ${COLUMNS}`,
+             request_hash, agent_name, cli, node_id, state, revision, audit,
+             wag_enrollment_id, wag_node_token_id, wag_enrolled_at)
+           SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, $13::jsonb,
+             CASE WHEN count(*) = 1 THEN min(id::text)::uuid END,
+             CASE WHEN count(*) = 1 THEN min(api_token_id::text)::uuid END,
+             CASE WHEN count(*) = 1 THEN min(enrolled_at) END
+           FROM relay_node_credentials WHERE workspace_id = $2 AND relaycast_node_id = $11
+           RETURNING ${COLUMNS}`,
           [row.id, row.workspaceId, row.userId, row.authorityHash, row.relaycastWorkspaceId, row.actorId, row.idempotencyHash,
             row.requestHash, row.agentName, row.cli, row.nodeId, row.state, JSON.stringify(row.audit)],
         );

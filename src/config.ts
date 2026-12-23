@@ -106,10 +106,24 @@ export type SelfhostConfig = {
   /** Opt in to viewer-bound work groups on a direct Reader without reader_kind. */
   directReaderWorkGroups?: boolean;
   /**
+   * SESSION_READ_API_POINT_SUMMARY_WORKSPACE: one complete workspace UUID
+   * whose native point-summary reads (`GET /v1/sessions/{id}/summary`) use
+   * the read API even with sessionReadMcpReads off. Lowercase; null (unset,
+   * empty or not exactly one UUID) selects nobody. Default null.
+   */
+  sessionReadPointSummaryWorkspace?: string | null;
+  /**
    * SESSION_READ_MINT_INCLUDE_ROLE: send the member's org role in the read API
    * mint/refresh bodies. Default off; enable only after the read API accepts it.
    */
   sessionReadMintIncludeRole?: boolean;
+  /**
+   * SELFHOST_SESSION_READ_TIMEOUT_MS: deadline in ms for each session read
+   * proxied to the read API (GET and POST reads and session access calls),
+   * 1000 to 58000, default 15000. Not used for read token mints or live streams.
+   * Absent means 15000.
+   */
+  sessionReadTimeoutMs?: number;
   /** SESSION_SEARCH_AGENT_TOKENS: read `@name` tokens in search text as agent filters. Default off. */
   sessionSearchAgentTokens?: boolean;
   /** The read API's public origin (equal to sessionReadApi.publicUrl). */
@@ -262,6 +276,14 @@ export type SelfhostConfig = {
    * Absent means false.
    */
   messagingPolicySync?: boolean;
+  /**
+   * SELFHOST_TEAM_SYNC_BACKFILL (docs/team-scoped-sessions.md, "Backfilling
+   * existing workspaces"): turn team sync on, at startup and every 10 minutes,
+   * for each workspace that never chose a session-audience setting (no row).
+   * A workspace with a row, explicit off included, is never changed. Runs only
+   * where per-session access is configured. Default false. Absent means false.
+   */
+  teamSyncBackfill?: boolean;
   /**
    * SELFHOST_IMAGE_VERSION: the image tag, set by the image (Dockerfile).
    * Null when run from source. Shown by GET /cloud/api/health and telemetry.
@@ -686,8 +708,10 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     sessionReadMcpReads: loadSessionReadMcpReads(env),
     sessionAudience: loadSessionAudienceConfig(env),
     directReaderWorkGroups: env.SESSION_READ_DIRECT_WORK_GROUPS?.trim() === "true",
+    sessionReadPointSummaryWorkspace: loadSessionReadPointSummaryWorkspace(env),
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
+    sessionReadTimeoutMs: loadSessionReadTimeoutMs(env),
     ...introspection,
     shepherdHistoryRequiresMTLS: env.RELAYCONTROL_INTROSPECTION_CLIENT_CA_FILE !== undefined,
     shepherdHistorySecrets: mcpOAuth?.shepherds?.some(binding => binding.historySync)
@@ -713,6 +737,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     spawnMemoryPolicy: loadSpawnMemoryPolicy(env),
     enrollmentSelfRenewal: loadEnrollmentSelfRenewal(env),
     messagingPolicySync: loadMessagingPolicySync(env),
+    teamSyncBackfill: loadTeamSyncBackfill(env),
     imageVersion: env.SELFHOST_IMAGE_VERSION?.trim() || null,
     port: boundedPort(env.PORT),
     host: env.HOST?.trim() || "0.0.0.0",
@@ -746,6 +771,18 @@ function loadSessionSearchAgentTokens(env: Env): boolean {
   if (!value || value === "false") return false;
   if (value !== "true") throw new Error("SESSION_SEARCH_AGENT_TOKENS must be true or false");
   return true;
+}
+
+export const DEFAULT_SESSION_READ_TIMEOUT_MS = 15_000;
+
+function loadSessionReadTimeoutMs(env: Env): number {
+  const raw = env.SELFHOST_SESSION_READ_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_SESSION_READ_TIMEOUT_MS;
+  const value = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isInteger(value) || value < 1_000 || value > 58_000) {
+    throw new Error("SELFHOST_SESSION_READ_TIMEOUT_MS must be an integer from 1000 to 58000");
+  }
+  return value;
 }
 
 function loadSessionReadMintIncludeRole(env: Env): boolean {
@@ -818,6 +855,23 @@ export function loadSessionAudienceConfig(env: Env): SessionAudienceConfig | nul
       ? { secret: secrets.get("SESSION_CREATED_INTAKE_SECRET")!, defaultsSecret: secrets.get("RELAYGATE_SESSION_DEFAULTS_SECRET")! }
       : null,
   };
+}
+
+const WORKSPACE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Exactly one workspace, or nobody. The trimmed value must be one complete
+ * UUID (compared in lowercase, the form workspace ids are stored in); an
+ * empty, malformed, wildcard, prefix or comma-separated value selects no
+ * workspace, leaving every read on today's single-reader selection. A set
+ * but unusable value logs one warning that never includes the value.
+ */
+export function loadSessionReadPointSummaryWorkspace(env: Env, warn: (message: string) => void = console.warn): string | null {
+  const value = env.SESSION_READ_API_POINT_SUMMARY_WORKSPACE?.trim().toLowerCase() ?? "";
+  if (WORKSPACE_UUID.test(value)) return value;
+  // One startup warning for a set but unusable value; the value is never echoed.
+  if (value) warn("[selfhost-api] SESSION_READ_API_POINT_SUMMARY_WORKSPACE is not one complete workspace UUID; no workspace is selected");
+  return null;
 }
 
 function loadSessionErasureApiConfig(env: Env): SelfhostConfig["sessionErasureApi"] {
@@ -1656,6 +1710,17 @@ export function loadMessagingPolicySync(env: Env = process.env): boolean {
   if (!readSecret(env, "RELAYCAST_INTERNAL_SECRET")) {
     throw new Error("SELFHOST_MESSAGING_POLICY_SYNC=true needs RELAYCAST_INTERNAL_SECRET");
   }
+  return true;
+}
+
+/**
+ * SELFHOST_TEAM_SYNC_BACKFILL: unset, blank or `false`: false (nothing is
+ * backfilled); `true`: the backfill runs. Anything else refuses startup.
+ */
+export function loadTeamSyncBackfill(env: Env = process.env): boolean {
+  const value = env.SELFHOST_TEAM_SYNC_BACKFILL?.trim();
+  if (!value || value === "false") return false;
+  if (value !== "true") throw new Error("SELFHOST_TEAM_SYNC_BACKFILL must be true or false");
   return true;
 }
 

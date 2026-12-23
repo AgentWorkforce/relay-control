@@ -1,3 +1,6 @@
+import { pinnedSubscription } from "./subscription.js";
+import { assignWorker } from "./assignment.js";
+import { drainCiFailures,eligibleIntake } from "./ci-intake.js";
 import { scanClosures, type ClosureBatch } from "./closures.js";
 import { pilotOpen } from "./worker-pilot.js";
 import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "../mcp/chatgpt-events/workspace.js";
@@ -8,45 +11,17 @@ import { scanGithub, type WatchScan } from "./watch.js";
 import type { TaskGithub } from "../mcp/relay-task-github.js";
 import { hashSecret } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
-import { hasOtherSenderFilter, SHEPHERD_DELIVERY_ALERT_MS, shepherdWakeData } from "../mcp/chatgpt-events/protocol.js";
+import { SHEPHERD_DELIVERY_ALERT_MS, shepherdWakeData } from "../mcp/chatgpt-events/protocol.js";
 import { providerAllowed, relayEvent } from "../mcp/chatgpt-events/service.js";
 import type { ShepherdBinding } from "./bindings.js";
 import { deliverFollowUp, type FollowUpTransport } from "./follow-up.js";
-import { sweepLedger, type FollowUp } from "./ledger.js";
+import { pendingAssignments, sweepLedger, type FollowUp } from "./ledger.js";
 
 const PERIOD = 10 * 60_000;
-type Health = "ok" | "subscription_unavailable" | "delivery_failed" | "wake_stalled" | "sweep_failed";
+type Health = "ok" | "writer_fenced" | "subscription_unavailable" | "delivery_failed" | "wake_stalled" | "sweep_failed";
 type Result = { health: Health; queued: number };
 
-async function pinnedSubscription(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
-  // Serialize with subscription handover and grant revocation before taking
-  // the ledger's workspace lock. Never fall back to the default participant.
-  const grant = await tx.query(`SELECT id FROM mcp_oauth_grants WHERE id=$1 AND workspace_id=$2 AND user_id=$3
-    AND revoked_at IS NULL AND chatgpt_events AND scopes @> ARRAY['relay:events','relay:mcp']::text[] FOR UPDATE`,
-  [b.grantId, b.workspaceId, b.userId]);
-  if (!grant.rows.length) return;
-  const subscriptions = await tx.query<{id: string; sender_filter: string | null}>(`
-    SELECT s.id,s.sender_filter FROM mcp_chat_event_subscriptions s
-    JOIN mcp_oauth_grants g ON g.id=s.grant_id
-    JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
-    JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.role <> 'guest'
-    JOIN hosted_relay_participants p ON p.id=s.participant_id AND p.workspace_id=w.id AND p.user_id=g.user_id
-      AND p.relaycast_workspace_id=w.relaycast_workspace_id AND p.agent_name=s.agent_name AND p.chat_grant_id=g.id
-    JOIN mcp_chat_identities i ON i.id=s.chat_identity_id AND i.grant_id=g.id AND i.participant_id=p.id
-    WHERE g.id=$1 AND p.id=$2 AND i.id=$3 AND p.agent_name=$4 AND p.agent_remote_id=$5
-      AND nullif(btrim(s.relay_workspace_id),'')=nullif(btrim(w.relaycast_workspace_id),'')
-      AND s.event_name='relay.message' AND s.status='active' AND NOT s.retired AND s.refresh_before>$6
-    FOR SHARE OF s,p,i,m,w`, [b.grantId, b.participantId, b.identityId, b.agentName, b.agentId, now]);
-  const sub = subscriptions.rows[0];
-  if (!sub || subscriptions.rows.length !== 1 || hasOtherSenderFilter(sub.sender_filter, b.agentName)) return;
-
-  // A replacement callback needs explicit enrollment before advancing
-  // checkpoints or recording that a missed delivery has been reported.
-  if (b.wakeSubscriptionIds && !b.wakeSubscriptionIds.includes(sub.id)) return;
-  return sub.id;
-}
-
-async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:WatchBatch, targets?:FollowUp[]): Promise<Result> {
+async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:WatchBatch, targets?:FollowUp[], recoveryCursor?:{after?:string}): Promise<Result> {
   const subscriptionId = await pinnedSubscription(tx,b,now);
   if (!subscriptionId) return { health: "subscription_unavailable", queued: 0 };
   const failed = (await tx.query<{id:string; name:string; data:Record<string,unknown>; arguments:Record<string,unknown>}>(`
@@ -57,6 +32,9 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
     WHERE e.grant_id=$1 AND e.participant_id=$2 AND s.grant_id=$1 AND s.participant_id=$2
       AND ${READABLE_EVENT_WORKSPACE} AND ${RELAY_WAKE_ALLOWED}
       AND s.chat_identity_id=$3 AND s.status='active' AND NOT s.retired AND s.refresh_before>$4
+      -- Intentionally suppressed callbacks retain a terminal marker for
+      -- retry isolation. Never let them consume the 50-slot alert window.
+      AND d.disposition IS DISTINCT FROM 'coalesced_pr_edit'
       AND (d.status='failed' OR (d.status IN ('pending','sending') AND failure.first_failed_at <= $5
         AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)))
       AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries other
@@ -86,7 +64,8 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
   }
   const canContact = targets && (b.mode === "lead" || pilotOpen(b,now)) && b.wakeSubscriptionIds?.includes(subscriptionId)
     && await replyPreference(tx, b.grantId, b.participantId) === "workspace";
-  const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined);
+  const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined, recoveryCursor);
+  if (sweep.fenced) return {health:"writer_fenced",queued:0};
   if (sweep.items.length) {
     await enqueue([Math.floor(now.getTime()/PERIOD),sweep.items], sweep.items.length, sweep);
   }
@@ -109,12 +88,14 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
 }
 
 export class ShepherdReconciler {
+  private readonly assignmentAfter = new WeakMap<ShepherdBinding,string>();
+  private readonly recoveryAfter = new WeakMap<ShepherdBinding,string>();
   private timer?: ReturnType<typeof setTimeout>;
   private active?: Promise<void>;
   private readonly controller = new AbortController();
 
   constructor(private readonly database: Database, private readonly bindings: readonly ShepherdBinding[],
-    private readonly github?:TaskGithub | ShepherdGithub, private readonly transport?:FollowUpTransport) {}
+    private readonly github?:TaskGithub | ShepherdGithub, private readonly transport?:FollowUpTransport, private readonly stagingCiIntake?:string) {}
 
   private async poll(b:ShepherdBinding, at:Date, cycleStartedAt:Date): Promise<Result | undefined> {
     const github=typeof this.github === "function" ? this.github(b) : this.github;
@@ -170,22 +151,49 @@ export class ShepherdReconciler {
     // A reminder may become due while scanning GitHub. Both passes must
     // collect and deliver due targets before advancing to another cycle.
     const checkedAt=new Date(Math.max(+at,Date.now()));
-    return this.sweep(b,checkedAt,undefined,{prior,scan,closures,startedAt:at,cycleStartedAt});
+    return this.sweep(b,checkedAt,undefined,{prior,scan,closures,startedAt:at,cycleStartedAt,stagingCiIntake:this.stagingCiIntake});
   }
 
   private async sweep(binding:ShepherdBinding, at:Date, now?:Date, batch?:WatchBatch):Promise<Result> {
     const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10_000)]);
     const targets: FollowUp[] | undefined = this.transport && (binding.mode === "lead" || pilotOpen(binding,at)) &&
       binding.wakeSubscriptionIds?.length ? [] : undefined;
-    const result=await this.database.transaction(tx => reconcile(tx, binding, at, batch, targets), signal);
-    if (this.transport && targets) for (const item of targets) {
-      if (signal.aborted) { result.health = "sweep_failed"; break; }
-      try {
-        await deliverFollowUp(this.database, this.transport, binding, item, pinnedSubscription, signal, now);
-      } catch {
-        result.health = "sweep_failed";
+    const cursor = {after:this.recoveryAfter.get(binding)};
+    const result=await this.database.transaction(tx => reconcile(tx, binding, at, batch, targets, cursor), signal);
+    const transport = this.transport;
+    if (!transport || !targets) return result;
+    // Independent budgets. Slow receipt lookups must never consume the send window.
+    for (const recovering of [false,true]) {
+      const budget = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10_000)]);
+      for (const item of targets) {
+        if (Boolean(item.recovery) !== recovering) continue;
+        if (budget.aborted) { result.health = "sweep_failed"; break; }
+        // Even a failed attempt yields its place. On timeout resume immediately
+        // after the last attempted task, not after the entire selected page.
+        if (recovering) this.recoveryAfter.set(binding,item.taskId);
+        try {
+          await deliverFollowUp(this.database, transport, binding, item, pinnedSubscription, budget, now);
+        } catch {
+          result.health = "sweep_failed";
+        }
       }
     }
+    if (!batch && binding.writerEpoch && binding.assignmentWorkers?.length && result.health !== "subscription_unavailable") {
+      // Recovery never sends. A frozen writer may finish previously admitted work.
+      const budget = AbortSignal.any([this.controller.signal,AbortSignal.timeout(10_000)]);
+      const pending = await this.database.transaction(tx =>
+        pendingAssignments(tx,binding,at,this.assignmentAfter.get(binding)),budget);
+      for (const task of pending) {
+        if (budget.aborted) { result.health = "sweep_failed"; break; }
+        this.assignmentAfter.set(binding,task.taskId);
+        try {
+          const recovered = await assignWorker(this.database,transport,binding,task,work =>
+            this.database.transaction(tx=>work(tx,now ?? new Date()),budget),budget);
+          if ("error" in recovered) result.health = "sweep_failed";
+        } catch { result.health = "sweep_failed"; }
+      }
+    }
+    if (cursor.after && !targets.some(item => item.recovery)) this.recoveryAfter.set(binding,cursor.after);
     return result;
   }
 
@@ -200,12 +208,18 @@ export class ShepherdReconciler {
       try {
         const at=now??new Date();
         const result=await this.sweep(binding,at,now);
-        if(result.health!=="subscription_unavailable") {
+        if(result.health!=="subscription_unavailable" && result.health!=="writer_fenced") {
           try {
             const polled=await this.poll(binding,at,cycleStartedAt);
             if(polled) {
               result.queued+=polled.queued;
               if(polled.health!=="ok") result.health=polled.health;
+            }
+            if(eligibleIntake(binding,this.stagingCiIntake)) {
+              const current=now??new Date();
+              await this.database.transaction(async tx=>{
+                if(await pinnedSubscription(tx,binding,current))await drainCiFailures(tx,binding,current,this.stagingCiIntake);
+              },AbortSignal.any([this.controller.signal,AbortSignal.timeout(10_000)]));
             }
           } catch {
             // The ledger transaction above already committed its deliveries.

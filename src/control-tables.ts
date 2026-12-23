@@ -161,6 +161,8 @@ export const CONTROL_TABLES: readonly string[] = [
   "shepherd_wake_sessions",
   "shepherd_claims",
   "shepherd_memories",
+  "relay_workload_access",
+  "relay_workloads",
   "relaycast_rekey_backups",
   "remote_agent_connections",
   "replica_deliveries",
@@ -244,4 +246,7 @@ export const CONTROL_SEQUENCES: readonly string[] = [
 export const OWNER_ONLY_TABLES: readonly string[] = [
   // scripts/cloud-import: the Cloud identity import ledger (0063).
   "cloud_import_ledger",
+  // Inert shepherd ownership rehearsal (0167). No runtime access.
+  "shepherd_writers",
+  "shepherd_effects",
 ];

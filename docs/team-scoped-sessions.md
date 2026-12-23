@@ -4,8 +4,9 @@ Who may read a session, by team. Design sees Design's sessions and Finance
 sees Finance's; one person can be in several teams. **Team sync** is on for
 every workspace created from now on where relaygate serves per-session
 access, and off for a workspace made before it until an operator, owner or
-admin turns it on
-([Team sync is on for new workspaces](#team-sync-is-on-for-new-workspaces)).
+admin turns it on, or a deployment opts in to the backfill
+([Team sync is on for new workspaces](#team-sync-is-on-for-new-workspaces),
+[Backfilling existing workspaces](#backfilling-existing-workspaces)).
 
 - **Roles** (owner, admin, member, guest) decide what a person may do.
   **Directory groups** and explicit grants decide what they may read.
@@ -91,7 +92,8 @@ without anyone turning anything on.
   (`no_setting_history`). Nothing is inferred from a missing row and no
   history is backfilled, so no session accepted before the switch is ever
   widened. Changing only `defaultAudience` on such a workspace writes its row
-  with team sync still off.
+  with team sync still off. A deployment with `SELFHOST_TEAM_SYNC_BACKFILL=true`
+  switches such workspaces on ([Backfilling existing workspaces](#backfilling-existing-workspaces)).
 - The column default stays `false` (migration 0140) and no migration changes
   it: a row written by anything other than workspace creation, such as an
   import or a hand-written insert, must say team sync on to get it.
@@ -130,6 +132,53 @@ curl -sS -X PATCH "$CONTROL_URL/api/v1/workspaces/$WORKSPACE_ID/session-audience
   person sets its audience.
 - `GET` the same path first to see the current setting. Undo with
   `{"teamSync": false}`, which retires the synced groups (fail closed).
+
+### Backfilling existing workspaces
+
+`SELFHOST_TEAM_SYNC_BACKFILL=true` does the PATCH above for every workspace
+that never chose, so an operator need not switch them one at a time. It is
+off by default, and set per deployment: staging may turn it on while
+production stays off until it is approved separately. It is not a migration.
+
+- Only a workspace with **no** `workspace_session_audience` row (one made
+  before team sync was on by default, or by an import) is switched. A
+  workspace with a row is never changed: explicit `teamSync: false`, a row
+  written only to change `defaultAudience` (sync still off), and explicit
+  `teamSync: true` all stay as they are.
+- Each switch is `setWorkspaceAudienceSettings(..., { teamSync: true })`
+  written only if no row is there (`onlyIfUnset`, one `ON CONFLICT DO NOTHING`
+  insert), so an owner's PATCH committed or still in flight always wins. The
+  row gets `team_sync = true` and `default_audience = 'single_team'`, the same
+  as a new workspace. Its history trigger records the switch at that instant,
+  and the directory is then synced at once, as the PATCH does (a failed sync
+  is logged; the renewal syncs every team-synced workspace anyway).
+- Turning it on hides nothing. A session accepted before the switch keeps its
+  as-of decision (private, `no_setting_history`) and whatever audience its
+  owner set. Sessions accepted afterwards get the `single_team` default
+  (with `SESSION_CREATED_INTAKE_ENABLED`): a person in exactly one team, that
+  team; in several, private; in none, the whole workspace; a guest, private.
+  A switched workspace also gets what team sync means for access changes
+  (an installation access admin may only narrow; resets are refused).
+- It runs at startup and every 10 minutes on each replica, in batches of 50
+  workspaces (at most 20 batches a pass; the next pass goes on). Each batch
+  is one short transaction under a non-blocking advisory lock
+  (`pg_try_advisory_xact_lock`): one replica writes a batch at a time, and a
+  replica that finds the lock held ends its pass. It takes the workspace rows
+  `FOR KEY SHARE SKIP LOCKED`, so a workspace being deleted is skipped and a
+  deleted one is gone, then the settings row; it touches no membership row,
+  so it keeps the [messaging scope](messaging-scope.md) lock order. Once
+  every workspace has a row, a pass is a single read.
+- Each pass that switched something, and the first, logs
+  `[session-audience] team-sync backfill` with `actor: "system:team-sync-backfill"`,
+  `switched` (the count), `syncFailed`, `busy` and `more`. The PATCH writes no
+  audit row (the history row is its record), and neither does the backfill.
+- It runs only where per-session access is configured
+  (`sessionAccessConfigured`, as for new workspaces). Set without it, it logs
+  `[session-audience] team-sync backfill not started` and writes nothing:
+  there a direct Reader refuses team-scoped workspaces.
+- Turning the flag off stops further switches; it does not turn anything back
+  off. Undo a workspace with the PATCH `{"teamSync": false}`, which is then a
+  row the backfill never touches again.
 
 ## Audiences
 

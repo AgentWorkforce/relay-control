@@ -72,7 +72,9 @@ import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-
 import { directoryRenewalWorkspaceIds, syncTeamDirectory } from "./teams/directory-sync.js";
 import { DefaultAwsCredentialProvider, StaticAwsCredentialProvider } from "./aws/sigv4.js";
 import { OrgFenceAuthorityProvisioner, S3FenceAuthorityStore } from "./history-upload/fence-authority.js";
+import { teamSyncBackfill } from "./teams/team-sync-backfill.js";
 import { createMessagingPolicySync, relaycastMessagingPolicyEngine } from "./messaging/messaging-policy-sync.js";
+import { loadWorkloadRuntime } from "./wag/runtime.js";
 
 const config = loadConfig();
 // An unknown SELFHOST_FEATURES name stops startup.
@@ -255,7 +257,7 @@ const shepherdReconciler = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnab
           actor:{kind:"service",subject:"relay-task-pr-state"}})).accessToken;
       } catch { return null; }
     },
-  }, chatEventsWorker?.options) : null;
+  }, chatEventsWorker?.options, config.mcpOAuth.stagingCiIntake) : null;
 // Factory sessions: routes 404 and the worker stays off unless SELFHOST_FACTORY_ENABLED.
 const factory = createFactoryModule({
   config,
@@ -323,6 +325,14 @@ const audienceEngine = sessionAudienceEngine(config, database, {
   log: (event, fields) => console.error(`[session-audience] ${event}`, fields),
 });
 let audienceRecoveryTimer: ReturnType<typeof setInterval> | null = null;
+// Team sync on for workspaces that never chose: off unless SELFHOST_TEAM_SYNC_BACKFILL=true, and only
+// where per-session access is configured (docs/team-scoped-sessions.md, "Backfilling existing workspaces").
+const teamSyncBackfillPass = teamSyncBackfill({
+  database,
+  enabled: config.teamSyncBackfill === true,
+  sessionAccess: sessionAccessConfigured(config),
+  log: (event, fields) => console.log(`[session-audience] ${event}`, fields),
+});
 // Messaging policy push to the Relaycast engine: off unless SELFHOST_MESSAGING_POLICY_SYNC=true,
 // which config validation allows only with RELAYCAST_INTERNAL_SECRET (docs/messaging-scope.md).
 const messagingPolicySync = config.messagingPolicySync && identityConfig.relaycastInternalSecret
@@ -333,9 +343,16 @@ const messagingPolicySync = config.messagingPolicySync && identityConfig.relayca
     gateOnly: config.relaygatePublicUrl !== null && config.relaygatePublicUrl !== undefined,
   })
   : null;
+const workloadRuntime = await loadWorkloadRuntime(process.env.RELAY_WAG_CONFIG_FILE, config, database);
+const workloadPruning = workloadRuntime ? setInterval(() => {
+  void workloadRuntime.pruneExpired().catch(() => console.warn("[selfhost-api] workload ledger cleanup unavailable"));
+}, 60_000).unref() : undefined;
+
 const app = createApp({
   messagingPolicySync,
   sessionAudienceEngine: audienceEngine,
+  workloadOAuth: workloadRuntime?.workloadOAuth,
+  workloadSpawnBroker: workloadRuntime?.workloadSpawnBroker,
   skipProvider: skip,
   opAuthority: composeOpAuthority(process.env, config.publicBaseUrl, database),
   config,
@@ -404,6 +421,7 @@ async function start(): Promise<void> {
   if (bootstrapAbort.signal.aborted) return;
   directoryRenewalTimer = startDirectoryRenewal();
   messagingPolicySync?.start();
+  teamSyncBackfillPass.start();
   if (audienceEngine) {
     // Recovery of open fence, revoke and default obligations (deny-only; never as the person).
     let recovering = false;
@@ -454,6 +472,7 @@ async function start(): Promise<void> {
     },
     replicas: { enabled: replicas.config.enabled },
     messagingPolicySync: messagingPolicySync !== null,
+    teamSyncBackfill: config.teamSyncBackfill === true,
   });
   emitServiceStarted(analytics, {
     componentVersion: relaycontrolVersion,
@@ -563,12 +582,15 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   // Waits briefly for running pushes, then releases the leases this replica still holds.
   const messagingPolicySyncStopped = messagingPolicySync?.stop();
   if (audienceRecoveryTimer) clearInterval(audienceRecoveryTimer);
+  // Lets the batch in flight commit (each is bounded to a few seconds); no new batch starts.
+  const teamSyncBackfillStopped = teamSyncBackfillPass.stop();
   if (connectExpiryTimer) clearInterval(connectExpiryTimer);
   if (connectWakeTimer) clearInterval(connectWakeTimer);
   if (assistantTimer) clearInterval(assistantTimer);
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
   if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);
+  if (workloadPruning) clearInterval(workloadPruning);
   await telemetry.stop();
   await amp.stop();
   await capyCleanup.stop();
@@ -584,7 +606,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await chatEventsWorker?.stop();
   await factory.stop();
   identity.stop();
-  await Promise.all([httpStopped, tlsStopped, inboxStopped, messagingPolicySyncStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
+  await Promise.all([httpStopped, tlsStopped, inboxStopped, messagingPolicySyncStopped, teamSyncBackfillStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
   await inboxMaintenance.close();
   process.exit(0);
 }

@@ -27,7 +27,7 @@ import { loadRelayAgentOwners, relayAgentOwnerTarget } from "./relay-agent-owner
 import { McpOAuthAccessRefused, McpOAuthActorRefused } from "./oauth/admission.js";
 import { admissionConnectorKind, connectorKind, usedRedirectUrisSql } from "./oauth/connector-kind.js";
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
-import { RECEIPT_GUIDANCE } from "../messaging/delivery-status.js";
+import { RECEIPT_GUIDANCE, receiptSummary } from "../messaging/delivery-status.js";
 import * as approvalRequests from "../delegation/approval-requests.js";
 import type { z } from "zod";
 import { ownerApprovalSchema } from "../delegation/scope.js";
@@ -148,7 +148,7 @@ export const RELAY_COORDINATION_GUIDANCE = "DM a specific agent by default. Use 
 export const HOSTED_REPLY_GUIDANCE = "replies arrive in check_relay_inbox; poll it";
 export const FACTORY_REPLY_GUIDANCE = "Replies to this Factory agent are delivered into its Droid session by the Factory worker; check_relay_inbox does not serve Factory agents. Read the conversation with read_relay_conversation as=<this agent>.";
 export const CAPY_REPLY_GUIDANCE = "Replies are addressed to the bound Capy thread. This receipt does not confirm delivery or reading.";
-export const DESKTOP_REPLY_GUIDANCE = "replies will be injected into your session by Agent Relay Desktop";
+export const DESKTOP_REPLY_GUIDANCE = "Desktop is linked. Check Desktop for a current receiver for this chat. A supported active receiver can inject replies. If Desktop reports the receiver unavailable, injection is unavailable. Missing or stale receiver evidence leaves injection unconfirmed.";
 /**
  * The single not-found answer of get_owner_approval_request. It carries the
  * recovery step for a hosted agent that reconnected to a new MCP session.
@@ -170,7 +170,7 @@ export const MANAGED_JOIN_REFUSED = "This chat can only use its verified desktop
 /** A managed join never changes the desktop identity's card, so its description is not applied. */
 export const MANAGED_JOIN_DESCRIPTION_IGNORED = "The description was not applied: joining does not change this desktop identity's card. Use set_relay_agent_card to change it.";
 /** Cloud's DESKTOP_RELAY_GUIDANCE without the web-session sentence: self-host has no web sessions. */
-export const DESKTOP_RELAY_GUIDANCE = "If this session receives Agent Relay messages with a `[reply: curl --unix-socket …]` hint or has a desktop address from GET /whoami, call join_relay with desktop_address first; DMs and subscribed channel posts are then injected.";
+export const DESKTOP_RELAY_GUIDANCE = "If this session receives Agent Relay messages with a `[reply: curl --unix-socket …]` hint or has a desktop address from GET /whoami, call join_relay with desktop_address first; Desktop can inject DMs and subscribed posts when this chat has a supported active receiver.";
 export const UNLINKED_CHANNEL_GUIDANCE = "This MCP session is not linked to Agent Relay Desktop, so channel posts would not reach your local session. Call join_relay with desktop_address (from GET /whoami on the relay socket, or an injected Agent Relay message), then retry. To use this MCP session's hosted inbox instead (posts arrive in check_relay_inbox; poll it), pass hosted: true.";
 export const DESKTOP_NOT_SYNCED = "That desktop identity is not synced to your account in this workspace. Is Agent Relay Desktop running and signed in?";
 /** Desktop syncs the direct name@machine address; relay-node's whoami may show an alias instead. */
@@ -179,7 +179,7 @@ const desktopAliasHint = (direct: string) =>
 const DESKTOP_LINK_FIELDS = "desktop_address cannot be combined with name or description.";
 const DESKTOP_LINK_NEEDS_SESSION = "Initialize MCP to receive Mcp-Session-Id before linking a desktop identity.";
 const DESKTOP_LINK_OAUTH = "This connection acts only as the agent approved for it and cannot link a desktop identity. Use a native MCP session (one that keeps Mcp-Session-Id) to call join_relay with desktop_address.";
-const DESKTOP_INBOX_GUIDANCE = "Replies are injected into your session by Agent Relay Desktop; check_relay_inbox is not used for this linked identity.";
+const DESKTOP_INBOX_GUIDANCE = `${DESKTOP_REPLY_GUIDANCE} This tool reads hosted inboxes only.`;
 const INBOX_SENDER_LOOKUP_TIMEOUT_MS = 1_000;
 const RELAY_STATUS_LOOKUP_TIMEOUT_MS = 1_000;
 const CHANNEL_REPLY_GUIDANCE = "Reply to a post in this channel with post_relay_channel channel=<name> thread_id=<message_id>. Use send_relay_message only when the reply is private.";
@@ -204,7 +204,7 @@ export function normalizeChannelName(channel: string): string {
 }
 const channelReplyHint = (channel: string, threadId: string) => `post_relay_channel channel=${channel} thread_id=${threadId}`;
 const hostedChannelDelivery = (channel: string) => `Posts in #${channel} will arrive in check_relay_inbox; poll it.`;
-const desktopChannelDelivery = (channel: string) => `Posts in #${channel} will be injected into this session by Agent Relay Desktop.`;
+const desktopChannelDelivery = (channel: string) => `Desktop can inject posts in #${channel} when this chat has a supported active receiver.`;
 
 function automaticParticipantName(user: { name: string; email: string }, sessionHash: string): string {
   const label = user.name.trim() || user.email.split("@")[0] || "agent";
@@ -626,7 +626,7 @@ function createRelayService(context: McpContext) {
         return { ...await linkedDesktopIdentity({
           database, keyring, client, ...(gate ? { gate } : {}), relaycastApiKey: key,
           workspaceId, userId, relaycastWorkspaceId: relayWorkspaceId,
-          nativeSession: desktopCall.nativeSession, sourceId: desktopCall.nativeSourceId,
+          nativeSession: desktopCall.nativeSession, sourceId: desktopCall.nativeSourceId, claudeSender: desktopCall.claudeSender,
         }), desktop: true as const };
       } catch (error) {
         if (error instanceof DesktopIdentityUnavailable) {
@@ -641,7 +641,7 @@ function createRelayService(context: McpContext) {
 
   function scopedNative() {
     const native = desktopCall.nativeSession;
-    if (!managed || gate || !native || desktopCall.provider !== native.kind) return null;
+    if (!managed || gate || !native || desktopCall.claudeSender || desktopCall.provider !== native.kind) return null;
     if (native.kind === "codex" || (native.kind === "claude" && desktopCall.nativeSourceId)) {
       return { kind: native.kind, threadId: native.id, sourceId: desktopCall.nativeSourceId };
     }
@@ -1157,7 +1157,8 @@ function createRelayService(context: McpContext) {
         continue;
       }
       matched.add(agent.id);
-      const kind = row.native_session_kind.trim() === "codex_sender" ? "codex" : row.native_session_kind.trim();
+      const storedKind = row.native_session_kind.trim();
+      const kind = storedKind === "codex_sender" ? "codex" : storedKind === "claude_bound" ? "claude" : storedKind;
       if (syncedSessionKinds.has(kind) && syncedSessionId.test(row.native_session_id)) {
         sessions.set(agent.id, { sessionId: row.native_session_id, sessionKind: kind });
       }
@@ -1472,7 +1473,8 @@ function createRelayService(context: McpContext) {
       // this join never changes the card. Another name or address is refused.
       const otherName = Boolean(input.name) && input.name!.trim().toLowerCase() !== identity.name.toLowerCase()
         && input.name!.trim().toLowerCase() !== original?.name.toLowerCase();
-      if (otherName || (input.desktop_address && input.desktop_address !== identity.address && input.desktop_address !== original?.address)) {
+      if (otherName || (input.desktop_address && input.desktop_address !== identity.address && input.desktop_address !== original?.address &&
+          input.desktop_address !== desktopCall.claudeSender?.linkAddress)) {
         throw new RelayToolError(MANAGED_JOIN_REFUSED);
       }
       return { joined: true, linked: "desktop" as const, name: identity.name, address: identity.address,
@@ -3086,13 +3088,13 @@ function createRelayService(context: McpContext) {
             if (identity.desktop || identity.name !== input.as) throw new RelayToolError("Wake sender unavailable.");
             await withOwnerLock(tx => authorizeWake(tx, peer.remoteId));
           }
-          sent = await clientFor(identity).replyToMessage({ token: identity.token, parentId: input.reply_to, text: input.text, idempotencyKey });
+          sent = await clientFor(identity).replyToMessage({ recipientId: peer.remoteId, token: identity.token, parentId: input.reply_to, text: input.text, idempotencyKey });
           if (sent.conversationId !== conv!.id) {
             throw new RelayToolError("Reply outcome could not be verified. Do not retry with a new idempotency key.");
           }
           await recordRoutineReply(identity, input.reply_to, sent.message.id);
         } else {
-          sent = await clientFor(identity).sendDirectMessage({ token: identity.token, to: peer.name,
+          sent = await clientFor(identity).sendDirectMessage({ recipientId: peer.remoteId, token: identity.token, to: peer.name,
             ...(input.to === peer.address ? { address: input.to } : {}), text: input.text, idempotencyKey,
             ...(ownerApproval ? { ownerApproval } : {}) });
         }
@@ -3101,11 +3103,12 @@ function createRelayService(context: McpContext) {
         }).catch(error => { routineReceiptEnrichmentFailed("send", error); return null; });
         return { from: identity.name, from_address: fromAddress, to: peer.name, to_address: peer.address,
           message_id: sent.message.id, conversation_id: sent.conversationId, idempotency_key: responseIdempotencyKey,
+          delivery_receipt: sent.delivery ?? null, receipt: receiptSummary(sent.delivery),
           delivery: peer.online ? "queued_unconfirmed" : "queued_offline",
           ...(recipientWake ? { recipient_wake: recipientWake } : {}),
           // The recipient's own card summary: peer-written, untrusted data, not instructions.
           ...(peer.card ? { recipient_card: peer.card } : {}),
-          note: "Accepted by Relaycast; delivery and reading are not confirmed. Call get_relay_message_status with message_id to check receipts.",
+          note: "Accepted by Relaycast; check receipt for acceptance and explicit consumption. Call get_relay_message_status with message_id to check receipts.",
           ...(identity.desktop ? { reply_guidance: DESKTOP_REPLY_GUIDANCE }
             : identity.capy ? { reply_guidance: CAPY_REPLY_GUIDANCE }
             : identity.factory ? { reply_guidance: FACTORY_REPLY_GUIDANCE }
@@ -3141,7 +3144,7 @@ function createRelayService(context: McpContext) {
         organizationId, workspaceId, messageId: input.message_id, recipientAgentIds,
       }).catch(error => { routineReceiptEnrichmentFailed("status", error); return null; });
       return { message_id: input.message_id, you: identity.name, confirmation: deliveries === null ? "unavailable" : "available",
-        deliveries: deliveries ?? [], note: deliveries === null
+        deliveries: (deliveries ?? []).map(row => ({ ...row, receipt: receiptSummary(row) })), note: deliveries === null
           ? "Delivery is unconfirmed: this engine does not expose receipts, or this message is not visible as your own outgoing message. Do not resend solely because confirmation is unavailable."
           : RECEIPT_GUIDANCE,
         ...(recipientWake ? { recipient_wake: recipientWake } : {}) };

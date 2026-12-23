@@ -27,7 +27,7 @@ export async function customerSupportDesktop(context: McpContext): Promise<strin
     const nativeSession = context.desktopCall.nativeSession;
     if (!nativeSession) return null;
     return (await linkedDesktopIdentity({ ...common, database, workspaceId: context.workspace.id, nativeSession,
-      sourceId: context.desktopCall.nativeSourceId })).address;
+      sourceId: context.desktopCall.nativeSourceId, claudeSender: context.desktopCall.claudeSender })).address;
   }
   if (!sessionId) return null;
   const row = await findDesktopIdentityBySession(database, context.workspace.id, common.userId,

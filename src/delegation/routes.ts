@@ -10,7 +10,7 @@ import { answerInputSchema, answerQuestion, fileTaskEscalation, InboxKeyConflict
   InboxQuestionOwnerUnavailable, openQuestion, questionIdSchema, questionInputSchema, readQuestion } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { cookieRequestAllowed } from "../auth/device-approval.js";
+import { cookieRequestAllowed, RateLimiter } from "../auth/device-approval.js";
 import { bearer } from "../auth/bearer.js";
 import { controlSessionToken } from "../auth/session-cookie.js";
 import { hashSecret, type EncryptionKeyring } from "../crypto.js";
@@ -134,6 +134,7 @@ import { secureEqual } from "../crypto.js";
 
 const CLAIM_COMPLETE_RATE = { limit: 20, windowMs: 60_000 };
 const AGENT_ROUTE_RATE = { limit: 120, windowMs: 60_000 };
+const ATTEST_REFUSAL_LOG_RATE = { limit: 30, windowMs: 60_000 };
 const MAX_AUDIT_EVENTS = 1000;
 const GRANT_ID = /^grt_[A-Za-z0-9]{8,64}$/u;
 
@@ -231,6 +232,7 @@ const scopesSchema = z.array(scopeSchema).min(1).max(ACTION_CLASSES.length)
 /** A GitHub login: 1 to 39 letters, digits or single hyphens, not starting or ending with one; an app's bot login ends in `[bot]`. */
 const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\[bot\])?$/u;
 const createGrantBody = z.object({
+  delegate_principal_id: z.string().regex(/^prn_[0-9]{1,20}$/u).optional(),
   delegate_agent_id: z.string().min(1).max(200),
   scopes: scopesSchema,
   expires_at: rfc3339.optional(),
@@ -246,12 +248,12 @@ const createGrantBody = z.object({
   github_logins: z.array(z.string().regex(GITHUB_LOGIN)).max(10).optional(),
 }).strict().superRefine((body, ctx) => {
   if (body.kind === "approver") {
-    if (!body.delegate_address) ctx.addIssue({ code: "custom", path: ["delegate_address"], message: "an approver is pinned to its exact address" });
+    if (!body.delegate_principal_id && !body.delegate_address) ctx.addIssue({ code: "custom", path: ["delegate_address"], message: "an approver requires a principal or legacy address pin" });
     if (!body.github_logins?.length) {
       ctx.addIssue({ code: "custom", path: ["github_logins"], message: "an approver needs at least one GitHub login, so it never approves its own PRs" });
     }
-  } else if (body.delegate_address !== undefined || body.github_logins !== undefined) {
-    ctx.addIssue({ code: "custom", path: ["kind"], message: "delegate_address and github_logins are for kind approver only" });
+  } else if (body.delegate_principal_id !== undefined || body.delegate_address !== undefined || body.github_logins !== undefined) {
+    ctx.addIssue({ code: "custom", path: ["kind"], message: "principal, address and GitHub login pins are for kind approver only" });
   }
 });
 const patchGrantBody = z.object({
@@ -346,6 +348,7 @@ const recipientFields = {
   recipient_agent_id: z.string().min(1).max(200),
   recipient_token: z.string().min(12).max(512),
 };
+const ATTESTATION_TRACE = /^[0-9a-f]{32}$/u;
 const attestBody = z.object({
   ...recipientFields,
   message_id: z.string().min(1).max(200),
@@ -528,6 +531,7 @@ const ownerQuestionSocketBody = z.union([
 
 export function createDelegationHandler(input: DelegationRoutesInput) {
   const now = input.now ?? (() => new Date());
+  const attestRefusalLogs = new RateLimiter(() => now().getTime());
   const deps: DelegationDeps = {
     database: input.database, relaycast: input.relaycast, signer: input.signer, gateOnly: input.gateOnly, now,
     quoteKey: input.quoteKey, ...(input.github ? { github: input.github } : {}),
@@ -586,10 +590,20 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
    * credential was issued for (as every other relay-control workspace route
    * requires), or 403 forbidden.
    */
-  async function memberWorkspace(principal: Principal, workspaceId: string) {
-    if (principal.workspaceId !== workspaceId) return fail("forbidden", "Forbidden", 403);
-    const workspace = await input.workspaceForUser(workspaceId, principal.userId).catch(() => null);
-    if (!workspace || workspace.organizationId !== principal.organizationId) return fail("forbidden", "Forbidden", 403);
+  async function memberWorkspace(principal: Principal, workspaceId: string,
+    observe?: { refused: (reason: string) => void; unavailable: (error: unknown) => void }) {
+    if (principal.workspaceId !== workspaceId) {
+      observe?.refused("desktop_workspace_scope_mismatch");
+      return fail("forbidden", "Forbidden", 403);
+    }
+    const workspace = await input.workspaceForUser(workspaceId, principal.userId).catch((error: unknown) => {
+      observe?.unavailable(error);
+      return fail("forbidden", "Forbidden", 403);
+    });
+    if (!workspace || workspace.organizationId !== principal.organizationId) {
+      observe?.refused("desktop_workspace_membership_unverified");
+      return fail("forbidden", "Forbidden", 403);
+    }
     return workspace;
   }
 
@@ -650,13 +664,40 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
   }
 
   /** Attest, redeem, prompt-delegates: the recipient owner's Desktop-verified bearer (Cloud's desktopBearer). */
-  async function desktopCaller(request: IncomingMessage, workspaceId: string) {
+  async function desktopCaller(request: IncomingMessage, workspaceId: string, traceId?: string) {
+    const trace = traceId ? { workspaceId: UUID.test(workspaceId) ? workspaceId : null, traceId } : undefined;
+    function canLog(bearerClass: "unrecognized" | "recognized"): boolean {
+      const { limit, windowMs } = ATTEST_REFUSAL_LOG_RATE;
+      // Separate fixed buckets keep unauthenticated traffic from spending the
+      // budget for recognized sessions. Caller-supplied fields never define a bucket.
+      return attestRefusalLogs.consume(bearerClass, limit, windowMs).allowed;
+    }
+    function logRefusal(reason: string, bearerClass: "unrecognized" | "recognized"): void {
+      if (trace && canLog(bearerClass)) logRefused("attest", { ...trace, reason });
+    }
+
     const token = bearer(request);
-    if (!token) return fail("unauthorized", "Unauthorized", 401);
+    if (!token) {
+      logRefusal("desktop_bearer_required", "unrecognized");
+      return fail("unauthorized", "Unauthorized", 401);
+    }
     const principal = await input.authenticateAccessToken(token);
-    if (!principal) return fail("unauthorized", "Unauthorized", 401);
-    if (!desktopVerified(await sessionFacts(token), true)) fail("forbidden", "Forbidden", 403);
-    const workspace = await memberWorkspace(principal, workspaceId);
+    if (!principal) {
+      logRefusal("desktop_bearer_unverified", "unrecognized");
+      return fail("unauthorized", "Unauthorized", 401);
+    }
+    if (!desktopVerified(await sessionFacts(token), true)) {
+      logRefusal("desktop_signin_unverified", "recognized");
+      return fail("forbidden", "Forbidden", 403);
+    }
+    const workspace = await memberWorkspace(principal, workspaceId, trace ? {
+      refused: (reason) => logRefusal(reason, "recognized"),
+      unavailable: (error) => {
+        if (canLog("recognized")) {
+          logUnavailable("attest", error, { ...trace, reason: "desktop_workspace_lookup_unavailable" });
+        }
+      },
+    } : undefined);
     return { principal, workspace,
       stillAuthorized: async (executor?: SqlExecutor) => desktopVerified(await sessionFacts(token, executor, Boolean(executor)), true) };
   }
@@ -987,7 +1028,9 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     }
     if (match[2]!.startsWith("messaging/delegation")) {
       if (method !== "POST") fail("method_not_allowed", "Method not allowed", 405);
-      const caller = await desktopCaller(request, workspaceId);
+      const trace = request.headers["x-agent-relay-attestation-trace"];
+      const traceId = !match[4] && typeof trace === "string" && ATTESTATION_TRACE.test(trace) ? trace : undefined;
+      const caller = await desktopCaller(request, workspaceId, traceId);
       input.rateLimit(response, `delegation-attest:${caller.principal.userId}`, AGENT_ROUTE_RATE);
       const common = { workspace: caller.workspace, callerUserId: caller.principal.userId };
       if (match[4] === "/prompt-delegates") {
@@ -1014,7 +1057,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const body = parse(attestBody, await readJson(request), "Invalid request");
       json(200, await attestDelegation(deps, { ...common, recipientAgentId: body.recipient_agent_id,
         recipientToken: body.recipient_token, messageId: body.message_id, accept: body.accept ?? "code_owners",
-        authMethod: "desktop_bearer", stillAuthorized: caller.stillAuthorized }));
+        authMethod: "desktop_bearer", traceId, stillAuthorized: caller.stillAuthorized }));
       return true;
     }
 
@@ -1435,12 +1478,19 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       // Every refused approver grant is logged (delegation.refused, op approver_grant): ids and reasons only, as Cloud.
       const refuseApprover = (reason: string, extra: Record<string, string> = {}) =>
         logRefused("approver_grant", { workspaceId: workspace.id, reason, agentId: binding!.agentId, ...extra });
-      if (approver && !binding!.address) {
+      if (approver && body.delegate_principal_id) {
+        const live = await input.relaycast.getRosterAgent(workspace.relaycastApiKey, binding!.name);
+        if (!live || live.id !== binding!.agentId || live.name !== binding!.name || live.status === "released" ||
+            live.principalId !== body.delegate_principal_id) {
+          refuseApprover("identity_mismatch");
+          fail("identity_mismatch", "The owner-bound agent does not have the selected Relay principal", 403);
+        }
+      } else if (approver && !binding!.address) {
         // A claimed agent carries no address, so it cannot be pinned.
         refuseApprover("identity_unpinnable");
         fail("identity_mismatch", "An approver must be an agent Control knows the exact address of (a desktop or hosted identity); a claimed agent has none", 403);
       }
-      if (approver && binding!.address !== approver.address) {
+      if (approver && !body.delegate_principal_id && binding!.address !== approver.address) {
         refuseApprover("identity_mismatch");
         fail("identity_mismatch", "delegate_address is not the address this agent is bound at", 403);
       }

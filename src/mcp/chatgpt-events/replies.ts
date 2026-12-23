@@ -37,7 +37,7 @@ export function replyStatus(reply: ReplyChoice | undefined) {
 
 // Report-shaped input is evidence, including rejected and duplicate reports.
 // Never start an automated exchange in response to a machine status message.
-function reportLike(text: unknown) {
+export function reportLike(text: unknown) {
   if (typeof text !== "string" || !text.trimStart().startsWith("{")) return false;
   try {
     const value = JSON.parse(text);
