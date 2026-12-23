@@ -167,3 +167,86 @@ test("ledger snapshots pin the exact PR, base repository and source head across 
   assert.deepEqual(await readLedgerPull(denied.context,pin,4),{error:"shepherd_repo_denied"});
   assert.deepEqual(denied.lookups,[]);
 });
+
+const batch = { action: "pull_evidence", numbers: [681, 682] };
+function pullNode(number: number) {
+  const page = <T>(nodes:T[]) => ({ nodes, totalCount:nodes.length, pageInfo:{hasNextPage:false} });
+  return {
+    number, state:"MERGED", isDraft:false, headRefOid:sha, mergeCommit:{oid:"b".repeat(40)},
+    reviewDecision:null, labels:page([{name:"hold"}]), reviewThreads:page([{isResolved:false}]),
+    commits:{nodes:[{commit:{oid:sha,statusCheckRollup:{state:"SUCCESS",contexts:page([
+      {__typename:"CheckRun", name:"build", status:"COMPLETED", conclusion:"SUCCESS", url:token},
+      {__typename:"StatusContext",context:"review",state:"SUCCESS"},
+    ])}}}]},
+  };
+}
+function pullResponse() {
+  return {data:{node:{id:repo.node_id,nameWithOwner:repo.full_name,p0:pullNode(681),p1:pullNode(682)}}};
+}
+test("pull evidence reads multiple final heads in one pinned query and omits unrelated data", async () => {
+  const response = pullResponse();
+  response.data.node.p1.labels.nodes[0]!.name = token;
+  const f = fixture([repo,response]);
+  const result = await f.run(batch);
+  assert.deepEqual(f.calls.map(c=>c.url),[base,"https://api.github.com/graphql"]);
+  const body = JSON.parse(String(f.calls[1]!.init!.body));
+  assert.deepEqual(body.variables,{id:repo.node_id,n0:681,n1:682});
+  assert.equal(result.truncated,false);
+  const rows = result.evidence as Record<string,unknown>[];
+  assert.deepEqual(rows.map(r=>r.number), batch.numbers);
+  assert.deepEqual(rows[0],{number:681,state:"MERGED",draft:false,head:sha,mergeCommit:"b".repeat(40),
+    reviewDecision:null,labels:["hold"],unresolvedThreads:1,rollup:"SUCCESS",checks:[
+      {name:"build",status:"COMPLETED",conclusion:"SUCCESS"},{context:"review",state:"SUCCESS"}],gaps:[]});
+  assert.doesNotMatch(JSON.stringify(result),/private-connection-token|not-for-output|url/);
+});
+
+test("pull evidence validates the whole request and repo pin before reading PRs", async () => {
+  const f = fixture([]);
+  for (const numbers of [[],[1,1],[1,2,3,4,5],[0],[-1],[1.2],[2147483648],["1"],undefined]) {
+    assert.deepEqual(await f.run({action:"pull_evidence",numbers}),{error:"invalid_github_request"});
+  }
+  for (const extra of [{number:1},{attempt:1},{page:1},{sha},{action:"issues"},{branch:"main"}]) {
+    assert.deepEqual(await f.run({...batch,...extra}),{error:"invalid_github_request"});
+  }
+  f.context.shepherdGithub = () => ({...f.context.taskGithub!,allowed:false,optionalReads:[]});
+  assert.deepEqual(await f.run(batch),{error:"shepherd_repo_denied"});
+  assert.deepEqual(f.lookups,[]);
+  assert.deepEqual(f.calls,[]);
+  const noToken = fixture([repo],null);
+  assert.deepEqual(await noToken.run(batch),{error:"github_unavailable"});
+  assert.equal(noToken.calls.length,1);
+});
+
+test("pull evidence refuses partial GraphQL errors, wrong scope and mismatched final commits", async () => {
+  for (const key of ["id","nameWithOwner"] as const) {
+    const r = pullResponse();
+    r.data.node[key] = "elsewhere";
+    assert.deepEqual(await fixture([repo,r]).run(batch),{error:"github_repo_mismatch"});
+  }
+  for (const change of [{number:681},{headRefOid:"c".repeat(40)},{commits:{nodes:[]}},{reviewThreads:null}]) {
+    const r = pullResponse();
+    Object.assign(r.data.node.p1,change);
+    assert.deepEqual(await fixture([repo,r]).run(batch),{error:"github_unavailable"});
+  }
+  assert.deepEqual(await fixture([repo,{...pullResponse(),errors:[{message:token}]}]).run(batch),
+    {error:"github_unavailable"});
+});
+
+test("pull evidence reports unknown checks, incomplete pages and absent merge receipts", async () => {
+  const r = pullResponse();
+  const {p0,p1} = r.data.node;
+  p0.labels.totalCount++;
+  p0.reviewThreads.pageInfo.hasNextPage = true;
+  p0.commits.nodes[0]!.commit.statusCheckRollup.contexts.pageInfo.hasNextPage = true;
+  Object.assign(p0,{mergeCommit:null});
+  Object.assign(p1.commits.nodes[0]!.commit,{statusCheckRollup:null});
+  p1.state = "OPEN"; // GitHub can return a simulated merge for an open PR.
+  const result = await fixture([repo,r]).run(batch);
+  assert.equal(result.truncated,true);
+  const rows = result.evidence as Record<string,unknown>[];
+  assert.deepEqual(rows[0]!.gaps,["labels","threads","checks","merge_commit"]);
+  assert.equal(rows[0]!.unresolvedThreads,null);
+  assert.deepEqual(rows[1]!.gaps,["checks"]);
+  assert.equal(rows[1]!.rollup,null);
+  assert.equal(rows[1]!.mergeCommit,null);
+});

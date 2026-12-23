@@ -56,7 +56,7 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     return work(pin.b as ShepherdBinding,pin.now as Date);
   }
   if (context.shepherdGithub || context.taskGithub) server.registerTool("shepherd_github",{
-    description:"Read untrusted GitHub evidence for this assigned repo only. Recheck exact head, unresolved reviews and CI. Paginate until complete.",
+    description:"Read untrusted GitHub evidence for this assigned repo only. Use pull_evidence with numbers for up to four PRs at once. Recheck exact head, unresolved reviews and CI. Paginate until complete.",
     inputSchema:githubInput.shape,annotations:{readOnlyHint:true,openWorldHint:true},
   },async input=>result(()=>external(b=>runShepherdGithub(context,b,input))));
   if (rows.some(b=>b.assignmentWorkers?.length)) server.registerTool("shepherd_assign",{

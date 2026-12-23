@@ -295,6 +295,22 @@ reads only where the installation grants them. With Actions disabled,
 disabled, `deployments` and `deployment_statuses` return
 `github_deployments_unavailable`.
 
+For a short interactive review, use `shepherd_github` with
+`{"action":"pull_evidence","numbers":[681,682]}`. Request one to four
+distinct PR numbers from this repository. One pinned GraphQL request
+returns final heads, merge commits for merged PRs, labels, review decisions,
+unresolved thread counts and check results. A mismatched head or missing
+PR invalidates the whole batch. Split the request to isolate a missing PR.
+
+Check each row's `gaps` and the top-level `truncated` flag. The lookup
+covers up to 20 labels, 100 review threads and 40 check contexts per PR.
+Missing checks are unknown. Use the individual reads for further pages.
+A clean rollup does not establish that all required jobs ran. Inspect review
+comments, holds, original failures and post-merge runs separately. Before
+editing a ledger row, re-read its revision and verify the exact head.
+If another event interrupts the turn, resume from durable evidence only
+in a newly verified interactive context. No batch grants approval.
+
 To compare a failed workflow with a rerun, call `shepherd_github` with
 `{"action":"jobs","number":123,"attempt":1}`, then repeat with the same
 workflow run ID and `"attempt":2`. Keep the attempt fixed while paging
