@@ -27,7 +27,9 @@ export async function drainCiFailures(tx:SqlExecutor,b:ShepherdBinding,now:Date,
       USING(workspace_id,user_id,repo_id,workflow)
     WHERE o.workspace_id=$1 AND o.user_id=$2 AND o.repo_id=$3 AND o.workflow=$4
       AND o.evidence ? 'ciPending' AND w.fault IS DISTINCT FROM 'shepherd_repo_denied'
-      AND o.verified_at=w.checked_at AND o.verified_at BETWEEN $5::timestamptz-interval '15 minutes' AND $5
+      AND (o.verified_at=w.checked_at OR (w.completed_at=w.checked_at AND
+        o.verified_at>=to_timestamp(coalesce(w.cursor->>'firstOpenVerifiedAt',w.cursor->>'firstVerifiedAt')::double precision/1000)))
+      AND o.verified_at BETWEEN $5::timestamptz-interval '15 minutes' AND $5
     ORDER BY o.evidence->>'ciPending',o.ref_key LIMIT 8 FOR UPDATE OF o`,[...scope,now]);
   for(const {ref_key,evidence:item} of rows.rows){
     if(item.key!==ref_key || !actionable(item,b))continue;

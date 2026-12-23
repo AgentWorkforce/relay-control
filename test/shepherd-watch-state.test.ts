@@ -783,4 +783,15 @@ test("failed CI intake preserves pending overflow and never advances a task afte
   await drain();
   await drain();
   assert.equal(await count(),9);
+  const page=async(scan:WatchScan)=>{
+    const prior=await checkpoint(db,pin);
+    await db.transaction(tx=>saveBatch(tx,pin,new Date(++time),{prior,stagingCiIntake:b.workspaceId,scan}));
+    await drain();
+  };
+  await page({items:[],errors:["shepherd_repo_denied"],next:{},wrapped:false});
+  await page({items:[{...items[0]!,head:"c".repeat(40)}],errors:[],next:{after:"more"},wrapped:false});
+  assert.equal(await count(),9);
+  await page({items:[],errors:[],next:{},wrapped:true});
+  await drain();
+  assert.equal(await count(),10);
 });

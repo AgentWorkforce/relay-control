@@ -112,7 +112,7 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
     // A scan racing a task edit may only update the observation. Keep the
     // latest regression across green scans, outside the change fingerprint.
     const intake=eligibleIntake(b,stagingCiIntake) && prior?.completed_at &&
-      fault!=="shepherd_repo_denied" && firstVerifiedAt!==null;
+      !denied && firstVerifiedAt!==null;
     const records=valid.map(item=>{
       const {base,...facts}=item;
       const blocked=!item.terminal && b.workflow && watchReasons(item,b.workflow).length;
