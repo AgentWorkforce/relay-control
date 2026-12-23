@@ -290,3 +290,20 @@ cannot clear one. Held or unknown labels exclude readiness candidates.
 An observed block invalidates readiness for the matching open review. A later
 clear scan cannot restore an earlier acceptance. Check the exact live head,
 other holds, approval scope and required checks separately before landing.
+
+### Unread GitHub review alerts
+
+A delivered callback can expire unread. On a pinned PR workflow the first
+reconciliation pass groups these stalls by PR, review or comment kind and
+GitHub object ID, including discussion after a merge. Each ten-minute interval
+can produce one observation-only alert with up to 40 references. An edit
+supersedes the prior version of the same object. Synthetic alerts carry no
+original text or callback proof and cannot recursively generate another page.
+The receipt hashes in retained alerts mean the references were queued. They
+do not establish that a human or chat read or resolved them.
+
+Use the pinned GitHub reader to inspect current reviews, inline comments or
+issue comments by ID and verify thread disposition separately. If a record
+has changed or disappeared, record the uncertainty. Never infer approval or
+replay a message from an alert. No historical content is reconstructed after
+journal retention or subscription removal.

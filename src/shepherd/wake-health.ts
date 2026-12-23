@@ -35,31 +35,7 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
   const pins = b.wakeSubscriptionIds;
   if (!pins?.length) return null;
   const from = new Date(+now - 3_600_000);
-  const { rows } = await tx.query<Subscription>(`
-    SELECT s.id,s.event_name,s.arguments,s.destination_ciphertext,p.relaycast_workspace_id AS realm,
-      (s.status='active' AND NOT s.retired AND s.refresh_before>$9 AND s.relay_left_at IS NULL) AS active
-    FROM mcp_chat_event_subscriptions s
-    JOIN mcp_oauth_grants g ON g.id=s.grant_id AND g.revoked_at IS NULL AND g.chatgpt_events
-      AND g.scopes @> ARRAY['relay:events','relay:mcp']::text[]
-    JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
-    JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.role<>'guest'
-    JOIN hosted_relay_participants p ON p.id=s.participant_id AND p.chat_grant_id=g.id
-      AND p.user_id=g.user_id AND p.workspace_id=w.id AND p.agent_name=s.agent_name
-      AND p.relaycast_workspace_id=w.relaycast_workspace_id
-    JOIN mcp_chat_identities i ON i.id=s.chat_identity_id AND i.grant_id=g.id AND i.participant_id=p.id
-    WHERE g.id=$1 AND g.user_id=$2 AND g.workspace_id=$3 AND p.id=$4 AND i.id=$5
-      AND p.agent_name=$6 AND p.agent_remote_id=$7 AND s.id=ANY($8::text[])
-      AND nullif(btrim(s.relay_workspace_id),'')=nullif(btrim(w.relaycast_workspace_id),'')`,
-    [b.grantId,b.userId,b.workspaceId,b.participantId,b.identityId,b.agentName,b.agentId,pins,now]);
-  const scoped = rows.filter(s => (s.event_name === "relay.message" || catalogEvent(s.event_name)) &&
-    providerAllowed(b,s.event_name,s.arguments));
-  // Sender filters restrict which DMs the worker queues. Only general
-  // reconciliation requires an unfiltered pin (see pinnedSubscription).
-  const active = scoped.filter(s => s.active);
-  const sources = active.map(s => ({
-    id:s.id, event:s.event_name, realm:s.realm, channel:s.arguments.channel,
-    audiences:wakeAudiences(b,s.realm,s.destination_ciphertext),
-  }));
+  const {scoped,sources} = await wakeSources(tx,b,now,pins);
 
   // A delivery's first send time survives retries. A shared inbox event may
   // have multiple callbacks, each with its own claim but just one journal read
@@ -126,4 +102,35 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
       ...(totals.reconciliation && {reconciliation:totals.reconciliation})};
   });
   return {from,through:now,subscriptions};
+}
+
+// Reuse precisely the status reader's identity, routing and permission checks.
+export async function wakeSources(tx: SqlExecutor, b: ShepherdBinding, now: Date, pins: readonly string[]) {
+  const { rows } = await tx.query<Subscription>(`
+    SELECT s.id,s.event_name,s.arguments,s.destination_ciphertext,p.relaycast_workspace_id AS realm,
+      (s.status='active' AND NOT s.retired AND s.refresh_before>$9 AND s.relay_left_at IS NULL) AS active
+    FROM mcp_chat_event_subscriptions s
+    JOIN mcp_oauth_grants g ON g.id=s.grant_id AND g.revoked_at IS NULL AND g.chatgpt_events
+      AND g.scopes @> ARRAY['relay:events','relay:mcp']::text[]
+    JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
+    JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.role<>'guest'
+    JOIN hosted_relay_participants p ON p.id=s.participant_id AND p.chat_grant_id=g.id
+      AND p.user_id=g.user_id AND p.workspace_id=w.id AND p.agent_name=s.agent_name
+      AND p.relaycast_workspace_id=w.relaycast_workspace_id
+    JOIN mcp_chat_identities i ON i.id=s.chat_identity_id AND i.grant_id=g.id AND i.participant_id=p.id
+    WHERE g.id=$1 AND g.user_id=$2 AND g.workspace_id=$3 AND p.id=$4 AND i.id=$5
+      AND p.agent_name=$6 AND p.agent_remote_id=$7 AND s.id=ANY($8::text[])
+      AND nullif(btrim(s.relay_workspace_id),'')=nullif(btrim(w.relaycast_workspace_id),'')`,
+    [b.grantId,b.userId,b.workspaceId,b.participantId,b.identityId,b.agentName,b.agentId,pins,now]);
+  const scoped = rows.filter(s => (s.event_name === "relay.message" || catalogEvent(s.event_name)) &&
+    providerAllowed(b,s.event_name,s.arguments));
+  // Sender filters restrict which DMs the worker queues. Only general
+  // reconciliation requires an unfiltered pin (see pinnedSubscription).
+  const active = scoped.filter(s => s.active);
+  const sources = active.map(s => ({
+    id:s.id, event:s.event_name, realm:s.realm, channel:s.arguments.channel,
+    audiences:wakeAudiences(b,s.realm,s.destination_ciphertext),
+  }));
+
+  return {scoped,sources};
 }
