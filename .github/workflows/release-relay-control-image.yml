@@ -31,7 +31,8 @@ concurrency:
 jobs:
   validate:
     name: Validate immutable release request
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # Release jobs run on GitHub-hosted runners only; CI_LINUX_RUNNER is for secret-free test jobs.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       image: ${{ steps.identity.outputs.image }}
@@ -162,7 +163,6 @@ jobs:
             ${{ needs.validate.outputs.image }}:${{ needs.validate.outputs.release_tag }}
             ${{ needs.validate.outputs.image }}:${{ needs.validate.outputs.sha_tag }}
           labels: |
-            org.opencontainers.image.licenses=FSL-1.1-ALv2
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ needs.validate.outputs.source_sha }}
             org.opencontainers.image.version=${{ needs.validate.outputs.release_tag }}
@@ -223,7 +223,8 @@ jobs:
     name: Notify Agent Relay release candidate
     needs: [validate, publish]
     if: ${{ needs.publish.result == 'success' && github.ref == 'refs/heads/main' }}
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # Holds the infra dispatch App key: GitHub-hosted only.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read

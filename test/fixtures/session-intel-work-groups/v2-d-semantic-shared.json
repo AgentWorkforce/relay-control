@@ -1,0 +1,215 @@
+{
+  "contract": "session-intel-work-groups/2",
+  "workspace": "example-workspace",
+  "snapshotId": "example-v2-snapshot-d",
+  "asOf": "2000-01-01T00:10:00Z",
+  "sourceCoverage": [
+    {
+      "source": "synthetic",
+      "status": "complete",
+      "through": "2000-01-01T00:10:00Z"
+    }
+  ],
+  "labels": {
+    "state": "off"
+  },
+  "groups": [
+    {
+      "id": "wg_explicit_task_b9d6e9486e7f9b2cd5e2506074918963",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-c"
+          },
+          "eventId": "example-declaration-c",
+          "observedAt": "2000-01-01T00:03:00Z",
+          "kind": "declaration"
+        },
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-d"
+          },
+          "eventId": "example-declaration-d",
+          "observedAt": "2000-01-01T00:04:00Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Rotate CI tokens",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 2,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-c"
+          },
+          "displayName": "example-agent-c",
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-c"
+              },
+              "eventId": "example-declaration-c",
+              "observedAt": "2000-01-01T00:03:00Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        },
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-d"
+          },
+          "displayName": "example-agent-d",
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-d"
+              },
+              "eventId": "example-declaration-d",
+              "observedAt": "2000-01-01T00:04:00Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_semantic_01example",
+      "kind": "semantic",
+      "evidence": [
+        {
+          "kind": "recorded_summary",
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-a"
+          },
+          "summaryVersion": "1999-12-31T23:50:00Z",
+          "summarySha256": "sha256:e6fa85979346ba14fa9d9797f1ca4ea2a6600af4b08c9c900439b2b8c16768d7",
+          "candidateFingerprint": "sha256:9e621f45338a0c34cc14b7b59c7b41a433f036f448a59abaaa89378e5a4f7da3"
+        },
+        {
+          "kind": "recorded_summary",
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-b"
+          },
+          "summaryVersion": "1999-12-31T23:55:00Z",
+          "summarySha256": "sha256:031d9c3016d2dd18ae207e9dc5bc728bd31d09f72166411b098e930ece284358",
+          "candidateFingerprint": "sha256:9e621f45338a0c34cc14b7b59c7b41a433f036f448a59abaaa89378e5a4f7da3"
+        }
+      ],
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 2,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-a"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "kind": "recorded_summary",
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-a"
+              },
+              "summaryVersion": "1999-12-31T23:50:00Z",
+              "summarySha256": "sha256:e6fa85979346ba14fa9d9797f1ca4ea2a6600af4b08c9c900439b2b8c16768d7",
+              "candidateFingerprint": "sha256:9e621f45338a0c34cc14b7b59c7b41a433f036f448a59abaaa89378e5a4f7da3"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "semantic",
+          "confidence": {
+            "score": 0.91,
+            "version": "semantic-suggestions/1"
+          }
+        },
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-b"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "kind": "recorded_summary",
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-b"
+              },
+              "summaryVersion": "1999-12-31T23:55:00Z",
+              "summarySha256": "sha256:031d9c3016d2dd18ae207e9dc5bc728bd31d09f72166411b098e930ece284358",
+              "candidateFingerprint": "sha256:9e621f45338a0c34cc14b7b59c7b41a433f036f448a59abaaa89378e5a4f7da3"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "semantic",
+          "confidence": {
+            "score": 0.83,
+            "version": "semantic-suggestions/1"
+          }
+        }
+      ],
+      "edges": [],
+      "pullRequests": [],
+      "confidence": {
+        "score": 0.83,
+        "version": "semantic-suggestions/1"
+      },
+      "freshness": {
+        "through": "2000-01-01T00:00:00Z",
+        "generatedAt": "2000-01-01T00:05:00Z",
+        "expiresAt": "2000-01-02T00:05:00Z"
+      }
+    }
+  ],
+  "nextCursor": null
+}

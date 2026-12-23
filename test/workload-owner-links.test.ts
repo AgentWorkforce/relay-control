@@ -41,7 +41,7 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   const relaycast = "https://relaycast.example.test";
   const resource = `${relaycast}/v1`;
   const registrationId = randomUUID();
-  const revision = 2;
+  const revision = 2_147_483_649;
   const lookupToken = opaqueToken("relay_wol_");
   const linkToken = opaqueToken("relay_wlc_");
   const key = String(generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }));
@@ -125,6 +125,9 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   await db.query("UPDATE workspaces SET relaycast_workspace_id = 'rebinding' WHERE id = $1", [workspace]);
   assert.deepEqual((await redeem({ ...outstanding, code: unspent.body.code })).body, { error: "invalid_grant" });
   await db.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [workspace, relayWorkspace]);
+  await db.query("UPDATE organization_memberships SET role = 'guest' WHERE organization_id = $1 AND user_id = $2", [org, owner]);
+  assert.equal((await confirm(fresh())).status, 403);
+  assert.deepEqual((await redeem({ ...outstanding, code: unspent.body.code })).body, { error: "invalid_grant" });
   await db.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [org, owner]);
   assert.deepEqual((await redeem({ ...outstanding, code: unspent.body.code })).body, { error: "invalid_grant" });
 });

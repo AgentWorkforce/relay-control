@@ -41,7 +41,7 @@ async function lockPairMember(tx: SqlExecutor, pair: LinkRegistration, ownerId: 
   [pair.workspaceId, parent.organization_id, pair.relaycast_workspace]);
   if (!workspace.rows.length) return null;
   const member = await tx.query(`SELECT 1 FROM organization_memberships
-    WHERE organization_id = $1 AND user_id = $2 FOR SHARE`, [parent.organization_id, ownerId]);
+    WHERE organization_id = $1 AND user_id = $2 AND role <> 'guest' FOR SHARE`, [parent.organization_id, ownerId]);
   return member.rows.length ? parent.organization_id : null;
 }
 
@@ -88,11 +88,16 @@ export function createWagOwnerLinks(db: Database, pairs: readonly LinkRegistrati
           ON CONFLICT (registration_id, registration_revision, challenge_hash) DO NOTHING RETURNING id`,
         [id, hashSecret(code), pair.registration_id, pair.registration_revision, pair.issuer, pair.workspaceId,
           pair.relaycast_workspace, pair.owner_link.cloud_origin, account.userId, hashSecret(request.challenge), CODE_LIFETIME_SECONDS, account.sessionId]);
-        if (!proof.rows.length) return "challenge_unavailable" as const;
+        if (!proof.rows.length) {
+          const live = await tx.query("SELECT 1 FROM token_sessions WHERE id = $1 AND access_token_expires_at > clock_timestamp()", [account.sessionId]);
+          if (!live.rows.length) return "expired" as const;
+          return "challenge_unavailable" as const;
+        }
         await recordAudit(tx, { organizationId: orgId, workspaceId: pair.workspaceId,
           actor: { kind: "user", userId: account.userId }, action: "workload_owner_link.confirm", target: id });
         return "confirmed" as const;
       });
+      if (result === "expired") return { status: 401, body: { error: "unauthorized" } };
       if (result === "unauthorized") return { status: 403, body: { error: result } };
       if (result === "challenge_unavailable") return { status: 409, body: { error: result } };
       return { status: 201, body: { ...resultBinding(pair), code, expires_in: CODE_LIFETIME_SECONDS } };

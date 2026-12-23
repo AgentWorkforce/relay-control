@@ -91,6 +91,8 @@ export const TOKEN_SOURCES: readonly TokenSource[] = [
   { table: "hosted_relay_participants", column: "token_ciphertext", kind: "agent", hasUpdatedAt: true },
   // Desktop relay identities synced by Agent Relay Desktop (0020).
   { table: "desktop_relay_identities", column: "token_ciphertext", kind: "agent", hasUpdatedAt: true },
+  // Scoped Claude worker credentials (0138).
+  { table: "spawned_claude_actors", column: "token_ciphertext", kind: "agent", hasUpdatedAt: false },
   // Amp thread agents (0017).
   { table: "amp_bindings", column: "token_ciphertext", kind: "agent", hasUpdatedAt: true },
   // Factory session hosted agents (0016).

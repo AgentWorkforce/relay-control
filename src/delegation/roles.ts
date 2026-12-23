@@ -1,5 +1,5 @@
 import {
-  ACTION_CLASSES, REPO_TARGET, prOpsTarget, repoPart, targetCovered, validTargetPattern, type Action, type ActionClass,
+  ACTION_CLASSES, LEGACY_RULE_CLASSES, REPO_TARGET, prOpsTarget, repoPart, targetCovered, validTargetPattern, type Action, type ActionClass,
   type Scope,
 } from "./scope.js";
 import type { TrustPath } from "./trust.js";
@@ -38,9 +38,8 @@ export const CONNECTOR_KINDS = ["grok-bot", "chatgpt", "cursor-cloud", "muse", "
 export const PR_OPS_OPS = ["close", "reopen", "rerun_ci", "comment", "label", "unlabel", "request_review"] as const;
 export type PrOp = (typeof PR_OPS_OPS)[number];
 /**
- * Conditions a binding can require: only those with no parameter. relay-control
- * reads no GitHub state, so at redeem these answer condition_unavailable
- * (evaluateConditions). A binding that requires them fails closed here.
+ * Conditions a binding can require: only those with no parameter. They are read
+ * live from GitHub at every redeem (conditions.ts) and fail closed when they cannot be.
  */
 export const REQUIRED_CONDITION_TYPES = ["ci_green", "mergeable"] as const;
 /**
@@ -53,7 +52,7 @@ export const CONDITIONED_CLASSES: readonly ActionClass[] = ["merge", "pr_ops"];
 export type RequiredCondition = { type: (typeof REQUIRED_CONDITION_TYPES)[number] };
 export type RequiredConditions = Partial<Record<ActionClass, RequiredCondition[]>>;
 
-/** What a binding lets its agents do. `classes: null` is a legacy rule: every class, no limits. */
+/** What a binding lets its agents do. `classes: null` is a legacy rule: LEGACY_RULE_CLASSES, no limits. */
 export type Authority = {
   classes: ActionClass[] | null;
   requireTierO: ActionClass[];
@@ -343,13 +342,13 @@ export function actionRepo(action: Pick<Action, "class" | "target">): string | n
 
 /**
  * Whether a system grant's scopes cover one action. No scopes means a legacy
- * rule: every class. Otherwise the class must have a scope. A pr_ops op must
+ * rule: LEGACY_RULE_CLASSES. Otherwise the class must have a scope. A pr_ops op must
  * be in its `ops`, and the action's repo must be inside one of its targets
  * (empty targets mean every target). prompt_approval and config_change never
  * take repo targets: they name their own session.
  */
 export function systemScopesCover(scopes: readonly GrantScope[], action: Pick<Action, "class" | "target">): boolean {
-  if (!scopes.length) return true;
+  if (!scopes.length) return LEGACY_RULE_CLASSES.includes(action.class);
   const scope = scopes.find(item => item.class === action.class);
   if (!scope) return false;
   if (action.class === "pr_ops" && scope.ops) {
