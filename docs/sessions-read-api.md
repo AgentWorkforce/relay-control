@@ -128,6 +128,14 @@ minutes, never past the upstream expiry minus 60 s) and renew it on its own
 refresh lineage. On a 401 the cached token is dropped and Control requests a
 new pair once; a second 401 is an upstream error.
 
+Each proxied read (GET and batched POST reads, and session access calls) is
+aborted after `SELFHOST_SESSION_READ_TIMEOUT_MS` milliseconds, default 15000,
+allowed from 1000 to 58000; a value outside that range refuses startup. A read
+that runs past it answers as temporarily unavailable. Set it above the read
+API's own deadline for large sessions, and below any idle timeout in front of
+Control. A POST caller that names its own deadline keeps it. Read token mints
+and live streams are not affected.
+
 ### `POST /api/v1/workspaces/{ws}/relayhistory/session`
 
 - `mode: "read"`: the read API handoff, with the same credentials as

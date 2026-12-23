@@ -26,6 +26,7 @@ const binding = z.strictObject({
   repo: z.string().regex(/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/).max(160),
   slackChannelIds: z.array(z.string().regex(/^C[A-Z0-9]{8,}$/)).max(50).default([]),
   historySync: z.enum(["activity","messages"]).optional(),
+  coalescePrEdits: z.literal(true).optional(),
   workflow: z.enum(["pulls","branches"]).optional(),
   workerPilot: workerPilot.optional(),
   // Server pin only. Never infer the current epoch from a database read.
@@ -46,6 +47,7 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
     for (const row of rows) {
       if (row.writerEpoch !== undefined && (row.mode !== "lead" || !row.wakeSubscriptionIds?.length ||
           row.automationIdentityIds.length || row.workerPilot || row.wakeOnlyIdentityId || row.targets.length)) throw Error();
+      if (row.coalescePrEdits && (row.mode !== "observe" || row.workflow !== "pulls" || !row.wakeSubscriptionIds?.length)) throw Error();
       if (row.workerPilot) {
         const pilot = row.repo==="AgentWorkforce/relay-control" ? ["relay-control","pulls"] :
           row.repo==="AgentWorkforce/relay-app" ? ["relay-app","branches"] : undefined;

@@ -1812,7 +1812,7 @@ export class ControlPlaneStore {
           grant.requested_workspace_id !== workspace.id) return "not_member";
       const desktopHost = input.approve && input.desktopBrowser && grant.desktop_proof_required &&
         input.desktopConsentHost === grant.desktop_host_name ? grant.desktop_host_name : null;
-      const result = await tx.query<{ id: string }>(
+      const result = await tx.query<{ id: string; web_session_id: string | null }>(
         `UPDATE device_authorizations
             SET status = $2, approved_at = now(), approved_by_user_id = $3,
                 organization_id = $4, workspace_id = $5, updated_at = now(),
@@ -1827,12 +1827,21 @@ export class ControlPlaneStore {
           WHERE user_code = $1 AND status = 'pending' AND expires_at > clock_timestamp()
             AND (client_kind IS DISTINCT FROM 'ios_native' OR $2 = 'denied' OR
               ($7::boolean AND (requested_workspace_id IS NULL OR requested_workspace_id = $5)))
-          RETURNING id`,
+          RETURNING id, web_session_id`,
         [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id,
           desktopHost, nativeApproval, nativeApproval && input.iosDeviceConsent ? IOS_NATIVE_DEVICE_CLIENT_NAME : null,
           ...(personalColumns ? [approverPersonal] : [])],
       );
       if (!result.rows[0]) return "already_decided";
+      if (input.approve && result.rows[0].web_session_id) {
+        // Preserve the signed-in check if departure later deletes the device.
+        await recordAudit(tx, {
+          organizationId: workspace.organization_id, workspaceId: workspace.id,
+          actor: { kind: "user", userId: input.userId },
+          action: "device.approve_bound_manually",
+          target: `device:${result.rows[0].id} web_session:${shortHash(result.rows[0].web_session_id)}`,
+        });
+      }
       if (nativeApproval) {
         const liveBrowser = await tx.query(`SELECT id FROM token_sessions
           WHERE id=$1 AND user_id=$2 AND access_token_hash=$3 AND revoked_at IS NULL
@@ -1869,16 +1878,26 @@ export class ControlPlaneStore {
         await lockUser(tx, proofOwner.user_id);
         await this.lockSessionParents(tx, [proofOwner.organization_id], [proofOwner.workspace_id]);
       }
-      // Lock order is grant, then device row, as connector revocation takes
-      // them (revokeMcpOAuthGrantRows locks the grant, then updates device
-      // rows). Read which grant approved this request without a lock, share-
-      // lock it first, then lock the row and check the grant is unchanged.
-      // The opposite order deadlocks a poll against a concurrent revocation.
-      const link = await tx.query<{ grant_id: string | null }>(
-        "SELECT approved_by_oauth_grant_id AS grant_id FROM device_authorizations WHERE device_code_hash = $1",
+      // Lock order is user and organization (the tenancy advisory locks),
+      // then grant, then device row, as organization departure and connector
+      // revocation take them: departure locks the user and organization,
+      // deletes the membership row, then revokes grants; revocation locks the
+      // grant, then updates device rows. Issuing tokens checks the membership
+      // (and its insert's keys) after this, so without the tenancy locks a
+      // poll holding the grant would wait on a departing membership row
+      // while the departure waits on the grant: a deadlock. Read who approved
+      // this request and through which grant without a lock, take the locks
+      // in order, then lock the row and check nothing changed.
+      const link = await tx.query<{ grant_id: string | null; user_id: string | null; organization_id: string | null }>(
+        `SELECT approved_by_oauth_grant_id AS grant_id, approved_by_user_id AS user_id, organization_id
+           FROM device_authorizations WHERE device_code_hash = $1`,
         [hashSecret(deviceCode)],
       );
       const linkedGrant = link.rows[0]?.grant_id ?? null;
+      if (linkedGrant && link.rows[0]?.user_id && link.rows[0]?.organization_id) {
+        await lockUser(tx, link.rows[0].user_id);
+        await lockOrganization(tx, link.rows[0].organization_id);
+      }
       const grantLive = linkedGrant ? await lockLiveOauthGrant(tx, linkedGrant) : true;
       const found = await tx.query<{
         id: string;
@@ -1974,7 +1993,9 @@ export class ControlPlaneStore {
       // approval that landed between the unlocked read and the row lock has a
       // grant this transaction did not lock: refuse rather than mint past it.
       if (iosNative && (!row.ios_consented_at || row.approved_by_oauth_grant_id)) return fail("invalid_grant");
-      if (row.approved_by_oauth_grant_id !== linkedGrant) return fail("authorization_pending");
+      if (row.approved_by_oauth_grant_id !== linkedGrant ||
+          (linkedGrant && (link.rows[0]?.user_id !== row.approved_by_user_id ||
+            link.rows[0]?.organization_id !== row.organization_id))) return fail("authorization_pending");
       if (row.approved_by_oauth_grant_id && !grantLive) {
         await tx.query("UPDATE device_authorizations SET status = 'denied', updated_at = now() WHERE id = $1 AND status = 'approved'", [row.id]);
         return fail("access_denied");

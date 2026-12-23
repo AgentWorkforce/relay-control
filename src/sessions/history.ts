@@ -1,6 +1,6 @@
 import { normalizeReadIncomplete, READ_INCOMPLETE_HEADER } from "./read-incomplete.js";
 import { createHash } from "node:crypto";
-import type { SelfhostConfig } from "../config.js";
+import { DEFAULT_SESSION_READ_TIMEOUT_MS, type SelfhostConfig } from "../config.js";
 import type { Principal } from "../store.js";
 import { ReadCursorExpiredError, UpstreamError } from "../relayhistory.js";
 import { requestReadSession, SessionReadError, type ReaderKind } from "../session-read.js";
@@ -157,6 +157,11 @@ export async function warmReadToken(config: SelfhostConfig, identity: HistoryIde
   await readToken(config, identity);
 }
 
+/** The deadline for one proxied session read (SELFHOST_SESSION_READ_TIMEOUT_MS). Not for token mints or live streams. */
+function sessionReadTimeoutMs(config: SelfhostConfig): number {
+  return config.sessionReadTimeoutMs ?? DEFAULT_SESSION_READ_TIMEOUT_MS;
+}
+
 export function forgetHistoryTokens(config: SelfhostConfig): void {
   tokenCaches.delete(config);
   inflightMints.delete(config);
@@ -269,7 +274,7 @@ export async function readWorkspaceHistory(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const accessToken = await readToken(config, identity);
     let response: Response;
-    const signal = AbortSignal.timeout(15_000);
+    const signal = AbortSignal.timeout(sessionReadTimeoutMs(config));
     try {
       response = await globalThis.fetch(url, {
         method: "GET",
@@ -428,7 +433,7 @@ export async function postWorkspaceHistory(
       response = await globalThis.fetch(url, {
         method: "POST",
         redirect: "error",
-        signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
+        signal: AbortSignal.timeout(options.timeoutMs ?? sessionReadTimeoutMs(config)),
         headers: { accept: "application/json", "content-type": "application/json", authorization: `Bearer ${accessToken}` },
         body: JSON.stringify({ ...body, workspace: identity.workspaceId }),
       });
@@ -502,7 +507,7 @@ export async function accessViaDashboardReader(
       response = await globalThis.fetch(url, {
         method: request.method,
         redirect: "error",
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(sessionReadTimeoutMs(config)),
         headers: {
           accept: "application/json",
           authorization: `Bearer ${accessToken}`,
