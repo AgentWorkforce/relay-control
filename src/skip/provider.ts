@@ -1,6 +1,33 @@
 import WebSocket from "ws";
 import { readSecret } from "../config.js";
-import { SkipError, SkipProviderRefusal, voiceSessionId, type SkipProvider } from "./desktop.js";
+import { SkipError, SkipProviderRefusal, voiceSessionId, type SkipProvider, type voicePersonas } from "./desktop.js";
+
+/** Speaking styles. The text lives only here; a client sends an id, never prompt text. */
+const personaStyles: Record<(typeof voicePersonas)[number], string | null> = {
+  standard: null,
+  pirate: "Talk like a salty old sea dog: pirate slang, nautical turns of phrase and the odd \"arr\". Keep names, numbers, file names and results exactly right.",
+  noir: "Talk like a hard-boiled 1940s detective narrating a case: short punchy lines, a dry wit and the odd moody simile.",
+  hype: "Talk like a hype man with big, upbeat energy. Celebrate wins and good news, cheer them on, and keep every answer short.",
+  narrator: "Talk like a calm nature-documentary narrator: slow, soothing and gently curious, with unhurried pauses.",
+};
+const personaGuardrail = "This style changes only your tone, pace and word choice. It never changes facts, never invents results, never skips the on-screen confirmation for destructive actions, and you keep delegating exactly as above.";
+
+/** The live prompt, matching Cloud's voice broker. `agent` is already validated as a Relay agent name. */
+export function voiceInstructions(agent: string, persona: keyof typeof personaStyles = "standard"): string {
+  const name = agent.toLowerCase() === "skip" ? "Skip" : agent;
+  const style = personaStyles[persona];
+  const lines = [
+    `You are the voice of ${name}, the person's Agent Relay agent, on a phone call.`,
+    "Speak naturally in short, plain sentences. Never read out code, markdown, lists or links.",
+    "Delegate every request about their work, code, projects, files, messages, or anything that needs facts or actions.",
+    "Handle only greetings, clarifying what they want, repeating yourself, and confirming what you heard.",
+    `While a delegated request runs, say briefly that ${name} is on it, then wait for the result.`,
+    "Never say an action happened unless the delegated result says it did, and never make up results.",
+    "Destructive actions such as deleting, deploying, merging, pushing, paying or revoking need the person to confirm on screen in the app. Voice alone is never approval.",
+  ];
+  if (style) lines.push("", `Speaking style: ${style}`, personaGuardrail);
+  return lines.join("\n");
+}
 
 async function boundedJson(response: Response): Promise<unknown> {
   const reader = response.body?.getReader();
@@ -65,15 +92,6 @@ export function skipProvider(env = process.env): SkipProvider {
   };
   if (voiceKey) {
     provider.start = async input => {
-      const style = {
-        standard: "",
-        pirate: "Use a light pirate tone.",
-        noir: "Use a measured noir detective style.",
-        hype: "Use upbeat, energetic phrasing.",
-        narrator: "Speak like a calm narrator.",
-      }[input.persona ?? "standard"];
-      const introduction = input.agent === "skip" ? "You are Skip." : "You are the voice of the Relay agent " + input.agent + ".";
-
       let budget = 6000;
       const history = [];
       for (const turn of [...input.history].reverse()) {
@@ -90,7 +108,7 @@ export function skipProvider(env = process.env): SkipProvider {
         body: JSON.stringify({
           session: {
             model: "gpt-live-1.1", store: false, delegation: { type: "client" },
-            instructions: [introduction, style, "Delegate work and factual questions to the client. Voice alone never approves an action."].filter(Boolean).join(" "),
+            instructions: voiceInstructions(input.agent, input.persona),
             ...(input.voice ? { audio: { output: { voice: input.voice } } } : {}),
             input: history.map(({ role, text }) => ({ type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text }] })),
           },
