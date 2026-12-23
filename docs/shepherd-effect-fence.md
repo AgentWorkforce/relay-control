@@ -91,6 +91,21 @@ and advancing the epoch. The observation pilot remains separate.
    messages, verifies the exact reply and settles the existing operation
    without sending. An ambiguous result requires operator reconciliation.
 
+### When an assignment never arrived
+
+A rejected transport call can still leave a committed sending record.
+Check the original operation ID, worker, generation, epoch and Relay receipt
+against durable transport evidence. A timeout, an empty search, a worker
+denial or a failed HTTP response alone cannot establish non-delivery.
+Use recovery for a verified send. If the transport operator proves that
+the write never happened, freeze the lane and preserve that evidence.
+Escalate to the Control operator for reviewed reconciliation of both the
+effect and the matching task dispatch under the original epoch. The runtime
+has no negative settlement tool. Setting only the effect to `not_sent`
+leaves a pending ledger dispatch. Never forge a positive receipt, remove
+a row, rotate the epoch or dispatch again to clear the hold. Verify both
+records agree and all unresolved sends are accounted for before transfer.
+
 ## Restricted client contract
 
 Configured leads use only these functions in the existing grant and ledger
