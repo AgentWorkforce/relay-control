@@ -10,16 +10,19 @@ import { completeFollowUp, manualStamp, reserveFollowUp, type FollowUp } from ".
 
 export type FollowUpTransport = Pick<ChatEventsWorker["options"], "client" | "gate" | "keyring">;
 
-type Purpose = "manual-receipt" | "follow-up" | "pilot-receipt";
+type Purpose = "assignment" | "manual-receipt" | "follow-up" | "pilot-receipt";
 
-async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp, at:Date, purpose: Purpose) {
+export async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp, at:Date, purpose: Purpose) {
   if (b.agentId === item.recipient || b.agentName === item.name) return;
   if (purpose === "manual-receipt") {
     // Interactive read-only reconciliation also works after returning to
     // observation. Never use this path for a pilot or outbound reminder.
     if (item.pilotRoot || !item.manualRoot || b.workerPilot) return;
   } else {
-    if (item.pilotRoot) await requirePilotWorker(tx,b,at,item.recipient,item.name);
+    if (purpose === "assignment" || item.assignmentReceipt) {
+      if (!b.writerEpoch || b.mode !== "lead" || item.pilotRoot || b.workerPilot ||
+          !b.assignmentWorkers?.some(w => w.id === item.recipient && w.name === item.name)) return;
+    } else if (item.pilotRoot) await requirePilotWorker(tx,b,at,item.recipient,item.name);
     else if (b.mode!=="lead" || !item.manualProof) return;
     if (!b.wakeSubscriptionIds?.length || await replyPreference(tx, b.grantId, b.participantId) !== "workspace") return;
   }
@@ -40,7 +43,7 @@ async function authorize(tx: SqlExecutor, b: ShepherdBinding, item: FollowUp, at
 
 // Internal only. The worker cannot select a recipient, supply text or mint
 // approval, and has no workspace credential or fallback sender.
-async function dispatchRoot(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp,
+export async function dispatchRoot(db: Database, transport: FollowUpTransport, b: ShepherdBinding, item: FollowUp,
   signal: AbortSignal, purpose: Purpose, now?: Date) {
   const check = (tx: SqlExecutor) => authorize(tx, b, item, now ?? new Date(), purpose);
   const row = b.writerEpoch === undefined ? await check(db) : await db.transaction(check, signal);
@@ -57,14 +60,21 @@ async function dispatchRoot(db: Database, transport: FollowUpTransport, b: Sheph
   // DMs have backing channels. Verify the exact conversation and its
   // immutable participants, then prove the receipt is a root inside it.
   const parent = await via.getMessage(token, item.parent, signal);
-  if (!parent || parent.agentId !== b.agentId || parent.threadId) return;
+  const workerRoot = purpose === "assignment" || !!item.assignmentReceipt;
+  if (!parent || parent.id !== item.parent || parent.agentId !== (workerRoot ? item.recipient : b.agentId) || parent.threadId) return;
   const conversations = await via.listConversations(token, [
     {id:b.agentId, name:b.agentName}, {id:item.recipient, name:item.name},
   ], signal);
   const conversation = conversations[0];
   if (!conversation || conversations.length !== 1) return;
   const page = await via.listMessages(token, conversation.id, {signal, limit:1, before:String(BigInt(item.parent)+1n)});
-  if (!page.messages.some(m => m.id === item.parent && m.sender === b.agentName &&
+  if (workerRoot) {
+    if (!page.messages.some(m => m.id === item.parent && m.sender === item.name)) return;
+    if (item.assignmentReceipt) {
+      const sent = await via.getMessage(token,item.assignmentReceipt,signal);
+      if (sent?.id !== item.assignmentReceipt || sent.agentId !== b.agentId || sent.threadId !== item.parent) return;
+    }
+  } else if (!page.messages.some(m => m.id === item.parent && m.sender === b.agentName &&
     (item.pilotRoot ? m.text === item.pilotRoot : !!item.manualRoot && m.text.split("\n", 1)[0] === item.manualRoot))) return;
   if (!item.pilotRoot && item.manualProof !== undefined &&
       item.manualProof !== manualStamp(b, item, row.relaycast_workspace_id, conversation.id)) return;

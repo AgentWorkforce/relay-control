@@ -5,12 +5,13 @@ import { PostgresDatabase, type Database, type SqlExecutor } from "../src/databa
 import { migrate } from "../src/migrations.js";
 import { hashSecret } from "../src/crypto.js";
 import { parseShepherds, type ShepherdBinding } from "../src/shepherd/bindings.js";
-import { advanceWriter, admitFollowUp, beginEffect, freezeWriter, installWriter, reserveEffect, settleEffect,
+import { admitAssignment, recordVerifiedAssignment, advanceWriter, admitFollowUp, beginEffect, freezeWriter, installWriter, reserveEffect, settleEffect,
   requireDispatchWriter, recordVerifiedFollowUp, type Effect, type Writer } from "../src/shepherd/effect-fence.js";
 import { allowLane, installer, writerFunctions } from "./support/shepherd-writer-functions.js";
 import { PGliteDatabase } from "./support/harness.js";
 
 const authorized = async () => true;
+const workers = [{id:"worker-1",name:"worker"},{id:"other",name:"second"}];
 function binding(): ShepherdBinding {
   return {
     workspaceId: randomUUID(), repoId: "123", repo: "acme/example", workflow: "pulls", mode: "lead",
@@ -56,7 +57,7 @@ test("writer epochs are explicit primary lead config only, never a client dispat
 });
 
 test("writer RPCs reject absent, ambiguous and nonboolean decisions without falling back", async () => {
-  const b = {...binding(),writerEpoch:"1"};
+  const b = {...binding(),writerEpoch:"1",assignmentWorkers:workers};
   const writer = {binding:b,epoch:"1"};
   const e = {...operation(),kind:"follow_up" as const};
   for (const reply of [[],[false],[null],["true"],[1],[true,true]]) {
@@ -71,9 +72,13 @@ test("writer RPCs reject absent, ambiguous and nonboolean decisions without fall
     await assert.rejects(requireDispatchWriter(tx,b,e.taskId),/writer_fenced/);
     await assert.rejects(admitFollowUp(tx,writer,e),/effect_denied/);
     await assert.rejects(recordVerifiedFollowUp(tx,writer,e,"42"),/effect_fenced/);
+    const assignment = operation();
+    await assert.rejects(admitAssignment(tx,writer,assignment),/effect_denied/);
+    await assert.rejects(recordVerifiedAssignment(tx,writer,assignment,"43"),/effect_fenced/);
     assert.deepEqual(calls.map(sql=>sql.split("(")[0]),[
       "SELECT shepherd_dispatch.check_writer", "SELECT shepherd_dispatch.reserve_reminder",
-      "SELECT shepherd_dispatch.record_verified",
+      "SELECT shepherd_dispatch.record_verified", "SELECT shepherd_dispatch.reserve_assignment",
+      "SELECT shepherd_dispatch.record_assignment",
     ]);
   }
 });
@@ -88,6 +93,10 @@ test("effect fence refuses stale identities, changed intents and uncertain trans
   const mixed = { ...b, workspaceId: b.workspaceId.toUpperCase(), userId: b.userId.toUpperCase(),
     grantId: b.grantId.toUpperCase(), participantId: b.participantId.toUpperCase(), identityId: b.identityId.toUpperCase() };
   await installWriter(db, mixed);
+  const originalPin = hashSecret(JSON.stringify(["writer-v1", b.workspaceId, b.repoId, b.repo, b.workflow,
+    b.userId, b.grantId, b.participantId, b.identityId, b.agentId, b.agentName]));
+  assert.equal((await db.query("SELECT writer_hash FROM shepherd_writers")).rows[0]!.writer_hash, originalPin);
+  await assert.rejects(reserve(e,{...w,binding:{...b,assignmentWorkers:workers}}),/writer_fenced/);
   for (const key of ["agentId", "agentName", "repo"] as const) {
     const changed = { ...b, [key]: b[key].toUpperCase() };
     await assert.rejects(reserve(e, { ...w, binding: changed }), /writer_fenced/);
@@ -154,6 +163,83 @@ async function receipt(tx: SqlExecutor, b: ShepherdBinding, e: Effect, message: 
     JSON.stringify({attempt:{id:e.id,generation:e.generation}})]);
 }
 
+async function assignmentTask(tx: SqlExecutor, b: ShepherdBinding, e: Effect) {
+  await tx.query(`INSERT INTO relay_tasks(id,workspace_id,created_by_user_id,orchestrator_agent_id,title,
+    owner_kind,owner_agent_id,owner_agent_name) VALUES ($1,$2,$3,$4,'Synthetic','agent',$5,'worker')`,
+    [e.taskId,b.workspaceId,b.userId,b.agentId,e.target]);
+  const dispatch = {kind:"manual",state:"sending",id:e.id,assignmentThread:"123",
+    manualRoot:`Task ${e.taskId}, generation ${e.generation}, dispatch ${e.id}.`};
+  await tx.query(`INSERT INTO shepherd_tasks(task_id,repo_id,work_key,state,details)
+    VALUES ($1,$2,'assignment','waiting',$3)`, [e.taskId,b.repoId,JSON.stringify({generation:e.generation,dispatch})]);
+  await tx.query(`INSERT INTO shepherd_history(task_id,actor_id,action,recorded_at,details)
+    VALUES ($1,$2,'reserve_dispatch',now(),$3)`,[e.taskId,b.agentId,
+    JSON.stringify({dispatchId:e.id,generation:e.generation,parentId:dispatch.assignmentThread,revision:0})]);
+}
+
+async function assignmentReceipt(tx: SqlExecutor, b: ShepherdBinding, e: Effect, messageId: string) {
+  await tx.query(`UPDATE shepherd_tasks SET details=jsonb_set(details,'{dispatch}',(details->'dispatch') || $2::jsonb)
+    WHERE task_id=$1`,[e.taskId,JSON.stringify({state:"sent",receipt:messageId,manualProof:hashSecret("proof")})]);
+  await tx.query(`INSERT INTO shepherd_history(task_id,actor_id,action,recorded_at,receipt_id,details)
+    VALUES ($1,$2,'receipt',now(),$3,$4)`,[e.taskId,b.agentId,messageId,
+    JSON.stringify({dispatchId:e.id,generation:e.generation,delivery:"sent",messageId,revision:0})]);
+}
+
+test("assignment requires the persisted dispatch and its verified receipt even while frozen", async t => {
+  const db = new PGliteDatabase();
+  t.after(() => db.close());
+  const { b } = await setup(db);
+  b.assignmentWorkers = workers;
+  const writer = {binding:{...b,writerEpoch:"1"},epoch:"1"};
+  await db.query("INSERT INTO users(id,email,name) VALUES($1,'synthetic@example.test','Synthetic')",[b.userId]);
+  await db.transaction(tx=>writerFunctions(tx,b));
+  await installWriter(db,b);
+  const e = operation(), other = operation();
+  const admit = (effect:Effect) => db.transaction(tx=>admitAssignment(tx,writer,effect));
+  const settle = (effect:Effect,messageId:string,w=writer) =>
+    db.transaction(tx=>recordVerifiedAssignment(tx,w,effect,messageId));
+  await assignmentTask(db,b,e);
+  await assignmentTask(db,b,other);
+  const check = (assignmentWorkers?: typeof workers) => db.transaction(tx =>
+    requireDispatchWriter(tx,{...writer.binding,assignmentWorkers},e.taskId));
+  await check([...workers].reverse());
+  for (const changed of [undefined, [], workers.slice(0,1),
+    [...workers,{id:"extra",name:"third"}], workers.map(w=>({...w,name:w.name.toUpperCase()}))])
+    await assert.rejects(check(changed),/writer_fenced/);
+  await assert.rejects(db.transaction(tx => admitAssignment(tx,
+    {...writer,binding:{...writer.binding,assignmentWorkers:undefined}},e)),/effect_denied/);
+  for (const patch of [{id:randomUUID()},{generation:2},{target:"other"},{kind:"follow_up" as const}])
+    await assert.rejects(admit({...e,...patch}),/effect_denied/);
+  await assert.rejects(db.transaction(async tx=>{
+    await tx.query("UPDATE shepherd_history SET details=details-'parentId' WHERE task_id=$1",[e.taskId]);
+    await admitAssignment(tx,writer,e);
+  }),/effect_denied/);
+  await assert.rejects(db.transaction(async tx=>{
+    await admitAssignment(tx,writer,e);
+    throw Error("rollback");
+  }),/rollback/);
+  await admit(e);
+  await assert.rejects(admit(e),/effect_denied/);
+  await assert.rejects(db.transaction(tx=>requireDispatchWriter(tx,writer.binding,e.taskId)),/writer_fenced/);
+  await assert.rejects(settle(e,"42"),/effect_fenced/);
+  await freezeWriter(db,writer);
+  await assert.rejects(admit(other),/effect_denied/);
+  await assert.rejects(advanceWriter(db,writer,b),/unresolved_effect/);
+  await assignmentReceipt(db,b,e,"42");
+  for (const patch of [{id:randomUUID()},{generation:2},{target:"other"},{payloadHash:hashSecret("changed")}])
+    await assert.rejects(settle({...e,...patch},"42"),/effect_fenced/);
+  await assert.rejects(settle(e,"43"),/effect_fenced/);
+  await assert.rejects(settle(e,"42",{...writer,binding:{...writer.binding,identityId:randomUUID()}}),/effect_fenced/);
+  await db.exec("UPDATE shepherd_dispatch.lanes SET agent_id='replacement'");
+  await assert.rejects(settle(e,"42"),/effect_fenced/);
+  await db.query("UPDATE shepherd_dispatch.lanes SET agent_id=$1",[b.agentId]);
+  await db.query("UPDATE relay_tasks SET revision=revision+1 WHERE id=$1",[e.taskId]);
+  await assert.rejects(settle(e,"42"),/effect_fenced/);
+  await db.query("UPDATE relay_tasks SET revision=revision-1 WHERE id=$1",[e.taskId]);
+  await settle(e,"42");
+  await assert.rejects(settle(e,"42"),/effect_fenced/);
+  assert.equal(await advanceWriter(db,writer,b),"2");
+});
+
 const url = process.env.TEST_DATABASE_URL;
 test("Postgres serializes competing starts, freezes, receipts and activation", { skip: !url }, async t => {
   const db = new PostgresDatabase(url!);
@@ -191,6 +277,7 @@ test("Postgres serializes competing starts, freezes, receipts and activation", {
     assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
     for (const r of results) if (r.status === "rejected") assert.match(String(r.reason), failure);
   }
+  b.assignmentWorkers = workers;
   await oneWinner([installWriter(db, b), installWriter(db, b)], /writer_exists/);
   await db.query("INSERT INTO users(id,email,name) VALUES($1,'synthetic@example.test','Synthetic')",[b.userId]);
   await restrictedRuntime(db,b,other);
@@ -218,6 +305,17 @@ test("Postgres serializes competing starts, freezes, receipts and activation", {
     await receipt(tx,b,reminder,"42");
     await recordVerifiedFollowUp(tx, {binding:{...b,writerEpoch:"1"},epoch:"1"},reminder,"42");
   });
+  const assignment = operation();
+  await assignmentTask(db,b,assignment);
+  const pinned = {binding:{...b,writerEpoch:"1"},epoch:"1"};
+  const assign = () => db.transaction(tx=>admitAssignment(tx,pinned,assignment));
+  await oneWinner([assign(),assign()],/effect_denied/);
+  const confirm = (id:string) => db.transaction(async tx=>{
+    await assignmentReceipt(tx,b,assignment,id);
+    await recordVerifiedAssignment(tx,pinned,assignment,id);
+  });
+  await assert.rejects(confirm("42"),/shepherd_effects_receipt/); // already used for a reminder
+  await confirm("44");
   await oneWinner([reserve(e), reserve(e)], /effect_exists/);
   let transportCalls = 0;
   const start = async () => { await beginEffect(db, w, e, authorized); transportCalls++; };
@@ -339,6 +437,24 @@ async function restrictedRuntime(db: Database, b: ShepherdBinding, other: Shephe
       await assert.rejects(admitFollowUp(tx,{binding:stale,epoch:stale.writerEpoch},reminder),/effect_denied/);
     }
     await assert.rejects(admitFollowUp(tx,w,operation()),/effect_denied/);
+    // A reminder-only runtime cannot reserve or settle assignments.
+    const assignment = operation();
+    await denied(()=>admitAssignment(tx,w,assignment));
+    await denied(()=>recordVerifiedAssignment(tx,w,assignment,"44"));
+    await tx.exec("RESET ROLE; SAVEPOINT assignments");
+    await assignmentTask(tx,b,assignment);
+    await tx.exec(`GRANT EXECUTE ON FUNCTION
+      shepherd_dispatch.reserve_assignment(uuid,text,bigint,text,uuid,text,uuid,uuid,integer,text,text),
+      shepherd_dispatch.record_assignment(uuid,text,bigint,text,uuid,text,uuid,uuid,integer,text,text,text) TO ${runtime}`);
+    await asRuntime();
+    await admitAssignment(tx,w,assignment);
+    await assert.rejects(recordVerifiedAssignment(tx,w,assignment,"44"),/effect_fenced/);
+    await tx.exec("RESET ROLE");
+    await assignmentReceipt(tx,b,assignment,"44");
+    await asRuntime();
+    await recordVerifiedAssignment(tx,w,assignment,"44");
+    await tx.exec("ROLLBACK TO SAVEPOINT assignments; RELEASE SAVEPOINT assignments");
+    await asRuntime();
     await tx.exec("SAVEPOINT ledger");
     await admitFollowUp(tx,w,reminder);
     await tx.exec("ROLLBACK TO SAVEPOINT ledger; RELEASE SAVEPOINT ledger");

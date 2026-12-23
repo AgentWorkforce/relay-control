@@ -750,13 +750,13 @@ for(const origin of [null,"another-relay-workspace"]) test(`workspace isolation 
  assert.equal((await f.database.query("SELECT count(*)::int AS n FROM shepherd_wake_claims WHERE event_id=$1",[canonical])).rows[0]!.n,0);
 });
 
-async function reportFixture(t: test.TestContext) {
+async function reportFixture(t: test.TestContext, watch = {}) {
   const f = await rotatingWakeFixture(t);
   f.binding.mode = "lead";
   const peer = f.world.agents.get("test-peer")!;
   const ledger = async (command: Record<string, unknown>) =>
     (await f.tool("shepherd_ledger", command, "work")).task;
-  const task = await ledger({ action: "create", workKey: "receipt", title: "Progress", source: "request",
+  const task = await ledger({ action: "create", workKey: "receipt", ...watch, title: "Progress", source: "request",
     doneWhen: "Check independent evidence", nextStep: "Verify", owner: { id: peer.id, name: "test-peer" } });
   const taskId = task.id;
   const read = () => ledger({ action: "get", taskId });
@@ -775,6 +775,187 @@ async function reportFixture(t: test.TestContext) {
   const threaded = (text: string) => f.deliver(text, true, parent);
   return { ...f, ledger, taskId, peer, read, progress, reserve, sent, threaded };
 }
+
+async function assignmentFixture(t: test.TestContext, watch = {}) {
+  const f = await reportFixture(t,watch);
+  const worker = { id: f.peer.id, name: "test-peer" };
+  f.binding.writerEpoch = "1";
+  f.binding.assignmentWorkers = [worker];
+  await installTestWriter(f.database, f.binding);
+  const { reply, alias } = await f.deliver("Worker available. Do not quote this private request.");
+  const parentId = reply.reply_to;
+  const send = { action: "send", taskId: f.taskId, revision: (await f.read()).revision, parentId };
+  const request = (args: typeof send) =>
+    f.requestRpc("tools/call", { name: "shepherd_assign", arguments: args }, "work");
+  const responses = () => [...f.world.messages.values()].filter(m =>
+    m.agent_id === f.binding.agentId && m.thread_id === parentId);
+  const effects = async () => (await f.database.query(
+    "SELECT kind,state,evidence_id FROM shepherd_effects WHERE task_id=$1 ORDER BY kind", [f.taskId])).rows;
+  // The mock transport deduplicates. Count actual attempts as well as deliveries.
+  const posts = () => f.world.bodies.filter(b => b.method === "POST" && b.path === "/v1/messages/" + parentId + "/replies");
+  return { ...f, alias, parentId, recipient: worker, send, request, responses, effects, posts };
+}
+
+test("writer assignment requires an enrolled owner, a primary session and a worker-authored DM root with this lead", async t => {
+  const f = await assignmentFixture(t);
+  assert.deepEqual(parseShepherds(JSON.stringify([f.binding])), [f.binding]);
+  for (const change of [
+    { writerEpoch: undefined },
+    { assignmentWorkers: [f.recipient, { ...f.recipient, name: "different" }] },
+    { assignmentWorkers: [f.recipient, { id: "second", name: "TEST-PEER" }] },
+    { assignmentWorkers: [{ id: f.binding.agentId, name: f.agent }] },
+  ]) assert.throws(() => parseShepherds(JSON.stringify([{ ...f.binding, ...change }])));
+  await f.get(f.alias, "assignment-wake");
+  for (const session of ["peer", "unnamed", "assignment-wake"])
+    await f.deny(session, "shepherd_assign", f.send);
+
+  const deny = (extra = {}) => f.deny("work", "shepherd_assign", { ...f.send, ...extra });
+  for (const workers of [undefined, [{ ...f.recipient, id: "different" }], [{ ...f.recipient, name: "different" }]]) {
+    f.binding.assignmentWorkers = workers;
+    await deny();
+  }
+  f.binding.assignmentWorkers = [f.recipient];
+  const other = (await f.dm(f.agent, "Unassigned worker")).message.id;
+  const otherInbox = (await f.dm("sender", "Different DM", "test-peer")).message.id;
+  const nested = (await f.tool("send_relay_message", { to: f.agent, reply_to: f.parentId, text: "Reply" }, "peer")).message_id;
+  const before = f.world.messages.size;
+  for (const parentId of [other, otherInbox, nested]) await deny({ parentId });
+  await deny({ revision: f.send.revision + 1 });
+  await deny({ action: "recover" });
+  await freezeWriter(f.database, { binding: f.binding, epoch: "1" });
+  await deny();
+  assert.equal(f.world.messages.size, before);
+  assert.deepEqual(await f.effects(), []);
+  assert.equal((await f.read()).revision, f.send.revision);
+});
+
+test("writer assignment refuses a worker whose Relay Events automation cannot answer threaded DMs", async t => {
+  const f = await assignmentFixture(t);
+  await f.subscribe("worker-events",{},"peer");
+  await f.deny("work","shepherd_assign",f.send);
+  assert.equal(f.posts().length,0);
+  assert.deepEqual(await f.effects(),[]);
+  assert.equal((await f.read()).revision,f.send.revision);
+});
+
+test("writer assignment sends once under contention and keeps reminders and progress on the original worker thread", async t => {
+  const f = await assignmentFixture(t);
+  let committed: Awaited<ReturnType<typeof f.effects>> | undefined;
+  f.messaging.onRequest = async path => {
+    if (path === "/v1/messages/" + f.parentId + "/replies") committed = await f.effects();
+  };
+  const outcomes = await Promise.all([f.request(f.send), f.request(f.send)]);
+  assert.deepEqual(committed, [{ kind: "assignment", state: "sending", evidence_id: null }]);
+  assert.equal(f.posts().length, 1);
+  const successes = outcomes.filter(r => !r.error && !r.result.isError);
+  assert.equal(successes.length, 1, JSON.stringify(outcomes));
+  const sent = successes[0]!.result.structuredContent;
+  const task = await f.read();
+  const { dispatch } = task.details;
+  assert.equal(sent.state, "sent");
+  assert.equal(sent.taskId, f.taskId);
+  assert.equal(sent.revision, task.revision);
+  assert.equal(dispatch.state, "sent");
+  assert.equal(dispatch.receipt, sent.messageId);
+  assert.equal(dispatch.assignmentThread, f.parentId);
+  assert.equal(f.responses().length, 1);
+  const assignment = f.responses()[0]!;
+  assert.equal(assignment.id, sent.messageId);
+  assert.equal(assignment.text.split("\n")[0], "Task " + f.taskId + ", generation 1, dispatch " + dispatch.id + ".");
+  for (const field of ["Progress", "Verify", "Check independent evidence", "sequence"])
+    assert.ok(assignment.text.includes(field), field);
+  assert.doesNotMatch(assignment.text, /private request/);
+  assert.deepEqual(await f.effects(), [{ kind: "assignment", state: "sent", evidence_id: "relay-reply:" + sent.messageId }]);
+  await f.deny("work", "shepherd_assign", { ...f.send, revision: sent.revision });
+  await f.deliver(f.progress(1));
+  assert.equal((await f.read()).revision, sent.revision);
+  await f.deliver(f.progress(1), true, f.parentId);
+  assert.equal((await f.read()).details.sequence, 1);
+  f.advance(16 * 60_000);
+  await new ShepherdReconciler(f.database, f.shepherds, undefined, f.worker.options).runOnce(f.clock());
+  assert.equal(f.responses().length, 2);
+  assert.match(f.responses()[1]!.text, /Reminder reference/);
+  assert.equal((await f.read()).details.followUps, 1);
+  // A due wake and the report may reach this batch in either order.
+  await f.tool("send_relay_message", {
+    to: f.agent, reply_to: f.parentId, text: f.progress(2, { status: "done" }),
+  }, "peer");
+  await f.worker.runOnce();
+  assert.equal((await f.read()).state, "review");
+});
+
+test("writer assignment branch checks preserve silent-worker reminders", async t => {
+  const f = await assignmentFixture(t,{branch:"review/check"});
+  await f.tool("shepherd_assign",f.send,"work");
+  f.advance(16 * 60_000);
+  await new ShepherdReconciler(f.database,f.shepherds,undefined,f.worker.options).runOnce(f.clock());
+  const history = await f.database.query("SELECT details->>'reason' AS reason FROM shepherd_history WHERE task_id=$1 AND action='wake'",[f.taskId]);
+  assert.deepEqual(history.rows,[{reason:"check_branch"}]);
+  assert.equal((await f.read()).details.followUps,1);
+  assert.equal(f.responses().length,2);
+});
+
+test("writer assignment ignores earlier reports on the same worker DM root", async t => {
+  const f = await assignmentFixture(t);
+  const early = await f.deliver(f.progress(1,{status:"done"}),true,f.parentId);
+  await f.tool("shepherd_assign",f.send,"work");
+  await f.deny("work","shepherd_report",{eventId:early.canonical});
+  assert.equal((await f.read()).details.sequence,0);
+  await f.deliver(f.progress(1),true,f.parentId);
+  assert.equal((await f.read()).details.sequence,1);
+});
+
+test("writer assignment sweep settles a lost reply during freeze and sends nothing else", async t => {
+  const f = await assignmentFixture(t);
+  f.world.failNext("POST", "/v1/messages/" + f.parentId + "/replies", 503, { after: true });
+  assert.equal((await f.request(f.send)).result.structuredContent.error, "assignment_uncertain");
+  await freezeWriter(f.database,{binding:f.binding,epoch:"1"});
+  const run = () => new ShepherdReconciler(f.database,f.shepherds,undefined,f.worker.options).runOnce(f.clock());
+  await run();
+  assert.equal((await f.read()).details.dispatch.state,"sending");
+  f.advance(11 * 60_000);
+  await run();
+  const receipt = f.responses()[0]!.id;
+  assert.equal((await f.read()).details.dispatch.receipt,receipt);
+  assert.deepEqual(await f.effects(),[{kind:"assignment",state:"sent",evidence_id:"relay-reply:"+receipt}]);
+  await run();
+  assert.equal(f.posts().length,1);
+});
+
+test("writer assignment reconciles a lost response even during freeze without repeating the send", async t => {
+  const f = await assignmentFixture(t);
+  const writer = { binding: f.binding, epoch: "1" };
+  f.world.failNext("POST", "/v1/messages/" + f.parentId + "/replies", 503, { after: true });
+  const lost = await f.request(f.send);
+  assert.equal(lost.result.structuredContent.error, "assignment_uncertain");
+  const pending = await f.read();
+  assert.equal(pending.details.dispatch.state, "sending");
+  assert.deepEqual(await f.effects(), [{ kind: "assignment", state: "sending", evidence_id: null }]);
+  assert.equal(f.responses().length, 1);
+  const assignment = f.responses()[0]!;
+  const recover = { ...f.send, action: "recover", revision: pending.revision };
+  await f.deny("work", "shepherd_assign", { ...f.send, revision: pending.revision });
+  await freezeWriter(f.database, writer);
+  await assert.rejects(advanceWriter(f.database, writer, f.binding), /unresolved_effect/);
+  const text = assignment.text;
+  assignment.text = text + " Changed";
+  assert.equal((await f.request(recover)).result.structuredContent.error, "assignment_uncertain");
+  assert.equal((await f.read()).details.dispatch.state, "sending");
+  assignment.text = text;
+  assignment.thread_id = "42";
+  assert.equal((await f.request(recover)).result.structuredContent.error, "assignment_uncertain");
+  assert.equal((await f.read()).details.dispatch.state, "sending");
+  assignment.thread_id = f.parentId;
+  await f.subscribe("worker-after-send",{},"peer"); // Still allow lookup of a prior receipt.
+  const receipt = await f.tool("shepherd_assign", recover, "work");
+  assert.equal(receipt.state, "sent");
+  assert.equal(receipt.messageId, assignment.id);
+  assert.equal((await f.read()).details.dispatch.receipt, assignment.id);
+  assert.equal(f.posts().length, 1);
+  assert.equal(f.responses().length, 1);
+  assert.deepEqual(await f.effects(), [{ kind: "assignment", state: "sent", evidence_id: "relay-reply:" + assignment.id }]);
+  assert.equal(await advanceWriter(f.database, writer, f.binding), "2");
+});
 
 test("manual receipt verifies the exact lead DM and dispatch before settling uncertainty", async t => {
   const f = await reportFixture(t);

@@ -29,6 +29,11 @@ export async function applyWorkerReport(
       return !!dispatch?.receipt && data.threadId===dispatch.receipt && data.from===task.owner_agent_name &&
         await verifiedMember(tx,b.workspaceId,relay,sender);
     }
+    // A worker-authored thread may predate this assignment. Its older
+    // messages cannot acknowledge it, including on explicit journal replay.
+    if (dispatch?.assignmentThread && (!b.writerEpoch || !dispatch.receipt ||
+        typeof data.messageId !== "string" || !/^[1-9]\d{0,19}$/.test(data.messageId) ||
+        !/^[1-9]\d{0,19}$/.test(dispatch.receipt) || BigInt(data.messageId) <= BigInt(dispatch.receipt))) return false;
     if (verifiedDispatchRequired) {
       if (b.mode !== "lead" || dispatch?.state !== "sent" || !dispatch.receipt || task.state === "review" ||
           task.details.ownerRequestId || task.details.hold || task.details.blocker) return false;

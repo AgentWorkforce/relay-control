@@ -31,6 +31,9 @@ const binding = z.strictObject({
   coalescePrEdits: z.literal(true).optional(),
   workflow: z.enum(["pulls","branches"]).optional(),
   workerPilot: workerPilot.optional(),
+  assignmentWorkers: z.array(z.strictObject({
+    id: workerId, name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+  })).min(1).max(64).optional(),
   // Server pin only. Never infer the current epoch from a database read.
   writerEpoch: z.string().regex(/^[1-9][0-9]{0,18}$/)
     .refine(value => BigInt(value) <= 9223372036854775807n).optional(),
@@ -49,6 +52,17 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
     for (const row of rows) {
       if (row.writerEpoch !== undefined && (row.mode !== "lead" || !row.wakeSubscriptionIds?.length ||
           row.automationIdentityIds.length || row.workerPilot || row.wakeOnlyIdentityId || row.targets.length)) throw Error();
+      if (row.assignmentWorkers) {
+        const ids = new Set<string>(), names = new Set<string>();
+        if (!row.writerEpoch) throw Error();
+        for (const worker of row.assignmentWorkers) {
+          const name = worker.name.toLowerCase();
+          if (ids.has(worker.id) || names.has(name) || rows.some(b => b.workspaceId === row.workspaceId &&
+              (b.agentId === worker.id || b.agentName.toLowerCase() === name))) throw Error();
+          ids.add(worker.id);
+          names.add(name);
+        }
+      }
       if (row.coalescePrEdits && (row.mode !== "observe" || row.workflow !== "pulls" || !row.wakeSubscriptionIds?.length)) throw Error();
       if (row.workerPilot) {
         const pilot = row.repo==="AgentWorkforce/relay-control" ? ["relay-control","pulls"] :
