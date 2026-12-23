@@ -598,6 +598,11 @@ for (const session of ["secondary", "work", "fresh-wake"]) test(`wake History re
   assert.equal(event.data.text, "Private event content");
   await f.get(alias, session);
   await f.deny("other", "get_event", { eventId: alias });
+  if (session !== "work") {
+    const name = "save_shepherd_history";
+    assert.ok((await f.rpc("tools/list", {}, session)).tools.some((tool: { name: string }) => tool.name === name));
+    await f.deny(session, name, { kind: "decision", key: "wake", source: "review", summary: "Check CI" });
+  }
   const rows = await records();
   assert.equal(rows.length, 1);
   assert.equal(rows[0]!.identity_id, f.binding.identityId);

@@ -208,8 +208,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
   async function tools(): Promise<Response> {
     const sdk = new McpServer(SERVER, { instructions: INSTRUCTIONS });
     const tool = String(params.name);
-    const current = service.shepherds.length && session &&
-      (method === "tools/call" || service.shepherds.some(b => b.historySync))
+    const current = service.shepherds.length && session && method === "tools/call"
       ? await service.resolveSession(oauth, session, relay) : null;
     const pinned = assigned(service.shepherds, oauth, current);
     // A rotating primary retains normal interactive access, but automatic
@@ -455,7 +454,12 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     });
 
     if (oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) registerShepherdTools(sdk,context,service,session);
-    if (history) sdk.registerTool("save_shepherd_history", {
+    // ChatGPT can discover tools before it supplies a session. Advertise only
+    // static metadata for the connected grant. Calls still require a live pin.
+    const listHistory = method === "tools/list" && oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE) &&
+      service.shepherds.some(b => b.historySync && b.workspaceId === context.workspace.id &&
+        b.userId === oauth.access.principal.userId && b.grantId === oauth.access.grantId);
+    if (history || listHistory) sdk.registerTool("save_shepherd_history", {
       description: "Queue one explicit non-sensitive repo decision or handoff for this shepherd's history. Use a stable key per note. Never include conversation transcripts, private approvals, credentials or unrelated messages.",
       inputSchema: {
         kind: z.enum(["decision", "handoff"]), key: z.string().trim().min(1).max(128),
@@ -463,6 +467,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async ({ kind, key, summary, source }) => {
+      if (!history) return identityError("History is unavailable for this chat.");
       try {
         const note = noteRecord(history, kind, summary + "\nSource: " + source, key, service.clock());
         const original = await capture([note]);
