@@ -174,7 +174,7 @@ export class PostgresEventsShimStore implements EventsShimStore {
           AND (s.user_id IS NULL OR EXISTS (
             SELECT 1 FROM workspaces w
               JOIN organization_memberships m
-                ON m.organization_id = w.organization_id AND m.user_id = s.user_id
+                ON m.organization_id = w.organization_id AND m.user_id = s.user_id AND m.role <> 'guest'
              WHERE w.id = s.workspace_id))`,
       [hash],
     );
@@ -367,7 +367,7 @@ export class PostgresEventsShimStore implements EventsShimStore {
           AND (s.user_id IS NULL OR EXISTS (
             SELECT 1 FROM workspaces w
               JOIN organization_memberships m
-                ON m.organization_id = w.organization_id AND m.user_id = s.user_id
+                ON m.organization_id = w.organization_id AND m.user_id = s.user_id AND m.role <> 'guest'
              WHERE w.id = s.workspace_id))
         ORDER BY random()
         LIMIT $4`,
@@ -415,7 +415,7 @@ export class PostgresEventsShimStore implements EventsShimStore {
                  AND (s.user_id IS NULL OR EXISTS (
                    SELECT 1 FROM workspaces w
                      JOIN organization_memberships m
-                       ON m.organization_id = w.organization_id AND m.user_id = s.user_id
+                       ON m.organization_id = w.organization_id AND m.user_id = s.user_id AND m.role <> 'guest'
                     WHERE w.id = s.workspace_id))))
           ORDER BY seq ASC
           LIMIT $4::int

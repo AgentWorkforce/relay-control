@@ -73,8 +73,10 @@ hands the same proof over first and sends the call unchanged:
     POST /api/v1/workspaces/{ws}/messaging/desktop-identities/attestations
     {"attestation": "<compact JWS>"}
 
-Auth is the identity sync's (`cli:auth`; cookie requests pass the origin
-check, also under `/cloud`). The body has exactly that member. The proof's
+The route uses the identity sync's auth (`cli:auth`, also under `/cloud`)
+and requires a session with a token family (400 `unbound` otherwise).
+Cookie requests still undergo the same-origin check before the token-family
+check. The body has exactly that member. The proof's
 format, `kind: "claude"`, lifetime, key and signature are checked as above
 (not its tool or tool use: there is no call yet, and nothing is spent), then
 it is stored for the authenticated workspace and user under its `tuid`, with
@@ -91,7 +93,7 @@ refused here and at identity sync (403 `handoff_not_exchanged` before its PKCE
 exchange, 403 `forbidden` after), as at the MCP route. Neither the proof nor
 key material is echoed or logged. Each handoff logs `claude attestation
 handoff` with `outcome` (`stored`, `repeat`, `conflict`, `invalid`,
-`rejected`) and a fixed `reason`, plus workspace and user ids.
+`rejected`, `unbound`) and a fixed `reason`, plus workspace and user ids.
 
 On a single desktop-managed `tools/call` with no proof in its arguments, on
 the app bearer with the marker or a credential bound to `claude` (never
@@ -134,7 +136,7 @@ the body is exactly one of the three shapes, and mixed or extra members are
   verifies replaces a stored marker, whichever sign-in of the same person
   left it (in one statement, and only while the row is still a marker).
 
-Both need a session with a token family, or the answer is 400 `unbound`. No
+Both also require a session with a token family. No
 migration is involved: `""` satisfies the table's constraints, and the sweep
 of expired rows removes sentinels and markers too. A marker or sentinel is
 never echoed or logged. The handoff log line adds the outcomes `declared`,
@@ -159,9 +161,12 @@ re-checks its credential before it acts: a credential revoked, or a session
 that no longer resolves to the same person, token family and workspace,
 during the wait is refused with JSON-RPC `-32001 Unauthorized` (HTTP 401),
 and nothing is dispatched. Still nothing is no verified chat, logged as `miss_after_wait`, so
-actor tools fail closed as before. A store failure at any point is logged as
-`error` and the call proceeds with no verified chat, never a 500. A Desktop
-that never declares never makes a call wait.
+actor tools fail closed as before. If the sentinel read confirms before the
+deadline that the actor tool's token family has no sentinel, the call makes
+one immediate atomic take for a deposit that arrived during the read and
+awaits its result. A recovered handoff also triggers credential revalidation.
+A take or sentinel read failure is logged as
+`error` and the call proceeds with no verified chat.
 
 What a pending handoff proves: it is bound to the Desktop sign-in that
 deposited it. The row keeps the depositing session's token family, which

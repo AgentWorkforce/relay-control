@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -195,6 +196,16 @@ test("reset: revokes CLI, Desktop and browser sessions and MCP grants; expires a
      VALUES ($1, $2, $3, $4, 'rc-ws', $5, 'desktop-agent', 'remote-1', 'desktop-agent@host', 'ciphertext')`,
     [randomUUID(), member.workspace_id, member.organization_id, member.id, randomUUID()],
   );
+  await ctx.database.query(
+    `WITH claim AS (
+      INSERT INTO fleet_node_owners (id, workspace_id, organization_id, relaycast_workspace_id, node_id, node_name, user_id)
+      VALUES ($1, $2, $3, 'rc-ws', 'node-1', 'fixture-node', $4) RETURNING id
+    )
+    INSERT INTO spawned_desktop_actors
+      (node_claim_id, workspace_id, user_id, relaycast_workspace_id, source_id, thread_id, agent_id, name, address, token_ciphertext)
+    SELECT id, $2, $4, 'rc-ws', $5, $6, 'spawned-1', 'spawned-agent', 'spawned-agent@host', 'ciphertext' FROM claim`,
+    [randomUUID(), member.workspace_id, member.organization_id, member.id, randomUUID(), randomUUID()],
+  );
   // A person messaging identity is not a session: kept.
   await ctx.database.query(
     `INSERT INTO person_identities (id, workspace_id, user_id, agent_name, agent_remote_id, token_ciphertext, relaycast_workspace_id)
@@ -213,7 +224,7 @@ test("reset: revokes CLI, Desktop and browser sessions and MCP grants; expires a
   assert.equal(done.status, 200, done.text);
   assert.equal(done.body.revoked.sessions, 3, "browser, CLI and Desktop");
   assert.equal(done.body.revoked.mcpGrants, 1);
-  assert.equal(done.body.revoked.desktopRelayIdentities, 1);
+  assert.equal(done.body.revoked.desktopRelayIdentities, 2);
   assert.equal(done.body.revoked.deviceAuthorizations, 1);
   assert.equal(done.body.revoked.mcpCodes, 1);
 
@@ -239,9 +250,13 @@ test("reset: revokes CLI, Desktop and browser sessions and MCP grants; expires a
   assert.equal(code.rows[0]!.live, false, "the unredeemed MCP code is void (expired)");
   assert.equal(code.rows[0]!.consumed_at, null, "and not marked as redeemed");
   const audit = (await auditActions(ctx)).find((e) => e.action === "password.reset.completed");
-  assert.match(audit!.target!, /sessions_revoked=3 mcp_grants_revoked=1 desktop_relay_identities_deleted=1 device_authorizations_expired=1 mcp_codes_voided=1/);
+  assert.match(audit!.target!, /sessions_revoked=3 mcp_grants_revoked=1 desktop_relay_identities_deleted=2 device_authorizations_expired=1 mcp_codes_voided=1/);
   const relayIdentities = await ctx.database.query("SELECT id FROM desktop_relay_identities WHERE user_id = $1", [member.id]);
   assert.equal(relayIdentities.rows.length, 0, "Desktop relay identities are deleted");
+  const spawned = await ctx.database.query("SELECT agent_id FROM spawned_desktop_actors WHERE user_id = $1", [member.id]);
+  assert.equal(spawned.rows.length, 0, "spawned Desktop bindings are deleted");
+  const claims = await ctx.database.query("SELECT id FROM fleet_node_owners WHERE user_id = $1", [member.id]);
+  assert.equal(claims.rows.length, 1, "the node claim remains active");
   const identitiesAfter = Number((await ctx.database.query<{ n: number }>(
     "SELECT count(*)::int AS n FROM person_identities WHERE user_id = $1", [member.id])).rows[0]!.n);
   assert.equal(identitiesBefore, 1);
@@ -300,6 +315,67 @@ test("/login page: a dashboard URL's query does not swallow the password links",
   const page = await call(ctx.origin, "/login?next=%2F");
   assert.ok(page.text.includes('href="https://dash.acme.test/app/#/forgot-password?next=%2F"'));
   assert.ok(page.text.includes('href="https://dash.acme.test/app/#/register?next=%2F"'));
+});
+
+test("/login page: password links stay on an extra dashboard host", async (t) => {
+  const ctx = await setup(t, {
+    dashboardUrl: "https://app.public.agentrelay.test/",
+    extraSites: [{ dashboardOrigin: "https://app.agentrelay.test", apiOrigin: "https://app.agentrelay.test" }],
+  });
+  const page = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = request(`${ctx.origin}/login?next=%2Fsettings`, { headers: { host: "app.agentrelay.test" } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString() }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(page.status, 200);
+  assert.ok(page.text.includes('href="https://app.agentrelay.test/#/forgot-password?next=%2Fsettings"'));
+  assert.ok(page.text.includes('href="https://app.agentrelay.test/#/register?next=%2Fsettings"'));
+  assert.doesNotMatch(page.text, /app\.public\.agentrelay\.test\/#\/(forgot-password|register)/);
+});
+
+test("/login page: a double-slash dashboard path cannot replace the extra site's host", async (t) => {
+  const ctx = await setup(t, {
+    dashboardUrl: "https://app.public.agentrelay.test//app/?ref=login",
+    extraSites: [{ dashboardOrigin: "https://app.agentrelay.test", apiOrigin: "https://app.agentrelay.test" }],
+  });
+  const page = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = request(`${ctx.origin}/login?next=%2F`, { headers: { host: "app.agentrelay.test" } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString() }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(page.status, 200);
+  assert.ok(page.text.includes('href="https://app.agentrelay.test//app/#/forgot-password?next=%2F"'));
+  assert.ok(page.text.includes('href="https://app.agentrelay.test//app/#/register?next=%2F"'));
+});
+
+test("/login page: a bare double-slash path keeps the extra site and next/invite", async (t) => {
+  const ctx = await setup(t, {
+    dashboardUrl: "https://app.public.agentrelay.test//",
+    extraSites: [{ dashboardOrigin: "https://app.agentrelay.test", apiOrigin: "https://app.agentrelay.test" }],
+  });
+  const invite = `sh_inv_${"a".repeat(24)}`;
+  const next = "/api/v1/cli/login?state=s1";
+  const page = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = request(`${ctx.origin}/login?next=${encodeURIComponent(next)}&invite=${invite}`, { headers: { host: "app.agentrelay.test" } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString() }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  const query = `next=%2Fcloud%2Fapi%2Fv1%2Fcli%2Flogin%3Fstate%3Ds1&amp;invite=${invite}`;
+  assert.equal(page.status, 200);
+  assert.ok(page.text.includes(`href="https://app.agentrelay.test/#/forgot-password?${query}"`));
+  assert.ok(page.text.includes(`href="https://app.agentrelay.test/#/register?${query}"`));
 });
 
 test("/login page: no forgot or register links when password sign-in is off", async (t) => {

@@ -1,0 +1,122 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import { runOwnerInboxTaskLedgerContract } from "../contracts/owner-inbox/v1/suite.mjs";
+import { taskLedgerFixture } from "./support/task-ledger-fixture.js";
+
+test("owner-inbox v1 Task Ledger contract, Control adapter and production stores", async t => {
+  const f = await taskLedgerFixture(t);
+  const checked = await runOwnerInboxTaskLedgerContract(f);
+  t.diagnostic(checked.join("; "));
+  assert.ok(checked.length >= 26);
+});
+
+test("lineage never changes the legacy creation or read shapes", async t => {
+  const f = await taskLedgerFixture(t);
+  const legacy = await f.requestApproval("legacy-agent", { idempotency_key: "legacy" }) as Record<string, unknown>;
+  assert.equal(Object.hasOwn(legacy, "kind"), false);
+  assert.equal(Object.hasOwn(legacy, "task"), false);
+  const linked = await f.requestApproval("legacy-agent", { idempotency_key: "linked", task: { task_id: randomUUID() } }) as Record<string, unknown>;
+  assert.equal(linked.kind, "approval");
+  assert.ok(linked.task);
+});
+
+test("the open-dedupe index refuses a second open holder even without the quota lock", async t => {
+  const f = await taskLedgerFixture(t);
+  const lineage = { task_id: randomUUID(), dedupe_key: "index-backstop" };
+  const first = await f.ask("agent", { idempotency_key: "a", task: lineage });
+  await assert.rejects(f.query(`INSERT INTO human_inbox_task_links (request_id,workspace_id,owner_user_id,item_kind,task_id,dedupe_key,
+    created_by_agent_id,created_at) VALUES ('huq_indexbackstop',$1,$2,'question',$3,'index-backstop','agent',now())`,
+  [f.owner.workspaceId, f.owner.ownerUserId, lineage.task_id]), /duplicate key/u);
+  assert.equal((await f.ask("agent", { idempotency_key: "b", task: lineage })).request_id, first.request_id);
+});
+
+test("Task Ledger owner calls lock membership before the caller's credential (cloud#7177 review)", async t => {
+  // Workspace departure locks membership, then revokes the credential; the reverse order here could deadlock.
+  const { PGliteDatabase } = await import("./support/harness.js");
+  const { migrate } = await import("../src/migrations.js");
+  const { ownerInbox } = await import("../src/human-inbox/requests.js");
+  const { listTaskControllers } = await import("../src/human-inbox/task-ledger.js");
+  const db = new PGliteDatabase(); t.after(() => db.close()); await migrate(db);
+  const order: string[] = [];
+  const deps = { ...ownerInbox(db, "https://inbox.example.test").deps, member: async () => { order.push("membership"); return true; } };
+  const actor = { kind: "owner" as const, authMethod: "test", client: "test", authorize: async () => { order.push("credential"); return true; } };
+  await listTaskControllers(deps, { workspaceId: randomUUID(), ownerUserId: randomUUID() }, actor);
+  assert.deepEqual(order, ["membership", "credential"]);
+});
+
+test("claiming task events locks membership before the agent's credential (cloud#7180 review)", async t => {
+  const { claimTaskEvents } = await import("../src/human-inbox/task-ledger.js");
+  const f = await taskLedgerFixture(t);
+  await f.grant("controller", "reconciler", null, true);
+  // Settling a request is what emits an event.
+  const asked = await f.ask("agent", { idempotency_key: "claim-order", task: { task_id: randomUUID() } });
+  await f.cancel(asked.request_id, "agent");
+  f.advance(60_000);
+  const order: string[] = [];
+  const deps = { ...f.service.deps, member: async (...args: Parameters<typeof f.service.deps.member>) => {
+    order.push("membership"); return f.service.deps.member(...args); } };
+  const actor = (allowed: boolean) => ({ kind: "agent" as const, agentId: "controller", authMethod: "test", client: "test",
+    authorize: async () => { order.push("credential"); return allowed; } });
+  // Refused after the membership lock: the same not-found, and nothing is leased.
+  await assert.rejects(claimTaskEvents(deps, f.owner.workspaceId, actor(false)), { code: "not_found", status: 404 });
+  assert.deepEqual(order.splice(0), ["membership", "credential"]);
+  const claimed = await claimTaskEvents(deps, f.owner.workspaceId, actor(true));
+  assert.deepEqual(order.splice(0), ["membership", "credential"]);
+  assert.equal(claimed.deliveries.length, 1);
+  assert.equal(claimed.deliveries[0]!.attempt, 1);
+  // Nothing due: the credential is still checked.
+  await assert.rejects(claimTaskEvents(deps, f.owner.workspaceId, actor(false)), { code: "not_found", status: 404 });
+  assert.deepEqual(order, ["credential"]);
+});
+
+test("a claim locks a bounded number of owners in id order and leaves the rest for the next claim", async t => {
+  const { claimTaskEvents } = await import("../src/human-inbox/task-ledger.js");
+  const { dueOwner } = await import("./support/claim-owners.js");
+  const f = await taskLedgerFixture(t), seeded: Array<{ id: string; delivery: string }> = [];
+  for (let i = 0; i < 103; i++) seeded.push(await dueOwner(f, "controller", true));
+  const locked: string[] = [];
+  const deps = { ...f.service.deps, member: async (...args: Parameters<typeof f.service.deps.member>) => {
+    locked.push(args[1].ownerUserId); return f.service.deps.member(...args); } };
+  const actor = { kind: "agent" as const, agentId: "controller", authMethod: "test", client: "test", authorize: async () => true };
+  const oldest = seeded.slice(0, 100), rest = seeded.slice(100);
+  const first = await claimTaskEvents(deps, f.owner.workspaceId, actor, { limit: 100 });
+  assert.deepEqual(locked.splice(0), oldest.map(owner => owner.id).sort());
+  assert.deepEqual(first.deliveries.map(row => row.delivery_id), oldest.map(owner => owner.delivery));
+  const second = await claimTaskEvents(deps, f.owner.workspaceId, actor, { limit: 100 });
+  assert.deepEqual(locked, rest.map(owner => owner.id).sort());
+  assert.deepEqual(second.deliveries.map(row => row.delivery_id), rest.map(owner => owner.delivery));
+});
+
+test("an owner whose delivery falls due after the membership locks waits for the next claim", async t => {
+  const { claimTaskEvents } = await import("../src/human-inbox/task-ledger.js");
+  const { dueOwner, leaseOf, UNLEASED } = await import("./support/claim-owners.js");
+  const f = await taskLedgerFixture(t), early = await dueOwner(f, "controller", true);
+  let late: Awaited<ReturnType<typeof dueOwner>> | undefined;
+  const actor = { kind: "agent" as const, agentId: "controller", authMethod: "test", client: "test",
+    authorize: async (tx: { query: (sql: string, params?: unknown[]) => Promise<unknown> }) => {
+      late ??= await dueOwner(f, "controller", true, (sql, params) => tx.query(sql, params)); return true; } };
+  const first = await claimTaskEvents(f.service.deps, f.owner.workspaceId, actor);
+  assert.deepEqual(first.deliveries.map(row => row.delivery_id), [early.delivery]);
+  assert.deepEqual(first.dead_lettered, []);
+  assert.deepEqual(await leaseOf(f, late!.delivery), UNLEASED);
+  const second = await claimTaskEvents(f.service.deps, f.owner.workspaceId, actor);
+  assert.deepEqual(second.deliveries.map(row => row.delivery_id), [late!.delivery]);
+});
+
+test("a claim that is refused or fails leaves no lease behind", async t => {
+  const { claimTaskEvents } = await import("../src/human-inbox/task-ledger.js");
+  const { dueOwner, leaseOf, UNLEASED } = await import("./support/claim-owners.js");
+  const f = await taskLedgerFixture(t);
+  const live = await dueOwner(f, "controller", true), gone = await dueOwner(f, "controller", false);
+  const actor = (allowed: boolean) => ({ kind: "agent" as const, agentId: "controller", authMethod: "test", client: "test",
+    authorize: async () => allowed });
+  await assert.rejects(claimTaskEvents(f.service.deps, f.owner.workspaceId, actor(false)), { code: "not_found", status: 404 });
+  // The live owner's delivery is leased first; dead-lettering the departed owner's then fails.
+  const failing = { ...f.service.deps, audit: async () => { throw new Error("audit unavailable"); } };
+  await assert.rejects(claimTaskEvents(failing, f.owner.workspaceId, actor(true)), /audit unavailable/u);
+  for (const { delivery } of [live, gone]) assert.deepEqual(await leaseOf(f, delivery), UNLEASED);
+  const claimed = await claimTaskEvents(f.service.deps, f.owner.workspaceId, actor(true));
+  assert.deepEqual(claimed.deliveries.map(row => [row.delivery_id, row.attempt]), [[live.delivery, 1]]);
+  assert.deepEqual(claimed.dead_lettered, [gone.delivery]);
+});

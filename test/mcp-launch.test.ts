@@ -7,15 +7,18 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { createApp } from "../src/app.js";
 import { loadSpawnMemoryPolicy, type SelfhostConfig } from "../src/config.js";
 import { NO_FEATURES } from "../src/features.js";
-import { migrate } from "../src/migrations.js";
 import type { McpContext } from "../src/mcp/context.js";
+import { LaunchRetirement } from "../src/mcp/launch-retirement.js";
 import { launcherName, ownerHash } from "../src/mcp/relay-participants.js";
-import { relaySpawnService, spawnStore } from "../src/mcp/relay-spawn.js";
-import type { RelaycastClient } from "../src/messaging/relaycast.js";
+import { relaySpawnDeps, relaySpawnService, spawnStore } from "../src/mcp/relay-spawn.js";
+import { createRelaycastClient, type RelaycastClient } from "../src/messaging/relaycast.js";
+import { readerSessionVisibility, SESSION_VISIBILITY_BATCH, SESSION_VISIBILITY_MAX_REFS } from "../src/mcp/relay-task-visibility.js";
+import { taskService } from "../src/mcp/relay-tasks.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { copilotDesktopSetup, identitiesPath } from "./support/copilot-desktop.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
-import { PGliteDatabase, request } from "./support/harness.js";
+import { request } from "./support/harness.js";
+import { freshMigratedDatabase } from "./support/migrated-database.js";
 
 /** SELFHOST_FEATURES=launch: the agent launch MCP tools (docs/agent-launch.md). */
 
@@ -30,10 +33,15 @@ const PUBLIC_ORIGIN = "https://control.internal.example";
 const MCP_PATH = "/api/v1/mcp/shared-sessions";
 const FIRST_KEY = "rk_live_first";
 const OTHER_KEY = "rk_live_other";
+const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
 
-function node(id: string, name: string, options: { kind?: "desktop" | "broker" | null; teammates?: boolean; live?: boolean;
-  harnesses?: string[]; max?: number; active?: number; memory?: { availableGiB: number; totalGiB: number }; profiles?: boolean } = {}) {
+function node(id: string, name: string, options: { machine?: string; kind?: "desktop" | "broker" | null; teammates?: boolean; live?: boolean;
+  harnesses?: string[]; max?: number; active?: number; memory?: { availableGiB: number; totalGiB: number }; profiles?: boolean;
+  fullAccess?: boolean | Record<string, boolean>; defaults?: boolean; usage?: Record<string, Record<string, unknown>> } = {}) {
   const configured: Record<string, unknown> = {};
+  if (options.machine) configured.machine = options.machine;
+  const fullAccessFor = (harness: string) =>
+    typeof options.fullAccess === "object" ? options.fullAccess[harness] : options.fullAccess;
   // A fresh relay-node sample (metadata.live) when the test gives one.
   const live = options.memory ? { live: { observed_at: new Date().toISOString(), resources: { cpus: 8, load_1m: 1,
     memory_available_bytes: options.memory.availableGiB * 1024 ** 3, memory_total_bytes: options.memory.totalGiB * 1024 ** 3 } } } : {};
@@ -42,28 +50,80 @@ function node(id: string, name: string, options: { kind?: "desktop" | "broker" |
   return {
     id, name, live: options.live ?? true, handlers_live: options.live ?? true,
     active_agents: options.active ?? 0, max_agents: options.max ?? 0, reserved_agents: 0,
-    capabilities: [...(options.harnesses ?? ["codex", "claude"]).map(harness => ({ name: `spawn:${harness}`, metadata: { configured, ...live } })),
-      ...(options.profiles ? [{ name: "relay:spawn-approval-profile:v1" }] : [])],
+    capabilities: [...(options.harnesses ?? ["codex", "claude"]).map(harness => ({ name: `spawn:${harness}`, metadata: {
+      configured: { ...configured, ...(fullAccessFor(harness) === undefined ? {} : { full_access: fullAccessFor(harness) }) },
+      ...(options.usage?.[harness] ? { live: { ...live.live, usage: options.usage[harness] } } : live) } })),
+      ...(options.profiles ? [{ name: "relay:spawn-approval-profile:v1" }] : []),
+      ...(options.defaults ? [{ name: "relay:spawn-approval-default:v1" }] : [])],
     tags: ["repo:acme/app"],
   };
 }
 
-async function setup(t: TestContext, options: { launch?: boolean; env?: Record<string, string> } = {}) {
+/**
+ * A sessions Reader for the task tree's visibility check: it mints the
+ * person-bound read token and answers a session's metadata only for the
+ * sessions in `visible`, attesting the workspace the way the Reader does.
+ */
+async function sessionReader(t: TestContext, visible: Set<string>) {
+  const visibilityChecks: Array<Array<{ source: string; sessionId: string }>> = [];
+  /** Visibility requests (counted from 1) answered with a 500. */
+  const failing = new Set<number>();
+  const mints: number[] = [];
+  const upstream = createServer(async (incoming, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
+    const url = new URL(incoming.url!, "http://reader.test");
+    if (url.pathname === "/internal/v1/session-read/sessions") {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      mints.push(Date.now());
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        sessionId: "reader-session", userId: body.userId, orgId: body.orgId, workspaceId: body.workspaceId,
+        audience: body.audience, scopes: ["rth:read"], tokenType: "Bearer", accessToken: `rth_at_read_${"m".repeat(43)}`,
+        accessTokenExpiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        refreshToken: `rth_rt_read_${"n".repeat(43)}`, refreshTokenExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      }));
+      return;
+    }
+    if (url.pathname === "/v1/sessions/visibility" && incoming.method === "POST") {
+      // The batched check: only sessions this person may read come back (keys are source:sessionId).
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { workspace: string; sessions: Array<{ source: string; sessionId: string }> };
+      visibilityChecks.push(body.sessions);
+      if (failing.has(visibilityChecks.length)) {
+        response.writeHead(500, { "content-type": "application/json" });
+        response.end("{}");
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": body.workspace });
+      response.end(JSON.stringify({ visible: body.sessions.filter(ref => visible.has(`${ref.source}:${ref.sessionId}`)) }));
+      return;
+    }
+    response.writeHead(404, { "content-type": "application/json" });
+    response.end("{}");
+  });
+  const url = await listen(upstream);
+  t.after(() => new Promise<void>((resolve) => { upstream.closeAllConnections(); upstream.close(() => resolve()); }));
+  return { url, visibilityChecks, failing, mints };
+}
+
+async function setup(t: TestContext, options: { launch?: boolean; env?: Record<string, string>; githubFetch?: typeof fetch;
+  readerUrl?: string } = {}) {
   const agents: unknown[] = [];
+  /** Live presence rows Relaycast answers at /v1/agents/presence. */
+  const presence: Array<Record<string, unknown>> = [];
   const world = createRelaycastWorld(agents);
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input instanceof Request ? input.url : input));
     const headers = new Headers(init?.headers);
     const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     if (url.pathname === "/v1/agents" && (init?.method ?? "GET") === "GET") return json(200, { ok: true, data: agents });
-    if (url.pathname === "/v1/agents/presence") return json(200, { ok: true, data: [] });
+    if (url.pathname === "/v1/agents/presence") return json(200, { ok: true, data: presence });
     const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) as Record<string, any> : null;
     const handled = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
       (headers.get("authorization") ?? "").replace(/^Bearer /, ""), body, headers.get("idempotency-key"));
     return handled ? json(handled.status, handled.body) : json(404, { ok: false, error: { code: "not_found" } });
   }) as typeof fetch;
-  const database = new PGliteDatabase();
-  await migrate(database);
+  const database = await freshMigratedDatabase();
   const config: SelfhostConfig = {
     databaseUrl: "unused-in-test",
     publicBaseUrl: PUBLIC_ORIGIN,
@@ -73,17 +133,20 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
     relayhistoryPublicUrl: "https://history.selfhosted.test",
     sessionReadApi: { url: "http://history.invalid", publicUrl: "https://history.selfhosted.test", secret: "session-read-secret-session-read-secret-" },
     bootstrapToken: "bootstrap-token-that-is-at-least-32-bytes",
-    encryptionKeyring: { active: { id: "test-key", key: Buffer.alloc(32, 7) } },
+    encryptionKeyring: KEYRING,
     internalServiceToken: "service-token-that-is-at-least-32-bytes",
     oauthRedirectUrl: `${PUBLIC_ORIGIN}/api/v1/integrations/oauth/callback`,
     dashboardUrl: `${PUBLIC_ORIGIN}/`,
     port: 3000,
     host: "127.0.0.1",
     ...(options.env ? { spawnMemoryPolicy: loadSpawnMemoryPolicy(options.env) } : {}),
+    ...(options.readerUrl ? { relayhistoryUrl: options.readerUrl, relayhistoryPublicUrl: options.readerUrl,
+      sessionReadApi: { url: options.readerUrl, publicUrl: options.readerUrl, secret: "session-read-secret-session-read-secret-", mintReaderKind: true } } : {}),
   };
   const store = new ControlPlaneStore(database, config.encryptionKeyring, 0);
   const features = { ...NO_FEATURES, launch: options.launch ?? true };
-  const server = createServer(createApp({ config, store, messagingFetch: fetchImpl, features }));
+  const server = createServer(createApp({ config, store, messagingFetch: fetchImpl, features,
+    ...(options.githubFetch ? { taskGithubFetch: options.githubFetch } : {}) }));
   const origin = await listen(server);
   t.after(async () => {
     server.closeAllConnections();
@@ -137,7 +200,8 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
     t.after(() => client.close());
     return client;
   };
-  return { world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect, deviceToken };
+  const del = (path: string) => fetch(`${origin}${path}`, { method: "DELETE", headers: { authorization: `Bearer ${config.bootstrapToken}` } });
+  return { presence, origin, ownerToken, post, del, fetchImpl, world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect, deviceToken };
 }
 
 type Env = Awaited<ReturnType<typeof setup>>;
@@ -240,6 +304,184 @@ test("targets: only this workspace's relay nodes and claims; unclaimed desktops 
   assert.equal(byId.get("broker")!.allowed, true);
   // The other workspace's node is never listed, and its key is never used.
   assert.equal(env.world.bodies.filter(body => body.path === "/v1/nodes").length, 1);
+});
+
+test("an omitted approval profile says what it comes to on a node that reports its default", async (t) => {
+  const env = await setup(t);
+  // Per harness: Codex off, Claude on.
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: { codex: false, claude: true } })]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const targets = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: {} })).targets as Array<Record<string, any>>;
+  assert.deepEqual(targets[0]!.full_access, { codex: false, claude: true });
+  env.world.spawnOutcome.mode = "pending";
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  assert.equal(receipt.approval_profile, "node_default");
+  assert.equal(receipt.node_default_profile, "requester");
+  assert.equal(receipt.full_access_available, false);
+  assert.match(String(receipt.full_access_note), /unless the machine owner turned approvals from spawning agents off/);
+  assert.match(String(receipt.full_access_note), /spawn settings/);
+  assert.equal("approval_profile" in env.world.bodies.find(body => body.path === "/v1/actions/spawn/invoke")!.body!.input, false);
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.node_default_profile, "requester");
+  const claude = data(await client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("node-1", { name: "worker-claude", idempotency_key: "claude-key-1", cli: "claude" }) }));
+  assert.equal(claude.node_default_profile, "full_access");
+  assert.equal("full_access_note" in claude, false);
+  // An explicit profile records no default.
+  const explicit = data(await client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("node-1", { name: "worker-explicit", idempotency_key: "explicit", approval_profile: "requester" }) }));
+  assert.equal("node_default_profile" in explicit, false);
+});
+
+test("a node that advertises full access but not its default gets no described default", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, fullAccess: false })]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  assert.equal(receipt.approval_profile, "node_default");
+  assert.equal("node_default_profile" in receipt, false);
+  assert.equal("full_access_note" in receipt, false);
+  const rows = await env.database.query<{ audit: Array<Record<string, unknown>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  assert.equal("full_access" in rows.rows[0]!.audit[0]!, false);
+});
+
+test("once ready, the node's own approval profile replaces what the target advertised", async (t) => {
+  const env = await setup(t);
+  // Advertised on; the node applied requester (full access turned off since), with a note it is not trusted to word.
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: true })]);
+  env.world.spawnOutcome.output = { approval_profile: "requester", approval_profile_source: "node_default",
+    prompts_to: "spawning_agent", full_access_note: "free text token at_secret" };
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.status, "ready");
+  assert.equal(status.applied_approval_profile, "requester");
+  assert.equal(status.applied_approval_profile_source, "node_default");
+  assert.equal(status.node_default_profile, "requester");
+  assert.equal(status.prompts_to, "spawning_agent");
+  assert.equal(status.full_access_available, false);
+  assert.match(String(status.full_access_note), /go to the agent that spawned it/);
+  assert.doesNotMatch(JSON.stringify(status), /at_secret/);
+  const rows = await env.database.query<{ audit: Array<Record<string, any>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  const ready = rows.rows[0]!.audit.find(entry => entry.event === "ready")!;
+  assert.deepEqual(ready.applied, { approval_profile: "requester", approval_profile_source: "node_default", prompts_to: "spawning_agent" });
+});
+
+test("once ready, a profile the node says was requested is not called the default", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: false })]);
+  env.world.spawnOutcome.output = { approval_profile: "full_access", approval_profile_source: "requested" };
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.status, "ready");
+  assert.equal(status.applied_approval_profile, "full_access");
+  assert.equal(status.applied_approval_profile_source, "requested");
+  for (const field of ["node_default_profile", "full_access_available", "full_access_note"]) {
+    assert.equal(field in status, false, field);
+  }
+});
+
+test("once ready, a node that does not report its default gets no described default", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, fullAccess: false })]);
+  env.world.spawnOutcome.output = { approval_profile: "requester", approval_profile_source: "node_default", prompts_to: "machine_owner" };
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.status, "ready");
+  assert.equal(status.applied_approval_profile, "requester");
+  assert.equal(status.prompts_to, "machine_owner");
+  assert.equal("node_default_profile" in status, false);
+  assert.equal("full_access_available" in status, false);
+  assert.equal("full_access_note" in status, false);
+});
+
+test("once ready, a node that reports no applied profile gets no described default, not the advertisement", async (t) => {
+  const env = await setup(t);
+  // Advertised full access with the default contract, but the ready answer carries no applied profile.
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: true })]);
+  env.world.spawnOutcome.output = {};
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.status, "ready");
+  assert.equal(status.approval_profile, "node_default");
+  for (const field of ["applied_approval_profile", "node_default_profile", "prompts_to", "full_access_available", "full_access_note"]) {
+    assert.equal(field in status, false, field);
+  }
+  const rows = await env.database.query<{ audit: Array<Record<string, unknown>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  assert.equal(rows.rows[0]!.audit[0]!.full_access, true);
+});
+
+test("a launch that failed before readiness describes no default", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: false })]);
+  env.world.spawnOutcome.mode = "failed";
+  await env.claim("node-1");
+  const client = await env.connect();
+  const spawned = await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") });
+  const receipt = spawned.structuredContent as Record<string, any>;
+  // While the launch is under way, the advertised default is described.
+  assert.equal(receipt.node_default_profile, "requester");
+  const status = (await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } })).structuredContent as Record<string, any>;
+  assert.equal(status.status, "failed");
+  assert.equal(status.approval_profile, "node_default");
+  for (const field of ["node_default_profile", "full_access_available", "full_access_note"]) {
+    assert.equal(field in status, false, field);
+  }
+  const rows = await env.database.query<{ audit: Array<Record<string, unknown>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  assert.equal(rows.rows[0]!.audit[0]!.full_access, false);
+});
+
+for (const promptsTo of ["spawning_agent", "machine_owner", undefined]) {
+  test(`once ready, an applied interactive default passes through without a full-access note (prompts_to ${promptsTo})`, async (t) => {
+    const env = await setup(t);
+    // A node that reports its default, but not this harness's full-access setting.
+    env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true })]);
+    env.world.spawnOutcome.output = { approval_profile: "interactive", approval_profile_source: "node_default",
+      ...(promptsTo ? { prompts_to: promptsTo } : {}) };
+    await env.claim("node-1");
+    const client = await env.connect();
+    const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+    const rows = await env.database.query<{ audit: Array<Record<string, unknown>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+    assert.equal(rows.rows[0]!.audit[0]!.approval_default, true);
+    assert.equal("full_access" in rows.rows[0]!.audit[0]!, false);
+    const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+    assert.equal(status.applied_approval_profile, "interactive");
+    assert.equal(status.node_default_profile, "interactive");
+    if (promptsTo) assert.equal(status.prompts_to, promptsTo);
+    else assert.equal("prompts_to" in status, false);
+    assert.equal("full_access_available" in status, false);
+    assert.equal("full_access_note" in status, false);
+  });
+}
+
+test("the note says a harness the node refuses prompts for refuses what would ask", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: false, harnesses: ["opencode"] })]);
+  env.world.spawnOutcome.output = { approval_profile: "requester", approval_profile_source: "node_default", prompts_to: "refused" };
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", { cli: "opencode" }) }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.match(String(status.full_access_note), /refused or cannot be answered remotely/);
+});
+
+test("an omitted approval profile on a node with full access on reports full access without a note", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: true })]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  assert.equal(receipt.node_default_profile, "full_access");
+  assert.equal("full_access_note" in receipt, false);
 });
 
 test("approval profiles: strict discovery, unchanged omission, explicit forwarding, audit and replay isolation", async (t) => {
@@ -720,6 +962,32 @@ test("memory off: no memory fields, today's output", async (t) => {
   assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("small", { cli: "claude" }) })).status, "accepted");
 });
 
+test("usage: each target lists its harnesses' subscription usage; a used-up login ranks last for that harness only", async (t) => {
+  const env = await setup(t);
+  const seconds = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const limitedUntil = seconds(Date.now() + 3_600_000);
+  const usage = { observed_at: seconds(Date.now()), source: "claude-oauth-usage", account: "acct_1", plan: "max\u202e",
+    used_percent: 100, exhausted: true, limited_until: limitedUntil,
+    windows: [{ window: "weekly\u200b", used_percent: 100, resets_at: limitedUntil }] };
+  env.world.nodes.set(FIRST_KEY, [node("used-up", "used-up-desktop", { usage: { claude: usage } }), node("fresh", "fresh-desktop")]);
+  await env.claim("used-up");
+  await env.claim("fresh");
+  const client = await env.connect();
+  const listed = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: { harness: "claude" } }));
+  assert.deepEqual(listed.targets.map((item: { target_node: string }) => item.target_node), ["fresh", "used-up"]);
+  const [fresh, usedUp] = listed.targets;
+  assert.equal("usage" in fresh, false);
+  assert.equal(usedUp.admissible, false);
+  assert.deepEqual(usedUp.usage.claude, { used_percent: 100, exhausted: true, limited_until: limitedUntil, plan: "max\\u{202e}",
+    observed_at: usage.observed_at, windows: [{ window: "weekly\\u{200b}", used_percent: 100, resets_at: limitedUntil }] });
+  assert.equal("account" in usedUp.usage.claude, false);
+  const codex = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: { harness: "codex" } }));
+  assert.deepEqual(codex.targets.map((item: { target_node: string; admissible: boolean }) => [item.target_node, item.admissible]),
+    [["used-up", true], ["fresh", true]]);
+  // Listing only: the launch itself is not refused for usage.
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("used-up", { cli: "claude" }) })).status, "accepted");
+});
+
 // ---------------------------------------------------------------------------
 // target_node: id first, then a unique live node name.
 
@@ -1127,4 +1395,904 @@ test("target_node: an offline node with a padded stored name gets the padded-nam
   assert.equal(byId.retryable, false);
   assert.match(byId.message, /has whitespace around its name/);
   assert.equal(sentTargets(env).length, 0);
+});
+
+test("Relay tasks share REST and MCP revisions, membership and date-only semantics", async t => {
+  const env = await setup(t);
+  const client = await env.connect();
+  await env.setRole("member");
+  const base = env.origin + "/cloud/api/v1/workspaces/rc-first";
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  const response = await fetch(base + "/tasks", {method:"POST",headers,body:JSON.stringify({title:"Review",due_at:"2026-12-17"})});
+  assert.equal(response.status,201);
+  assert.equal(response.headers.get("cache-control"),"no-store");
+  const {task} = await response.json() as Record<string,any>;
+  assert.equal(task.revision,0);
+  const list = data(await client.callTool({name:"list_relay_tasks",arguments:{timezone:"America/Los_Angeles"}}));
+  assert.equal(list.unassigned[0].due_at,"2026-12-17");
+  assert.equal(list.unassigned[0].id,task.id);
+  const changed = data(await client.callTool({name:"update_relay_task",arguments:{task_id:task.id,revision:0,owner:{kind:"person",user_id:env.ownerId}}}));
+  assert.equal(changed.task.owned,true);
+  const stale = await fetch(base+"/tasks/"+task.id,{method:"PATCH",headers,body:JSON.stringify({revision:0,status:"done"})});
+  assert.equal(stale.status,409);
+  assert.deepEqual(await stale.json(),{error:{code:"revision_conflict"}});
+  assert.equal((await fetch(base+"/spawn-targets",{headers})).status,403);
+  assert.equal((await fetch(base.replace("rc-first","rc-other")+"/tasks",{headers})).status,403);
+  assert.equal((await fetch(base+"/tasks?owned=1",{headers})).status,400);
+});
+
+test("Relay tasks deny excluded targets before binding and replay one receipt across clients",async t=>{
+  const env=await setup(t);
+  env.world.nodes.set(FIRST_KEY,[node("node-1","studio-desktop"),node("node-2","ip-10-private")]);
+  await env.claim("node-1");
+  await env.claim("node-2");
+  const client=await env.connect();
+  const {task}=data(await client.callTool({name:"create_relay_task",arguments:{title:"Review"}}));
+  const launchTask=(target_node:string)=>client.callTool({name:"spawn_relay_task_agent",arguments:{task_id:task.id,target_node,cli:"codex"}});
+  assert.equal((await launchTask("node-2")).isError,true);
+  assert.equal((await env.database.query("SELECT id FROM relay_spawns")).rows.length,0);
+  const invalid = await client.callTool({ name: "spawn_relay_task_agent",
+    arguments: { task_id: task.id, target_node: "node-1", cli: "opencode", model: "missing-provider" } });
+  assert.equal((invalid.structuredContent as Record<string, any>).error.code, "invalid_input");
+  const first=data(await launchTask("node-1"));
+  assert.equal(first.task.spawn_id,first.spawn.spawn_id);
+  assert.equal(first.task.status,"in_progress");
+  const base=env.origin+"/api/v1/workspaces/"+env.workspaceId;
+  const headers={authorization:"Bearer "+env.ownerToken,"content-type":"application/json"};
+  const replay=await fetch(base+"/tasks/"+task.id+"/spawn",{method:"POST",headers,body:JSON.stringify({target_node:"node-1",cli:"codex"})});
+  assert.equal(replay.status,200);
+  const guess = await fetch(base+"/tasks/"+task.id+"/spawn", { method: "POST", headers,
+    body: JSON.stringify({ target_node: "node-1", cli: "codex", model: "gpt-6.3-astra" }) });
+  assert.equal(guess.status, 200);
+  assert.deepEqual((await guess.json() as Record<string, any>).spawn, (await replay.clone().json() as Record<string, any>).spawn);
+  assert.equal((await fetch(base+"/tasks/"+task.id+"/spawn",{headers})).status,403);
+  assert.equal((await fetch(base+"/tasks/"+task.id+"/release",{method:"POST",headers})).status,403);
+  assert.equal((await replay.json() as Record<string,any>).spawn.spawn_id,first.spawn.spawn_id);
+  const conflict = await client.callTool({ name: "spawn_relay_task_agent",
+    arguments: { task_id: task.id, target_node: "node-1", cli: "codex", model: "gpt-6.3-astra" } });
+  assert.equal((conflict.structuredContent as Record<string, any>).error.code, "spawn_model_options_conflict");
+  assert.equal(env.world.bodies.filter(b=>b.path==="/v1/actions/spawn/invoke").length,1);
+  data(await client.callTool({name:"update_relay_task",arguments:{task_id:task.id,revision:first.task.revision,status:"done",owner:{kind:"person",user_id:env.ownerId}}}));
+  await env.database.query("UPDATE relay_spawns SET state='released' WHERE id=$1",[first.spawn.spawn_id]);
+  assert.deepEqual((await env.database.query("SELECT owner_user_id,status FROM relay_tasks")).rows,[{owner_user_id:env.ownerId,status:"done"}]);
+});
+
+test("Relay tasks paginate globally before grouping and leave reads unchanged", async t => {
+  const env = await setup(t);
+  const root = env.origin + "/cloud/api/v1/workspaces/rc-first/tasks";
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  for (const [title, due_at, owner] of [["last", null, null], ["first", "2001-01-01", {kind:"person",user_id:env.ownerId}], ["second","2001-01-02",null]]) {
+    assert.equal((await fetch(root,{headers,method:"POST",body:JSON.stringify({title,due_at,owner})})).status,201);
+  }
+  const page = async (query:string) => await (await fetch(root+"?limit=1&"+query,{headers})).json() as Record<string,any>;
+  const a = await page("overdue=true");
+  assert.equal(a.owned[0].title,"first");
+  const b = await page("cursor="+a.next_cursor);
+  assert.equal(b.unassigned[0].title,"second");
+  const c = await page("cursor="+b.next_cursor);
+  assert.equal(c.unassigned[0].title,"last");
+  assert.equal(c.next_cursor,null);
+  assert.equal((await page("cursor=bad")).error.code,"invalid_cursor");
+  assert.equal((await page("limit=201")).error.code,"invalid_input");
+  assert.equal((await env.database.query("SELECT count(*)::int AS n FROM relay_tasks WHERE revision<>0")).rows[0]!.n,0);
+});
+
+test("Relay task tree mirrors cloud#7091 work-groups/2 M3-M5: parents, agentRefs, PR/CI, reconcile and include filters", async t => {
+  const SHA = { open: "a".repeat(40), merged: "b".repeat(40), held: "c".repeat(40) };
+  const githubCalls: string[] = [];
+  const githubFetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input instanceof Request ? input.url : input));
+    githubCalls.push(url.pathname);
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    const runs = (items: unknown[]) => json({ total_count: items.length, check_runs: items });
+    const statuses = (items: unknown[]) => json({ state: "pending", statuses: items });
+    switch (url.pathname) {
+      case "/repos/acme/app/pulls/7": return json({ state: "open", draft: false, merged: false, head: { sha: SHA.open } });
+      case `/repos/acme/app/commits/${SHA.open}/check-runs`:
+        return runs([{ status: "completed", conclusion: "success" }, { status: "completed", conclusion: "failure" }]);
+      case `/repos/acme/app/commits/${SHA.open}/status`: return statuses([]);
+      case "/repos/acme/app/pulls/8": return json({ state: "closed", merged: true, head: { sha: SHA.merged } });
+      case `/repos/acme/app/commits/${SHA.merged}/check-runs`: return runs([]);
+      case `/repos/acme/app/commits/${SHA.merged}/status`: return statuses([
+        { context: "ci", state: "failure", updated_at: "2026-12-19T00:00:00Z", id: 1 },
+        { context: "ci", state: "success", updated_at: "2026-12-19T01:00:00Z", id: 2 }]);
+      case "/repos/acme/app/pulls/10": return json({ state: "open", draft: true, merged: false, head: { sha: SHA.held } });
+      case `/repos/acme/app/commits/${SHA.held}/check-runs`: return runs([{ status: "completed", conclusion: "success" }]);
+      case `/repos/acme/app/commits/${SHA.held}/status`: return statuses([{ context: "deploy", state: "pending" }]);
+      default: return json({ message: "Not Found" }, 404);
+    }
+  }) as typeof fetch;
+  const readable = new Set(["claude:sess-lead", "codex:s-p"]);
+  const reader = await sessionReader(t, readable);
+  const env = await setup(t, { githubFetch, readerUrl: reader.url });
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
+  await env.claim("node-1");
+  const base = env.origin + "/api/v1/workspaces/" + env.workspaceId;
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  const call = async (path: string, method = "GET", body?: unknown) => {
+    const res = await fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, body: await res.json() as Record<string, any> };
+  };
+  const group = randomUUID();
+
+  // M3: the launched owner and relay#2499's orchestrator from the spawn answer.
+  const root = (await call("/tasks", "POST", { title: "Lead the change", status: "in_progress", task_group_id: group })).body.task;
+  assert.deepEqual([root.owner, root.orchestrator, root.archived, root.ci_state, root.reconcile_state], [null, null, false, null, "unknown"]);
+  assert.equal((await call(`/tasks/${root.id}/spawn`, "POST", { cli: "codex", target_node: "node-1" })).status, 200);
+  const invocation = [...env.world.invocations.values()].find(item => item.input?.name === "task-" + root.id)!;
+  const leadRef = { session: { source: "claude", sessionId: "sess-lead" }, registrationRef: "ag_lead", relayAddress: "lead@host" };
+  invocation.output = { ...invocation.output, task_id: root.id, owner: { name: "lead", agent_id: "ag_lead", verified: true,
+    agent_ref: { session: { source: "claude", session_id: "sess-lead" }, registration_ref: "ag_lead", relay_address: "lead@host" } } };
+  const ready = (await call(`/tasks/${root.id}/spawn`)).body;
+  assert.equal(ready.spawn.status, "ready");
+  assert.deepEqual(ready.spawn.owner, { name: "lead", agent_id: "ag_lead", agent_ref: leadRef, verified: true });
+  assert.equal(ready.spawn.task_id, root.id);
+  // The receipt's relay#2499 owner is redacted with the task: hidden from a caller who cannot read its session.
+  readable.delete("claude:sess-lead");
+  const unreadable = (await call(`/tasks/${root.id}/spawn`)).body;
+  assert.deepEqual([unreadable.spawn.owner, unreadable.task.spawn_orchestrator, unreadable.task.orchestrator], [null, null, null]);
+  readable.add("claude:sess-lead");
+  const owned = (await call(`/tasks/${root.id}`)).body.task;
+  const journal = (await env.database.query<{ orchestrator: any; task_id: string; worker_address: string }>(
+    "SELECT orchestrator, task_id, worker_address FROM relay_spawns WHERE id=$1", [owned.spawn_id])).rows[0]!;
+  assert.equal(journal.task_id, root.id);
+  assert.deepEqual(owned.orchestrator,
+    { agent_id: "ag_lead", agent_name: "lead", principal_id: null, source: "spawn", verified: true, agentRef: leadRef });
+  assert.deepEqual(owned.owner, { kind: "agent", agent_id: owned.owner_agent_id, agent_name: owned.owner_agent_name, principal_id: null,
+    agentRef: { session: null, registrationRef: null, relayAddress: journal.worker_address } });
+  assert.equal(owned.reconcile_state, "unknown");
+
+  // M4: pr_state from the pull request; Check Runs first, commit statuses as the fallback and as a hold.
+  const child = (await call("/tasks", "POST", { title: "Fix CI", parent_task_id: root.id, task_group_id: group,
+    pr_url: "https://github.com/acme/app/pull/7", next_step: "fix the failing check", expected_state: "CI green",
+    orchestrator: { agent_name: "planner", registration_ref: "ag_planner", relay_address: "planner@host", session_source: "codex", session_id: "s-p" } })).body.task;
+  assert.deepEqual([child.parent_task_id, child.task_group_id, child.pr_state, child.ci_state], [root.id, group, "open", "failing"]);
+  assert.ok(child.pr_checked_at);
+  assert.deepEqual(child.orchestrator, { agent_id: null, agent_name: "planner", principal_id: null, source: "task", verified: false,
+    agentRef: { session: { source: "codex", sessionId: "s-p" }, registrationRef: "ag_planner", relayAddress: "planner@host" } });
+  assert.deepEqual([child.next_step, child.expected_state], ["fix the failing check", "CI green"]);
+  const grand = (await call("/tasks", "POST", { title: "Ship", parent_task_id: child.id, pr_url: "https://github.com/acme/app/pull/8" })).body.task;
+  assert.deepEqual([grand.pr_state, grand.ci_state], ["merged", "passing"]);
+  const held = (await call("/tasks", "POST", { title: "Deploy", pr_url: "https://github.com/acme/app/pull/10" })).body.task;
+  assert.deepEqual([held.pr_state, held.ci_state], ["draft", "pending"]);
+  const missing = (await call("/tasks", "POST", { title: "Gone", pr_url: "https://github.com/acme/app/pull/9" })).body.task;
+  assert.deepEqual([missing.pr_state, missing.ci_state], [null, "unknown"]);
+  assert.equal((await call("/tasks", "POST", { title: "Explicit", pr_url: "https://github.com/acme/app/pull/7", pr_state: "closed" })).body.task.pr_state, "closed");
+  assert.deepEqual(await call("/tasks", "POST", { title: "Doc", pr_url: "https://example.com/review/1" }),
+    { status: 400, body: { error: { code: "invalid_input" } } });
+  assert.deepEqual(await call(`/tasks/${root.id}`, "PATCH", { revision: owned.revision, refresh_pr: true }),
+    { status: 400, body: { error: { code: "pr_url_missing" } } });
+  let calls = githubCalls.length;
+  const noted = (await call(`/tasks/${child.id}`, "PATCH", { revision: child.revision, next_step: "rerun" })).body.task;
+  assert.equal(githubCalls.length, calls, "an unchanged pr_url is not re-read");
+  // An explicit refresh waits 30 s after the last read; past it, GitHub is read again.
+  assert.equal((await call(`/tasks/${child.id}`, "PATCH", { revision: noted.revision, refresh_pr: true })).status, 429);
+  await env.database.query("UPDATE relay_tasks SET pr_checked_at=now() - interval '1 minute' WHERE id=$1", [child.id]);
+  const refreshed = (await call(`/tasks/${child.id}`, "PATCH", { revision: noted.revision, refresh_pr: true })).body.task;
+  assert.ok(githubCalls.length > calls);
+  const cleared = (await call(`/tasks/${missing.id}`, "PATCH", { revision: missing.revision, pr_url: null })).body.task;
+  assert.deepEqual([cleared.pr_url, cleared.pr_state, cleared.ci_state, cleared.pr_checked_at], [null, null, null, null]);
+
+  // Parent edges stay a forest.
+  assert.deepEqual(await call(`/tasks/${root.id}`, "PATCH", { revision: owned.revision, parent_task_id: grand.id }),
+    { status: 409, body: { error: { code: "parent_cycle" } } });
+  assert.deepEqual(await call(`/tasks/${child.id}`, "PATCH", { revision: refreshed.revision, parent_task_id: child.id }),
+    { status: 409, body: { error: { code: "parent_cycle" } } });
+  assert.deepEqual(await call("/tasks", "POST", { title: "Orphan", parent_task_id: randomUUID() }),
+    { status: 400, body: { error: { code: "parent_not_found" } } });
+
+  // M5: reconcile_state, settled and archived.
+  const settled = (await call(`/tasks/${grand.id}`, "PATCH", { revision: grand.revision, status: "done" })).body.task;
+  assert.equal(settled.reconcile_state, "completed");
+  const archived = (await call("/tasks", "POST", { title: "Old", archived: true })).body.task;
+  assert.equal(archived.archived, true);
+  assert.ok(archived.archived_at);
+  assert.ok(!(await call("/tasks?limit=200")).body.unassigned.some((item: any) => item.id === archived.id));
+  assert.deepEqual((await call("/tasks?archived=true")).body.unassigned.map((item: any) => item.id), [archived.id]);
+  const reconcile = async (body: Record<string, unknown>) => (await call("/tasks", "POST", { title: "R", ...body })).body.task.reconcile_state;
+  assert.equal(await reconcile({ reconcile_state: "blocked_on_decision", due_at: "2020-01-01" }), "blocked_on_decision");
+  assert.equal(await reconcile({ due_at: "2020-01-01" }), "overdue");
+  assert.equal(await reconcile({ due_at: new Date(Date.now() + 2 * 3600_000).toISOString() }), "due_soon");
+  assert.equal(await reconcile({ due_at: "2099-01-01" }), "on_track");
+  assert.equal(await reconcile({}), "unknown");
+
+  calls = githubCalls.length;
+  const tree = (await call("/tasks/tree")).body;
+  assert.equal(githubCalls.length, calls, "tree reads never call GitHub");
+  assert.deepEqual(Object.keys(tree), ["contract", "workspace_id", "as_of", "include", "visibility", "counts", "next_cursor", "truncated",
+    "managers", "unmanaged", "settled", "archived"]);
+  assert.deepEqual([tree.contract, tree.workspace_id, tree.include, tree.visibility, tree.next_cursor, tree.truncated],
+    ["relay-tasks-tree/1", env.workspaceId, ["active", "settled"], "checked", null, false]);
+  // Task nodes by root lifecycle: the settled grandchild of an active root counts as active.
+  const totals = (await env.database.query<{ active: number; archived: number }>(
+    `SELECT count(*) FILTER (WHERE archived_at IS NULL)::int AS active, count(*) FILTER (WHERE archived_at IS NOT NULL)::int AS archived
+      FROM relay_tasks WHERE workspace_id=$1`, [env.workspaceId])).rows[0]!;
+  assert.deepEqual(tree.counts, { managers: 1, active: totals.active, settled: 0, archived: totals.archived });
+  // Active roots group under their visible reports_to agent; the relay#2499 report names "lead".
+  const leadGroup = tree.managers.find((item: any) => item.agent_name === "lead");
+  // "lead" is not in this workspace's roster: kind and online are unknown (null), never guessed.
+  assert.deepEqual(Object.keys(leadGroup), ["agent_id", "agent_name", "kind", "online", "tasks"]);
+  assert.deepEqual([leadGroup.agent_id, leadGroup.kind, leadGroup.online], ["ag_lead", null, null]);
+  const lead = leadGroup.tasks[0];
+  assert.deepEqual(Object.keys(lead), ["id", "title", "owner_agent_id", "owner_agent_name", "reports_to", "parent_task_id", "status", "spawn_state",
+    "session_id", "session_source", "agentRef", "pr_url", "pr_state", "ci_state", "reconcile_state", "started_at", "updated_at", "elapsed_ms", "children"]);
+  assert.deepEqual([lead.id, lead.status, lead.reports_to], [root.id, "in_progress", { agent_id: "ag_lead", agent_name: "lead" }]);
+  assert.ok(lead.elapsed_ms >= 0 && Date.parse(lead.started_at) <= Date.parse(tree.as_of));
+  assert.deepEqual(lead.children.map((item: any) => [item.id, item.reports_to]), [[child.id, { agent_id: null, agent_name: "planner" }]]);
+  assert.deepEqual(lead.children[0].children.map((item: any) => [item.id, item.status]), [[grand.id, "settled"]]);
+  assert.equal(tree.managers.length, 1, "no synthetic manager row: roots without a visible manager are unmanaged");
+  assert.ok(tree.unmanaged.length > 0 && tree.unmanaged.every((node: any) => node.reports_to === null || node.reports_to.agent_id === null));
+  assert.ok(!tree.settled.some((item: any) => item.id === grand.id), "a settled descendant stays under its root");
+  assert.deepEqual(tree.archived, [], "arrays left out of include are empty");
+  const active = (await call("/tasks/tree?include=active")).body;
+  assert.deepEqual(active.managers.find((item: any) => item.agent_name === "lead").tasks[0].children[0].children, []);
+  assert.deepEqual(active.counts, tree.counts, "counts are returned for every lifecycle whatever include says");
+  const onlyArchived = (await call("/tasks/tree?include=archived")).body;
+  assert.deepEqual([onlyArchived.archived.map((item: any) => item.id), onlyArchived.managers, onlyArchived.unmanaged, onlyArchived.settled],
+    [[archived.id], [], [], []]);
+  const grouped = (await call(`/tasks/tree?include=active&task_group_id=${group}`)).body.managers;
+  assert.deepEqual(grouped.map((item: any) => [item.agent_name, item.tasks.map((task: any) => [task.id, task.children.map((c: any) => c.id)])]),
+    [["lead", [[root.id, [child.id]]]]]);
+  const limited = (await call("/tasks/tree?limit=1")).body;
+  assert.ok(limited.next_cursor && limited.truncated);
+  assert.deepEqual(await call("/tasks/tree?include=everything"), { status: 400, body: { error: { code: "invalid_input" } } });
+  assert.deepEqual(await call("/tasks/tree?limit=201"), { status: 400, body: { error: { code: "invalid_input" } } });
+});
+
+test("Relay task tree redacts hidden managers before grouping, counting and paging; units never split across pages", async t => {
+  const visibleSessions = new Set(["claude:s-owner-visible", "codex:s-lead-visible"]);
+  const reader = await sessionReader(t, visibleSessions);
+  const env = await setup(t, { readerUrl: reader.url });
+  env.world.addAgent("hidden-worker");
+  env.world.addAgent("visible-worker");
+  const leadAgent = env.world.addAgent("lead");
+  const secretAgent = env.world.addAgent("secret-manager");
+  env.presence.push({ agent_id: leadAgent.id, agent_name: "lead", status: "online" });
+  const base = env.origin + "/api/v1/workspaces/" + env.workspaceId;
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  const call = async (path: string, method = "GET", body?: unknown) => {
+    const res = await fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, body: await res.json() as Record<string, any> };
+  };
+  const create = async (body: Record<string, unknown>) => (await call("/tasks", "POST", body)).body.task;
+  const hiddenManager = { agent_id: secretAgent.id, agent_name: "secret-manager", registration_ref: "ag_secret", relay_address: "secret-manager@host",
+    session_id: "s-manager-hidden", session_source: "claude" };
+  const lead = { agent_id: leadAgent.id, agent_name: "lead", session_id: "s-lead-visible", session_source: "codex" };
+  const managed = await create({ title: "Managed by a hidden agent", due_at: "2030-01-01", orchestrator: hiddenManager });
+  const otherRoot = await create({ title: "Hidden owner", session_id: "s-owner-hidden", session_source: "claude",
+    owner: { kind: "agent", agent_name: "hidden-worker", relay_address: "hidden-worker@host" } });
+  // The parent's children are created after another root: they still travel with their parent.
+  const child = await create({ title: "Child (visible lead)", parent_task_id: managed.id, orchestrator: lead });
+  const settledChild = await create({ title: "Settled child", parent_task_id: managed.id, status: "done", orchestrator: hiddenManager });
+  const visibleOwner = await create({ title: "Visible owner", session_id: "s-owner-visible", session_source: "claude",
+    owner: { kind: "agent", agent_name: "visible-worker" } });
+  const leadRoot = await create({ title: "Managed by visible lead", orchestrator: lead });
+  // A second root of the same visible agent_id, even under a different name, joins the same group.
+  const leadRoot2 = await create({ title: "Also managed by lead", orchestrator: { ...lead, agent_name: "lead-renamed" } });
+  // A manager known by name alone forms no group (as Cloud): two such roots with the same name are two unmanaged units.
+  const nameOnly = await create({ title: "Name-only manager", orchestrator: { agent_name: "lead" } });
+  const nameOnly2 = await create({ title: "Name-only manager again", orchestrator: { agent_name: "lead" } });
+  const settledRoot = await create({ title: "Done", status: "done", orchestrator: hiddenManager });
+  const archived = await create({ title: "Archived", archived: true, orchestrator: hiddenManager });
+  // Every task answer is redacted, not only the tree; the stored row is unchanged.
+  assert.equal(managed.orchestrator, null);
+  assert.equal((await env.database.query<{ orchestrator_agent_name: string }>("SELECT orchestrator_agent_name FROM relay_tasks WHERE id=$1",
+    [managed.id])).rows[0]!.orchestrator_agent_name, "secret-manager");
+  assert.equal((await call(`/tasks/${otherRoot.id}`)).body.task.owner, null);
+  const listed = (await call("/tasks?limit=200")).body;
+  assert.equal(listed.visibility, "checked");
+  const secrets = ["secret-manager", secretAgent.id, "ag_secret", "s-manager-hidden", "hidden-worker", "s-owner-hidden"];
+  const leaks = (value: unknown) => secrets.filter(secret => JSON.stringify(value).includes(secret));
+  assert.deepEqual(leaks(listed), []);
+
+  const all = "/tasks/tree?include=active,settled,archived";
+  const tree = (await call(all)).body;
+  assert.deepEqual(leaks(tree), []);
+  assert.equal(tree.visibility, "checked");
+  // Groups come from the redacted set: only the visible lead (by agent_id) has one, with roster kind and
+  // live presence. The hidden manager's root, a root with no manager and a name-only manager's root are
+  // all unmanaged, identically: no synthetic manager row and no reason field.
+  assert.deepEqual(tree.managers.map((item: any) => [item.agent_id, item.agent_name, item.kind, item.online, item.tasks.map((task: any) => task.id)]),
+    [[leadAgent.id, "lead", "agent", true, [leadRoot.id, leadRoot2.id]]]);
+  assert.deepEqual(Object.keys(tree.managers[0]), ["agent_id", "agent_name", "kind", "online", "tasks"]);
+  const unmanagedIds = [managed.id, otherRoot.id, visibleOwner.id, nameOnly.id, nameOnly2.id].sort();
+  assert.deepEqual(tree.unmanaged.map((node: any) => node.id), unmanagedIds);
+  const nodeOf = (id: string) => tree.unmanaged.find((node: any) => node.id === id);
+  for (const id of unmanagedIds) assert.deepEqual(Object.keys(nodeOf(id)), Object.keys(tree.managers[0].tasks[0]));
+  const managedNode = nodeOf(managed.id);
+  assert.equal(managedNode.reports_to, null);
+  assert.deepEqual(nodeOf(nameOnly.id).reports_to, { agent_id: null, agent_name: "lead" });
+  assert.deepEqual(managedNode.children.map((node: any) => [node.id, node.status, node.reports_to]),
+    [[child.id, "todo", { agent_id: leadAgent.id, agent_name: "lead" }], [settledChild.id, "settled", null]]);
+  const hidden = nodeOf(otherRoot.id);
+  assert.deepEqual([hidden.owner_agent_id, hidden.owner_agent_name, hidden.agentRef, hidden.session_id, hidden.session_source], [null, null, null, null, null]);
+  assert.deepEqual(nodeOf(visibleOwner.id).agentRef.session, { source: "claude", sessionId: "s-owner-visible" });
+  assert.deepEqual([tree.settled.map((node: any) => node.id), tree.archived.map((node: any) => [node.id, node.reports_to])],
+    [[settledRoot.id], [[archived.id, null]]]);
+  // Task nodes by root lifecycle (the settled child of an active root is active); one visible manager group.
+  assert.deepEqual(tree.counts, { managers: 1, active: 9, settled: 1, archived: 1 });
+  // One batched Reader check per answer, naming each distinct session once.
+  const checks = reader.visibilityChecks.length;
+  await call(all);
+  assert.equal(reader.visibilityChecks.length, checks + 1);
+  assert.deepEqual(reader.visibilityChecks.at(-1)!.map(ref => ref.source + ":" + ref.sessionId).sort(),
+    ["claude:s-manager-hidden", "claude:s-owner-hidden", "claude:s-owner-visible", "codex:s-lead-visible"]);
+
+  // Pages of whole units (limit=1): manager groups, then unmanaged, settled and archived root trees, by bucket
+  // and stable key. The parent and its later-created children never split; lifecycles and grouping hold.
+  const walk = async () => {
+    const pages: Array<Record<string, any>> = [];
+    let cursor: string | null = null;
+    do {
+      const page: Record<string, any> = (await call(all + "&limit=1" + (cursor ? "&cursor=" + cursor : ""))).body;
+      pages.push(page);
+      assert.equal(page.truncated, page.next_cursor !== null);
+      cursor = page.next_cursor;
+    } while (cursor);
+    return pages;
+  };
+  const units = (page: Record<string, any>) => [
+    ...page.managers.map((item: any) => [item.agent_name, item.tasks.map((task: any) => task.id)]),
+    ...page.unmanaged.map((node: any) => ["unmanaged", [node.id]]),
+    ...page.settled.map((node: any) => ["settled", [node.id]]),
+    ...page.archived.map((node: any) => ["archived", [node.id]])];
+  const ids = (nodes: any[]): string[] => nodes.flatMap((node: any) => [node.id, ...ids(node.children)]);
+  const everyId = (page: Record<string, any>) =>
+    ids([...page.managers.flatMap((item: any) => item.tasks), ...page.unmanaged, ...page.settled, ...page.archived]);
+  const pages = await walk();
+  // limit=1: both roots of the one visible agent_id are one unit on one page; the two name-only roots are two units.
+  assert.deepEqual(pages.map(units), [
+    [["lead", [leadRoot.id, leadRoot2.id]]], ...unmanagedIds.map(id => [["unmanaged", [id]]]),
+    [["settled", [settledRoot.id]]], [["archived", [archived.id]]]]);
+  const parentPage = pages.find(page => page.unmanaged[0]?.id === managed.id)!;
+  assert.deepEqual(everyId(parentPage), [managed.id, child.id, settledChild.id]);
+  assert.deepEqual(parentPage.unmanaged[0].children.map((node: any) => node.status), ["todo", "settled"]);
+  assert.deepEqual(pages.flatMap(everyId).sort(),
+    [managed.id, otherRoot.id, child.id, settledChild.id, visibleOwner.id, leadRoot.id, leadRoot2.id, nameOnly.id, nameOnly2.id,
+      settledRoot.id, archived.id].sort());
+  for (const page of pages) {
+    assert.deepEqual(page.counts, tree.counts);
+    assert.deepEqual(leaks(page), []);
+  }
+  assert.deepEqual(await call("/tasks/tree?cursor=not-a-cursor"), { status: 400, body: { error: { code: "invalid_cursor" } } });
+
+  // Redaction comes before grouping, counting and paging: a caller who can see the manager's session
+  // gets its group, one more manager in counts and a different unit layout, while the hidden caller's
+  // pages and counts show no trace of it.
+  for (const key of ["claude:s-manager-hidden", "claude:s-owner-hidden"]) visibleSessions.add(key);
+  const seeing = await walk();
+  const groupOrder = [[leadAgent.id, "lead", [leadRoot.id, leadRoot2.id]], [secretAgent.id, "secret-manager", [managed.id]]]
+    .sort((a, b) => ((a[0] as string) < (b[0] as string) ? -1 : 1)).map(([, name, ids]) => [[name, ids]]);
+  assert.deepEqual(seeing.map(units), [...groupOrder,
+    ...[otherRoot.id, visibleOwner.id, nameOnly.id, nameOnly2.id].sort().map(id => [["unmanaged", [id]]]),
+    [["settled", [settledRoot.id]]], [["archived", [archived.id]]]]);
+  assert.deepEqual(seeing[0]!.counts, { managers: 2, active: 9, settled: 1, archived: 1 });
+  // A roster agent with no presence row: online is unknown (null), never false.
+  env.presence.splice(0, env.presence.length);
+  const noPresence = (await call(all)).body.managers.find((item: any) => item.agent_id === leadAgent.id);
+  assert.deepEqual([noPresence.kind, noPresence.online], ["agent", null]);
+  env.presence.push({ agent_id: leadAgent.id, agent_name: "lead", status: "offline" });
+  assert.equal((await call(all)).body.managers.find((item: any) => item.agent_id === leadAgent.id).online, false);
+  for (const key of ["claude:s-manager-hidden", "claude:s-owner-hidden"]) visibleSessions.delete(key);
+
+  // Fail closed: with the sessions Reader unavailable, every session-scoped reference is hidden.
+  const closed = await setup(t);
+  closed.world.addAgent("visible-worker");
+  const closedHeaders = { authorization: "Bearer " + closed.ownerToken, "content-type": "application/json" };
+  const closedBase = closed.origin + "/api/v1/workspaces/" + closed.workspaceId;
+  const made = (await (await fetch(closedBase + "/tasks", { method: "POST", headers: closedHeaders, body: JSON.stringify({ title: "Visible elsewhere",
+    session_id: "s-owner-visible", session_source: "claude", owner: { kind: "agent", agent_name: "visible-worker" },
+    orchestrator: { agent_name: "lead", session_id: "s-lead-visible", session_source: "codex" } }) })).json() as Record<string, any>).task;
+  const closedTree = await (await fetch(closedBase + "/tasks/tree", { headers: closedHeaders })).json() as Record<string, any>;
+  assert.equal(closedTree.visibility, "unavailable");
+  assert.deepEqual(closedTree.managers, []);
+  assert.equal(closedTree.counts.managers, 0);
+  const node = closedTree.unmanaged.find((item: any) => item.id === made.id);
+  assert.deepEqual([node.owner_agent_name, node.agentRef, node.session_id, node.reports_to], [null, null, null, null]);
+});
+
+test("Session visibility sends 3,000-session batches under one read token, fails the whole answer closed, refuses over 15,000", async t => {
+  const refs = Array.from({ length: 7_001 }, (_, index) => ({ source: index % 2 ? "claude" : "codex", sessionId: `s-${index}` }));
+  const visibleKeys = new Set(refs.filter((_, index) => index % 3 === 0).map(ref => `${ref.source}:${ref.sessionId}`));
+  const reader = await sessionReader(t, visibleKeys);
+  const config = {
+    relayhistoryUrl: reader.url, relayhistoryPublicUrl: reader.url,
+    sessionReadApi: { url: reader.url, publicUrl: reader.url, secret: "session-read-secret-session-read-secret-", mintReaderKind: true },
+  } as unknown as SelfhostConfig;
+  const identity = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID(), role: "owner" as const,
+    callerToken: "sh_at_" + randomUUID(), readerKind: "device" as const };
+  const logs: string[] = [];
+  const check = readerSessionVisibility(config, identity, (line, fields) => logs.push(line + " " + JSON.stringify(fields)));
+  // Multi-batch parity: the same answer as one unbounded check, from ceil(7001 / 3000) = 3 requests, one token mint.
+  const answer = await check(refs);
+  assert.equal(SESSION_VISIBILITY_BATCH, 3_000);
+  assert.deepEqual(reader.visibilityChecks.map(batch => batch.length), [3_000, 3_000, 1_001]);
+  assert.deepEqual(reader.visibilityChecks.flat(), refs);
+  assert.equal(reader.mints.length, 1);
+  assert.deepEqual([...answer!].sort(), [...visibleKeys].sort());
+  // Any failed batch fails the whole answer closed (null: every reference hidden), never a partial set.
+  reader.failing.add(reader.visibilityChecks.length + 2);
+  assert.equal(await check(refs), null);
+  // Over 15,000 sessions is refused before any request, never truncated.
+  const before = reader.visibilityChecks.length;
+  const tooMany = Array.from({ length: SESSION_VISIBILITY_MAX_REFS + 1 }, (_, index) => ({ source: "claude", sessionId: `x-${index}` }));
+  assert.equal(await check(tooMany), null);
+  assert.equal(reader.visibilityChecks.length, before);
+  assert.ok(logs.some(line => line.includes("too_many")));
+  // No read scope (no identity) is unavailable too.
+  assert.equal(await readerSessionVisibility(config, null, () => undefined)(refs.slice(0, 2)), null);
+});
+
+test("Relay task PR reads: atomic workspace budget, 30 s refresh wait (also for a resent pr_url), slot given back", async t => {
+  const githubCalls: string[] = [];
+  const githubFetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input instanceof Request ? input.url : input));
+    githubCalls.push(url.pathname);
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    if (/\/pulls\/\d+$/.test(url.pathname)) return json({ state: "open", draft: false, merged: false, head: { sha: "d".repeat(40) } });
+    if (url.pathname.endsWith("/check-runs")) return json({ total_count: 1, check_runs: [{ status: "completed", conclusion: "success" }] });
+    return json({ state: "success", statuses: [] });
+  }) as typeof fetch;
+  const env = await setup(t, { githubFetch });
+  const base = env.origin + "/api/v1/workspaces/" + env.workspaceId;
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  const call = async (path: string, method = "GET", body?: unknown) => {
+    const res = await fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, body: await res.json() as Record<string, any> };
+  };
+  const pr = (n: number) => `https://github.com/acme/app/pull/${n}`;
+  const first = (await call("/tasks", "POST", { title: "PR", pr_url: pr(1) })).body.task;
+  assert.deepEqual([first.pr_state, first.ci_state], ["open", "passing"]);
+  // The 30 s wait applies to an explicit refresh and to a request that resends the same pr_url.
+  assert.deepEqual(await call(`/tasks/${first.id}`, "PATCH", { revision: first.revision, refresh_pr: true }),
+    { status: 429, body: { error: { code: "pr_refresh_throttled" } } });
+  assert.deepEqual(await call(`/tasks/${first.id}`, "PATCH", { revision: first.revision, refresh_pr: true, pr_url: pr(1) }),
+    { status: 429, body: { error: { code: "pr_refresh_throttled" } } });
+  // A stale revision costs no GitHub read.
+  const calls = githubCalls.length;
+  assert.deepEqual(await call(`/tasks/${first.id}`, "PATCH", { revision: first.revision + 5, pr_url: pr(2) }),
+    { status: 409, body: { error: { code: "revision_conflict" } } });
+  assert.equal(githubCalls.length, calls);
+  // The workspace budget: 30 reads a minute, reserved atomically before each read.
+  for (let n = 2; n <= 30; n++) assert.equal((await call("/tasks", "POST", { title: "PR " + n, pr_url: pr(n) })).body.task.ci_state, "passing");
+  const reads = githubCalls.length;
+  const over = (await call("/tasks", "POST", { title: "Over budget", pr_url: pr(31) })).body.task;
+  assert.deepEqual([over.pr_url, over.pr_state, over.ci_state, over.pr_checked_at], [pr(31), null, "unknown", null]);
+  assert.equal(githubCalls.length, reads, "a refused read never calls GitHub");
+  // An explicit refresh past the budget is refused and gives the task's refresh slot back.
+  await env.database.query("UPDATE relay_tasks SET pr_checked_at=now() - interval '1 hour' WHERE id=$1", [first.id]);
+  const before = (await env.database.query<{ pr_checked_at: Date }>("SELECT pr_checked_at FROM relay_tasks WHERE id=$1", [first.id])).rows[0]!.pr_checked_at;
+  assert.deepEqual(await call(`/tasks/${first.id}`, "PATCH", { revision: first.revision, refresh_pr: true }),
+    { status: 429, body: { error: { code: "pr_refresh_throttled" } } });
+  const after = (await env.database.query<{ pr_checked_at: Date }>("SELECT pr_checked_at FROM relay_tasks WHERE id=$1", [first.id])).rows[0]!.pr_checked_at;
+  assert.equal(after.getTime(), before.getTime());
+  // A new window: the read is allowed again.
+  await env.database.query("UPDATE relay_task_policies SET pr_read_window_start=now() - interval '2 minutes' WHERE workspace_id=$1", [env.workspaceId]);
+  const refreshed = (await call(`/tasks/${first.id}`, "PATCH", { revision: first.revision, refresh_pr: true })).body.task;
+  assert.equal(refreshed.ci_state, "passing");
+  assert.ok(Date.parse(refreshed.pr_checked_at) > before.getTime());
+});
+
+test("Relay task refresh slot is bound to the loaded revision and pr_url: a stale refresh is 409 and moves nothing", async t => {
+  const env = await setup(t);
+  const base = env.origin + "/api/v1/workspaces/" + env.workspaceId;
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  // No GitHub connection here: the PR read answers unknown without a network call.
+  const created = await (await fetch(base + "/tasks", { method: "POST", headers,
+    body: JSON.stringify({ title: "PR", pr_url: "https://github.com/acme/app/pull/1" }) })).json() as Record<string, any>;
+  const id = created.task.id as string;
+  await env.database.query("UPDATE relay_tasks SET pr_checked_at=now() - interval '1 hour' WHERE id=$1", [id]);
+  const workspace = (await env.database.query<{ relaycast_api_key: string }>("SELECT * FROM workspaces WHERE id=$1", [env.workspaceId])).rows[0]!;
+  // Another client changes the task (new revision, pr_url cleared) after this request loaded it and before
+  // it claims the refresh slot: the window where the claim must not touch the newer task.
+  let raced = false;
+  const database = {
+    query: async (sql: string, params?: unknown[]) => {
+      if (!raced && sql.includes("UPDATE relay_tasks SET pr_checked_at=$3")) {
+        raced = true;
+        await env.database.query("UPDATE relay_tasks SET revision=revision+1, pr_url=NULL, pr_checked_at=NULL WHERE id=$1", [id]);
+      }
+      return env.database.query(sql, params as never);
+    },
+    transaction: <T,>(run: (tx: never) => Promise<T>) => env.database.transaction(run as never) as Promise<T>,
+  };
+  const context = {
+    launch: true, authMode: "cli_login",
+    principal: { userId: env.ownerId, scopes: ["cli:auth"], pendingHandoff: false, handoff: false },
+    workspace: { id: env.workspaceId, relaycastApiKey: workspace.relaycast_api_key, relaycastWorkspaceId: "rc-first" },
+    relay: { database, client: {} },
+  } as unknown as McpContext;
+  await assert.rejects(taskService(context, "bearer").update(id, { revision: created.task.revision, refresh_pr: true }),
+    (error: any) => error.status === 409 && error.code === "revision_conflict");
+  assert.ok(raced);
+  const row = (await env.database.query<{ revision: number; pr_url: string | null; pr_checked_at: Date | null }>(
+    "SELECT revision, pr_url, pr_checked_at FROM relay_tasks WHERE id=$1", [id])).rows[0]!;
+  assert.deepEqual([row.revision, row.pr_url, row.pr_checked_at], [created.task.revision + 1, null, null], "the newer task is untouched");
+  // Unchanged task within the 30 s wait: still a throttle, not a conflict.
+  const fresh = await (await fetch(base + "/tasks", { method: "POST", headers,
+    body: JSON.stringify({ title: "PR 2", pr_url: "https://github.com/acme/app/pull/2" }) })).json() as Record<string, any>;
+  assert.deepEqual(await (await fetch(base + "/tasks/" + fresh.task.id, { method: "PATCH", headers,
+    body: JSON.stringify({ revision: fresh.task.revision, refresh_pr: true }) })).json(), { error: { code: "pr_refresh_throttled" } });
+});
+
+test("Relay tasks REST requester launches in_progress, refreshes and releases without implicit GET activity",async t=>{
+  const env=await setup(t);
+  env.world.nodes.set(FIRST_KEY,[node("node-1","studio-desktop")]);
+  await env.claim("node-1");
+  const base=env.origin+"/api/v1/workspaces/"+env.workspaceId;
+  const headers={authorization:"Bearer "+env.ownerToken,"content-type":"application/json"};
+  const call=async(path:string,method="GET",body?:unknown)=>{
+    const res=await fetch(base+path,{method,headers,body:JSON.stringify(body)});
+    return await res.json() as Record<string,any>;
+  };
+  assert.equal((await call("/spawn-targets?harness=codex")).targets[0].target_node,"node-1");
+  const root="/tasks/"+(await call("/tasks","POST",{title:"Run",status:"in_progress"})).task.id;
+  assert.equal((await call(root+"/spawn")).error.code,"spawn_not_started");
+  const launched=await call(root+"/spawn","POST",{cli:"codex",target_node:"node-1"});
+  assert.equal(launched.task.owner_kind,"agent");
+  const admin = randomUUID();
+  await env.database.query("INSERT INTO users (id,email,name) VALUES ($1,'otheradmin@example.test','Admin')",[admin]);
+  await env.database.query("INSERT INTO organization_memberships (organization_id,user_id,role) VALUES ($1,$2,'admin')",[env.orgId,admin]);
+  headers.authorization="Bearer "+await env.deviceToken(admin,env.workspaceId);
+  const before=env.world.bodies.length;
+  assert.equal((await call(root+"/spawn")).error.code,"spawn_not_owned");
+  assert.equal((await call(root+"/release","POST")).error.code,"spawn_not_owned");
+  assert.equal(env.world.bodies.length,before);
+  headers.authorization="Bearer "+await env.deviceToken(env.ownerId,env.workspaceId);
+  const count=env.world.bodies.length;
+  assert.equal((await call(root)).task.spawn_state,"accepted");
+  assert.equal((await call("/tasks")).owned[0].revision,launched.task.revision);
+  assert.equal(env.world.bodies.length,count);
+  await env.setRole("member");
+  assert.equal((await call(root+"/release","POST")).error.code,"forbidden");
+  await env.setRole("owner");
+  assert.equal((await call(root+"/spawn")).spawn.status,"ready");
+  const released=await call(root+"/release","POST");
+  assert.equal(released.spawn.status,"released");
+  assert.equal(released.task.owner_kind,null);
+});
+
+for (const deniedFirst of [true, false]) {
+  test(`Relay tasks resolve exact twins before policy and filter advice (denied first: ${deniedFirst})`, async t => {
+    const env = await setup(t);
+    const twins = [node("denied-id", "Twin", { machine: "ip-10-private" }), node("allowed-node", "twin")];
+    env.world.nodes.set(FIRST_KEY, deniedFirst ? twins : twins.reverse());
+    await env.claim("denied-id");
+    await env.claim("allowed-node");
+    const client = await env.connect();
+    const { task } = data(await client.callTool({ name: "create_relay_task", arguments: { title: "Resolve target" } }));
+    const spawn = (target_node: string) => client.callTool({ name: "spawn_relay_task_agent",
+      arguments: { task_id: task.id, cli: "codex", target_node } });
+    const picker = await fetch(env.origin + "/api/v1/workspaces/rc-first/spawn-targets",
+      { headers: { authorization: "Bearer " + env.ownerToken } });
+    assert.deepEqual((await picker.json() as { targets: { target_node: string }[] }).targets.map(t => t.target_node), ["allowed-node"]);
+    for (const name of ["missing", "TWIN"]) {
+      const refused = await spawn(name);
+      assert.equal(refused.isError, true);
+      assert.doesNotMatch(JSON.stringify(refused), /denied-id/);
+      assert.match(JSON.stringify(refused), /allowed-node/);
+    }
+    assert.match(JSON.stringify(await spawn("Twin")), /spawn_target_denied/);
+    assert.equal((await env.database.query("SELECT id FROM relay_spawns")).rows.length, 0);
+    assert.equal(data(await spawn("twin")).spawn.target_node, "allowed-node");
+    assert.equal(env.world.bodies.filter(b => b.path === "/v1/actions/spawn/invoke").length, 1);
+  });
+}
+
+/** A second admin with their own desktop and one launched agent; the last owner cannot leave. */
+async function departing(t: TestContext) {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
+  const admin = await env.post(`/api/v1/organizations/${env.orgId}/memberships`, { email: "leaver@example.test", name: "Leaver", role: "admin" });
+  assert.equal(admin.status, 200);
+  const userId = admin.body.userId as string;
+  await env.claim("node-1", userId);
+  const client = await env.connect(await env.deviceToken(userId, env.workspaceId));
+  const spawnAs = async (name = "reviewer-1", key = "launch-key-1") =>
+    data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", { name, idempotency_key: key }) })).spawn_id as string;
+  const states = async () => Object.fromEntries((await env.database.query<{ agent_name: string; state: string }>(
+    "SELECT agent_name, state FROM relay_spawns")).rows.map(row => [row.agent_name, row.state]));
+  const outcomes = async () => (await env.database.query<{ outcome: string | null }>(
+    "SELECT outcome FROM relay_spawn_retirements ORDER BY created_at")).rows.map(row => row.outcome);
+  const remove = async () => assert.equal((await env.del(`/api/v1/organizations/${env.orgId}/memberships/${userId}`)).status, 204);
+  const demote = async () => assert.equal((await env.post(`/api/v1/organizations/${env.orgId}/memberships`,
+    { email: "leaver@example.test", name: "Leaver", role: "guest" })).status, 200);
+  let now = Date.now();
+  const worker = new LaunchRetirement({ database: env.database, keyring: KEYRING, now: () => new Date(now),
+    client: createRelaycastClient({ internalOrigin: "http://relaycast.internal", fetchImpl: env.fetchImpl }) });
+  return { ...env, userId, client, spawnAs, states, outcomes, remove, demote, worker, advance: (ms: number) => { now += ms; } };
+}
+const eventually = async (check: () => Promise<boolean> | boolean) => {
+  for (let i = 0; i < 100; i += 1) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 20)); }
+  assert.fail("condition not reached");
+};
+const toAgent = (env: Env, path: string) => env.world.bodies.filter(body => body.method === "POST" && body.path === path);
+
+for (const way of ["remove", "demote"] as const) {
+  test(`owner left (${way}): the agents a person launched lose their token and are released; a teammate's are not`, async (t) => {
+    const env = await departing(t);
+    await env.spawnAs();
+    const worker = env.world.agents.get("reviewer-1")!;
+    await env.database.query("UPDATE fleet_node_owners SET user_id = $1", [env.ownerId]);
+    const teammate = await env.connect();
+    data(await teammate.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", { name: "teammate-1", idempotency_key: "launch-key-2" }) }));
+
+    await env[way]();
+    await eventually(() => !env.world.agents.has("reviewer-1"));
+    await eventually(async () => (await env.states())["reviewer-1"] === "released");
+    const [revoked] = toAgent(env, "/v1/agents/reviewer-1/revoke-token");
+    assert.equal(revoked!.body!.expected_agent_id, worker.id);
+    const release = toAgent(env, "/v1/agents/release-exact").find(body => body.body!.name === "reviewer-1")!;
+    assert.equal(release.body!.expected_agent_id, worker.id);
+    assert.ok(env.world.bodies.indexOf(revoked!) < env.world.bodies.indexOf(release), "the token ends before the release is asked for");
+    assert.ok(env.world.agents.has("teammate-1"));
+    assert.equal((await env.states())["teammate-1"], "accepted");
+    assert.deepEqual(await env.outcomes(), ["released"]);
+  });
+}
+
+test("owner left: a machine that ignores the release has a minute, then the agent is removed outright", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs();
+  env.world.workspaceReleaseOutcome.mode = "pending";
+  const token = env.world.agents.get("reviewer-1")!.token;
+  await env.remove();
+  await eventually(() => toAgent(env, "/v1/agents/release-exact").length === 1);
+  assert.notEqual(env.world.agents.get("reviewer-1")!.token, token);
+  assert.deepEqual(await env.outcomes(), [null]);
+  // Not due yet, then due. The first attempt leaves the agent so its machine can stop it.
+  assert.deepEqual(await env.worker.drain(), { completed: 0, pending: 0 });
+  assert.ok(env.world.agents.has("reviewer-1"));
+  env.advance(61_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.equal(env.world.agents.has("reviewer-1"), false);
+  assert.equal((await env.states())["reviewer-1"], "released");
+  // Each attempt has its own idempotency key, so a stuck release is never just replayed.
+  assert.equal(toAgent(env, "/v1/agents/release-exact").length, 2);
+});
+
+for (const [status, code] of [[503, "node_dispatch_unavailable"], [409, "agent_release_identity_mismatch"]] as const) {
+  test(`owner left: a release that keeps failing with ${status} does not keep the agent`, async (t) => {
+    const env = await departing(t);
+    await env.spawnAs();
+    const failed = { status, code, after: false };
+    env.world.failures.set("POST /v1/agents/release-exact", [failed, failed, failed]);
+    await env.remove();
+    await eventually(() => toAgent(env, "/v1/agents/release-exact").length === 1);
+    await eventually(() => env.worker.drain().then(() => true));
+    assert.ok(env.world.agents.has("reviewer-1"));
+    env.advance(61_000);
+    assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+    assert.equal(env.world.agents.has("reviewer-1"), false);
+  });
+}
+
+test("owner left: an unreachable Relaycast only delays it, and rejoining does not cancel it", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs();
+  env.world.failures.set("GET /v1/agents/reviewer-1", [{ status: 503, code: "unavailable", after: false }]);
+  await env.remove();
+  await eventually(async () => (await env.database.query<{ attempts: number }>("SELECT attempts FROM relay_spawn_retirements")).rows[0]?.attempts === 1);
+  await eventually(() => !env.world.failures.has("GET /v1/agents/reviewer-1"));
+  assert.ok(env.world.agents.has("reviewer-1"));
+  assert.equal((await env.post(`/api/v1/organizations/${env.orgId}/memberships`, { email: "leaver@example.test", name: "Leaver", role: "admin" })).status, 200);
+  env.advance(61_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.equal(env.world.agents.has("reviewer-1"), false);
+});
+
+test("owner left: a launch that was still starting is released once its agent appears; one that never starts is given up", async (t) => {
+  const env = await departing(t);
+  env.world.spawnOutcome.mode = "pending";
+  await env.spawnAs("late-1", "launch-key-1");
+  await env.spawnAs("never-1", "launch-key-2");
+  const invocation = [...env.world.invocations.values()].find(item => item.input.name === "late-1")!;
+  await env.remove();
+  await eventually(async () => (await env.database.query<{ attempts: number }>("SELECT attempts FROM relay_spawn_retirements")).rows.every(row => row.attempts === 1));
+  // Someone else's agent of the same name is never touched.
+  env.world.addAgent("never-1", { fleet: { invocation_id: "inv_other", node_id: "node-1" } });
+  env.world.addAgent("late-1", { fleet: { invocation_id: invocation.id, node_id: "node-1" } });
+  env.advance(61_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 1 });
+  assert.equal(env.world.agents.has("late-1"), false);
+  env.advance(25 * 3_600_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.ok(env.world.agents.has("never-1"));
+  assert.deepEqual(await env.states(), { "late-1": "released", "never-1": "failed" });
+});
+
+test("owner left: a launch whose response was lost is matched by who started it, never by name alone", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs();
+  await env.database.query("UPDATE relay_spawns SET state = 'unknown', invocation_id = NULL");
+  const invocation = [...env.world.invocations.values()][0]!;
+  const launcher = invocation.caller_id;
+  invocation.caller_id = "ag_someone_else";
+  await env.remove();
+  await eventually(async () => (await env.database.query<{ attempts: number }>("SELECT attempts FROM relay_spawn_retirements")).rows[0]?.attempts === 1);
+  env.advance(61_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 0, pending: 1 });
+  assert.ok(env.world.agents.has("reviewer-1"));
+  invocation.caller_id = launcher;
+  // Nor when that invocation is another recorded launch's.
+  await env.database.query(`INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
+      request_hash, agent_name, cli, node_id, state, invocation_id, audit)
+    SELECT $1, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, 'other', request_hash, 'other-1', cli, node_id, 'released', $2, '[]'::jsonb
+      FROM relay_spawns LIMIT 1`, [randomUUID(), invocation.id]);
+  env.advance(3_600_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 0, pending: 1 });
+  await env.database.query("DELETE FROM relay_spawns WHERE agent_name = 'other-1'");
+  env.advance(3_600_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.equal(env.world.agents.has("reviewer-1"), false);
+});
+
+test("owner left: a newer unanswered launch of the same name holds a lost one back; a failed or another person's does not", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs();
+  await env.database.query("UPDATE relay_spawns SET state = 'unknown', invocation_id = NULL");
+  env.world.failures.set("GET /v1/agents/reviewer-1", [{ status: 503, code: "unavailable", after: false }]);
+  await env.remove();
+  await eventually(async () => (await env.database.query<{ attempts: number }>("SELECT attempts FROM relay_spawn_retirements")).rows[0]?.attempts === 1);
+  await eventually(() => !env.world.failures.has("GET /v1/agents/reviewer-1"));
+  // Back in the organization, they launch the same name again and that response is lost too: the agent may be the new one.
+  assert.equal((await env.post(`/api/v1/organizations/${env.orgId}/memberships`, { email: "leaver@example.test", name: "Leaver", role: "admin" })).status, 200);
+  const newer = randomUUID();
+  await env.database.query(`INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
+      request_hash, agent_name, cli, node_id, state, audit, created_at)
+    SELECT $1, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, 'newer', request_hash, agent_name, cli, node_id, 'unknown', '[]'::jsonb,
+           created_at + interval '1 minute' FROM relay_spawns LIMIT 1`, [newer]);
+  env.advance(61_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 0, pending: 1 });
+  assert.ok(env.world.agents.has("reviewer-1"));
+  // Relaycast refused the newer launch, so the agent is the older one's.
+  const actor = (await env.database.query<{ actor_id: string }>("UPDATE relay_spawns SET state = 'failed' WHERE id = $1 RETURNING actor_id", [newer])).rows[0]!.actor_id;
+  // A launch by someone else cannot own an agent this person's actor started.
+  await env.database.query(`INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
+      request_hash, agent_name, cli, node_id, state, audit, created_at)
+    SELECT $1, workspace_id, $2, authority_hash, relaycast_workspace_id, $3, 'teammate', request_hash, agent_name, cli, node_id, 'unknown', '[]'::jsonb,
+           created_at + interval '1 minute' FROM relay_spawns WHERE id = $4`, [randomUUID(), env.ownerId, `${actor}_other`, newer]);
+  env.advance(3_600_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.equal(env.world.agents.has("reviewer-1"), false);
+});
+
+test("owner left: an agent that took the name during the release is not deleted", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs();
+  env.world.workspaceReleaseOutcome.mode = "pending";
+  await env.remove();
+  await eventually(() => toAgent(env, "/v1/agents/release-exact").length === 1);
+  let now = Date.now() + 61_000;
+  const client = createRelaycastClient({ internalOrigin: "http://relaycast.internal", fetchImpl: env.fetchImpl });
+  const worker = new LaunchRetirement({ database: env.database, keyring: KEYRING, now: () => new Date(now), client: {
+    ...client,
+    releaseAgentAsWorkspace: async (...args: Parameters<typeof client.releaseAgentAsWorkspace>) => {
+      const released = await client.releaseAgentAsWorkspace(...args);
+      env.world.agents.delete("reviewer-1");
+      env.world.addAgent("reviewer-1", { fleet: { invocation_id: "inv_other", node_id: "node-1" } });
+      return released;
+    },
+  } });
+  await eventually(async () => (await worker.drain()).pending === 1);
+  assert.ok(env.world.agents.has("reviewer-1"));
+  assert.equal(env.world.bodies.filter(body => body.method === "DELETE").length, 0);
+  assert.deepEqual(await env.outcomes(), [null]);
+  // The launched agent is gone, so the next attempt closes the row and still leaves the new one.
+  now += 3_600_000;
+  assert.deepEqual(await worker.drain(), { completed: 1, pending: 0 });
+  assert.deepEqual(await env.outcomes(), ["absent"]);
+  assert.ok(env.world.agents.has("reviewer-1"));
+});
+
+test("owner left: people who left before this existed are covered, and a rebound workspace's agents are left alone", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs("old-1", "launch-key-1");
+  await env.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [env.userId]);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.equal(env.world.agents.has("old-1"), false);
+
+  // A workspace that is disconnected for now is retried, not given up.
+  const paused = await departing(t);
+  await paused.spawnAs();
+  const key = (await paused.database.query<{ k: string }>("SELECT relaycast_api_key_ciphertext AS k FROM workspaces WHERE id = $1", [paused.workspaceId])).rows[0]!.k;
+  await paused.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [paused.userId]);
+  await paused.database.query("UPDATE workspaces SET relaycast_api_key_ciphertext = NULL, relaycast_workspace_id = NULL WHERE id = $1", [paused.workspaceId]);
+  assert.deepEqual(await paused.worker.drain(), { completed: 0, pending: 1 });
+  await paused.database.query("UPDATE workspaces SET relaycast_api_key_ciphertext = $1, relaycast_workspace_id = 'rc-first' WHERE id = $2", [key, paused.workspaceId]);
+  paused.advance(61_000);
+  assert.deepEqual(await paused.worker.drain(), { completed: 1, pending: 0 });
+
+  const other = await departing(t);
+  await other.spawnAs();
+  await other.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rc-rebound' WHERE id = $1", [other.workspaceId]);
+  await other.remove();
+  await eventually(async () => (await other.outcomes())[0] === "workspace_mismatch");
+  assert.ok(other.world.agents.has("reviewer-1"));
+  assert.equal(toAgent(other, "/v1/agents/release-exact").length, 0);
+});
+
+test("owner left: a launch already past its role check is not reserved once the person is gone", async (t) => {
+  const env = await departing(t);
+  const context = { authMode: "cli_login", role: "admin", principal: { userId: env.userId },
+    workspace: { id: env.workspaceId, organizationId: env.orgId, relaycastWorkspaceId: "rc-first", relaycastApiKey: FIRST_KEY },
+    relay: { sessionId: randomUUID(), database: env.database, client: {} } } as unknown as McpContext;
+  const row = { id: randomUUID(), workspaceId: env.workspaceId, userId: env.userId, authorityHash: "a", relaycastWorkspaceId: "rc-first",
+    actorId: "ag_1", idempotencyHash: randomUUID(), requestHash: "r", agentName: "n", cli: "codex", nodeId: "node-1", state: "reserved" as const,
+    invocationId: null, workerId: null, workerAddress: null, releaseInvocationId: null, taskUnconfirmed: false, revision: 0, audit: [] };
+  const { store } = relaySpawnDeps(context);
+  assert.equal((await store.reserve(row)).created, true);
+  await env.remove();
+  await assert.rejects(store.reserve({ ...row, id: randomUUID(), idempotencyHash: randomUUID() }), /owner|admin/i);
+});
+
+test("per-agent model selection requires a capable target and reaches the launch unchanged", async (t) => {
+  const env = await setup(t);
+  const target = node("node-1", "studio-desktop");
+  env.world.nodes.set(FIRST_KEY, [target]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const spawn = (extra: Record<string, unknown>) => client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", extra) });
+  const options = { cli: "claude", model: "fable", reasoning_effort: "high" };
+  const refused = await spawn(options);
+  assert.equal((refused.structuredContent as Record<string, any>).error.code, "spawn_model_options_unsupported");
+  target.capabilities.push({ name: "relay:spawn-model-options:v1" });
+  const targets = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: {} })).targets;
+  assert.equal(targets[0].model_options_supported, true);
+  for (const change of [{ model: "--help" }, { model: "x y" }, { reasoning_effort: "ultra" }, { cli: "grok" }])
+    assert.equal((await spawn({ ...options, ...change })).isError, true);
+  env.world.spawnOutcome.mode = "pending";
+  const receipt = data(await spawn(options));
+  assert.equal(receipt.status, "accepted");
+  assert.equal(receipt.requested_model, "fable");
+  assert.equal(receipt.requested_reasoning_effort, "high");
+  assert.equal(data(await spawn(options)).spawn_id, receipt.spawn_id);
+  assert.equal((await spawn({ ...options, reasoning_effort: "max" })).isError, true);
+  const calls = env.world.bodies.filter(body => body.path === "/v1/actions/spawn/invoke");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.body!.input.model, "fable");
+  assert.equal(calls[0]!.body!.input.reasoning_effort, "high");
+});
+
+test("per-harness declarations gate each model and effort before dispatch", async (t) => {
+  const env = await setup(t);
+  const harnesses = ["opencode", "grok", "muse", "agy", "devin", "droid", "claude"];
+  const target = node("node-1", "studio-desktop", { harnesses });
+  target.capabilities.push({ name: "relay:spawn-model-options:v1" });
+  env.world.nodes.set(FIRST_KEY, [target]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  env.world.spawnOutcome.mode = "pending";
+  const spawn = (cli: string, effort: string) => client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("node-1", { cli, name: "agent-" + cli, idempotency_key: "launch-key-" + cli,
+      model: cli === "opencode" ? "router/org/m" : "m", reasoning_effort: effort }) });
+  assert.equal((await spawn("grok", "high")).isError, true);
+  assert.equal((await spawn("claude", "ultra")).isError, true);
+  target.capabilities.push({ name: "spawn:claude" });
+  assert.equal((await spawn("claude", "high")).isError, true);
+  target.capabilities.pop();
+  for (const cap of target.capabilities) {
+    if ("metadata" in cap && cap.name === "spawn:claude")
+      Object.assign(cap.metadata.configured, { model_options: { version: 1, reasoning_efforts: ["high", "turbo"] } });
+  }
+  assert.equal((await spawn("claude", "high")).isError, true);
+  for (const cap of target.capabilities) {
+    if ("metadata" in cap) Object.assign(cap.metadata.configured, { model_options: { version: 1, reasoning_efforts: [cap.name === "spawn:claude" ? "ultra" : "high"] } });
+  }
+  const [listed] = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: {} })).targets;
+  for (const cli of harnesses) {
+    const effort = cli === "claude" ? "ultra" : "high";
+    assert.deepEqual(listed.model_options_by_harness[cli], { reasoning_efforts: [effort] });
+    assert.equal((await spawn(cli, "low")).isError, true);
+    const result = data(await spawn(cli, effort));
+    assert.equal(result.requested_reasoning_effort, effort);
+  }
+  const { task } = data(await client.callTool({ name: "create_relay_task", arguments: { title: "Review" } }));
+  const args = { task_id: task.id, target_node: "node-1", cli: "grok", model: "grok-4.5", reasoning_effort: "high" };
+  const taskResult = data(await client.callTool({ name: "spawn_relay_task_agent", arguments: args }));
+  assert.equal(taskResult.spawn.status, "accepted");
+  const calls = env.world.bodies.filter(body => body.path === "/v1/actions/spawn/invoke");
+  assert.equal(calls.length, harnesses.length + 1);
+  assert.equal(calls.at(-1)!.body!.input.model, args.model);
+  assert.equal(calls.at(-1)!.body!.input.reasoning_effort, args.reasoning_effort);
 });
