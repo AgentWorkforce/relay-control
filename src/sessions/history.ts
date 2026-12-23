@@ -125,8 +125,29 @@ async function readToken(
   const key = cacheKey(identity);
   const cached = cache.get(key);
   if (cached && cached.expiresAt > now) return cached.accessToken;
+  // Concurrent reads for one identity (the summary route reads a summary and
+  // a title together) share one handoff instead of minting a session each.
+  const pending = inflightFor(config);
+  const running = pending.get(key);
+  if (running) return running;
   // The expired pair is kept for its refresh token.
-  return nativeReadToken(config, identity, cache, key, now, cached);
+  const minting = nativeReadToken(config, identity, cache, key, now, cached)
+    .finally(() => {
+      if (pending.get(key) === minting) pending.delete(key);
+    });
+  pending.set(key, minting);
+  return minting;
+}
+
+const inflightMints = new WeakMap<SelfhostConfig, Map<string, Promise<string>>>();
+
+function inflightFor(config: SelfhostConfig): Map<string, Promise<string>> {
+  let pending = inflightMints.get(config);
+  if (!pending) {
+    pending = new Map();
+    inflightMints.set(config, pending);
+  }
+  return pending;
 }
 
 /** Mints (or reuses) this person's read token now, so concurrent reads that follow share one mint. */
@@ -136,6 +157,7 @@ export async function warmReadToken(config: SelfhostConfig, identity: HistoryIde
 
 export function forgetHistoryTokens(config: SelfhostConfig): void {
   tokenCaches.delete(config);
+  inflightMints.delete(config);
 }
 
 /** Which agent matching the backend applied; absent on a backend without prefix support. */
@@ -250,7 +272,10 @@ export async function readWorkspaceHistory(
     if (response.status === 401 && attempt === 0) {
       // A revoked or rotated read session: mint a fresh one once.
       await response.body?.cancel().catch(() => {});
-      cacheFor(config).delete(cacheKey(identity));
+      // A sibling read may have already replaced the rejected token.
+      const cache = cacheFor(config);
+      const key = cacheKey(identity);
+      if (cache.get(key)?.accessToken === accessToken) cache.delete(key);
       continue;
     }
     if (response.status === 404 && options.allowNotFound) {
