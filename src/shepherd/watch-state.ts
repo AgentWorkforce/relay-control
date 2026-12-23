@@ -6,7 +6,7 @@ import type { SqlExecutor } from "../database.js";
 import type { ShepherdBinding } from "./bindings.js";
 import { requireDispatchWriter } from "./effect-fence.js";
 import { invalidateWatchedHeads, lockLedger, watchReasons } from "./ledger.js";
-import type { WatchCursor, WatchScan } from "./watch.js";
+import type { WatchCursor, WatchItem, WatchScan } from "./watch.js";
 
 export const watchInput = z.strictObject({
   expectedGeneration: z.string().regex(/^(0|[1-9][0-9]{0,18})$/).optional(),
