@@ -2,7 +2,9 @@ import { z } from "zod";
 import type { ChatIdentity } from "../mcp/chatgpt-events/identities.js";
 import type { McpOAuthConnection } from "../mcp/oauth/admission.js";
 
-const id = z.string().uuid();
+// PostgreSQL returns canonical UUIDs. All routing and writer checks use
+// exact string equality. Preserve opaque Relay identifiers separately.
+const id = z.string().uuid().toLowerCase();
 const label = z.string().trim().min(1).max(128);
 const instant = z.string().datetime({precision:3}).refine(t=>t.endsWith(".000Z") && new Date(t).toISOString()===t);
 const workerId = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
@@ -19,7 +21,7 @@ const binding = z.strictObject({
   // Pinned by the operator after verifying an automation probe in the intended thread.
   wakeSubscriptionIds: z.array(z.string().regex(/^sub_[a-f0-9]{32}$/)).min(1).max(50).optional(),
   // A second named transport for callback proofs only. Never grant assigned() rights.
-  wakeOnlyIdentityId: id.toLowerCase().optional(),
+  wakeOnlyIdentityId: id.optional(),
   automationIdentityIds: z.array(id).max(8).default([]),
   agentName: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
   agentId: label, repoId: z.string().regex(/^[1-9]\d{0,19}$/),
@@ -29,6 +31,9 @@ const binding = z.strictObject({
   coalescePrEdits: z.literal(true).optional(),
   workflow: z.enum(["pulls","branches"]).optional(),
   workerPilot: workerPilot.optional(),
+  // Server pin only. Never infer the current epoch from a database read.
+  writerEpoch: z.string().regex(/^[1-9][0-9]{0,18}$/)
+    .refine(value => BigInt(value) <= 9223372036854775807n).optional(),
   mode: z.enum(["observe","lead"]).default("observe"),
   targets: z.array(z.strictObject({ node: label, harness: label,
     cwd: z.string().startsWith("/").max(512).refine(p => !p.split("/").includes("..")) })).max(16).default([]),
@@ -42,6 +47,8 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
     const rows = z.array(binding).max(100).parse(JSON.parse(raw));
     const used = new Set<string>();
     for (const row of rows) {
+      if (row.writerEpoch !== undefined && (row.mode !== "lead" || !row.wakeSubscriptionIds?.length ||
+          row.automationIdentityIds.length || row.workerPilot || row.wakeOnlyIdentityId || row.targets.length)) throw Error();
       if (row.coalescePrEdits && (row.mode !== "observe" || row.workflow !== "pulls" || !row.wakeSubscriptionIds?.length)) throw Error();
       if (row.workerPilot) {
         const pilot = row.repo==="AgentWorkforce/relay-control" ? ["relay-control","pulls"] :
@@ -58,7 +65,7 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
       if (row.wakeOnlyIdentityId) ids.push(row.wakeOnlyIdentityId);
       for (const key of [...(row.wakeSubscriptionIds ?? []),...ids.map(value => value.toLowerCase()),
         row.workspaceId+":name:"+row.agentName.toLowerCase(), row.workspaceId+":agent:"+row.agentId,
-        row.workspaceId+":repo:"+row.repoId,row.workspaceId+":slug:"+row.repo.toLowerCase()]) {
+        row.workspaceId.toLowerCase()+":repo:"+row.repoId,row.workspaceId+":slug:"+row.repo.toLowerCase()]) {
         if (used.has(key)) throw Error();
         used.add(key);
       }

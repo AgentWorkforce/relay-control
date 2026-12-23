@@ -753,7 +753,8 @@ export class ChatEvents {
           }
           const steps = await messageSteps(tx, grant, event.participant_id, {
             userId: oauth.access.principal.userId, workspaceId: oauth.access.principal.workspaceId, relaycastWorkspaceId: relay,
-          }, event.payload.data, oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE), protectedInbox?.mode === "lead" ||
+          }, event.payload.data, protectedInbox?.writerEpoch === undefined && oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE),
+              protectedInbox?.mode === "lead" ||
               !!protectedInbox?.workerPilot?.workers.some(w=>w.id===event.payload.data.senderAgentId));
           if (protectedInbox?.wakeSubscriptionIds?.length && steps.replyMode === "answer") {
             return { ...event.payload, ...steps, replyMode: "never" as const,

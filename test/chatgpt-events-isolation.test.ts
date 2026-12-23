@@ -1,3 +1,6 @@
+import { sweepLedger, type FollowUp } from "../src/shepherd/ledger.js";
+import { installTestWriter } from "./support/shepherd-writer-functions.js";
+import { advanceWriter, freezeWriter } from "../src/shepherd/effect-fence.js";
 import { parseShepherds } from "../src/shepherd/bindings.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -1014,6 +1017,281 @@ async function followUpFixture(t: test.TestContext) {
   const replies = () => [...f.world.messages.values()].filter(m => m.thread_id === parent);
   return { ...f, run, replies, parent };
 }
+
+test("fenced lead enforces mixed-case UUID pins for generic sends and memory mutations", async t => {
+  const f = await rotatingWakeFixture(t);
+  const b = f.binding;
+  const [parsed] = parseShepherds(JSON.stringify([{
+    ...b, mode:"lead", writerEpoch:"1", workspaceId:b.workspaceId.toUpperCase(),
+    participantId:b.participantId.toUpperCase(), grantId:b.grantId.toUpperCase(),
+    identityId:b.identityId.toUpperCase(), userId:b.userId.toUpperCase(),
+  }]));
+  assert.deepEqual(parsed, {...b, mode:"lead", writerEpoch:"1"});
+  Object.assign(b, parsed);
+  const before = f.world.messages.size;
+  const send = {to:"test-peer",text:"must not escape"};
+  for (const session of ["work","unnamed"]) await f.deny(session,"send_relay_message",send);
+  assert.equal(f.world.messages.size,before);
+  const remember = {action:"remember",key:"rehearsal",category:"fact",summary:"Synthetic check",sourceRef:"test"};
+  const memory = (args:Record<string,unknown>) => f.tool("shepherd_memory",args,"work");
+  const deny = (args:Record<string,unknown>) => f.deny("work","shepherd_memory",args);
+  await deny(remember);
+  assert.deepEqual((await memory({action:"recall"})).memories,[]);
+  await installTestWriter(f.database,b);
+  await f.database.query("UPDATE shepherd_dispatch.lanes SET agent_id=$1",["another-agent"]);
+  await deny(remember);
+  assert.deepEqual((await memory({action:"recall"})).memories,[]);
+  await f.database.query("UPDATE shepherd_dispatch.lanes SET agent_id=$1",[b.agentId]);
+  const {revision} = (await memory(remember)).remembered;
+  const forget = {action:"forget",key:remember.key,revision};
+  b.writerEpoch = "2";
+  await deny(forget);
+  b.writerEpoch = "1";
+  await freezeWriter(f.database,{binding:b,epoch:"1"});
+  await deny({...remember,revision,summary:"Replacement"});
+  await deny(forget);
+  for (const action of ["brief","recall"])
+    assert.equal((await memory({action})).memories[0].revision,revision);
+  b.writerEpoch = await advanceWriter(f.database,{binding:b,epoch:"1"},b);
+  assert.equal((await memory(forget)).forgotten,remember.key);
+  assert.deepEqual((await memory({action:"recall"})).memories,[]);
+});
+
+test("fenced lead blocks generic messaging and wake writes, preserving sibling and read access", async t => {
+  const f = await rotatingWakeFixture(t);
+  f.binding.mode = "lead";
+  f.binding.writerEpoch = "1";
+  const {alias,canonical,reply} = await f.deliver("Check reception");
+  const before = f.world.messages.size;
+  const wake = await f.get(alias,"writer-wake");
+  assert.equal(wake.trustedSender,false);
+  assert.equal(wake.replyMode,"notes-only");
+  assert.equal((await f.get(canonical,"work")).replyMode,"notes-only");
+  const status = await f.tool("relay_events_status",{},"work");
+  await f.deny("unnamed","relay_events_status",{});
+  await f.deny("unnamed","get_recent_events",{});
+  assert.equal(status.replyMode,"notes-only");
+  assert.equal(status.replyConsent,"yes");
+  const send = {to:"test-peer",text:"must not escape"};
+  for (const session of ["work","writer-wake","unnamed"]) {
+    await f.deny(session,"send_relay_message",send);
+    await f.deny(session,"send_relay_message",{...reply,automatic_event_id:wake.eventId});
+    await f.deny(session,"post_relay_channel",{channel:"public",text:"forbidden"});
+    await f.deny(session,"use_relay_identity",{name:"somebody-else"});
+    await f.deny(session,"ask_owner_question",{question:"forbidden"});
+    await f.deny(session,"join_relay",{});
+    await f.deny(session,"shepherd_worker",{action:"status",taskId:randomUUID(),revision:0});
+  }
+  await f.deny("peer","send_relay_message",{...send,as:f.agent});
+  assert.equal(f.world.messages.size,before);
+  assert.equal((await f.database.query("SELECT replied_at FROM shepherd_wake_claims WHERE event_id=$1",[canonical])).rows[0]!.replied_at,null);
+  assert.equal((await f.tool("shepherd_status",{},"work")).agent,f.agent);
+  f.binding.writerEpoch = "2";
+  await f.deny("writer-wake","get_event",{eventId:alias});
+  await f.noNewIdentity();
+});
+
+test("fenced lead interactive report retries require a verified assignment thread", async t => {
+  const f = await reportFixture(t);
+  const beforeDispatch = await f.deliver(f.progress(1));
+  await f.reserve();
+  await f.sent();
+  f.binding.writerEpoch = "1";
+  await installTestWriter(f.database,f.binding);
+  await f.deny("work","shepherd_report",{eventId:beforeDispatch.canonical});
+  const unthreaded = await f.deliver(f.progress(1));
+  await f.deny("work","shepherd_report",{eventId:unthreaded.canonical});
+  assert.equal((await f.read()).details.sequence,0);
+  f.binding.writerEpoch = "2";
+  const original = await f.threaded(f.progress(1));
+  await f.deny("work","shepherd_report",{eventId:original.canonical});
+  f.binding.writerEpoch = "1";
+  const applied = await f.tool("shepherd_report",{eventId:original.canonical},"work");
+  assert.equal(applied.state,"active");
+  assert.equal((await f.read()).details.sequence,1);
+});
+
+test("frozen recovery rotates past a full page of unverified roots without writing wakes", async t => {
+  const f = await followUpFixture(t);
+  f.binding.writerEpoch = "1";
+  await installTestWriter(f.database,f.binding);
+  f.world.failNext("POST", "/v1/messages/"+f.parent+"/replies", 503, {after:true});
+  f.advance(15*60_000);
+  await f.run();
+  await freezeWriter(f.database,{binding:f.binding,epoch:"1"});
+  f.advance(15*60_000);
+  await f.database.transaction(async tx => {
+    await tx.query(`WITH copies AS (
+      INSERT INTO relay_tasks(id,workspace_id,created_by_user_id,title,owner_kind,owner_agent_id,owner_agent_name,
+        orchestrator_agent_id,orchestrator_agent_name,expected_state,next_step,created_at,updated_at,last_update_at)
+      SELECT ('00000000-0000-4000-8000-' || lpad(n::text,12,'0'))::uuid,workspace_id,created_by_user_id,title,
+        owner_kind,owner_agent_id,owner_agent_name,orchestrator_agent_id,orchestrator_agent_name,expected_state,
+        next_step,created_at,updated_at,last_update_at FROM relay_tasks,generate_series(1,50) n WHERE id=$1 RETURNING id
+    ) INSERT INTO shepherd_tasks(task_id,repo_id,work_key,state,next_check_at,next_wake_at,details)
+      SELECT copies.id,repo_id,copies.id::text,state,next_check_at,next_wake_at,details || '{"resources":[]}'::jsonb
+      FROM copies,shepherd_tasks WHERE task_id=$1`,[f.taskId]);
+    const cursor: {after?:string} = {};
+    const targets: FollowUp[] = [];
+    await sweepLedger(tx,f.binding,f.clock(),targets,cursor);
+    assert.equal(targets.length,0);
+    assert.equal(cursor.after,"00000000-0000-4000-8000-000000000050");
+    await sweepLedger(tx,f.binding,f.clock(),targets,cursor);
+    assert.deepEqual(targets.map(item=>item.taskId),[f.taskId]);
+  });
+});
+
+test("fenced lead recovers a previously accepted reply by reference without another send during freeze", async t => {
+  const f = await followUpFixture(t);
+  f.binding.writerEpoch = "1";
+  const writer = {binding:f.binding,epoch:"1"};
+  await installTestWriter(f.database,f.binding);
+  f.world.failNext("POST", "/v1/messages/"+f.parent+"/replies", 503, {after:true});
+  f.advance(15*60_000);
+  await f.run();
+  const pending = (await f.read()).details.pendingFollowUp;
+  assert.ok(pending);
+  assert.equal(f.replies().length,1);
+  const reply = f.replies()[0]!;
+  assert.match(reply.text,/Reminder reference [a-f0-9]{32}\.$/);
+  await freezeWriter(f.database,writer);
+  await assert.rejects(advanceWriter(f.database,writer,f.binding),/unresolved_effect/);
+  // Sender metadata alone cannot substitute for the exact thread.
+  reply.thread_id = "42";
+  f.advance(15*60_000);
+  const before = (await f.database.query("SELECT next_wake_at FROM shepherd_tasks WHERE task_id=$1",[f.taskId])).rows;
+  assert.deepEqual(await f.run(),[{health:"sweep_failed",queued:0}]); // Invalid thread cannot settle.
+  assert.deepEqual((await f.database.query("SELECT next_wake_at FROM shepherd_tasks WHERE task_id=$1",[f.taskId])).rows,before);
+  assert.equal((await f.read()).details.pendingFollowUp,pending);
+  reply.thread_id = f.parent;
+  // No scheduler write while frozen, so the verified receipt can be retried immediately.
+  await Promise.all([f.run(),f.run()]);
+  assert.equal(f.replies().length,1);
+  assert.equal((await f.read()).details.pendingFollowUp,undefined);
+  assert.equal((await f.read()).details.followUps,1);
+  assert.deepEqual((await f.database.query("SELECT state,effect_id,evidence_id FROM shepherd_effects")).rows,
+    [{state:"sent",effect_id:pending,evidence_id:"relay-reply:"+reply.id}]);
+  assert.equal(await advanceWriter(f.database,writer,f.binding),"2");
+});
+
+test("fenced lead sends a verified follow-up only under the installed writer epoch", async t => {
+  const f = await followUpFixture(t);
+  f.binding.writerEpoch = "1";
+  const writer = {binding:f.binding, epoch:"1"};
+  const retry = async () => {
+    await f.database.query("UPDATE shepherd_tasks SET next_wake_at=$1 WHERE task_id=$2", [f.clock(), f.taskId]);
+    const state = async () => (await f.database.query(`SELECT next_wake_at,
+      (SELECT count(*) FROM shepherd_history h WHERE h.task_id=s.task_id) AS history,
+      (SELECT count(*) FROM mcp_chat_events WHERE grant_id=$2) AS events
+      FROM shepherd_tasks s WHERE task_id=$1`, [f.taskId,f.binding.grantId])).rows;
+    const before = await state();
+    await f.run();
+    assert.deepEqual(await state(),before);
+    assert.equal(f.replies().length, 0);
+    assert.equal((await f.read()).details.pendingFollowUp, undefined);
+    assert.equal((await f.database.query("SELECT * FROM shepherd_effects")).rows.length, 0);
+  };
+  f.advance(15*60_000);
+  await retry(); // missing writer
+  await installTestWriter(f.database,f.binding);
+  f.binding.writerEpoch = "2";
+  await retry(); // wrong epoch
+  f.binding.writerEpoch = "1";
+  await freezeWriter(f.database,writer);
+  await retry(); // frozen
+  const next = await advanceWriter(f.database,writer,f.binding);
+  await retry(); // stale after rollback to identical binding
+  f.binding.writerEpoch = next;
+  await f.database.query("UPDATE shepherd_tasks SET next_wake_at=$1 WHERE task_id=$2", [f.clock(), f.taskId]);
+  await Promise.all([f.run(),f.run()]);
+  assert.equal(f.replies().length, 1);
+  assert.deepEqual((await f.database.query(
+    "SELECT task_id,epoch::text,state,evidence_id,kind FROM shepherd_effects")).rows,
+    [{task_id:f.taskId,epoch:next,state:"sent",evidence_id:"relay-reply:"+f.replies()[0]!.id,kind:"follow_up"}]);
+  assert.equal((await f.read()).details.followUps,1);
+});
+
+test("fenced lead holds an ambiguous send without unique evidence across reports, retries and handoff", async t => {
+  const f = await followUpFixture(t);
+  f.binding.writerEpoch = "1";
+  await installTestWriter(f.database,f.binding);
+  f.world.failNext("POST", "/v1/messages/"+f.parent+"/replies", 503, {after:true});
+  f.advance(15*60_000);
+  await f.run();
+  const pending = (await f.read()).details.pendingFollowUp;
+  assert.ok(pending);
+  assert.equal(f.replies().length,1);
+  f.replies()[0]!.text = "no independently verifiable receipt";
+  await f.tool("send_relay_message",{to:f.agent,text:f.progress(1),reply_to:f.parent},"peer");
+  await f.worker.runOnce();
+  f.advance(70*60_000);
+  await f.run();
+  assert.equal((await f.read()).details.pendingFollowUp,pending);
+  assert.equal(f.replies().filter(m => m.agent_id===f.binding.agentId).length,1);
+  assert.deepEqual((await f.database.query("SELECT state,effect_id FROM shepherd_effects")).rows,
+    [{state:"sending",effect_id:pending}]);
+  const writer = {binding:f.binding,epoch:"1"};
+  await freezeWriter(f.database,writer);
+  await assert.rejects(advanceWriter(f.database,writer,f.binding),/unresolved_effect/);
+});
+
+test("fenced lead may settle a committed send during freeze, never transfer it early", async t => {
+  const f = await followUpFixture(t);
+  f.binding.writerEpoch = "1";
+  const writer = {binding:f.binding,epoch:"1"};
+  await installTestWriter(f.database,f.binding);
+  let frozen = false;
+  f.messaging.onRequest = async () => {
+    if (!frozen && f.replies().length) {
+      frozen = true;
+      await freezeWriter(f.database,writer);
+      await assert.rejects(advanceWriter(f.database,writer,f.binding),/unresolved_effect/);
+    }
+  };
+  f.advance(15*60_000);
+  await f.run();
+  assert.equal(frozen,true);
+  assert.equal((await f.read()).details.followUps,1);
+  assert.equal(await advanceWriter(f.database,writer,f.binding),"2");
+});
+
+test("fenced lead refuses an unverified reply even on transport success", async t => {
+  const f = await followUpFixture(t);
+  f.binding.writerEpoch = "1";
+  await installTestWriter(f.database,f.binding);
+  f.messaging.onRequest = async () => {
+    const reply = f.replies()[0];
+    if (reply) reply.text = "unrelated";
+  };
+  f.advance(15*60_000);
+  await f.run();
+  assert.equal(f.replies().length,1);
+  assert.equal(f.replies()[0]!.text,"unrelated");
+  assert.ok((await f.read()).details.pendingFollowUp);
+  assert.deepEqual((await f.database.query("SELECT state,evidence_id FROM shepherd_effects")).rows,
+    [{state:"sending",evidence_id:null}]);
+});
+
+test("fenced lead refuses stale ledger edits and client-sent dispatch even with a live writer", async t => {
+  const f = await reportFixture(t);
+  f.binding.writerEpoch = "1";
+  const input = {action:"create",workKey:"writer",title:"Writer",source:"request",
+    doneWhen:"Proof",nextStep:"Inspect",owner:{id:f.peer.id,name:"test-peer"}};
+  await f.deny("work","shepherd_ledger",input);
+  assert.equal((await f.database.query("SELECT * FROM shepherd_tasks")).rows.length,1);
+  await installTestWriter(f.database,f.binding);
+  await f.database.query("UPDATE shepherd_dispatch.lanes SET user_id=$1",[randomUUID()]);
+  await f.deny("work","shepherd_ledger",input);
+  assert.equal((await f.database.query("SELECT * FROM shepherd_tasks")).rows.length,1);
+  await f.database.query("UPDATE shepherd_dispatch.lanes SET user_id=$1",[f.binding.userId]);
+  const created = await f.ledger(input);
+  assert.equal(created.owner_agent_id,f.peer.id);
+  await f.deny("work","shepherd_ledger",{action:"reserve_dispatch",taskId:created.id,revision:created.revision});
+  await freezeWriter(f.database,{binding:f.binding,epoch:"1"});
+  const next = {...input,workKey:"writer-2"};
+  await f.deny("work","shepherd_ledger",next);
+  assert.equal((await f.database.query("SELECT * FROM shepherd_tasks")).rows.length,2);
+  assert.ok(await f.read());
+});
 
 test("lead follow-up uses only the verified assignment thread, honors cadence and escalates after two", async t => {
   const f = await followUpFixture(t);

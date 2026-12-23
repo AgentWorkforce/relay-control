@@ -1,5 +1,5 @@
 /**
- * Operator-only rehearsal. No runtime callers, grants, default writer or MCP tool.
+ * Installation, freeze and advance are operator-only. No default writer or MCP tool.
  * All inputs come from trusted server state after authorization. This primitive
  * serializes ownership, not task authorization or transport authentication.
  */
@@ -7,6 +7,7 @@ import { z } from "zod";
 import { hashSecret } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
 import type { ShepherdBinding } from "./bindings.js";
+import type { LedgerScope } from "./ledger.js";
 
 type Lane = Pick<ShepherdBinding, "workspaceId" | "repoId">;
 type Transaction = SqlExecutor & { transaction?: never };
@@ -26,14 +27,17 @@ export type Effect = z.infer<typeof effect>;
 function lane(b: Lane) {
   return [uuid.parse(b.workspaceId), z.string().regex(/^[1-9][0-9]{0,19}$/).parse(b.repoId)];
 }
-function pin(b: ShepherdBinding) {
+function pin(b: LedgerScope) {
   if (b.mode !== "lead" || b.workerPilot || b.wakeOnlyIdentityId) throw Error("writer_ineligible");
   return hashSecret(JSON.stringify(["writer-v1", ...lane(b), b.repo, b.workflow, uuid.parse(b.userId),
     uuid.parse(b.grantId), uuid.parse(b.participantId), uuid.parse(b.identityId),
     z.string().min(1).parse(b.agentId), z.string().min(1).parse(b.agentName)]));
 }
-function params(w: Writer) {
+function params(w: { binding: LedgerScope; epoch: string }) {
   return [...lane(w.binding), z.string().regex(/^[1-9][0-9]{0,18}$/).parse(w.epoch), pin(w.binding)];
+}
+function runtimeParams(w: { binding: LedgerScope; epoch: string }) {
+  return [...params(w), uuid.parse(w.binding.userId), w.binding.agentId];
 }
 function intent(e: Effect) {
   const { id, taskId, generation, kind, target, payloadHash } = effect.parse(e);
@@ -48,6 +52,31 @@ async function lock(tx: SqlExecutor, scope: string[], frozen: boolean | null) {
      WHERE workspace_id=$1 AND repo_id=$2 AND epoch=$3 AND writer_hash=$4
        AND ($5::boolean IS NULL OR frozen=$5) RETURNING epoch`, [...scope, frozen]);
   if (!result.rows.length) throw Error("writer_fenced");
+}
+
+// Runtime calls use a fixed schema, exact signatures and a single literal
+// true result. No fallback to operator SQL on a missing function or grant.
+function requireTrue(rows: { allowed: unknown }[], reason: string) {
+  if (rows.length !== 1 || rows[0]?.allowed !== true) throw Error(reason);
+}
+
+// Null means a lane-only check for memory edits, task creation or a watch/sweep. A supplied
+// task must pass its own unresolved-effect check under the same writer lock.
+export async function dispatchWriterActive(tx: Transaction, b: LedgerScope, taskId?: string) {
+  if (b.writerEpoch === undefined) throw Error("writer_fenced");
+  const scope = runtimeParams({binding: b, epoch: b.writerEpoch});
+  const {rows} = await tx.query<{ allowed: unknown }>(
+    `SELECT shepherd_dispatch.check_writer($1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::uuid) AS allowed`,
+    [...scope, taskId === undefined ? null : uuid.parse(taskId)]);
+  // Only an explicit denial permits the read-only recovery path. A malformed
+  // response, missing function or missing grant must abort the transaction.
+  if (rows.length === 1 && rows[0]?.allowed === false) return false;
+  requireTrue(rows, "writer_fenced");
+  return true;
+}
+
+export async function requireDispatchWriter(tx: Transaction, b: LedgerScope, taskId?: string) {
+  if (!await dispatchWriterActive(tx, b, taskId)) throw Error("writer_fenced");
 }
 
 // First installation only. Never upsert, reset, or reopen a previous epoch.
@@ -87,6 +116,35 @@ export async function advanceWriter(db: Database, writer: Writer, next: Shepherd
   });
 }
 
+function reminderParams(writer: Writer, e: Effect) {
+  if (writer.binding.writerEpoch !== writer.epoch) throw Error("effect_denied");
+  const [id, task, generation, kind, digest] = intent(e);
+  if (kind !== "follow_up") throw Error("effect_denied");
+  return [...runtimeParams(writer), task, id, generation, digest];
+}
+
+// The function locks the active writer, rejects pending operations on this
+// task and inserts directly as sending. Only confirmed COMMIT permits a DM.
+export async function admitFollowUp(tx: Transaction, writer: Writer, e: Effect) {
+  const {rows} = await tx.query<{ allowed: unknown }>(
+    `SELECT shepherd_dispatch.reserve_reminder(
+      $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::uuid,$8::uuid,$9::integer,$10::text) AS allowed`,
+    reminderParams(writer,e));
+  requireTrue(rows, "effect_denied");
+}
+
+// Only the independent Relay receipt verification path calls this. There is
+// no runtime argument for outcome, caller-chosen namespace or manual override.
+export async function recordVerifiedFollowUp(tx: Transaction, writer: Writer, e: Effect, messageId: string) {
+  const receipt = "relay-reply:" + z.string().regex(/^[1-9][0-9]{0,19}$/).parse(messageId);
+  const {rows} = await tx.query<{ allowed: unknown }>(
+    `SELECT shepherd_dispatch.record_verified(
+      $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::uuid,$8::uuid,$9::integer,$10::text,$11::text) AS allowed`,
+    [...reminderParams(writer,e), receipt]);
+  requireTrue(rows, "effect_fenced");
+}
+
+// Operator-only deferred effect primitives. These are never runtime fallbacks.
 // Pass the ledger transaction here so a reservation and its task commit together.
 export async function reserveEffect(tx: Transaction, writer: Writer, e: Effect) {
   const scope = params(writer);
@@ -94,8 +152,8 @@ export async function reserveEffect(tx: Transaction, writer: Writer, e: Effect) 
   await lock(tx, scope, false);
   const result = await tx.query(
     `INSERT INTO shepherd_effects(workspace_id,repo_id,epoch,effect_id,task_id,generation,kind,intent_hash,state)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'reserved') ON CONFLICT DO NOTHING RETURNING effect_id`,
-    [...scope.slice(0, 3), ...values]);
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING RETURNING effect_id`,
+    [...scope.slice(0, 3), ...values, "reserved"]);
   if (!result.rows.length) throw Error("effect_exists");
 }
 

@@ -16,7 +16,7 @@ import { deliverFollowUp, type FollowUpTransport } from "./follow-up.js";
 import { sweepLedger, type FollowUp } from "./ledger.js";
 
 const PERIOD = 10 * 60_000;
-type Health = "ok" | "subscription_unavailable" | "delivery_failed" | "wake_stalled" | "sweep_failed";
+type Health = "ok" | "writer_fenced" | "subscription_unavailable" | "delivery_failed" | "wake_stalled" | "sweep_failed";
 type Result = { health: Health; queued: number };
 
 async function pinnedSubscription(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
@@ -47,7 +47,7 @@ async function pinnedSubscription(tx: SqlExecutor, b: ShepherdBinding, now: Date
   return sub.id;
 }
 
-async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:WatchBatch, targets?:FollowUp[]): Promise<Result> {
+async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:WatchBatch, targets?:FollowUp[], recoveryCursor?:{after?:string}): Promise<Result> {
   const subscriptionId = await pinnedSubscription(tx,b,now);
   if (!subscriptionId) return { health: "subscription_unavailable", queued: 0 };
   const failed = (await tx.query<{id:string; name:string; data:Record<string,unknown>; arguments:Record<string,unknown>}>(`
@@ -90,7 +90,8 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
   }
   const canContact = targets && (b.mode === "lead" || pilotOpen(b,now)) && b.wakeSubscriptionIds?.includes(subscriptionId)
     && await replyPreference(tx, b.grantId, b.participantId) === "workspace";
-  const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined);
+  const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined, recoveryCursor);
+  if (sweep.fenced) return {health:"writer_fenced",queued:0};
   if (sweep.items.length) {
     await enqueue([Math.floor(now.getTime()/PERIOD),sweep.items], sweep.items.length, sweep);
   }
@@ -113,6 +114,7 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
 }
 
 export class ShepherdReconciler {
+  private readonly recoveryAfter = new WeakMap<ShepherdBinding,string>();
   private timer?: ReturnType<typeof setTimeout>;
   private active?: Promise<void>;
   private readonly controller = new AbortController();
@@ -181,15 +183,27 @@ export class ShepherdReconciler {
     const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10_000)]);
     const targets: FollowUp[] | undefined = this.transport && (binding.mode === "lead" || pilotOpen(binding,at)) &&
       binding.wakeSubscriptionIds?.length ? [] : undefined;
-    const result=await this.database.transaction(tx => reconcile(tx, binding, at, batch, targets), signal);
-    if (this.transport && targets) for (const item of targets) {
-      if (signal.aborted) { result.health = "sweep_failed"; break; }
-      try {
-        await deliverFollowUp(this.database, this.transport, binding, item, pinnedSubscription, signal, now);
-      } catch {
-        result.health = "sweep_failed";
+    const cursor = {after:this.recoveryAfter.get(binding)};
+    const result=await this.database.transaction(tx => reconcile(tx, binding, at, batch, targets, cursor), signal);
+    const transport = this.transport;
+    if (!transport || !targets) return result;
+    // Independent budgets. Slow receipt lookups must never consume the send window.
+    for (const recovering of [false,true]) {
+      const budget = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10_000)]);
+      for (const item of targets) {
+        if (Boolean(item.recovery) !== recovering) continue;
+        if (budget.aborted) { result.health = "sweep_failed"; break; }
+        // Even a failed attempt yields its place. On timeout resume immediately
+        // after the last attempted task, not after the entire selected page.
+        if (recovering) this.recoveryAfter.set(binding,item.taskId);
+        try {
+          await deliverFollowUp(this.database, transport, binding, item, pinnedSubscription, budget, now);
+        } catch {
+          result.health = "sweep_failed";
+        }
       }
     }
+    if (cursor.after && !targets.some(item => item.recovery)) this.recoveryAfter.set(binding,cursor.after);
     return result;
   }
 
@@ -204,7 +218,7 @@ export class ShepherdReconciler {
       try {
         const at=now??new Date();
         const result=await this.sweep(binding,at,now);
-        if(result.health!=="subscription_unavailable") {
+        if(result.health!=="subscription_unavailable" && result.health!=="writer_fenced") {
           try {
             const polled=await this.poll(binding,at,cycleStartedAt);
             if(polled) {

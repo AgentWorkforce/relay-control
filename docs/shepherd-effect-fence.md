@@ -1,11 +1,144 @@
 # Rehearsing a repository writer transfer
 
-This is an offline prototype. Migration 0167 creates two empty owner-only tables.
-The runtime receives no new grants. No HTTP route, MCP tool, worker, timer or
-operator command invokes this library. Applying the migration alone leaves
-both incumbent writers and all existing behavior unchanged.
+Migration 0167 creates two empty owner-only tables. The optional installer
+below runs separately from migrations and grants no runtime access.
+**Keep live bindings disabled.** The runtime role cannot touch these tables. Local
+tests exercise the integration against disposable databases and simulated DMs.
 
-## Protocol for a future integration
+## Opt-in enforcement
+
+Omit `writerEpoch` from each `SELFHOST_REPO_SHEPHERDS` entry for the existing
+behavior. A positive decimal string pins a server-configured lead to one
+writer epoch. It requires a pinned wake subscription, one primary identity,
+no alternate identity, no pilot and no launch targets. The API never accepts
+an epoch from a tool or message. Missing grants, absent or frozen rows and
+mismatched writer pins reject new mutations. Ledger reads remain available.
+This flag is configuration, not persistent protection against older binaries
+or removal of the flag. Drain every previous writer before changing it.
+
+- Ledger edits, memory changes and worker reports require the active writer
+  under lock. Memory reads remain available.
+  An unresolved effect blocks changes to that task, including reassignment
+  and reports that would clear its pending reminder. The original report
+  remains in the event journal for later reconciliation. Interactive
+  report retries must pass the same assignment checks as automatic intake.
+- GitHub watch checkpoints and observations require the live writer. A
+  blocked task invalidation rolls back the entire batch so the next scan
+  can retry it. Sweep scheduling and audit writes also require a live writer
+  and a task with no unresolved effect. A denied writer queues no new wakes
+  and leaves due timers unchanged. A separate bounded read of due pending
+  reminders can still recover verified receipts during a freeze.
+- Only automated reminders on an already verified assignment thread can
+  send. The grant, subscription, membership, target, exact task revision
+  and writer are checked in the ledger reservation transaction.
+  `admitFollowUp` inserts the effect directly as `sending` in that transaction.
+  Only confirmed commit allows a single reply. A separate Relay lookup must
+  match the message ID, sender, parent, conversation and exact text. Ledger
+  and effect settlement then commit together, even during a freeze.
+- A timeout, unconfirmed commit, receipt mismatch or failed settlement
+  leaves any committed `sending` row unresolved. No automatic resend or
+  caller-supplied receipt may clear it. Fenced reminders include a 128-bit
+  reference derived from the operation UUID. The reference grants no rights.
+  A due sweep can search the latest 50 messages of the same verified DM for
+  one matching sender and exact request including the reference. It checks
+  the immutable sender ID, parent, text and conversation independently,
+  rechecks authorization and pending task revision, then settles only the
+  original matching intent and epoch. This works during freeze. Missing,
+  ambiguous, older or conflicting evidence stays on hold. Reconcile manually
+  with independent evidence before transfer. Never create a replacement ID.
+- The opt-in path refuses client-side manual dispatch, manual settlement
+  and native spawn, status and release. The Events endpoint does not install
+  the generic worker launch or task tools. Fenced primary chats have an
+  explicit tool allowlist at call time. Generic sends, channel posts, identity
+  changes, owner actions and automatic wake replies are disabled. Pooled
+  wakes retain event reads only. The epoch changes the wake audience. Drain
+  prior claims before activation, rotation or rollback.
+- Enroll named peers before opting in. A missing or unknown session on the
+  same grant cannot use generic writes or create a new identity. Existing
+  named siblings retain their own rights. Prefer an isolated grant if this
+  restriction would disrupt other chats. The shared tool catalog alone
+  does not indicate call permission.
+
+## Restricted client contract
+
+Configured leads use only these functions in the existing grant and ledger
+transactions. All arguments have explicit PostgreSQL types. Each call
+requires exactly one row containing boolean true. Refusal, malformed
+responses, missing functions and permission errors abort the operation.
+There is no direct-table fallback.
+
+| Function in `shepherd_dispatch` | Arguments after workspace UUID, repo text, epoch bigint, writer hash text, user UUID and agent ID text |
+| --- | --- |
+| `check_writer` | Task UUID, null for lane checks before creation, memory changes, watch batches and sweeps |
+| `reserve_reminder` | Task UUID, effect UUID, generation integer and intent hash text |
+| `record_verified` | The reservation arguments and a verified `relay-reply:<decimal message ID>` text receipt |
+
+## Optional database installation
+
+[`scripts/install-shepherd-dispatch.sql`](../scripts/install-shepherd-dispatch.sql)
+is a one-time operator step after migration 0167. It creates no roles,
+writer rows, lane entries or runtime grants. It runs atomically and refuses
+an existing schema. It never updates an earlier installation in place.
+
+Use a clean operator connection as the trusted table owner with permission
+to transfer function ownership. Separately provision and review an unused
+`NOLOGIN NOINHERIT` role with no elevated attributes, parent roles or
+members except the operator. Review inherited PUBLIC privileges and default
+ACLs first. The script rejects unexpected grants on the new objects. It
+grants the function owner schema usage, read access to the lane list and
+specific column privileges only. Schema creation rights for the function
+owner are revoked in the same statement. Every call locks the matching
+workspace, repository, user and agent enrollment until commit, including
+checks with no task ID. The function owner has column-level UPDATE only
+on a constant lock guard in the lane table so PostgreSQL allows FOR SHARE.
+It cannot edit the enrollment. Keep the runtime out of both
+owner roles and keep both fence tables in `OWNER_ONLY_TABLES`.
+
+In a separately authorized psql session, substitute the reviewed function
+owner for the placeholder. The final query must return zero rows on first
+installation. Use `ROLLBACK` instead of committing for a rehearsal.
+
+```sql
+\set ON_ERROR_STOP on
+BEGIN;
+SET LOCAL shepherd_dispatch.function_owner = 'reviewed_function_owner';
+\i scripts/install-shepherd-dispatch.sql
+SELECT * FROM shepherd_dispatch.lanes;
+COMMIT;
+```
+
+### Separate activation checks
+
+1. Verify the actual service role and its inherited privileges on a disposable
+   clone. After separate authorization the runtime would need only schema
+   usage and execution of the three exact signatures above for this feature.
+   Never grant access to the lane list or underlying fence tables. Keep
+   installation, freeze, epoch advances, cancellation, negative receipts
+   and deletion outside runtime authority.
+2. An empty lane list denies all operations. Only the operator may admit
+   reviewed workspace UUID and repository ID pairs, each with the exact
+   ledger user UUID and orchestrator agent ID. During handoff, freeze the
+   writer and reconcile every send before changing a lane. Removing the
+   lane prematurely also blocks settlement.
+3. Control must retain its grant, ledger and task locks in the original
+   transaction. The SQL checks the writer hash, epoch and task scope.
+   Reservation requires the pending reminder UUID and generation.
+   Settlement requires the matching intent, cleared pending field and a
+   matching ledger receipt, including actor, operation and generation.
+   Only Control can verify the actual Relay message. Database checks bind
+   that proof to the ledger but cannot authenticate external delivery.
+4. Before activation, drain old replicas and callbacks, stop incumbent
+   paths and verify zero pending sends. Rehearse only synthetic reminders
+   first. On failure freeze admission, reconcile pending sends and advance
+   under operator control. Removing configuration alone is unsafe.
+
+The PostgreSQL suite runs the actual script with two synthetic roles in a
+rollback-only permissions test. It checks empty lanes, unsafe defaults,
+denied direct access, cross-lane tasks, stale writers and receipt mismatches.
+Concurrency tests and PGlite application tests run the same function bodies
+as the test invoker, without retaining any cluster role.
+
+## Transfer protocol
 
 1. Complete the independent [handoff checks](shepherd-handoff.md). Freeze
    incoming work at a durable cursor, drain the pinned incumbent, reconcile
@@ -22,7 +155,7 @@ both incumbent writers and all existing behavior unchanged.
    exact transport target and a digest of the canonical request. A retry must
    reuse these identifiers. Hold grant, ledger and task locks in the existing
    order before touching the writer row. Let all errors abort the transaction.
-4. Call beginEffect immediately before transport. Its authorization callback
+4. For a deferred reservation, call beginEffect immediately before transport. Its authorization callback
    must lock and recheck live authorization, current task revision, assignment,
    operation and target, and return true only for the exact prepared intent.
    Use an immutable request snapshot. Only a successful commit permits one
@@ -41,17 +174,27 @@ both incumbent writers and all existing behavior unchanged.
    operation history through recovery. A database restore requires an external
    write freeze and reconciliation before reactivation.
 
+## Recovery and handoff
+
+New reminders and receipt lookups each have a separate ten-second delivery
+budget per sweep. Lookup order rotates by task ID within each running
+reconciler, including past unverifiable receipts. Restarting resets that
+cursor. The lookup never advances a frozen wake or resends the reminder.
+
+Before changing the grant, participant, identity or agent, inventory every
+active manual assignment. Its verified DM root is tied to the original
+sender and conversation. Drain those assignments under the old identity or
+explicitly reverify and bind a new assignment before activation. A change
+of writer epoch alone cannot transfer report or reminder authority.
+
 ## Remaining integration work
 
-Design least-privilege runtime access separately. Keep installation, freeze
-and activation operator-only. Connect ledger reservations, follow-ups, native
-launches and settlement before enabling any lead. Prevent ordinary message
-routes or launch tools from issuing assignments outside that path. A marker
+Verify and authorize runtime access. Implement native launches and server-owned assignment
+DMs before cutover. Independently fence non-Events credentials and clients. A marker
 checked after a DM has been sent cannot prevent a duplicate send. Enforce the
 same boundary on incumbent Relay and local worker paths. Review observer-only
-App wake enrollment and CI intake separately. The prototype does not validate
-a task against the live ledger, coordinate EC2, attest a delivery, or grant
-authority to launch a worker.
+App wake enrollment and CI intake separately. This integration does not
+coordinate EC2 or grant authority to launch a worker.
 
 The focused suite exercises the migration in PGlite. With TEST_DATABASE_URL
 set to a new disposable PostgreSQL database, it additionally tests concurrent
