@@ -701,6 +701,64 @@ test("a malformed declaration, an illegal character or invalid UTF-8 through the
   }
 });
 
+const PROTO_ATTRIBUTE_CASES = (prefix: string): [string, string][] => {
+  const empty = emptyListing(prefix);
+  const root = (attributes: string) => empty.replace('<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">', `<ListVersionsResult${attributes}>`);
+  const leaf = (attributes: string) => empty.replace("<IsTruncated>", `<IsTruncated${attributes}>`);
+  return [
+    ["root: a single __proto__", root(' __proto__="x"')],
+    ["root: __proto__ beside xmlns", root(' xmlns="http://s3.amazonaws.com/doc/2006-03-01/" __proto__="x"')],
+    ["root: duplicate __proto__", root(' __proto__="x" __proto__="y"')],
+    ["root: duplicate __proto__ beside xmlns", root(' xmlns="http://s3.amazonaws.com/doc/2006-03-01/" __proto__="x" __proto__="y"')],
+    ["root: constructor", root(' constructor="x"')],
+    ["leaf: a single __proto__", leaf(' __proto__="x"')],
+    ["leaf: duplicate __proto__", leaf(' __proto__="x" __proto__="y"')],
+    ["leaf: hasOwnProperty", leaf(' hasOwnProperty="x"')],
+    ["entry: duplicate __proto__ on a delete marker", listing(prefix, "false", '<DeleteMarker __proto__="x" __proto__="y"/>')],
+  ];
+};
+
+test("listing: an unexpected __proto__ attribute (single or duplicate) on the root or a leaf is refused", () => {
+  const prefix = `${KEY_ROOT}/${ORG}/`;
+  for (const [name, body] of PROTO_ATTRIBUTE_CASES(prefix)) {
+    assert.throws(() => listingHasHistory(body, prefix), FenceAuthorityStoreError, name);
+  }
+  // Valid controls are unchanged: xmlns on the root, none on the leaves.
+  assert.equal(listingHasHistory(emptyListing(prefix), prefix), false);
+  assert.equal(listingHasHistory(emptyListing(prefix).replace(' xmlns="http://s3.amazonaws.com/doc/2006-03-01/"', ""), prefix), false);
+  assert.equal(listingHasHistory(listing(prefix, "false", "<DeleteMarker/>"), prefix), true);
+});
+
+test("an unexpected __proto__ attribute through the real S3 store fails closed with zero PUTs; the valid control writes", async (t) => {
+  const prefix = `${KEY_ROOT}/${ORG}/`;
+  const cases: [string, string, ProvisionOutcome][] = [
+    ...PROTO_ATTRIBUTE_CASES(prefix).map(([name, body]): [string, string, ProvisionOutcome] => [name, body, "failed"]),
+    ["the valid control", emptyListing(prefix), "written"],
+  ];
+  for (const [name, body, outcome] of cases) {
+    const bucket = new MemoryBucket();
+    seedReceipt(bucket);
+    const { requests, store } = await fakeS3(t, (req) => {
+      const url = new URL(req.url, "http://x");
+      if (req.method === "GET" && url.searchParams.has("versions")) {
+        return { status: 200, body: body.replace(`<Prefix>${prefix}</Prefix>`, `<Prefix>${url.searchParams.get("prefix")!}</Prefix>`) };
+      }
+      const key = decodeURIComponent(url.pathname.slice(`/${BUCKET}/`.length));
+      if (req.method === "PUT") {
+        bucket.objects.set(key, Buffer.from(req.body));
+        return { status: 200 };
+      }
+      const stored = bucket.objects.get(key);
+      return stored ? { status: 200, body: Buffer.from(stored) } : { status: 404 };
+    });
+    const p = new OrgFenceAuthorityProvisioner({
+      store, keyRoot: KEY_ROOT, rearm: { expectation: EXPECTATION, maxAgeMs: MAX_AGE_MS }, now: () => NOW, log: () => {}, readbackDelayMs: 0,
+    });
+    assert.equal(await p.provision(ORG), outcome, name);
+    assert.equal(requests.filter((req) => req.method === "PUT").length, outcome === "written" ? 1 : 0, name);
+  }
+});
+
 test("a malformed or truncated 200 listing through the real S3 store fails closed with zero PUTs", async (t) => {
   const prefix = `${KEY_ROOT}/${ORG}/`;
   for (const [name, body, outcome] of [

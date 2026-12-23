@@ -332,7 +332,9 @@ export function parseXmlStrict(input: string): XmlElement {
     at++;
     const name = XML_NAME.exec(rest())?.[0] ?? xmlFail();
     at += name.length;
-    const attributes: Record<string, string> = {};
+    // Null prototype: an attribute named __proto__ (or constructor, toString...)
+    // is an own key like any other, so it is seen, counted and refused.
+    const attributes: Record<string, string> = Object.create(null) as Record<string, string>;
     for (;;) {
       const before = at;
       skipSpace();
