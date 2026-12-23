@@ -115,13 +115,15 @@ export class ChatEvents {
     readonly providerEventsEnabled = false, transport?: typeof fetch, readonly shepherds: readonly ShepherdBinding[] = [], readonly historyOrigin?: string) { this.verifier = new CallbackVerifier(transport); }
   private readonly verifier: CallbackVerifier;
 
-  async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>, captureDeadline?: AbortSignal) {
+  async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>, captureDeadline?: AbortSignal, recovery?: "wake-read") {
     return this.database.transaction(async tx => {
       // A server waiting on a lock may not notice a disconnected client.
-      // Limit optional History work on the server before taking any locks.
+      // Limit optional work on the server before taking any locks. A fresh
+      // read after evidence timed out has one longer chance to authorize
+      // the already claimed message without returning any GitHub data.
       if (captureDeadline) {
-        await tx.exec("SET LOCAL lock_timeout = '250ms'");
-        await tx.exec("SET LOCAL statement_timeout = '500ms'");
+        await tx.exec(recovery ? "SET LOCAL lock_timeout = '2s'" : "SET LOCAL lock_timeout = '250ms'");
+        await tx.exec(recovery ? "SET LOCAL statement_timeout = '2250ms'" : "SET LOCAL statement_timeout = '500ms'");
       }
       await oauth.lock(tx);
       return work(tx, oauth.access.grantId, this.clock());

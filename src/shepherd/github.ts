@@ -262,14 +262,16 @@ type Repo = { workspaceId: string; repo: string; repoId: string };
 
 // Every route starts on the immutable ID. Neither callers nor GitHub responses
 // supply an origin, a redirect target or an arbitrary GraphQL document.
-async function pinnedReader(github: TaskGithub, scope: Repo) {
+export async function pinnedReader(github: TaskGithub, scope: Repo, options?: { signal: AbortSignal; requireToken: boolean }) {
   if (!/^[1-9]\d{0,15}$/.test(scope.repoId)) return null;
   const base = "https://api.github.com/repositories/" + scope.repoId;
-  const signal = AbortSignal.timeout(8000);
+  const signal = options?.signal ?? AbortSignal.timeout(8000);
+  signal.throwIfAborted();
   const timeout = new Promise<never>((_, reject) => {
     signal.addEventListener("abort", () => reject(new Error("Timeout")), { once: true });
   });
   const token = await Promise.race([github.token(scope.workspaceId), timeout]);
+  if (options?.requireToken && !token) return null;
   const read = async (path: string, query?: Row) => {
     const response = await Promise.race([timeout, github.fetchImpl(query ? "https://api.github.com/graphql" : base + path, {
       signal, redirect: "error", credentials: "omit",

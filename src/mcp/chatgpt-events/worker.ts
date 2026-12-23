@@ -960,7 +960,7 @@ export class ChatEventsWorker {
       `SELECT s.id,s.destination_ciphertext,${CALLBACK_SCOPE} FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX}
        AND p.id=ANY(ARRAY(SELECT jsonb_object_keys($2::jsonb))::uuid[])
        AND ($2::jsonb -> p.id::text) ? s.id::text`, [now, JSON.stringify(pins)])).rows;
-    const audiences: Record<string, { audience: [string, string?]; destination: string }> = {};
+    const audiences: Record<string, { audience: [string, string?, string?]; destination: string }> = {};
     for (const scope of scopes) {
       const binding = bindings.find(b => b.participantId === scope.participant_id);
       if (binding && callbackAllowed(bindings, scope))
