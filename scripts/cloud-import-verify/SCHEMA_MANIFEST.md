@@ -404,3 +404,8 @@ The proof stores hashes and binds a workspace registration revision using
 bigint so existing positive safe integer revisions continue to work.
 The disposable PostgreSQL 15 candidate adds 23 objects and preserves all
 4,144 prior catalogue entries and 164 migration hashes.
+
+0171 adds one nullable `browser_authenticated_at` column on `token_sessions`.
+It leaves prior sessions without proof of fresh authentication. The
+disposable PostgreSQL 15 candidate preserves all 4,167 prior objects
+and 165 migration hashes.

@@ -166,7 +166,8 @@
     {"name":"0167_shepherd_effect_fence.sql","sha256":"7c5efd902cee381989ed20806151f464b5ae2d4d619dde94a8bb81acd49301f8"},
     {"name":"0168_workload_authorization_grants.sql","sha256":"04e7b0f7f8f05eb7ebf8aeed898b9651986fdf0f924ce350a36ae9ba84ac191e"},
     {"name":"0169_wag_spawn_enrollment.sql","sha256":"49a4ff609a1dfce5d92cc5dedfc36a5eed7cc127afe17ded28ffce0ce2bf6750"},
-    {"name":"0170_wag_owner_link_proofs.sql","sha256":"3914773f227ef44b1eb949c938d1aca54835589dfd4f8144dde565e261dc2742"}
+    {"name":"0170_wag_owner_link_proofs.sql","sha256":"3914773f227ef44b1eb949c938d1aca54835589dfd4f8144dde565e261dc2742"},
+    {"name":"0171_workload_owner_link_recent_auth.sql","sha256":"52c47fe3202e67c9d7a1274a7878cf170b9b7f15f6184c50b1cc5bfafdbbb578"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -2245,6 +2246,7 @@
     {"kind":"column","name":"public.temporary_passwords.used_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":9,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.token_sessions.access_token_expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":10,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.token_sessions.access_token_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":8,"type":"text"}},
+    {"kind":"column","name":"public.token_sessions.browser_authenticated_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":27,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.token_sessions.client_platform","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":23,"type":"text"}},
     {"kind":"column","name":"public.token_sessions.client_version","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":22,"type":"text"}},
     {"kind":"column","name":"public.token_sessions.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":14,"type":"timestamp with time zone"}},
@@ -4340,5 +4342,5 @@
   "optional":{
 
   },
-  "sha256":"9ab58f83a2a38f71b25809a5d71fe9b289a39b3da4a359a168573e6f8f8e1a04"
+  "sha256":"035c20e916a8206b6eef24a04623beb5b15b0a8aed1acb7e574b95c3e4a70370"
 }

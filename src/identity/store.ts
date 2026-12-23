@@ -144,6 +144,8 @@ function bridgeRefusal(reason: CloudBridgeAccountReason): IdentityError {
 }
 
 type SignInInput = {
+  /** Authentication time independently verified in the provider's ID token. */
+  providerAuthenticatedAt?: Date;
   /**
    * Where this account is being created (users.signup_source, 0068), when the
    * sign-in names it. Written only when the user row is created.
@@ -197,6 +199,7 @@ type SignInContext = {
   inviteTokenHash: string | null;
   inviteMustBePending: boolean;
   method: SignInMethod;
+  browserAuthenticatedAt?: Date;
   /** The address is verified for domain auto-join (see signIn). */
   emailVerified: boolean;
   /** The address was positively verified (email link, password, OIDC email_verified: true). */
@@ -233,7 +236,7 @@ export class IdentityStore {
     private readonly options: {
       inviteTtlMs: number;
       autoJoinDomains: string[];
-      issueSession: (tx: SqlExecutor, input: { userId: string; organizationId: string; workspaceId: string; label: string }) => Promise<IssuedTokens>;
+      issueSession: (tx: SqlExecutor, input: { userId: string; organizationId: string; workspaceId: string; label: string; browserAuthenticatedAt?: Date }) => Promise<IssuedTokens>;
       now?: () => number;
       /** SELFHOST_TENANCY (default single). */
       tenancy?: TenancyConfig;
@@ -914,6 +917,10 @@ export class IdentityStore {
   }): Promise<SignInResult> {
     const email = normalizeEmailAddress(input.email);
     if (!email) throw new IdentityError(400, "email_invalid", "That email address is not valid.");
+    // Authentication preceded this call. Lock waits, transaction retries and
+    // workspace provisioning must never restart the browser freshness window.
+    const browserAuthenticatedAt = input.method === "password" || input.method === "email"
+      ? new Date(this.now()) : input.providerAuthenticatedAt;
     if (this.tenancy.mode === "single") {
       return this.database.transaction(async (tx) => {
         const org = await tx.query<{ id: string; name: string }>("SELECT id, name FROM organizations ORDER BY created_at LIMIT 2");
@@ -923,7 +930,7 @@ export class IdentityStore {
         const organization = org.rows[0]!;
         await lockIdentity(tx, email);
         await lockOrganization(tx, organization.id);
-        const context = await this.signInContext(tx, email, input);
+        const context = await this.signInContext(tx, email, input, browserAuthenticatedAt);
         await this.acceptInvites(tx, context, organization.id);
         await this.grantAdminEmail(tx, context, organization.id);
         if (context.role(organization.id) === null) await this.autoJoin(tx, context, organization.id);
@@ -936,7 +943,7 @@ export class IdentityStore {
 
     const provisioner = this.options.provisioner;
     const selected = await this.database.transaction(async (tx) => {
-      const resolved = await this.selectOrganization(tx, email, input);
+      const resolved = await this.selectOrganization(tx, email, input, browserAuthenticatedAt);
       if (resolved.kind === "organization") return this.finishSignIn(tx, resolved.context, resolved.organizationId, input.method, input.onSignedIn);
       // Refusals roll back, so a refused address leaves no user row.
       if (!await this.personalOrgOnSignInEnabled(tx)) {
@@ -970,7 +977,7 @@ export class IdentityStore {
       signedIn = await this.database.transaction(async (tx) => {
         inserted = false;
         bodyCompleted = false;
-        const resolved = await this.selectOrganization(tx, email, input);
+        const resolved = await this.selectOrganization(tx, email, input, browserAuthenticatedAt);
         if (resolved.kind === "organization") {
           const result = await this.finishSignIn(tx, resolved.context, resolved.organizationId, input.method, input.onSignedIn);
           bodyCompleted = true;
@@ -1027,6 +1034,7 @@ export class IdentityStore {
     tx: SqlExecutor,
     email: string,
     input: SignInInput,
+    browserAuthenticatedAt: Date | undefined,
   ): Promise<{ kind: "organization"; organizationId: string; context: SignInContext } | { kind: "personal"; context: SignInContext }> {
     // The email lock comes first (a new person has no user id yet), then the
     // user lock, then the user row; the caller rolls back when sign-in is
@@ -1041,7 +1049,7 @@ export class IdentityStore {
     if (known.rows[0]) await lockUser(tx, known.rows[0].id);
     const user = await this.upsertUser(tx, email, input.name ?? email.slice(0, email.indexOf("@")), input.name !== null, input.signupSource ?? null);
     await lockUser(tx, user.id);
-    const context = await this.signInContext(tx, email, input);
+    const context = await this.signInContext(tx, email, input, browserAuthenticatedAt);
     if (input.inviteTokenHash) {
       const found = await tx.query<{ organization_id: string }>(
         "SELECT organization_id FROM organization_invitations WHERE token_hash = $1",
@@ -1104,6 +1112,7 @@ export class IdentityStore {
     tx: SqlExecutor,
     email: string,
     input: SignInInput,
+    browserAuthenticatedAt: Date | undefined,
   ): Promise<SignInContext> {
     const existingUser = await tx.query<{ id: string }>("SELECT id FROM users WHERE email = $1", [email]);
     const userId = existingUser.rows[0]?.id ?? null;
@@ -1122,6 +1131,7 @@ export class IdentityStore {
       inviteTokenHash: input.inviteTokenHash,
       inviteMustBePending: input.inviteMustBePending === true,
       method: input.method,
+      browserAuthenticatedAt,
       emailVerified: input.emailVerified !== false,
       addressVerified: input.emailVerified === true,
       domainJoin: input.domainJoin !== false,
@@ -1328,6 +1338,7 @@ export class IdentityStore {
       userId,
       organizationId,
       workspaceId,
+      browserAuthenticatedAt: context.browserAuthenticatedAt,
       label: method === "oidc" ? "Browser sign-in (SSO)" : method === "microsoft" ? "Browser sign-in (Microsoft)" : method === "password" ? "Browser sign-in (password)" : "Browser sign-in (email link)",
     });
     if (onSignedIn) await onSignedIn(tx, userId);
@@ -1532,6 +1543,7 @@ export class IdentityStore {
         userId: input.userId,
         organizationId: input.organizationId,
         workspaceId,
+        browserAuthenticatedAt: new Date(input.authTime * 1_000),
         label: "Browser sign-in (moved from Cloud)",
       });
       await recordAudit(tx, {

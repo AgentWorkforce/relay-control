@@ -1,13 +1,14 @@
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
-import { WORKLOAD_OWNER_LINK_REDEEM_PATH, type WagOwnerLinks } from "./wag/owner-links.js";
+import { WORKLOAD_OWNER_LINK_CONFIRM_PAGE, WORKLOAD_OWNER_LINK_REDEEM_PATH, type WagOwnerLinks } from "./wag/owner-links.js";
+import { ownerLinkOrigin, ownerLinkPage } from "./wag/owner-link-page.js";
 import { WORKLOAD_OWNER_LOOKUP_PATH, type WagOwnerLookup } from "./wag/owner-lookup.js";
 import type { WagIntrospectionCredentials } from "./wag/introspection-credentials.js";
 import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
 import type { WorkloadRevocation } from "./wag/store.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
-import { page } from "./identity/pages.js";
+import { page, PAGE_CSP } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
 import { createMcpOAuthHttpModule } from "./mcp/oauth/routes.js";
 import { McpOAuthStore } from "./mcp/oauth/store.js";
@@ -2587,6 +2588,41 @@ export function createApp(input: {
     }
 
     const workloadOwnerLinks = input.workloadOwnerLinks;
+    if (method === "GET" && publicPath === WORKLOAD_OWNER_LINK_CONFIRM_PAGE && workloadOwnerLinks) {
+      const registrationId = url.searchParams.get("registration_id") ?? "";
+      if (!/^[0-9a-f-]{36}$/i.test(registrationId)) throw new HttpError(404, "registration_not_found", "Registration not found");
+      const resumed = url.searchParams.get("resume") === "1";
+      const next = WORKLOAD_OWNER_LINK_CONFIRM_PAGE + "?registration_id=" + encodeURIComponent(registrationId);
+      response.setHeader("cache-control", "no-store");
+      response.setHeader("content-security-policy", PAGE_CSP);
+      response.setHeader("referrer-policy", "no-referrer");
+      let canonical: string | null;
+      try {
+        canonical = ownerLinkOrigin([identity?.config.oidc?.redirectUrl, identity?.config.microsoft?.redirectUrl], siteBases);
+      } catch {
+        throw new HttpError(503, "temporarily_unavailable", "Configure one HTTPS Control callback origin for account linking");
+      }
+      if (canonical && requestHost(request) !== new URL(canonical).host) {
+        if (!siteBases.has(requestHost(request))) throw new HttpError(400, "invalid_request", "Unknown Control host");
+        response.writeHead(302, { location: canonical + next + (resumed ? "&resume=1" : "") });
+        response.end();
+        return;
+      }
+      const token = controlSessionToken(request.headers.cookie);
+      const principal = token && !bearer(request) ? await store.authenticateAccessToken(token) : null;
+      const preview = token && principal?.scopes.includes(ACCOUNT_SCOPE) && !principal.handoff && !principal.pendingHandoff
+        && !principal.provisionedByTokenId && principal.nonPersonalSignIn === false
+        ? await workloadOwnerLinks.preview({ sessionId: principal.sessionId, userId: principal.userId, workspaceId: principal.workspaceId,
+          organizationId: principal.organizationId, accessHash: hashSecret(token) }, registrationId) : null;
+      text(response, 200, ownerLinkPage({
+        registrationId, resumed, signInPath: "/login?next=" + encodeURIComponent(next + "&resume=1"),
+        switchWorkspace: preview?.kind === "switch_workspace" ? preview.workspaceName : null,
+        confirmation: preview?.kind === "confirm" && principal ? { email: preview.email, workspaceName: principal.workspaceName, cloudOrigin: preview.cloud_origin,
+          requestPath: "/cloud/api/v1/workspaces/" + encodeURIComponent(principal.workspaceId) + "/workload-owner-links/confirm",
+          revision: preview.registration_revision, recent: preview.recent } : null,
+      }), "text/html");
+      return;
+    }
     if (method === "POST" && publicPath === WORKLOAD_OWNER_LINK_REDEEM_PATH && workloadOwnerLinks) {
       const caller = workloadOwnerLinks.authenticate(bearer(request));
       if (!caller) {

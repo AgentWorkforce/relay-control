@@ -15,7 +15,7 @@ import { loginPage } from "../src/identity/pages.js";
 import { bootstrapOnce, relaycastProvisioner, startBootstrap, type RelaycastProvisioner } from "../src/identity/bootstrap.js";
 import type { Mailer, OutgoingEmail } from "../src/identity/mailer.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
-import { encryptSecret } from "../src/crypto.js";
+import { encryptSecret, hashSecret } from "../src/crypto.js";
 import { signupSourceFromNext } from "../src/identity/signup-source.js";
 
 const BOOTSTRAP = "bootstrap-token-that-is-at-least-32-bytes";
@@ -378,7 +378,7 @@ async function oidcSignIn(ctx: Awaited<ReturnType<typeof setup>>, person: Partia
     cookie: `agent_relay_oidc=${encodeURIComponent(attempt)}`,
   });
   const session = callback.cookies.agent_relay_session;
-  return { callback, cookie: session ? `agent_relay_session=${encodeURIComponent(session)}` : null };
+  return { start, callback, cookie: session ? `agent_relay_session=${encodeURIComponent(session)}` : null };
 }
 
 async function whoami(origin: string, cookie: string) {
@@ -549,6 +549,61 @@ test("oidc: the admin email signs in as owner through the full code + PKCE flow"
   const google = await call(ctx.origin, "/cloud/api/auth/google/start?next=%2Fapi%2Fv1%2Fcli%2Flogin");
   assert.equal(google.status, 302);
   assert.equal(google.headers.get("location"), `/login?next=${encodeURIComponent("/cloud/api/v1/cli/login")}`);
+});
+
+test("workload confirmation keeps the original password and email time across waits and provisioning", async t => {
+  const ctx = await setup(t, { multi: true });
+  let now = Date.now();
+  const delayed: typeof ctx.database = Object.create(ctx.database);
+  delayed.transaction = run => {
+    now += 301_000; // Waiting to enter a transaction must not refresh the sign-in.
+    return ctx.database.transaction(run);
+  };
+  const times: Array<number | undefined> = [];
+  const store = new IdentityStore(delayed, KEYRING, {
+    inviteTtlMs: ctx.identityConfig.inviteTtlMs,
+    autoJoinDomains: [],
+    tenancy: ctx.identityConfig.tenancy,
+    now: () => now,
+    provisioner: {
+      async create() {
+        now += 301_000;
+        return { id: "rw_delayed", apiKey: "rk_delayed" };
+      },
+      async remove() {},
+    },
+    issueSession(tx, session) {
+      times.push(session.browserAuthenticatedAt?.getTime());
+      return ctx.store.issueBrowserSession(tx, session);
+    },
+  });
+  const first = now;
+  const account = { email: "delayed@elsewhere.test", name: "Delayed", inviteTokenHash: null };
+  await store.signIn({ ...account, method: "email" });
+  assert.equal(now, first + 3 * 301_000); // Initial selection, provisioning and second selection.
+  const second = now;
+  await store.signIn({ ...account, method: "password" });
+  assert.deepEqual(times, [first, second]);
+});
+
+test("workload confirmation requests fresh OIDC auth and only records verified auth_time", async t => {
+  const ctx = await setup(t);
+  const now = Math.floor(Date.now() / 1000);
+  const next = "/cloud/workload-owner-links/confirm?registration_id=" + randomUUID();
+  for (const [authTime, recorded] of [[now - 10, now - 10], [undefined, null], [now + 60, null], [now - 700, now - 700]]) {
+    const { start, callback } = await oidcSignIn(ctx, { email: "admin@acme.test", claims: { auth_time: authTime } },
+      "?next=" + encodeURIComponent(next));
+    const parameters = new URL(start.headers.get("location")!).searchParams;
+    assert.equal(parameters.get("max_age"), "0");
+    assert.deepEqual(JSON.parse(parameters.get("claims")!), { id_token: { auth_time: { essential: true } } });
+    assert.equal(callback.status, 303);
+    assert.equal(callback.headers.get("location"), next);
+    assert(callback.cookies.agent_relay_session);
+    const { rows: [session] } = await ctx.database.query<{ auth_time: number | null }>(
+      "SELECT extract(epoch from browser_authenticated_at)::int AS auth_time FROM token_sessions WHERE access_token_hash = $1",
+      [hashSecret(callback.cookies.agent_relay_session)]);
+    assert.equal(session?.auth_time, recorded);
+  }
 });
 
 test("oidc: a start on another host of the install restarts on the redirect URI's host", async (t) => {

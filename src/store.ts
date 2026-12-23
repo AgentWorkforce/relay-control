@@ -369,6 +369,16 @@ export class ControlPlaneStore {
     return this.originColumnsPresent;
   }
 
+  private browserTimeColumn = false;
+  // Older schemas can still issue ordinary sessions during expansion. Only
+  // a positive result allows writing or carrying a browser authentication time.
+  private async hasBrowserTime(tx: SqlExecutor): Promise<boolean> {
+    if (this.browserTimeColumn) return true;
+    const result = await tx.query(`SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'token_sessions' AND column_name = 'browser_authenticated_at'`);
+    return this.browserTimeColumn = result.rows.length > 0;
+  }
+
   private sharePreviewColumn = false;
   /** Every share query names this column (migration 0129), so Share is not ready without it. */
   private async sharePreviewColumnPresent(): Promise<boolean> {
@@ -2621,8 +2631,10 @@ export class ControlPlaneStore {
       );
       const organizationId = target.rows[0]?.organization_id;
       if (!organizationId) return null;
-      const current = await tx.query<{ label: string | null; token_family_id: string; non_personal_sign_in: boolean }>(
+      const browserTime = await this.hasBrowserTime(tx);
+      const current = await tx.query<{ label: string | null; token_family_id: string; non_personal_sign_in: boolean; browser_authenticated_at: Date | string | null }>(
         `SELECT label, token_family_id,
+          ${browserTime ? "browser_authenticated_at" : "NULL AS browser_authenticated_at"},
           (${personalColumns ? "non_personal_sign_in OR" : ""}
             provisioned_by_token_id IS NOT NULL OR desktop_exchange_challenge IS NOT NULL) AS non_personal_sign_in
           FROM token_sessions
@@ -2637,7 +2649,8 @@ export class ControlPlaneStore {
         organizationId,
         workspaceId: input.workspaceId,
         label: session.label,
-      }, { scopes: ACCOUNT_SCOPES, nonPersonalSignIn: !personalColumns || session.non_personal_sign_in });
+      }, { scopes: ACCOUNT_SCOPES, nonPersonalSignIn: !personalColumns || session.non_personal_sign_in,
+        browserAuthenticatedAt: session.browser_authenticated_at ? new Date(session.browser_authenticated_at) : undefined });
       await tx.query(
         `UPDATE token_sessions
             SET revoked_at = now(), revoked_reason = 'workspace_switch', updated_at = now()
@@ -3021,9 +3034,9 @@ export class ControlPlaneStore {
    */
   async issueBrowserSession(
     tx: SqlExecutor,
-    input: { userId: string; organizationId: string; workspaceId: string; label: string },
+    input: { userId: string; organizationId: string; workspaceId: string; label: string; browserAuthenticatedAt?: Date },
   ): Promise<IssuedTokens> {
-    return this.issueTokens(tx, input, { scopes: ACCOUNT_SCOPES });
+    return this.issueTokens(tx, input, { scopes: ACCOUNT_SCOPES, browserAuthenticatedAt: input.browserAuthenticatedAt });
   }
 
   /**
@@ -3064,12 +3077,14 @@ export class ControlPlaneStore {
       desktopExchangeChallenge?: string;
       desktopHostName?: string;
       desktopVerified?: boolean;
+      browserAuthenticatedAt?: Date;
       /** A desktop-enrollment key's id (token_sessions.provisioned_by_token_id). */
       provisionedByTokenId?: string;
       nonPersonalSignIn?: boolean;
     },
   ): Promise<IssuedTokens> {
     const personalColumns = await this.sharePersonalOriginAvailable(tx);
+    const browserTime = options.browserAuthenticatedAt && !options.nonPersonalSignIn && await this.hasBrowserTime(tx);
     const context = await tx.query<{ valid: boolean; issued_at: Date | string }>(
       `SELECT true AS valid, now() AS issued_at
          FROM organizations o
@@ -3098,9 +3113,9 @@ export class ControlPlaneStore {
         (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
          access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at,
          desktop_exchange_challenge, desktop_host_name, desktop_verified_at,
-         provisioned_by_token_id${personalColumns ? ", non_personal_sign_in" : ""})
+         provisioned_by_token_id${personalColumns ? ", non_personal_sign_in" : ""}${browserTime ? ", browser_authenticated_at" : ""})
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-               CASE WHEN $14::boolean THEN now() ELSE NULL END, $15${personalColumns ? ", $16" : ""})`,
+               CASE WHEN $14::boolean THEN now() ELSE NULL END, $15${personalColumns ? ", $16" : ""}${browserTime ? (personalColumns ? ", $17" : ", $16") : ""})`,
       [
         sessionId,
         options.tokenFamilyId ?? randomUUID(),
@@ -3118,6 +3133,7 @@ export class ControlPlaneStore {
         options.desktopVerified === true,
         options.provisionedByTokenId ?? null,
         ...(personalColumns ? [options.nonPersonalSignIn === true] : []),
+        ...(browserTime ? [options.browserAuthenticatedAt] : []),
       ],
     );
     return {
