@@ -1084,6 +1084,26 @@ test("fenced lead blocks generic messaging and wake writes, preserving sibling a
   await f.noNewIdentity();
 });
 
+test("fenced lead interactive report retries require a verified assignment thread", async t => {
+  const f = await reportFixture(t);
+  const beforeDispatch = await f.deliver(f.progress(1));
+  await f.reserve();
+  await f.sent();
+  f.binding.writerEpoch = "1";
+  await installTestWriter(f.database,f.binding);
+  await f.deny("work","shepherd_report",{eventId:beforeDispatch.canonical});
+  const unthreaded = await f.deliver(f.progress(1));
+  await f.deny("work","shepherd_report",{eventId:unthreaded.canonical});
+  assert.equal((await f.read()).details.sequence,0);
+  f.binding.writerEpoch = "2";
+  const original = await f.threaded(f.progress(1));
+  await f.deny("work","shepherd_report",{eventId:original.canonical});
+  f.binding.writerEpoch = "1";
+  const applied = await f.tool("shepherd_report",{eventId:original.canonical},"work");
+  assert.equal(applied.state,"active");
+  assert.equal((await f.read()).details.sequence,1);
+});
+
 test("fenced lead recovers a previously accepted reply by reference without another send during freeze", async t => {
   const f = await followUpFixture(t);
   f.binding.writerEpoch = "1";
@@ -1102,10 +1122,12 @@ test("fenced lead recovers a previously accepted reply by reference without anot
   // Sender metadata alone cannot substitute for the exact thread.
   reply.thread_id = "42";
   f.advance(15*60_000);
-  await f.run();
+  const before = (await f.database.query("SELECT next_wake_at FROM shepherd_tasks WHERE task_id=$1",[f.taskId])).rows;
+  assert.deepEqual(await f.run(),[{health:"sweep_failed",queued:0}]); // Invalid thread cannot settle.
+  assert.deepEqual((await f.database.query("SELECT next_wake_at FROM shepherd_tasks WHERE task_id=$1",[f.taskId])).rows,before);
   assert.equal((await f.read()).details.pendingFollowUp,pending);
   reply.thread_id = f.parent;
-  f.advance(65*60_000);
+  // No scheduler write while frozen, so the verified receipt can be retried immediately.
   await Promise.all([f.run(),f.run()]);
   assert.equal(f.replies().length,1);
   assert.equal((await f.read()).details.pendingFollowUp,undefined);
@@ -1121,7 +1143,13 @@ test("fenced lead sends a verified follow-up only under the installed writer epo
   const writer = {binding:f.binding, epoch:"1"};
   const retry = async () => {
     await f.database.query("UPDATE shepherd_tasks SET next_wake_at=$1 WHERE task_id=$2", [f.clock(), f.taskId]);
+    const state = async () => (await f.database.query(`SELECT next_wake_at,
+      (SELECT count(*) FROM shepherd_history h WHERE h.task_id=s.task_id) AS history,
+      (SELECT count(*) FROM mcp_chat_events WHERE grant_id=$2) AS events
+      FROM shepherd_tasks s WHERE task_id=$1`, [f.taskId,f.binding.grantId])).rows;
+    const before = await state();
     await f.run();
+    assert.deepEqual(await state(),before);
     assert.equal(f.replies().length, 0);
     assert.equal((await f.read()).details.pendingFollowUp, undefined);
     assert.equal((await f.database.query("SELECT * FROM shepherd_effects")).rows.length, 0);

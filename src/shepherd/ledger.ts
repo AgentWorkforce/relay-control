@@ -1,4 +1,4 @@
-import { requireDispatchWriter } from "./effect-fence.js";
+import { dispatchWriterActive, requireDispatchWriter } from "./effect-fence.js";
 import { pilotDenied, pilotKeys, pilotOpen, pilotStamp, pilotText, requirePilotWorker, reserved, type PilotScope } from "./worker-pilot.js";
 import { ownerEvidence } from "./owner-inbox.js";
 import { hashSecret } from "../crypto.js";
@@ -344,6 +344,7 @@ export async function recordTriageFailure(tx: SqlExecutor, s: LedgerScope, taskI
   if (closed(r) || r.owner_agent_id || r.spawn_id) fail("triage_unavailable");
   const failure = { head, observedAt };
   if (r.details.latestCiFailure?.head === head && r.details.latestCiFailure.observedAt === observedAt) return;
+  if (s.writerEpoch !== undefined) await requireDispatchWriter(tx, s, r.id);
   r.details.latestCiFailure = failure;
   await save(tx, s, r, now);
   await audit(tx, s, r, now, "ci_failure", failure);
@@ -487,6 +488,9 @@ export async function invalidateWatchedHeads(
         reasons.push("ci_unknown");
       if (d.watchBlock && d.watchBlock.base === base && d.watchBlock.reasons.join() === reasons.join()) continue;
     }
+    // Refusal must roll back the batch CAS and observations too. Otherwise
+    // the next writer could lose the invalidation or change a pending intent.
+    if (s.writerEpoch !== undefined) await requireDispatchWriter(tx, s, r.id);
     await resetHead(tx, r, item.head);
     if (reasons.length) d.watchBlock = { reasons, base };
     d.watchRefresh = workflow;
@@ -1169,15 +1173,37 @@ export async function sweepLedger(
   s: LedgerScope,
   now: Date,
   followUps?: FollowUp[],
-): Promise<{ items: Reminder[]; more: boolean }> {
+): Promise<{ items: Reminder[]; more: boolean; fenced?: true }> {
   await lockLedger(tx, s);
   const broken = `(t.status='done' OR s.next_wake_at IS NULL OR EXISTS (
     SELECT 1 FROM jsonb_array_elements_text(s.details->'resources') u WHERE NOT EXISTS(
       SELECT 1 FROM shepherd_claims c WHERE c.task_id=t.id AND c.resource=u AND c.repo_id=s.repo_id AND c.workspace_id=t.workspace_id))
     OR EXISTS(SELECT 1 FROM relay_tasks p WHERE p.id=t.parent_task_id AND p.status='done'))`;
+  if (s.writerEpoch !== undefined) {
+    const active = await dispatchWriterActive(tx, s);
+    // A freeze stops every new wake. Reconstruct committed reminders in a
+    // separate bounded read, without modifying their revision or wake time.
+    // Settlement still requires the original writer, intent and verified DM.
+    if (followUps) {
+      const pending = (await tx.query<Row>(`${select} AND s.next_check_at IS NOT NULL
+        AND s.next_wake_at <= $5 AND s.details ? 'pendingFollowUp'
+        AND NOT (s.details ? 'pilotStamp') AND NOT ${broken}
+        ORDER BY s.next_wake_at,t.id LIMIT 50`, [...params(s), now])).rows;
+      const evidence = await ownerEvidence(tx, s, pending, now);
+      for (const r of pending) {
+        if (!r.details.pendingFollowUp || reason(r, now) !== "reconcile_follow_up" || evidence(r).pending) continue;
+        const root = confirmedManual(r);
+        if (root) followUps.push({...root, revision:r.revision - 1, recovery:{
+          id:r.details.pendingFollowUp, generation:r.details.generation, sequence:r.details.sequence + 1,
+        }});
+      }
+    }
+    if (!active) return {items: [], more: false, fenced: true};
+  }
   const rows = (
     await tx.query<Row & { broken: boolean }>(
       `SELECT ${columns},${broken} AS broken ${from} AND s.next_check_at IS NOT NULL
+    ${s.writerEpoch !== undefined ? "AND NOT (s.details ? 'pendingFollowUp')" : ""}
     -- Expired or deconfigured pilots remain visible to inspection, without
     -- displacing real work from the sweep or waking a reclaimed assignment.
     AND (NOT (s.details ? 'pilotStamp') OR s.details->>'pilotStamp'=$7)
@@ -1190,19 +1216,11 @@ export async function sweepLedger(
   const items: Reminder[] = [];
   const evidence = await ownerEvidence(tx, s, rows, now);
   for (const r of rows.slice(0, 50)) {
+    if (s.writerEpoch !== undefined && !await dispatchWriterActive(tx, s, r.id)) continue;
     const action = r.broken ? "integrity" : evidence(r).pending ? "check_owner_inbox" : reason(r, now);
     const eligible=r.details.pilotStamp ? pilotTask(s,r,now) : !s.workerPilot;
     const target = eligible && followUps && action === "follow_up" ? candidate(r, now) : undefined;
     if (target) followUps?.push(target);
-    // Recovery is read-only at Relay. Reconstruct the exact pre-reservation
-    // revision and request. Any drift will fail the stored effect hash check.
-    if (eligible && followUps && s.writerEpoch !== undefined && action === "reconcile_follow_up" &&
-        r.details.pendingFollowUp && !r.details.pilotStamp) {
-      const root = confirmedManual(r);
-      if (root) followUps.push({...root, revision:r.revision - 1, recovery:{
-        id:r.details.pendingFollowUp, generation:r.details.generation, sequence:r.details.sequence + 1,
-      }});
-    }
     const item = { taskId: r.id, reason: target ? "check_follow_up" : action, revision: r.revision };
     items.push(item);
     const contact = nextContact(r);

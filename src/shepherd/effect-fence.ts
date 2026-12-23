@@ -57,15 +57,23 @@ function requireTrue(rows: { allowed: unknown }[], reason: string) {
   if (rows.length !== 1 || rows[0]?.allowed !== true) throw Error(reason);
 }
 
-// Null means a lane-only check for memory edits or task creation. A supplied
+// Null means a lane-only check for memory edits, task creation or a watch/sweep. A supplied
 // task must pass its own unresolved-effect check under the same writer lock.
-export async function requireDispatchWriter(tx: Transaction, b: LedgerScope, taskId?: string) {
+export async function dispatchWriterActive(tx: Transaction, b: LedgerScope, taskId?: string) {
   if (b.writerEpoch === undefined) throw Error("writer_fenced");
   const scope = params({binding: b, epoch: b.writerEpoch});
   const {rows} = await tx.query<{ allowed: unknown }>(
     `SELECT shepherd_dispatch.check_writer($1::uuid,$2::text,$3::bigint,$4::text,$5::uuid) AS allowed`,
     [...scope, taskId === undefined ? null : uuid.parse(taskId)]);
+  // Only an explicit denial permits the read-only recovery path. A malformed
+  // response, missing function or missing grant must abort the transaction.
+  if (rows.length === 1 && rows[0]?.allowed === false) return false;
   requireTrue(rows, "writer_fenced");
+  return true;
+}
+
+export async function requireDispatchWriter(tx: Transaction, b: LedgerScope, taskId?: string) {
+  if (!await dispatchWriterActive(tx, b, taskId)) throw Error("writer_fenced");
 }
 
 // First installation only. Never upsert, reset, or reopen a previous epoch.

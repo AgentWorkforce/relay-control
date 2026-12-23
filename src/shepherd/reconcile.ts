@@ -16,7 +16,7 @@ import { deliverFollowUp, type FollowUpTransport } from "./follow-up.js";
 import { sweepLedger, type FollowUp } from "./ledger.js";
 
 const PERIOD = 10 * 60_000;
-type Health = "ok" | "subscription_unavailable" | "delivery_failed" | "wake_stalled" | "sweep_failed";
+type Health = "ok" | "writer_fenced" | "subscription_unavailable" | "delivery_failed" | "wake_stalled" | "sweep_failed";
 type Result = { health: Health; queued: number };
 
 async function pinnedSubscription(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
@@ -91,6 +91,7 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
   const canContact = targets && (b.mode === "lead" || pilotOpen(b,now)) && b.wakeSubscriptionIds?.includes(subscriptionId)
     && await replyPreference(tx, b.grantId, b.participantId) === "workspace";
   const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined);
+  if (sweep.fenced) return {health:"writer_fenced",queued:0};
   if (sweep.items.length) {
     await enqueue([Math.floor(now.getTime()/PERIOD),sweep.items], sweep.items.length, sweep);
   }
@@ -204,7 +205,7 @@ export class ShepherdReconciler {
       try {
         const at=now??new Date();
         const result=await this.sweep(binding,at,now);
-        if(result.health!=="subscription_unavailable") {
+        if(result.health!=="subscription_unavailable" && result.health!=="writer_fenced") {
           try {
             const polled=await this.poll(binding,at,cycleStartedAt);
             if(polled) {

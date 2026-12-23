@@ -20,7 +20,14 @@ or removal of the flag. Drain every previous writer before changing it.
   under lock. Memory reads remain available.
   An unresolved effect blocks changes to that task, including reassignment
   and reports that would clear its pending reminder. The original report
-  remains in the event journal for later reconciliation.
+  remains in the event journal for later reconciliation. Interactive
+  report retries must pass the same assignment checks as automatic intake.
+- GitHub watch checkpoints and observations require the live writer. A
+  blocked task invalidation rolls back the entire batch so the next scan
+  can retry it. Sweep scheduling and audit writes also require a live writer
+  and a task with no unresolved effect. A denied writer queues no new wakes
+  and leaves due timers unchanged. A separate bounded read of due pending
+  reminders can still recover verified receipts during a freeze.
 - Only automated reminders on an already verified assignment thread can
   send. The grant, subscription, membership, target, exact task revision
   and writer are checked in the ledger reservation transaction.
@@ -62,7 +69,7 @@ There is no direct-table fallback.
 
 | Function in `shepherd_dispatch` | Arguments after workspace UUID, repo text, epoch bigint and writer hash text |
 | --- | --- |
-| `check_writer` | Task UUID, null only for task creation or repository memory changes |
+| `check_writer` | Task UUID, null for lane checks before creation, memory changes, watch batches and sweeps |
 | `reserve_reminder` | Task UUID, effect UUID, generation integer and intent hash text |
 | `record_verified` | The reservation arguments and a verified `relay-reply:<decimal message ID>` text receipt |
 
