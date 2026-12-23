@@ -18,15 +18,17 @@ export type Decision =
 
 export async function decideAsOf(
   tx: SqlExecutor,
-  input: { orgId: string; workspaceId: string; userId: string; at: Date },
+  input: { orgId: string; workspaceId: string; userId: string; at: Date | string },
 ): Promise<Decision> {
-  const at = input.at.toISOString();
-  const inputs: Record<string, unknown> = { acceptedAt: at };
+  const acceptedAt = typeof input.at === "string" ? input.at : input.at.toISOString();
+  // Date loses microseconds, and PostgreSQL rounds excess digits up. Floor
+  // to the history clock's precision so a later change cannot apply early.
+  const at = acceptedAt.replace(/(\.\d{6})\d{1,3}Z$/, "$1Z");
+  const inputs: Record<string, unknown> = { acceptedAt };
   const privately = (reason: string): Decision => ({ decision: "private", reason, inputs: { ...inputs, reason } });
 
-  const epoch = await tx.query<{ started_at: Date | string }>("SELECT started_at FROM session_audience_history_epoch");
-  const started = epoch.rows[0] ? new Date(epoch.rows[0].started_at) : null;
-  if (!started || started > input.at) return privately("before_history");
+  const epoch = await tx.query("SELECT 1 FROM session_audience_history_epoch WHERE started_at <= $1", [at]);
+  if (!epoch.rows.length) return privately("before_history");
 
   const workspace = await tx.query("SELECT 1 FROM workspaces WHERE id = $1 AND organization_id = $2", [input.workspaceId, input.orgId]);
   if (!workspace.rows.length) return privately("workspace_not_in_org");

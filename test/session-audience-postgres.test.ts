@@ -548,7 +548,7 @@ const CHANGES: Change[] = [
 /** The recorded decision against decideAsOf over the history as it stands once everything committed. */
 async function assertReproducible(w: World, e: SessionCreatedEvent): Promise<string> {
   const [row] = await w.intent(w.keyOf(e));
-  const again: Decision = await decideAsOf(w.db, { orgId: w.org, workspaceId: w.ws, userId: e.creator_user_id!, at: new Date(e.accepted_at) });
+  const again: Decision = await decideAsOf(w.db, { orgId: w.org, workspaceId: w.ws, userId: e.creator_user_id!, at: e.accepted_at });
   const recorded = { decision: row!.decision, teamId: row!.decision_inputs?.teamId ?? null };
   const replayed = { decision: again.decision, teamId: again.decision === "teams" ? again.teamId : null };
   assert.deepEqual(recorded, replayed, `the decision as of ${e.accepted_at} is the one the committed history gives`);
@@ -645,3 +645,36 @@ for (const scenario of ["primary move", "private setting"] as const) {
     }
   });
 }
+
+test("accepted_at preserves sub-millisecond privacy boundaries without rounding into the next microsecond", options, async (t) => {
+  const w = await world(t);
+  await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "workspace" });
+  await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "private" });
+  // Put the two transitions in one millisecond, after all the fixture's history.
+  const prefix = new Date(Date.now() + 1000).toISOString().slice(0, 19);
+  await w.db.query(
+    `UPDATE workspace_session_audience_history SET effective_from =
+       CASE WHEN default_audience = 'workspace' THEN $2::timestamptz ELSE $3::timestamptz END
+     WHERE workspace_id = $1 AND default_audience IN ('workspace', 'private')`,
+    [w.ws, prefix + ".123000Z", prefix + ".123400Z"],
+  );
+  for (const [fraction, expected] of [
+    ["123800", "private"],
+    ["123400", "private"],
+    ["123399999", "workspace"],
+    ["122999999", "teams"],
+  ] as const) {
+    const event = w.event({ accepted_at: prefix + "." + fraction + "Z" });
+    const answer = await acceptSessionCreated(w.db, event);
+    assert.equal(answer.body.decision, expected, event.accepted_at);
+    if (expected === "private") assert.deepEqual(await w.obligations(w.keyOf(event)), []);
+  }
+
+  // Compare the history epoch at the same precision as the setting.
+  await w.db.query("UPDATE session_audience_history_epoch SET started_at = $1", [prefix + ".123200Z"]);
+  for (const [fraction, expected] of [["123199999", "private"], ["123200", "workspace"]] as const) {
+    const event = w.event({ accepted_at: prefix + "." + fraction + "Z" });
+    const answer = await acceptSessionCreated(w.db, event);
+    assert.equal(answer.body.decision, expected, event.accepted_at);
+  }
+});

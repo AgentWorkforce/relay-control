@@ -90,7 +90,9 @@ The pipeline RFC (relayhistory-pipeline `docs/design/session-created-v1.md`,
   - `attribution` is `verified` or `unknown`.
   - `source` is `live`, `replay`, `reconstruction`, `legacy_replay` or
     `unknown`.
-  - `accepted_at` is an RFC 3339 UTC string.
+  - `accepted_at` is an RFC 3339 UTC string. Retain the original instant in
+    the decision inputs. Compare at PostgreSQL microsecond precision, dropping
+    excess fractional digits so a later transition never applies early.
   - An unknown field, or a malformed one, gets a **422**. That's a
     permanent rejection, and the pipeline quarantines the event. A missing
     or mismatched `Idempotency-Key` also gets a 422, and so does
