@@ -142,7 +142,7 @@ test("verified watch invalidates only the live exact ledger claim and requires n
   const branch = "review/Pilot";
   const old = "a".repeat(40);
   const head = "b".repeat(40);
-  const item = { key:"pull:4",number:4,branch,head,base:"2".repeat(40),ci:"passing" as const,
+  const item = { key:"pull:4",number:4,mergeHold:false,branch,head,base:"2".repeat(40),ci:"passing" as const,
     failedChecks:[],requested:[],unresolved:0,stale:false,ready:true,errors:[] };
   const scan = {items:[item],next:{},wrapped:true,errors:[]};
   const apply = (scope = b, page: WatchScan = scan, startedAt = now()) => db.transaction(async tx =>
