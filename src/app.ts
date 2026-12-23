@@ -5240,7 +5240,14 @@ finally {button.disabled=false}
 
   const handler = (request: IncomingMessage, response: ServerResponse): void => {
     const target = request.url ?? "/";
-    const url = /^[\\/]{2}/.test(target) ? null : URL.parse(target, config.publicBaseUrl);
+    let url: URL | undefined;
+    if (!/^[\\/]{2}/.test(target)) {
+      try {
+        url = new URL(target, config.publicBaseUrl);
+      } catch {
+        // Reject malformed targets below, including on Node 22.0.
+      }
+    }
     if (!url) {
       json(response, 400, { error: "invalid_request", message: "Invalid request target" }, true);
       return;
