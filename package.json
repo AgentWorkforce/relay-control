@@ -2,20 +2,23 @@
   "name": "relay-control",
   "version": "0.5.20",
   "private": true,
-  "license": "FSL-1.1-ALv2",
+  "license": "BUSL-1.1",
   "type": "module",
   "description": "Minimal self-hosted Agent Relay sessions control plane",
   "bin": {
     "agent-relay-selfhost-api": "./dist/server.js",
     "agent-relay-selfhost-migrate": "./dist/migrate-cli.js",
     "agent-relay-analytics-collector": "./dist/collector-cli.js",
-    "agent-relay-selfhost-relaycast-rekey": "./dist/relaycast-rekey-cli.js"
+    "agent-relay-selfhost-relaycast-rekey": "./dist/relaycast-rekey-cli.js",
+    "agent-relay-selfhost-worker-enrollment": "./dist/worker-enrollment-cli.js",
+    "agent-relay-selfhost-flows": "./dist/flows-operator-cli.js"
   },
   "files": [
     "dist",
     "migrations",
     "agent-rules",
     "openapi.yaml",
+    "docs/directory-groups-openapi.yaml",
     "README.md",
     "LICENSE",
     "NOTICE",
@@ -28,7 +31,9 @@
     "test:postgres": "bash scripts/test-postgres-suites.sh",
     "start": "node dist/server.js",
     "migrate": "node dist/migrate-cli.js",
-    "relaycast-rekey": "node dist/relaycast-rekey-cli.js"
+    "relaycast-rekey": "node dist/relaycast-rekey-cli.js",
+    "worker-enrollment": "node dist/worker-enrollment-cli.js",
+    "flows-operator": "node dist/flows-operator-cli.js"
   },
   "dependencies": {
     "@agent-relay/events-shim": "18.15.0",
@@ -36,7 +41,10 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@node-rs/argon2": "^2.2.2",
     "@relayfile/connection-health": "0.1.2",
-    "nodemailer": "^8.0.11",
+    "@relayfile/mcp-events": "0.4.0",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
+    "nodemailer": "^10.6.1",
     "pg": "^8.16.3",
     "ws": "^8.23.0",
     "yaml": "^2.9.1",
@@ -45,15 +53,18 @@
   "devDependencies": {
     "@electric-sql/pglite": "^0.3.16",
     "@types/node": "^22.0.0",
-    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.15.4",
     "@types/ws": "^8.18.2",
-    "ajv": "^8.20.0",
-    "ajv-formats": "^3.0.1",
     "tsx": "^4.21.0",
     "typescript": "^5.7.0"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=24.5.0"
+  },
+  "overrides": {
+    "cheerio": {
+      "parse5": "8.1.1",
+      "css-what": "8.1.0"
+    }
   }
 }

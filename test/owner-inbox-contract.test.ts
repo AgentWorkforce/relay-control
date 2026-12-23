@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 import { runOwnerInboxContract } from "../contracts/owner-inbox/v1/suite.mjs";
 import { migrate } from "../src/migrations.js";
 import { openApprovalRequest } from "../src/delegation/approval-requests.js";
-import { openQuestion } from "../src/human-inbox/questions.js";
+import { answerQuestion, InboxKeyConflict, openQuestion, readQuestion } from "../src/human-inbox/questions.js";
 import { ownerInbox } from "../src/human-inbox/requests.js";
 import { flushInboxAlerts } from "../src/human-inbox/notifications.js";
 import { inboxActionDigest, type InboxActor } from "../src/human-inbox/engine.js";
@@ -36,9 +36,14 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
       request:{actions:[{class:"merge",target:"acme/web#7",conditions:[{type:"ci_green"}]}],severity:"urgent"} },new Date(time)),
     question: (input: Record<string,unknown>, agentId = "requester") => openQuestion(db,owner,{agentId,name:"Requester"},
       {question:"Which branch?",severity:"normal",idempotency_key:randomUUID(),...input},() => new Date(time)),
+    isQuestionConflict: (error: unknown) => error instanceof InboxKeyConflict,
+    setChoices: (id: string, choices: unknown) => db.query("UPDATE human_inbox_questions SET choices=$2::jsonb WHERE id=$1", [id, JSON.stringify(choices)]),
+    pollQuestion: (id: string) => readQuestion(db, owner, "requester", id, () => new Date(time)),
+    legacyAnswer: (id: string, body: string | { answer?: string; choice_ids?: string[] }) => answerQuestion(db, owner, id, body, "cookie_session", () => new Date(time)),
     get: (id: string,name: string) => service.get(scope(name),id,actor(name)),
     list: (name: string) => service.list(scope(name),actor(name)),
-    prepare: (id: string,name: string,decision: "approve"|"deny"|"answer",action_digest: string,answer?: string) => service.prepare(scope(name),id,actor(name),{decision,action_digest,answer}),
+    prepare: (id: string,name: string,decision: "approve"|"deny"|"answer",action_digest: string,answer?: string,choice_id?: string,choice_ids?: string[]) =>
+      service.prepare(scope(name),id,actor(name),{decision,action_digest,answer,choice_id,choice_ids}),
     confirm: (id: string,name: string,c: {confirmation_id:string;confirmation_token:string;action_digest:string}) => service.confirm(scope(name),id,c.confirmation_id,actor(name),c),
     cancel: (id: string,name: string) => service.cancel(scope(name),id,actor(name)),
     approvalCount: async () => Number((await db.query<{n:string}>("SELECT count(*)::text n FROM delegation_approvals")).rows[0]!.n),
@@ -46,6 +51,42 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
     audit: async () => (await db.query("SELECT event,data FROM delegation_audit_events ORDER BY id")).rows,
     outboxCount: async (id:string) => Number((await db.query<{n:string}>("SELECT count(*)::text n FROM human_inbox_outbox WHERE request_id=$1",[id])).rows[0]!.n),
   };
+  // Rolling upgrade: an older server settled a structured question as free text; an exact replay is accepted, anything else conflicts.
+  const legacySettled = await f.question({ inbox_version: 1, choices: [{ id: "a", label: "A" }, { id: "b", label: "B" }] });
+  await db.query("UPDATE human_inbox_questions SET answer=$2, answered_at=$3 WHERE id=$1", [legacySettled.request_id, "Legacy text", new Date(time)]);
+  const replayed = (await f.legacyAnswer(legacySettled.request_id, { answer: " Legacy text " })) as Record<string, unknown>;
+  assert.equal(replayed.answer, "Legacy text"); assert.deepEqual(replayed.choice_ids, []);
+  await assert.rejects(f.legacyAnswer(legacySettled.request_id, { answer: "Other text" }), InboxKeyConflict);
+  await assert.rejects(f.legacyAnswer(legacySettled.request_id, { choice_ids: ["a"] }), InboxKeyConflict);
+  // Rolling upgrade: a card an older server prepared on a structured question (free text, no choice_ids) still confirms.
+  const legacyCardQuestion = await f.question({ inbox_version: 1, choices: [{ id: "a", label: "A" }, { id: "b", label: "B" }] });
+  const legacyCardItem = await f.get(legacyCardQuestion.request_id, "owner");
+  const legacyToken = "c".repeat(64), legacyCardId = `icf_${"d".repeat(32)}`;
+  await db.query(`INSERT INTO human_inbox_confirmations
+    (id,workspace_id,owner_user_id,request_id,client_binding,action_digest,decision,answer,token_hash,expires_at,created_at)
+    VALUES ($1,$2,$3,$4,'owner-client',$5,'answer','typed on the old card',$6,$7,$8)`,
+  [legacyCardId, owner.workspaceId, owner.ownerUserId, legacyCardQuestion.request_id, legacyCardItem.action_digest,
+    createHash("sha256").update(JSON.stringify(legacyToken)).digest("hex"), new Date(time + 300_000), new Date(time)]);
+  const legacyConfirmed = (await f.confirm(legacyCardQuestion.request_id, "owner",
+    { confirmation_id: legacyCardId, confirmation_token: legacyToken, action_digest: legacyCardItem.action_digest })) as Record<string, unknown>;
+  assert.equal(legacyConfirmed.status, "answered");
+  assert.equal(legacyConfirmed.answer, "typed on the old card");
+  assert.deepEqual(legacyConfirmed.choice_ids, []);
+  // An older server's card on a question using multi_select, allow_other or source carries the old {question, choices} digest.
+  for (const extra of [{ multi_select: true }, { allow_other: true }, { source: { harness: "codex" } }]) {
+    const flagged = await f.question({ inbox_version: 1, choices: [{ id: "a", label: "A" }, { id: "b", label: "B" }], ...extra });
+    const oldDigest = inboxActionDigest({ id: flagged.request_id, workspace_id: owner.workspaceId, owner_user_id: owner.ownerUserId,
+      question: "Which branch?", choices: [{ id: "a", label: "A" }, { id: "b", label: "B" }] } as never);
+    assert.notEqual(oldDigest, (await f.get(flagged.request_id, "owner")).action_digest);
+    const cardId = `icf_${randomUUID().replaceAll("-", "")}`, token = randomUUID().replaceAll("-", "").repeat(2);
+    await db.query(`INSERT INTO human_inbox_confirmations
+      (id,workspace_id,owner_user_id,request_id,client_binding,action_digest,decision,answer,token_hash,expires_at,created_at)
+      VALUES ($1,$2,$3,$4,'owner-client',$5,'answer','old card text',$6,$7,$8)`,
+    [cardId, owner.workspaceId, owner.ownerUserId, flagged.request_id, oldDigest,
+      createHash("sha256").update(JSON.stringify(token)).digest("hex"), new Date(time + 300_000), new Date(time)]);
+    const settled = (await f.confirm(flagged.request_id, "owner", { confirmation_id: cardId, confirmation_token: token, action_digest: oldDigest })) as Record<string, unknown>;
+    assert.equal(settled.answer, "old card text", JSON.stringify(extra));
+  }
   const checked = await runOwnerInboxContract(f); assert.ok(checked.length >= 12);
   t.diagnostic(checked.join("; "));
   assert.ok((await f.audit()).some(e=>e.event === "human_inbox.confirmation_refused"));

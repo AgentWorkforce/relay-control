@@ -29,6 +29,10 @@ import { handleCodingAgentRoute } from "./coding-agent-routes.js";
 import { CredentialBlobStore, credentialBackendFromEnv, type CredentialObjectBackend } from "./credential-blobs.js";
 import { SubscriptionLoginStore } from "./subscription-logins.js";
 import { EnvVarValidationError } from "./env-policy.js";
+import { DirectoryError, WorkspaceGroupDirectory } from "../group-directory/store.js";
+import { syncedGroupIds } from "../teams/directory-sync.js";
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { publishWorkspaceDirectory } from "../sessions/group-share.js";
 import {
   catalogEntry,
   DEFAULT_PROVIDERS,
@@ -195,7 +199,7 @@ export function createAdminModule(input: {
   runtimeCredentialVerifier?: RuntimeCredentialVerifier;
   /** Where subscription-login auth files are stored. Default: from env (Postgres fallback). */
   credentialBackend?: CredentialObjectBackend;
-  flowMembership?: (workspaceId: string, userId: string) => Promise<{ organizationId: string; role: "owner" | "admin" | "member" } | null>;
+  flowMembership?: (workspaceId: string, userId: string) => Promise<{ organizationId: string; role: "owner" | "admin" | "member" | "guest" } | null>;
 }): AdminModule {
   const { config, database } = input;
   const providers = new ProviderRegistry(input.providers ?? DEFAULT_PROVIDERS);
@@ -529,6 +533,111 @@ export function createAdminModule(input: {
     const workspaceRoute = match(path, /^\/api\/v1\/workspaces\/([^/]+)\/(.+)$/);
     if (!workspaceRoute) return false;
     const [workspaceId, rest] = workspaceRoute as [string, string];
+
+    const directoryPath = /^directory\/groups(?:\/([^/]+)(?:\/members(?:\/([^/]+))?)?)?$/.exec(rest);
+    if (directoryPath) {
+      if (!["GET", "POST", "PATCH", "DELETE"].includes(method)) return false;
+      if (method === "DELETE") requireCookieOrigin(request, helpers);
+      else if (method !== "GET") requireJsonWrite(request, helpers);
+      const access = await helpers.workspaceAccess(request, workspaceId,
+        !(method === "GET" && directoryPath[1] === undefined));
+      const directory = new WorkspaceGroupDirectory(database, access.workspace.id);
+      let groupId: string | undefined;
+      let memberId: string | undefined;
+      try {
+        groupId = directoryPath[1] === undefined ? undefined : decodeURIComponent(directoryPath[1]);
+        memberId = directoryPath[2] === undefined ? undefined : decodeURIComponent(directoryPath[2]);
+      } catch { throw new AdminHttpError(400, "invalid_request", "Malformed path segment"); }
+      const members = rest.endsWith("/members") || memberId !== undefined;
+      const only = (body: JsonObject, allowed: readonly string[]) => {
+        const unknown = Object.keys(body).find(key => !allowed.includes(key));
+        if (unknown) throw new AdminHttpError(400, "invalid_request", `Unknown field: ${unknown}`);
+      };
+      const publish = async () => {
+        if (!config.sessionReadApi?.url || !config.sessionReadApi.secret) return;
+        const result = await publishWorkspaceDirectory(config, await directory.snapshot(), { leaseOnly: true });
+        if (result.outcome !== "ok") throw new AdminHttpError(503, "directory_publish_failed",
+          "The change was saved but the directory could not be published; retry the read after renewal");
+      };
+      try {
+        if (!groupId && method === "GET") {
+          json(response, 200, { groups: await directory.listGroups() });
+          return true;
+        }
+        if (!groupId && method === "POST") {
+          const body = await helpers.requestObject(request);
+          only(body, ["display_name", "user_ids"]);
+          if (body.user_ids !== undefined && (!Array.isArray(body.user_ids) || body.user_ids.some(id => typeof id !== "string"))) {
+            throw new AdminHttpError(400, "invalid_request", "user_ids must be a list of user UUIDs");
+          }
+          const group = await directory.createNamedGroup(body.display_name, body.user_ids as string[] | undefined);
+          await publish();
+          json(response, 201, { group });
+          return true;
+        }
+        if (!groupId) return false;
+        // Groups the team sync manages change only through teams (docs/team-scoped-sessions.md).
+        if (method !== "GET" && UUID_PATTERN.test(groupId) && (await syncedGroupIds(database, access.workspace.id)).has(groupId.toLowerCase())) {
+          throw new AdminHttpError(409, "group_managed_by_team", "This group follows a team; change the team's members instead");
+        }
+        if (members && memberId && method === "DELETE") {
+          if (!await directory.removeGroupMember(groupId, memberId)) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          await publish();
+          response.writeHead(204); response.end();
+          return true;
+        }
+        if (members && !memberId && method === "GET") {
+          const userIds = await directory.listMembers(groupId);
+          if (!userIds) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          json(response, 200, { members: userIds.map(user_id => ({ user_id })), user_ids: userIds });
+          return true;
+        }
+        if (members && !memberId && method === "POST") {
+          const body = await helpers.requestObject(request);
+          only(body, ["user_id", "user_ids"]);
+          if ((body.user_id === undefined) === (body.user_ids === undefined)) {
+            throw new AdminHttpError(400, "invalid_request", "Send user_id or user_ids");
+          }
+          const userIds = body.user_id === undefined ? body.user_ids : [body.user_id];
+          if (!Array.isArray(userIds) || userIds.some(id => typeof id !== "string")) {
+            throw new AdminHttpError(400, "invalid_request", "user_id or user_ids must contain user UUIDs");
+          }
+          const group = await directory.addMembers(groupId, userIds as string[]);
+          if (!group) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          await publish();
+          json(response, 200, { group });
+          return true;
+        }
+        if (members) return false;
+        if (method === "GET") {
+          const group = await directory.getGroup(groupId);
+          if (!group) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          const userIds = await directory.listMembers(groupId);
+          json(response, 200, { group: { ...group, members: (userIds ?? []).map(user_id => ({ user_id })) } });
+          return true;
+        }
+        if (method === "PATCH") {
+          const body = await helpers.requestObject(request);
+          only(body, ["display_name"]);
+          const group = await directory.renameGroup(groupId, body.display_name);
+          if (!group) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          json(response, 200, { group });
+          return true;
+        }
+        if (method === "DELETE") {
+          if (!await directory.removeGroup(groupId)) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          await publish();
+          response.writeHead(204); response.end();
+          return true;
+        }
+      } catch (error) {
+        if (error instanceof DirectoryError) throw new AdminHttpError(
+          error.code === "invalid_request" ? 400 : error.code === "name_in_use" ? 409 : 404,
+          error.code, error.message);
+        throw error;
+      }
+      return false;
+    }
 
     // Coding agents (hosted: Settings > Connections > Coding agents).
     if (await handleCodingAgentRoute({

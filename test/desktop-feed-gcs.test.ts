@@ -270,6 +270,7 @@ test("feed config: gcs storage with bucket and prefix", () => {
     signer: { kind: "file", label: "f1", keyFiles: { acme: "/run/secrets/acme.pem" } },
     storage: { kind: "gcs", bucket: "feed-bucket", prefix: "desktop-feed" },
     publisherTokenHashes: {},
+    siteProfiles: {},
   });
   assert.deepEqual(gcs({ SELFHOST_DESKTOP_FEED_GCS_BUCKET: "feed.bucket_1", SELFHOST_DESKTOP_FEED_GCS_PREFIX: "/site/feed/" })?.storage, {
     kind: "gcs", bucket: "feed.bucket_1", prefix: "site/feed",

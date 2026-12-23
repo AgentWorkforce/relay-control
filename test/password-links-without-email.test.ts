@@ -322,6 +322,22 @@ test("invite link with SMTP working: invites and registration are still emailed;
 
 // ---- owner-generated reset links ------------------------------------------------------------
 
+test("a dashboard session can create a reset link before the Share sign-in migration", async t => {
+  const ctx = await noSmtp(t);
+  for (const table of ["mcp_oauth_authorization_codes", "mcp_oauth_sessions"]) {
+    await ctx.database.query(`ALTER TABLE ${table} DROP COLUMN personal_sign_in`);
+  }
+  await ctx.database.query("ALTER TABLE device_authorizations DROP COLUMN approved_by_personal_sign_in");
+  await ctx.database.query("ALTER TABLE token_sessions DROP COLUMN non_personal_sign_in");
+  const owner = await ownerCookie(ctx);
+  const org = await organizationId(ctx);
+  await join(ctx, owner, "before-share-migration@acme.test");
+  const memberId = await userId(ctx, "before-share-migration@acme.test");
+  const created = await call(ctx.origin, resetLinkPath(org, memberId), { cookie: owner, json: {} });
+  assert.equal(created.status, 201, created.text);
+  assert.ok(resetToken(created.body.resetUrl));
+});
+
 test("reset link without SMTP: an owner creates one; the member sets a new password; every session is revoked; single use", async (t) => {
   const ctx = await noSmtp(t);
   const owner = await ownerCookie(ctx);
@@ -386,6 +402,9 @@ test("reset link: owners and admins only; admins only for members; account sessi
   assert.equal(adminOnOwner.status, 403, "an admin cannot reset an owner");
   assert.equal(adminOnOwner.body.error, "forbidden");
   assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { cookie: admin, json: {} })).status, 201, "an admin may reset a member");
+  const guest = await join(ctx, owner, "g@acme.test", "guest");
+  assert.equal((await call(ctx.origin, resetLinkPath(org, await userId(ctx, "g@acme.test")), { cookie: admin, json: {} })).status, 201, "and a guest");
+  assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { cookie: guest, json: {} })).status, 403, "a guest cannot");
   assert.equal((await call(ctx.origin, resetLinkPath(org, adminId), { cookie: owner, json: {} })).status, 201, "an owner may reset an admin");
   assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { json: {}, originHeader: null })).status, 401, "anonymous");
   assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { cookie: owner, json: {}, originHeader: "https://evil.test" })).status, 403, "CSRF");
@@ -410,6 +429,23 @@ test("reset link: owners and admins only; admins only for members; account sessi
   const cross = await call(ctx.origin, resetLinkPath(org, adminId), { cookie: owner, json: {} });
   assert.equal(cross.status, 409);
   assert.equal(cross.body.error, "member_of_other_organizations");
+});
+
+test("a non-personal account session cannot issue either kind of password link", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const org = await organizationId(ctx);
+  await join(ctx, owner, "marked-member@acme.test");
+  const memberId = await userId(ctx, "marked-member@acme.test");
+  const ownerToken = decodeURIComponent(owner.slice("agent_relay_session=".length));
+  await ctx.database.query("UPDATE token_sessions SET non_personal_sign_in=true WHERE access_token_hash=$1", [hashSecret(ownerToken)]);
+  const reset = await call(ctx.origin, resetLinkPath(org, memberId), { cookie: owner, json: {} });
+  assert.equal(reset.status, 403);
+  assert.equal(reset.body.error, "reauthentication_required");
+  const temporary = await call(ctx.origin, `/cloud/api/v1/organizations/${org}/memberships/${memberId}/temporary-password`,
+    { cookie: owner, json: {} });
+  assert.equal(temporary.status, 403);
+  assert.equal(temporary.body.error, "reauthentication_required");
 });
 
 test("reset link: belongs to its organization; refused at creation and at use when the person is (or is invited) elsewhere or has left", async (t) => {

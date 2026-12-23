@@ -1,3 +1,5 @@
+import { isWorkloadAccessToken, type AccessPrincipal, type WagAuthority } from "../wag/authority.js";
+import type { WagIntrospectionCredentials } from "../wag/introspection-credentials.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { ApiTokenStore } from "../admin/api-tokens.js";
@@ -40,7 +42,9 @@ import {
  * - `machine_id` is the verified machine, or null when `machine` was absent
  *   (a read-only principal). History takes the machine id only from this
  *   response, never from its own caller.
- * - Authenticated by RELAYCONTROL_INTROSPECT_SECRET only; unset = 404.
+ * - Uses RELAYCONTROL_INTROSPECT_SECRET for legacy principals. An enrolled
+ *   workload resource requires its own credential for its exact audience.
+ *   An unset RELAYCONTROL_INTROSPECT_SECRET keeps this route disabled (404).
  * - 200 for every well-formed authenticated request; inactive answers carry
  *   only `{active:false, reason}`.
  * - Relayfile agent tokens (v1.3): a workspace API token (`sh_wk_`) is
@@ -141,6 +145,7 @@ export type InactiveReason =
 export type IntrospectionRequest = { token: string; aud: string; workspace?: string; machine?: string };
 
 export type IntrospectionResult =
+  | AccessPrincipal
   | { active: false; reason: InactiveReason }
   | {
     active: true;
@@ -259,11 +264,11 @@ function digest(value: string): Buffer {
 }
 
 /** Constant time regardless of the presented value's length. */
-function secretMatches(presented: string, expected: string): boolean {
+export function secretMatches(presented: string, expected: string): boolean {
   return timingSafeEqual(digest(presented), digest(expected));
 }
 
-function presentedSecret(request: IncomingMessage): string | null {
+export function presentedSecret(request: IncomingMessage): string | null {
   const header = request.headers.authorization;
   if (!header) return null;
   const match = /^Bearer\s+(.+)$/i.exec(header);
@@ -290,7 +295,7 @@ export function tokenIdFor(accessTokenHash: string): string {
     .slice(0, 32);
 }
 
-async function boundedBody(request: IncomingMessage): Promise<string | null> {
+export async function boundedBody(request: IncomingMessage): Promise<string | null> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
@@ -505,7 +510,7 @@ async function introspectStaffReadGrant(
     org: grant.organizationId,
     workspace: grant.workspaceId,
     cloud_relay_workspace_id: grant.cloudRelayWorkspaceId,
-    // Not a membership of the customer workspace: the least role.
+    // Not a membership of the customer workspace: a role without admin authority.
     role: "member",
     scopes: ["rth:read"],
     aud,
@@ -725,7 +730,9 @@ export async function introspect(
     workspace: session.workspaceId,
     cloud_relay_workspace_id: session.cloudRelayWorkspaceId,
     role: session.role,
-    scopes: [...session.scopes],
+    // A guest's token says who they are and carries no authority at another
+    // service, including ones that do not know the role.
+    scopes: session.role === "guest" ? [] : [...session.scopes],
     aud,
     iat: epochSeconds(session.issuedAt),
     exp: epochSeconds(held ? new Date(heldAudience!.validUntil) : session.expiresAt),
@@ -751,6 +758,8 @@ export async function handleIntrospection(
   launchCredentials?: RelayLaunchCredentials,
   hold?: IntrospectionHold,
   hostedCredentials?: RelayHostedCredentials,
+  workloadAuthority?: WagAuthority,
+  workloadCredentials?: WagIntrospectionCredentials,
 ): Promise<IntrospectionOutcome> {
   const secret = config.introspectSecret;
   if (!secret) {
@@ -759,7 +768,9 @@ export async function handleIntrospection(
     return { status: 404, error: "not_found", message: "Route not found" };
   }
   const presented = presentedSecret(request);
-  if (!presented || !secretMatches(presented, secret)) {
+  const legacy = presented !== null && secretMatches(presented, secret);
+  const scopedAudience = presented ? workloadCredentials?.audienceFor(presented) : undefined;
+  if (!legacy && scopedAudience === undefined) {
     request.resume();
     log("[selfhost-api] token introspection rejected", {
       reason: presented ? "wrong_secret" : "missing_secret",
@@ -772,6 +783,25 @@ export async function handleIntrospection(
       status: 400,
       error: "invalid_request",
       message: "Body must be a JSON object with string token and aud, optionally a non-empty string (or null) workspace, and optionally a node-id string machine (at most 16 KiB)",
+    };
+  }
+  const workloadToken = isWorkloadAccessToken(body.token);
+  if ((scopedAudience !== undefined && (!workloadToken || scopedAudience !== body.aud)) ||
+      (scopedAudience === undefined && workloadToken && workloadCredentials?.requiredFor(body.aud))) {
+    log("[selfhost-api] token introspection rejected", {
+      reason: scopedAudience === undefined ? "scoped_credential_required"
+        : !workloadToken ? "scoped_token_type_mismatch" : "scoped_audience_mismatch",
+    });
+    return { status: 401, error: "unauthorized", message: "Authentication required" };
+  }
+  if (workloadToken) {
+    const result = await workloadAuthority?.introspect(body.token, body.aud);
+    const workspaceMatches = body.workspace === undefined || (result?.active && result.workspace === body.workspace);
+    return {
+      status: 200,
+      body: result?.active && workspaceMatches && body.machine === undefined
+        ? result
+        : { active: false, reason: "unknown" },
     };
   }
   return { status: 200, body: await introspect(config, store, body, apiTokens, flowRunCredentials, launchCredentials, { hold, log, hostedCredentials }) };

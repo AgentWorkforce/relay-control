@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Decent integration guide · Agent Relay</title><link rel="stylesheet" href="/pilot.css"></head>
+<body><header><div><strong><i></i> Agent Relay</strong><span>Decent · Developer sandbox</span></div></header>
+<main><small>PERSONAL ASSISTANT API</small><h1>Ask a renewal question</h1>
+<p>Try one request from Decent, review it as a fictional employer and retrieve the approved reply. This isolated sandbox uses scripted Dot and Grok Bot replies. All entries are temporary. Use fictional information only.</p>
+<a class="primary" href="/">Open sandbox</a> <a href="/openapi.yaml">OpenAPI 3.1 specification</a>
+<section><h2>1. Connect a test customer</h2>
+<p>Open the sandbox with a customer code for Maya or Sam. Connect Grok Bot. In a separate browser tab, enter your dashboard code to see the connection. Refresh after changes.</p>
+<p>The customer identifiers are <code>maya</code> and <code>sam</code>. The partner API key belongs only on your server. Never put it in a browser, a URL or a support message.</p></section>
+<section><h2>2. Send a question from your backend</h2>
+<p>Supply PILOT_TOKEN through your secret manager. Run the following in Node.js 22 or later as an ES module.</p>
+<pre>const base = "PILOT_BASE/v1/users/maya";
+const headers = {
+  Authorization: "Bearer " + process.env.PILOT_TOKEN,
+  "Content-Type": "application/json"
+};
+async function api(path, data) {
+  const res = await fetch(base + path, {
+    headers, method: data ? "POST" : "GET",
+    body: JSON.stringify(data)
+  });
+  if (!res.ok) throw Error("HTTP " + res.status);
+  return res.json();
+}
+const { connections } = await api("/connections");
+const bot = connections.find(c =&gt; c.provider === "grok-bot");
+if (!bot) throw Error("Connect Grok Bot first");
+const q = {
+  text: "Which two times work for a renewal review?",
+  idempotencyKey: crypto.randomUUID(),
+  expiresAt: new Date(Date.now() + 86400000).toISOString()
+};
+const turn = await api("/connections/" + bot.id + "/requests", q);
+console.log(turn.id, turn.threadId, turn.status);</pre>
+<p>Persist the question and its key before sending. On timeout or 503, retry the identical payload after 30 seconds. Reusing a key for changed text or a different deadline returns 409. Wait 60 seconds after a 429.</p></section>
+<section><h2>3. Verify what Decent receives</h2>
+<p>Refresh the customer view and choose Review reply. The dashboard still shows pending. Approve the exact reply and refresh the dashboard. To retrieve it from the same script, run this after approval.</p>
+<pre>const result = await api("/requests/" + turn.id);
+if (result.status === "answered") console.log(result.answer.text);</pre>
+<p>Poll with backoff until answered, cancelled or expired. To continue, POST a fresh question with a new key to <code>/threads/{threadId}/requests</code> under the same user. Choose Keep private in the customer view. The partner still sees pending, with no decline, draft or reason. Disconnecting cancels pending requests. Approved replies remain available.</p>
+<p>There are no real bookings or notifications. The pilot stores questions and approved answers. Never enter member, medical or employee records.</p></section></main></body></html>

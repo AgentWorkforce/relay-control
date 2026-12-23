@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
   accessHistory,
-  getAccess,
+  getAccessCard,
   resetAccess,
   setAccess,
   type AccessActor,
@@ -79,6 +79,7 @@ function answer<T>(result: AccessResult<T>, render: (value: T) => Record<string,
   }
   const data: Record<string, unknown> = { outcome: result.outcome, message: result.message };
   if (result.outcome === "conflict") data.current_version = result.currentVersion;
+  if (result.outcome === "directory_stale" || result.outcome === "directory_expired") data.directory_version = result.directoryVersion;
   if (result.outcome === "unknown_members") data.emails = result.emails;
   return { isError: true, structuredContent: data, content: [{ type: "text" as const, text: JSON.stringify(data) }] };
 }
@@ -86,10 +87,10 @@ function answer<T>(result: AccessResult<T>, render: (value: T) => Record<string,
 export function registerSessionAccessTools(server: McpServer, deps: AccessDeps): void {
   server.registerTool("get_session_access", {
     title: "Get session access",
-    description: "Show who may read one session: its mode, group entries (gid and perm), per-person entries (email and name for current members; member:false for a former member, who can then be removed) and the version to change it from. Only session access administrators may use this.",
+    description: "Show who may read one session: its mode, group entries (gid and perm), per-person entries (email and name for current members; member:false for a former member, who can then be removed) and the version to change it from. viewer is your own powers on this session's access, as relaygate reports them: admin, owner, or null when relaygate did not say. Over MCP only admin can change access (set_session_access, reset_session_access and get_session_access_history); a session owner shares the session from the dashboard or desktop.",
     inputSchema: { session_id: sessionId },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, async input => answer(await getAccess(deps, input.session_id), value => ({ access: policy(value) })));
+  }, async input => answer(await getAccessCard(deps, input.session_id), value => ({ access: policy(value.access), viewer: value.viewer })));
 
   server.registerTool("set_session_access", {
     title: "Set session access",

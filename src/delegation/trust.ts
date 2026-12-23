@@ -78,8 +78,7 @@ const at = (value: Date | string) => value instanceof Date ? value : new Date(va
 
 /**
  * The stored records, read on `executor`. Uniqueness counts look across the
- * whole Relaycast workspace (as anyBinding does), ownership rows are scoped to
- * the Control workspace.
+ * whole Relaycast workspace. Ownership rows are scoped to the Control workspace.
  *
  * With `lock` (inside the caller's transaction), every row the chain stands on
  * is share-locked until it ends: the claim and its binding, the OAuth grant,

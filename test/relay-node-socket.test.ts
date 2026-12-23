@@ -8,7 +8,8 @@ import { createAdminModule } from "../src/admin/routes.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { relayLaunchCredentials } from "../src/mcp/relay-launch-credentials.js";
 import { migrate } from "../src/migrations.js";
-import { sanitizeCloseCode } from "../src/relay-node/socket.js";
+import type { Database } from "../src/database.js";
+import { createRelayNodeSocketBridge, sanitizeCloseCode } from "../src/relay-node/socket.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
@@ -348,6 +349,39 @@ test("bridge: a node closing ends the upstream socket", async (t) => {
   const upstreamClosed = closed(upstream);
   client.close(1000);
   assert.equal(await upstreamClosed, 1000);
+});
+
+test("bridge: revoking the token ends an open socket on both sides; a failed check does not", async (t) => {
+  let check: () => Promise<boolean> = async () => true;
+  let checks = 0;
+  const relaycast = createServer();
+  const upstreamServer = new WebSocketServer({ server: relaycast });
+  const upstream = new Promise<WebSocket>((resolve) => upstreamServer.once("connection", resolve));
+  const principal = { tokenId: randomUUID(), workspaceId: randomUUID(), organizationId: randomUUID(), nodeName: "node-a" };
+  const bridge = createRelayNodeSocketBridge({
+    apiTokens: { authenticateRelayNode: async () => principal, relayNodeTokenLive: async () => { checks += 1; return check(); } },
+    nodeCredentials: {
+      find: async () => ({ ...principal, id: "c", relaycastNodeId: "n", apiTokenId: principal.tokenId, token: NODE_TOKEN }),
+      heartbeat: async () => undefined,
+    },
+    launchCredentials: { sealedFor: async () => null },
+    relaycastUrl: await listen(relaycast),
+    database: { query: async () => ({ rows: [] }) } as unknown as Database,
+    tokenRecheckMs: 10,
+  });
+  const control = createServer();
+  control.on("upgrade", (incoming, socket, head) => bridge.handleUpgrade(incoming, socket, head));
+  const origin = await listen(control);
+  t.after(async () => { bridge.close(); upstreamServer.close(); await close(control); await close(relaycast); });
+
+  const { socket } = await connect(`${origin.replace(/^http/, "ws")}/relay-node/v1/ws`, "sh_wk_any");
+  const ended = Promise.all([closed(socket!), closed(await upstream)]);
+  check = async () => { throw new Error("database unavailable"); };
+  const before = checks;
+  await until(async () => checks > before + 2);
+  assert.equal(socket!.readyState, WebSocket.OPEN);
+  check = async () => false;
+  assert.deepEqual(await ended, [1008, 1008]);
 });
 
 test("close codes: 1005/1006/1015 and unknown codes become 1011", () => {
