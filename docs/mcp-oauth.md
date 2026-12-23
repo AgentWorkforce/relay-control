@@ -570,7 +570,9 @@ can only subscribe to the events that `events/list` offers. To move the pin:
 1. Run `npm install --save-exact --ignore-scripts @relayfile/mcp-events@<version>`
    and commit `package.json` and `package-lock.json` together.
 2. Run `node --import tsx --test test/mcp-event-catalog.test.ts test/mcp-published-output.test.ts`,
-   then the `published 0.4.0` and `workflow_run` cases in `test/chatgpt-events.test.ts`. These use the
+   then run the package and workflow cases across the Events suites with
+   `node --import tsx --test --test-name-pattern="published 0[.]4[.]0|workflow_run" test/chatgpt-events*.test.ts`.
+   These tests use the
    installed package, never skip a missing export, and cover normalized output,
    delivery, deduplication and full reads. The catalogue comparison fails when
    a limit or the list of events changed. Update the numbers there, here and in
