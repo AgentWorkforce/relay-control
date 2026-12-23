@@ -45,7 +45,9 @@ target `<token id> (relay-node: <nodeName>)`.
 
 To rotate: mint a successor for the same `nodeName`, place it on the node,
 restart the node, then `DELETE .../deployment-api-tokens/{oldTokenId}`.
-Revocation takes effect on the next broker request.
+Revocation takes effect on the next broker request, and ends an open node
+socket within about 30 seconds (close code 1008), or at the first check that
+succeeds if the database is failing.
 
 On a gate-only install a member's signed-in Agent Relay Desktop can also mint
 its own relay-node token, with no admin step: see
@@ -205,6 +207,14 @@ DELETE /api/v1/workspaces/{id}/relay-node/self-tokens/{tokenId}
   (another member's, an admin-minted one, another purpose) is
   `404 token_not_found`.
 
+A self-minted token works only while the person who minted it is a member.
+Removing them, or making them a guest, revokes it (audited `api_token.revoke`
+with `reason=member_removed`), and joining again does not restore it. That
+includes an owner or admin who minted from Desktop: use the admin route for a
+shared node. Tokens
+they minted through the admin route belong to the workspace and stay: revoke
+those yourself if the person held a copy.
+
 Who may call: only a redeemed Agent Relay Desktop session, that is a session
 whose row carries the Desktop host name (a Desktop sign-in with host consent,
 after its PKCE exchange, or a desktop-enrollment key exchange). Device-code
@@ -234,6 +244,7 @@ Caps, checked in one transaction:
 | 403 | `self_mint_disabled` | `SELFHOST_RELAY_NODE_SELF_MINT` is off |
 | 404 | `not_found` | Not a gate-only install |
 | 404 | `token_not_found` | DELETE of a token that is not the caller's own live relay-node token |
+| 403 | `forbidden` | The caller stopped being a member while the request was in flight |
 | 409 | `node_name_taken` | Another person holds a live relay-node token for this `nodeName` |
 | 409 | `too_many_tokens` | The caller already holds 3 live relay-node tokens |
 | 429 | `rate_limited` | More than 10 mints in an hour |
@@ -277,3 +288,79 @@ until it re-enrols.
 | 400 `invalid_request` | `nodeToken` is sent (any value), or `nodeName` is missing or malformed |
 | 403 `node_claim_refused` | The node has not enrolled through this relay-control in this workspace, or the caller is not an organization member |
 | 409 `node_claim_refused` | Someone else owns the node, or it is owned through another workspace or relay |
+
+## Workload grant pilot
+
+Gate-only installs with token introspection can configure `RELAY_WAG_CONFIG_FILE`
+to enable a workload authorization server. The file contains one record per
+enabled workspace.
+
+```json
+[
+  {
+    "workspace_id": "00000000-0000-4000-8000-000000000001",
+    "kid": "local-pilot",
+    "signing_key_file": "/path/to/pilot-p256-private-key.pem",
+    "permission_tier": "message",
+    "resources": {
+      "https://relaycast.example.test/v1": ["relay:message:send"]
+    }
+  }
+]
+```
+
+Use a different P-256 key per workspace. `previous_keys` takes prior public
+ES256 JWKs during rotation. Keep private keys in the provisioned local signer
+files. The production key backend is a separate integration.
+
+The node presents its enrolled relay-node credential to
+`POST /relay-node/v1/workloads/grant` with the Control spawn ID or RelayCast
+invocation ID, the immutable worker ID, and the exact resource. Control requires
+a ready spawn bound to this enrollment. The node exchanges the returned
+assertion at `/oauth/workload/token` and keeps both values in the supervisor.
+Scope and ownership come from Control. See the
+[WAG proposal](https://github.com/AgentWorkforce/relay-control/pull/442).
+
+The enrolled node supervisor can request a grant for every eligible worker
+on that enrollment. It must isolate workers and keep the assertion and token
+out of child environments, logs and other workers' requests. Only the
+supervisor can enforce that local process boundary.
+
+Migration 0169 records the node credential row ID, API token ID and enrollment
+time at reservation, even with issuance disabled. These are identifiers, never
+bearer credentials. A missing or ambiguous enrollment leaves the reservation
+ineligible. Re-enrollment, token revocation or expiry invalidates the binding,
+including existing workload tokens. An old spawn cannot be adopted by a new
+enrollment. Relaunch with a new spawn ID after re-enrollment or a worker
+replacement. A changed worker ID on the same spawn cannot inherit the original
+subject or obtain a replacement subject. Pre-migration launches must also
+relaunch before using the pilot.
+
+The initial scope ceiling remains fixed on the subject. Renewal, exchange and
+introspection use its intersection with the current policy for the requested
+resource. Adding an unrelated scope does not change an existing subject's
+ceiling. A permission tier change requires a new launch.
+
+Keep the pilot disabled on shared installations until each resource verifier
+has its own audience-bound introspection credential.
+
+### Resource credentials for workload introspection
+
+To scope an introspection credential to a resource, put the existing array
+under `issuers` in the WAG config file and add `introspection_credentials`.
+Each key is an exact URL already listed under an issuer's `resources`. Its
+value is an array of one or two lowercase SHA-256 digests of credentials
+with the `relay_wic_` prefix and a 43-character base64url suffix.
+
+Configure the resource server with its own credential through its normal
+secret store. It sends that credential as the bearer to
+`POST /internal/v1/auth/introspect` with the exact resource URL as `aud`.
+Control accepts it only for workload tokens at that audience. Once an
+audience is configured, the shared Control introspection bearer cannot
+introspect workload tokens for it. Legacy callers and workload audiences
+without a scoped credential retain their existing behavior.
+
+For rotation, add the new digest beside the current digest, switch the
+resource server to the new credential, and remove the old digest. Control
+reads this file on startup. Apply each file update to the serving Control
+instances before proceeding to the next step.

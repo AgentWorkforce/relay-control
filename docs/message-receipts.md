@@ -1,5 +1,11 @@
 # Message delivery receipts over MCP
 
+For Desktop-only delivery, pass `expected_sender_mode: "verified_native"` to
+`send_relay_message`. The server requires a verified native chat with a provider
+credential or signed source before sending. A Desktop header alone is insufficient.
+Your own `as` name or address is allowed. Omit the option for ordinary hosted
+or OAuth sends. This option does not apply to channel posts or receipt lookups.
+
 After `send_relay_message`, call `get_relay_message_status` with its
 `message_id`. Both self-hosted and Cloud MCP expose the same arguments:
 `message_id`, optional `as` for your own sending participant, and optional

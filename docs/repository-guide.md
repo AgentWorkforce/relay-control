@@ -201,6 +201,7 @@ is explicit. History is served only by the sessions pipeline: see
 | `DATABASE_MIGRATIONS_URL` | Migration-owner Postgres connection; migrate CLI only |
 | `SELFHOST_RUNTIME_DATABASE_ROLE` | Runtime Postgres role granted CRUD on application tables, but not migration metadata or schema creation |
 | `SELFHOST_PUBLIC_URL` | Public origin of this API |
+| `SELFHOST_ENVIRONMENT` | Owner approval environment name (lowercase letters, digits and hyphens; default `production`). Set `staging` on staging control planes so new approval requests default to staging. |
 | `SELFHOST_CUSTOMER_SUPPORT_URL` | Optional support service origin. Configure with the dedicated token below; all current members can use the tool without staff enrollment. |
 | `SELFHOST_CUSTOMER_SUPPORT_TOKEN` | Dedicated support service credential, at least 32 bytes (`_FILE` supported). Paired with relay-agent's `SUPPORT_CONTROL_TOKEN` and exact `SUPPORT_CONTROL_ORIGIN`; never returned to clients. |
 | `RELAYCAST_URL` | Internal Relaycast origin for server-to-server traffic |
@@ -210,6 +211,8 @@ is explicit. History is served only by the sessions pipeline: see
 | `SESSION_READ_API_SECRET` | At least 32 bytes (`_FILE` supported). Dedicated Control-to-reader handoff secret; never sent to clients |
 | `SELFHOST_OWN_UPLOAD_REMOVAL_ENABLED` | Default off. Enable only after the sessions pipeline's member-owned uploaded-copy removal endpoint and cross-origin fence are qualified ([contract](sessions-read-api.md#member-owned-uploaded-copy-removal-held)). |
 | `SELFHOST_OWN_UPLOAD_REMOVAL_ORIGINS` | Optional comma-separated imported History origins individually qualified for member-owned removal. Each must also be in `SELFHOST_RELAYHISTORY_AUDIENCES`; unset refuses removal for imported workspaces. |
+| `SESSION_READ_API_POINT_SUMMARY_WORKSPACE` | Optional, default unset. One complete workspace UUID whose native MCP point-summary reads (`GET /v1/sessions/{id}/summary`) take the per-user read pair even with `SESSION_READ_API_MCP_READS` off; every other route and workspace is unchanged. Any value that is not exactly one UUID selects nobody ([docs/session-summaries.md](session-summaries.md#authority-and-failures)) |
+| `SELFHOST_SESSION_READ_TIMEOUT_MS` | Optional integer from 1000 to 58000, default 15000. Deadline in milliseconds for each session read Control proxies to the read API: dashboard and MCP GET reads (sessions, events, turns, transcript, timing, summary and the rest), batched POST reads unless the caller sets its own deadline, and session access calls. Read token mints and the live stream keep their own limits. Raise it when the read API's own deadline is longer than 15 s, keeping it below any load balancer idle timeout in front of Control. Any other value refuses startup ([docs/sessions-read-api.md](sessions-read-api.md#read-credentials)) |
 | `RELAYHISTORY_URL`, `RELAYHISTORY_PUBLIC_URL` | Optional aliases; if set they must equal `SESSION_READ_API_URL` and `SESSION_READ_API_PUBLIC_URL` |
 | `RELAYHISTORY_BACKEND` | Optional; unset or `native` (the only backend). Any other value refuses startup |
 | `RELAYCONTROL_INTROSPECT_SECRET` | At least 32 bytes (`_FILE` supported). Bearer for `POST /internal/v1/auth/introspect`, shared only with the sessions pipeline ingest edge (and relayfile) |
@@ -285,12 +288,15 @@ is explicit. History is served only by the sessions pipeline: see
 | `SELFHOST_ENROLLMENT_MULTI_USE_MAX_DAYS` | Longest `expiryDays` of a multi-use desktop enrollment key (`maxUses` above 1): positive integer, default `90` (at most 365) |
 | `SELFHOST_ENROLLMENT_SELF_MINT_MAX_DAYS` | Default and longest `expiryDays` of a member self-minted enrollment key (`POST /api/v1/me/enrollment-keys`): positive integer, default `7`, never above `SELFHOST_ENROLLMENT_MAX_DAYS` |
 | `SELFHOST_ENROLLMENT_SELF_RENEWAL` | Optional `true`/`false` (also `1`/`0`, `on`/`off`), default `true`: a signed-in member may mint a single-use enrollment key for their own next machine at `POST /api/v1/me/enrollment-keys`. Off: that route answers 403 `self_mint_disabled` and capabilities and login-config answer `enrollment_self_mint: false`; admin mints are unchanged. Any other value refuses startup. See [docs/identity.md](identity.md), "Member self-mint" |
+| `SELFHOST_MESSAGING_POLICY_SYNC` | Optional `true`/`false`, default `false`: push each workspace's messaging policy (who may message whose agents) and the agents Control can attest a person owns to the Relaycast engine with `RELAYCAST_INTERNAL_SECRET`, every 10 s and after each settings write. Off: nothing is pushed. `true` without `RELAYCAST_INTERNAL_SECRET`, or any other value, refuses startup. See [docs/messaging-scope.md](messaging-scope.md), "Sync to the engine" |
+| `SELFHOST_TEAM_SYNC_BACKFILL` | Optional `true`/`false`, default `false`: at startup and every 10 minutes, turn team sync on (`single_team`, recorded in history at that instant, directory synced) for each workspace that has no session-audience setting row, as an owner's `PATCH .../session-audience {"teamSync": true}` would. A workspace with a row, explicit `false` included, is never changed. Batched, one replica at a time, deleted or deleting workspaces skipped; logged as `[session-audience] team-sync backfill`. Runs only where per-session access is configured. Any other value refuses startup. See [docs/team-scoped-sessions.md](team-scoped-sessions.md), "Backfilling existing workspaces" |
 | `SESSION_ERASE_API_URL`, `SESSION_ERASE_API_SECRET` (or `_FILE`) | Internal origin and dedicated secret (at least 32 bytes) of the session pipeline's per-session erase. Unset, the session hard-delete routes answer 501. See [docs/session-erasure.md](session-erasure.md) |
 | `SELFHOST_DESKTOP_FEED_SIGNER` / `SELFHOST_DESKTOP_FEED_STORAGE` | Optional, set together: turn on the signed Desktop release feed (`/api/v1/desktop/feed/*`). Signer `awskms` (or `memory`, tests and development only), storage `s3`, `gcs` (or `memory`). Unset: the feed routes answer 404. See [docs/desktop-feed.md](desktop-feed.md) |
 | `SELFHOST_DESKTOP_FEED_KMS_REGION` / `SELFHOST_DESKTOP_FEED_KMS_KEY_ALIASES` | `awskms`: region (default `AWS_REGION`) and a JSON object of profile id to KMS alias, one Ed25519 key per profile. Credentials: the standard AWS chain: static `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`, container credentials (EKS Pod Identity, ECS task role), web identity (EKS IRSA), then the EC2 instance role via IMDSv2 |
 | `SELFHOST_DESKTOP_FEED_KEY_LABEL` | The `key_id` label, default `k1` for `awskms` |
 | `SELFHOST_DESKTOP_FEED_S3_BUCKET` / `_S3_REGION` / `_S3_PREFIX` | `s3`: private bucket without dots, its region (default `AWS_REGION`, then the KMS region) and key prefix (default `desktop-feed`) |
 | `SELFHOST_DESKTOP_FEED_GCS_BUCKET` / `_GCS_PREFIX` | `gcs`: private bucket and object prefix (default `desktop-feed`). Credentials: the metadata server only (GKE Workload Identity, or the attached service account); signed download URLs need `roles/iam.serviceAccountTokenCreator` on the service account itself |
+| `SELFHOST_DESKTOP_FEED_SITE_PROFILES` | Optional comma list of `<profileId>:<ownerOrgId>` entries: profile ids, pinned to the only organization that may register them, offered to every workspace on the deployment and downloadable without signing in through `/api/v1/desktop/site-downloads`; publishing and administration stay with the owning organization. Ids must match `^[a-z0-9]{1,32}$`, owners must be UUIDs. See [docs/desktop-feed.md](desktop-feed.md#site-wide-profiles) |
 | `SELFHOST_DESKTOP_FEED_PUBLISHER_TOKEN_HASHES` | Optional JSON object of profile id to token sha256 hex digests, for publisher tokens (`sh_dfp_...`) provisioned through env; tokens can also be minted through the admin routes |
 | `SELFHOST_HISTORY_UPLOAD_DIRECT` | Direct-to-S3 session upload credentials (`POST .../relayhistory/upload-credentials`): `off` (default), `allowlist` or `on`. Off: the route answers 404 `history_upload_direct_off`. See [docs/sessions-read-api.md](sessions-read-api.md) |
 | `SELFHOST_CAPTURE_POLICY_UPLOADS` | Capture policy revision check on `POST .../relayhistory/upload-credentials`: `report` (default) logs a request naming no or an older policy revision (`X-Agent-Relay-Capture-Policy-Revision`) and answers it; `enforce` refuses it 409 `capture_policy_stale`. Only when the organization's policy sets a key. See [docs/capture-policy.md](capture-policy.md) |
@@ -406,9 +412,9 @@ The internal reader contract is `POST /internal/v1/session-read/sessions` or
 secret. Control supplies `{ userId, orgId, workspaceId, audience, scopes:
 ["rth:read"], label? }`, with `refreshToken` instead of `label` on refresh.
 With `SESSION_READ_MINT_INCLUDE_ROLE=true` (default false) the body also
-carries `role: "owner" | "admin" | "member"`, the caller's live organization
+carries `role: "owner" | "admin" | "member" | "guest"`, the caller's live organization
 role ([docs/sessions-read-api.md](sessions-read-api.md#read-credentials)).
-`reader_kind: "browser" | "device" | "mcp"` is added when
+`reader_kind: "browser" | "device" | "mcp"` is added for ordinary reads when
 `SESSION_READ_MINT_INCLUDE_READER_KIND=true`; unset, it is sent exactly when
 `SELFHOST_RELAYGATE_PUBLIC_URL` is set, and `false` omits it. A site that
 routes only the internal session read API through relaygate, without a public
@@ -416,6 +422,10 @@ relaygate URL, sets it to `true` so that relaygate policy rules using
 `readerKinds` can match; with `false` (or unset without a relaygate URL) such
 rules match nothing
 ([docs/sessions-read-api.md](sessions-read-api.md#read-credentials)).
+Relay Share's owner-scoped read uses the fixed server-side kind `share` when
+this field is enabled; it is not selectable by a caller. Set up the gate route,
+then its `share` read policy, then enable Share in Control. Without a gate
+policy or proof route, explicit permanent refusals report `share_unsupported`.
 The reader returns the bearer response above without `baseUrl`; Control sets
 that from configuration. Keep these internal routes off public ingress.
 
@@ -937,13 +947,24 @@ JavaScript and returns no access or refresh token to the browser.
 
 The dashboard session endpoints are deliberately not a general proxy:
 
-- `GET /cloud/api/v1/workspaces/:id/sessions` forwards only `q` and `cursor`
-  to RelayHistory's fixed `/v1/sessions` path.
+- `GET /cloud/api/v1/workspaces/:id/sessions` reads RelayHistory's fixed
+  `/v1/sessions` path. Dashboard `since` and `until` filter last activity:
+  Control maps them to the directory's `lastTsAfter` and `lastTsBefore`,
+  preserving the dashboard's inclusive upper bound. A `project` pick narrows
+  with `projectContains`, then retains exact recorded project IDs; continue
+  `nextCursor` even if a page contains no exact matches. Project IDs over
+  the reader's 200-character bound remain explicitly unsupported.
 - `GET /api/v1/workspaces/:id/sessions/members` returns `{ members: [{ id, name }] }`
   (organization members, display names only, no email) and never reads History;
   it is meant for a dashboard that reads sessions directly from the read API.
 - `GET /cloud/api/v1/workspaces/:id/sessions/:sessionId/events` forwards only
   `source` to the fixed session-events path and requests ascending order.
+- `GET /cloud/api/v1/workspaces/:id/sessions/:sessionId/live?source=` (and
+  `GET /api/v1/workspaces/:id/reflex/sessions/:sessionId/live` for Desktop and
+  iPad) relays the read API's live stream as server-sent events. A connection
+  lasts about 30 seconds and the client reconnects with the last `cursor`, so
+  workspace access is checked again each time. A refusal keeps its status and
+  code (404, 409, 429, 501, 503), and the client reads `/events` pages instead.
 - `GET /cloud/api/v1/workspaces/:id/sessions/:sessionId/summary` accepts the
   required `source` and optional `kind=short`. It returns the backend's recorded
   description, model and generation time; missing provenance is an upstream
@@ -981,6 +1002,127 @@ agent-relay cloud worker register --token "$ENROLLMENT_TOKEN" \
   --name relayflows-worker --base-url "$SELFHOST_PUBLIC_URL"
 agent-relay cloud worker start --name relayflows-worker --base-url "$SELFHOST_PUBLIC_URL"
 ```
+
+### Worker enrollment tokens from the command line
+
+An operator without a workspace owner or admin session (for example someone
+running a customer's install) mints, lists and revokes enrollment tokens with
+`agent-relay-selfhost-worker-enrollment` inside the API pod. The image puts it
+on `PATH` (`node node_modules/relay-control/dist/worker-enrollment-cli.js` is
+the same thing; from a source checkout, `npm run worker-enrollment --`). It
+reads `DATABASE_URL` (or `DATABASE_URL_FILE`) and, for `create --output json`,
+`SELFHOST_PUBLIC_URL`; the API pod already has both.
+
+```sh
+# Find the workspace id:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment workspaces
+# Mint a token straight into a Secret (no -t: stdout must stay clean):
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment \
+    create --workspace <workspace> --name relayflows-worker \
+  | kubectl create secret generic relayflows-enrollment \
+      --from-file=AGENT_RELAY_WORKER_ENROLLMENT_TOKEN=/dev/stdin
+# Inspect and revoke:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment list --workspace <workspace>
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment revoke --workspace <workspace> --id <token id>
+```
+
+Use the API Deployment's name in your install (for the agent-relay suite,
+`<release>-relay-control`) and `-n <namespace>`.
+
+| Command | Prints on stdout |
+| --- | --- |
+| `workspaces` | `{"workspaces":[{id, name, slug, organizationId, organizationName}]}` |
+| `create --workspace <ws> [--name <worker>] [--tag <tag>]... [--expires-in-minutes <1..10080>] [--output token\|json]` | `token` (default): the raw token only, with no trailing newline unless stdout is a terminal. `json`: the `POST /api/v1/workers/enrollment-tokens` body (`id`, `token`, `expiresAt`, `createdAt`, `cloudUrl`, `registerCommand`, `startCommand`) |
+| `list --workspace <ws>` | `{"tokens":[...]}` as `GET /api/v1/workers/enrollment-tokens`, with no token material |
+| `revoke --workspace <ws> --id <token id>` | `{"id", "status":"revoked"}`; only an unused, unrevoked token of that workspace |
+
+`<ws>` is a workspace id, or a slug or name that matches exactly one workspace
+(case-insensitive); an ambiguous one lists the matching ids and mints nothing.
+Tokens are minted by the same code as the dashboard route (prefix, hash,
+last-4 hint, single use, and the `SELFHOST_FLOWS_ENROLLMENT_TTL_MS` default
+lifetime clamped to one minute to seven days) and record no creating user
+(`createdBy` is null in listings, and the worker it registers has no
+`registeredBy`). Logs go to stderr as JSON lines with ids and names, never a
+token; no secret is accepted on the command line. `create` warns on stderr when
+`SELFHOST_FEATURES` leaves out `flows`, since registration then answers
+`feature_not_enabled`. Exit 0 on success, 1 when the workspace or token is not
+found, 2 for a usage, configuration or unexpected error (database errors report
+their code only).
+
+### Relayflows runs from the command line
+
+The run routes (`POST /api/v1/workflows/run`, `/api/v1/flows*`,
+`GET /api/v1/workflows/runs`) need a signed-in workspace member. An operator
+without one starts and inspects runs with `agent-relay-selfhost-flows` inside
+the API pod, for example to run a first test flow on a worker that is already
+registered and online. The image puts it on `PATH`
+(`node node_modules/relay-control/dist/flows-operator-cli.js` is the same thing;
+from a source checkout, `npm run flows-operator --`). It loads the API's own
+configuration (`DATABASE_URL`, the encryption keyring and the other variables
+the API requires) and the `SELFHOST_FLOWS_*` variables, which the API pod
+already has, and refuses to start where the API would.
+
+```sh
+# Find the workspace and check its worker is online:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows workspaces
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows workers --workspace <workspace>
+# Run a local workflow file and wait for it (-i streams stdin; never pass -t):
+kubectl exec -i deploy/relay-control -- agent-relay-selfhost-flows \
+  run --workspace <workspace> --file - --wait < hello.yaml
+# Inspect, with the run's log, and cancel:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows status --workspace <workspace> --run <run id>
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows status --workspace <workspace> --run <run id> --logs
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows runs --workspace <workspace> --limit 10
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows cancel --workspace <workspace> --run <run id>
+```
+
+`--file -` reads the workflow from stdin, so `kubectl exec` needs `-i`. Do not
+add `-t`: a pseudo-terminal mixes carriage returns and prompts into stdin and
+stdout, and the command refuses to read a workflow from a terminal. Use the API
+Deployment's name in your install (for the agent-relay suite,
+`<release>-relay-control`) and `-n <namespace>`.
+
+| Command | Prints on stdout |
+| --- | --- |
+| `workspaces` | `{"workspaces":[{id, name, slug, organizationId, organizationName}]}` |
+| `run --workspace <ws> (--file <path>\|- [--file-type yaml\|ts] [--name <name>] \| --flow <flow id or name>) [--input <key>=<value>]... [--worker <id or name>] [--tag <tag>]... [--wait [--timeout-seconds <1..86400>]]` | `{runId, workspaceId, status, assignmentId, assignmentStatus, dispatchedTo, workerId, requestedWorkerId}`. Without `--wait` the run is just queued: `dispatchedTo` and `workerId` stay null until a worker claims it, even for a run pinned with `--worker` (that is `requestedWorkerId`). With `--wait`, the final state plus `exitCode`, `durationMs`, `summary`, `error` and `completedAt`, or `timedOut: true` |
+| `runs --workspace <ws> [--limit <1..100>] [--status <status>]` | `{"runs":[...], totalRuns, activeRuns, failedRuns}`, newest first (default 20) |
+| `status --workspace <ws> --run <run id> [--logs [--log-file <key>]]` | `{run, worker, steps, events}`: the run (status, assignment status, worker, inputs, result, error), its worker's status and last heartbeat, a step summary, and the last 20 run events. `--logs` adds `logs` with the tail (256 KiB) of `runner.log`, or of `--log-file` such as `<step>/agent.log`, and the run's other log keys |
+| `cancel --workspace <ws> --run <run id>` | `{runId, status: "cancelled"}`, as the dashboard's cancel |
+| `workers --workspace <ws>` | `{"workers":[...]}` as `GET /api/v1/workers` (status `online`, `offline`, `pending` or `revoked`) |
+| `flows --workspace <ws>` | The workspace's saved flows, for `run --flow` |
+
+A run is created by the same `FlowsStore.createRun` as
+`POST /api/v1/workflows/run`, with trigger `operator` and no creating user
+(`createdBy` is null; `workflow_runs.created_by` is nullable, so no
+`--as-email` is needed). The command only queues the run; the API process
+builds the assignment payload when a worker claims it, so workspace env vars,
+integration tokens (through `SELFHOST_INTERNAL_TOKEN`, which only the API
+needs), subscription logins and the run's Relayfile credential are delivered
+exactly as for a dashboard run. A file's extension picks the file type (stdin
+defaults to yaml). `--worker` takes an active worker's id, else its exact name.
+`--input` values are strings recorded on the run as the API records `inputs`;
+the assignment payload does not carry run inputs today (for dashboard runs
+either), so a workflow cannot read them yet, and the command logs
+`flows_operator.inputs_recorded_only` when they are given. They are stored and
+shown in plain text: never pass a secret, and the command accepts no env
+secrets. `run` warns on stderr when no online worker can claim the run (it then
+waits in the queue until `SELFHOST_FLOWS_QUEUE_WAIT_MS` passes) and refuses
+when `SELFHOST_FEATURES` leaves out `flows`. `run --wait` polls every two
+seconds and, like the dashboard's run list, expires queue entries past their
+deadline and fails work whose worker disappeared; a timeout leaves the run
+going. `runs`, `workers` and `status` do the same before reading. That upkeep
+is installation-wide, as the API's is; while `flows` is not selected the
+commands skip it and only read. Every command is scoped
+to the resolved workspace: another workspace's run is not found.
+
+Logs go to stderr as JSON lines with ids, names and statuses, never a secret,
+and stdout carries one JSON document. Run records show `hasEnvSecrets`, never
+env values; `status --logs` prints what the run itself logged, as the dashboard
+does. Exit 0 on success (for `run --wait`, the run completed), 1 when the
+workspace, run, flow or worker is not found or a waited run failed or was
+cancelled, 2 for a usage, configuration or unexpected error (database errors
+report their code only), 3 when `run --wait` timed out.
 
 `--base-url` may be the bare origin or `<origin>/cloud`; both route to the same
 handlers. Protocol summary:

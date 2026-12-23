@@ -62,7 +62,13 @@ Aliases below illustrate the opaque IDs emitted by the Control database.
 - IDs are opaque. Explicit workspace enrollment requires current Control organization
   membership. Group assignment requires a member and a live group in the same
   workspace. Revoking organization membership deletes enrollment and assignments.
-  Rejoining requires explicit enrollment. Retiring a group removes its assignments
+  Rejoining requires explicit enrollment. A guest is never a directory member, so
+  never reads a session through a group: a role change to or from `guest` removes
+  the person from the directory of every workspace of the organization in the
+  membership transaction (a guest made a member again is re-added explicitly or by
+  team sync), group writes refuse guests, and a snapshot or team sync that finds a
+  guest's row deletes it first. That delete advances the version, so one version
+  never has two contents. Retiring a group removes its assignments
   and publishes its ID with state `tombstoned` in subsequent snapshots. Creating another group allocates a new ID. Organization
   teams, agent aliases and display names supply no authority.
 - A snapshot is usable only for its workspace and for

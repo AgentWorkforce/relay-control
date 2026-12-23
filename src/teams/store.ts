@@ -4,8 +4,11 @@ import type { Database, SqlExecutor } from "../database.js";
 
 /**
  * Organization teams (docs/teams.md): flat, organization-level groups. A
- * person has at most one current team per organization; an assignment is a
- * window [starts_at, ends_at). Assign, unassign and member removal hold the
+ * person has at most one current (primary) team per organization; an
+ * assignment is a window [starts_at, ends_at). For session access only, a
+ * person may also be an extra member of more teams
+ * (organization_team_access_members, docs/team-scoped-sessions.md); usage
+ * reporting keeps reading the primary team. Assign, unassign and member removal hold the
  * person's membership row lock (removal deletes that row), so one person's
  * windows in one organization never overlap. Assign and unassign hold the team
  * row lock shared; archive holds it exclusively and locks each open window row
@@ -276,7 +279,7 @@ export class OrganizationTeams {
       const member = UUID.test(userId)
         ? (await tx.query(
           `SELECT user_id FROM organization_memberships
-            WHERE organization_id = $1 AND user_id = $2 FOR UPDATE`,
+            WHERE organization_id = $1 AND user_id = $2 AND role <> 'guest' FOR UPDATE`,
           [organizationId, userId],
         )).rows.length > 0
         : false;
@@ -306,6 +309,75 @@ export class OrganizationTeams {
         previousTeamId: open?.team_id ?? null,
       };
     });
+  }
+
+  /**
+   * Adds a current non-guest member to a live team for session access only. Their primary team (the open
+   * assignment window, which usage reads) is unchanged. Already in it, primary or extra: nothing is written.
+   */
+  async addAccessMember(input: { organizationId: string; teamId: string; userId: string; actor: AuditActor }): Promise<{ added: boolean }> {
+    if (!UUID.test(input.teamId)) throw teamNotFound();
+    const { organizationId, teamId, userId } = input;
+    return this.database.transaction(async (tx) => {
+      const member = UUID.test(userId)
+        ? (await tx.query(
+          `SELECT user_id FROM organization_memberships
+            WHERE organization_id = $1 AND user_id = $2 AND role <> 'guest' FOR UPDATE`,
+          [organizationId, userId],
+        )).rows.length > 0
+        : false;
+      const team = (await tx.query<{ archived_at: Date | string | null }>(
+        `SELECT archived_at FROM organization_teams WHERE id = $1 AND organization_id = $2 FOR SHARE`,
+        [teamId, organizationId],
+      )).rows[0];
+      if (!team) throw teamNotFound();
+      if (!member) throw new TeamsError(404, "membership_not_found", "This person is not a member of the organization");
+      if (team.archived_at !== null) throw teamArchived();
+      const open = await lockOpenWindow(tx, organizationId, userId);
+      if (open?.team_id === teamId) return { added: false };
+      const inserted = await tx.query(
+        `INSERT INTO organization_team_access_members (organization_id, team_id, user_id)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING user_id`,
+        [organizationId, teamId, userId],
+      );
+      if (inserted.rows.length === 0) return { added: false };
+      await recordAudit(tx, { organizationId, actor: input.actor, action: "team.access_member.add", target: `${userId} team=${teamId}` });
+      return { added: true };
+    });
+  }
+
+  /** Removes an extra access membership; false (nothing written) when there is none. The primary team is untouched. */
+  async removeAccessMember(input: { organizationId: string; teamId: string; userId: string; actor: AuditActor }): Promise<boolean> {
+    if (!UUID.test(input.teamId)) throw teamNotFound();
+    if (!UUID.test(input.userId)) return false;
+    return this.database.transaction(async (tx) => {
+      // The membership row first, as every team writer takes it: a new session's default-audience
+      // decision (audience-decision.ts) holds it FOR SHARE, so it waits for this removal to commit.
+      await tx.query(
+        "SELECT user_id FROM organization_memberships WHERE organization_id = $1 AND user_id = $2 FOR UPDATE",
+        [input.organizationId, input.userId],
+      );
+      const removed = await tx.query(
+        `DELETE FROM organization_team_access_members
+          WHERE organization_id = $1 AND team_id = $2 AND user_id = $3 RETURNING user_id`,
+        [input.organizationId, input.teamId, input.userId],
+      );
+      if (removed.rows.length === 0) return false;
+      await recordAudit(tx, { organizationId: input.organizationId, actor: input.actor, action: "team.access_member.remove", target: `${input.userId} team=${input.teamId}` });
+      return true;
+    });
+  }
+
+  /** Extra access members of a team, by user id. */
+  async accessMembers(organizationId: string, teamId: string): Promise<string[]> {
+    if (!UUID.test(teamId)) throw teamNotFound();
+    const { rows } = await this.database.query<{ user_id: string }>(
+      `SELECT x.user_id FROM organization_team_access_members x
+         JOIN organization_teams t ON t.id = x.team_id AND t.organization_id = x.organization_id
+        WHERE x.organization_id = $1 AND x.team_id = $2 ORDER BY x.user_id`,
+      [organizationId, teamId],
+    );
+    return rows.map((row) => row.user_id);
   }
 
   /** Closes the person's window in this team; false (nothing written) when they are not in it. */

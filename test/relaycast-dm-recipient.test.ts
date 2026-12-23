@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { z } from "zod";
-import { createRelaycastClient, RelaycastCallError } from "../src/messaging/relaycast.js";
+import { addressAgentNames, addressNamesAgent, createRelaycastClient, PERSON_AGENT_KIND, RelaycastCallError } from "../src/messaging/relaycast.js";
 
 // Relaycast's direct-message endpoint selects exactly one recipient. An address
 // binds the machine too; it must never be downgraded to a same-name agent.
@@ -52,4 +52,34 @@ test("a rejected or invalid address never retries by name or changes caller cred
   await assert.rejects(f.client.sendDirectMessage({ token: "fixture-actor", to: "builder", address: "", text: "refuse", idempotencyKey: "stable-invalid-key" }), (error: unknown) => error instanceof RelaycastCallError && error.status === 400);
   assert.equal(f.calls.length, 1);
   assert.deepEqual(f.calls[0]?.body, { address: "", text: "refuse" });
+});
+
+// Relaycast engine 15 sends a person agent's messages as <person>@<device id>,
+// or <person>@direct for an unknown device, and resolves any machine part to
+// the person (engine address.ts machineMatches). Other agents match exactly.
+test("an address names a person agent on any machine and any other agent only at its roster address", () => {
+  const person = { name: "pat", kind: PERSON_AGENT_KIND, address: "pat@node-1" };
+  for (const target of ["pat@node-1", "pat@dev_7f3a91c2", "pat@direct", "pat@web"]) {
+    assert.equal(addressNamesAgent(person, target), true, target);
+  }
+  for (const target of ["pat@", "pat", "@direct", "Pat@direct", "pa@direct", "other@direct"]) {
+    assert.equal(addressNamesAgent(person, target), false, target);
+  }
+  // A person with no node has no address and nothing to deliver to.
+  assert.equal(addressNamesAgent({ ...person, address: null }, "pat@direct"), false);
+  const agent = { name: "builder", kind: "agent", address: "builder@machine-a" };
+  assert.equal(addressNamesAgent(agent, "builder@machine-a"), true);
+  for (const target of ["builder@machine-b", "builder@direct", "builder@dev_7f3a91c2"]) {
+    assert.equal(addressNamesAgent(agent, target), false, target);
+  }
+});
+
+test("every agent@machine reading of an address is a candidate, as the engine splits it", () => {
+  assert.deepEqual(addressAgentNames("pat@dev_1"), ["pat"]);
+  assert.deepEqual(addressAgentNames("pat@home@direct"), ["pat", "pat@home"]);
+  assert.deepEqual(addressAgentNames("@pat@"), []);
+  assert.deepEqual(addressAgentNames("pat"), []);
+  // A person named by an earlier reading matches through the rest as its machine.
+  assert.equal(addressNamesAgent({ name: "pat", kind: PERSON_AGENT_KIND, address: "pat@node-1" }, "pat@home@direct"), true);
+  assert.equal(addressNamesAgent({ name: "pat@home", kind: PERSON_AGENT_KIND, address: "pat@home@node-1" }, "pat@home@direct"), true);
 });

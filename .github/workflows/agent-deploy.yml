@@ -24,7 +24,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # Deploys run on GitHub-hosted runners only; CI_LINUX_RUNNER is for secret-free test jobs.
+    runs-on: ubuntu-latest
     concurrency:
       group: layered-control-agent-deploy
       cancel-in-progress: false

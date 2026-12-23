@@ -10,6 +10,12 @@ import type { Principal } from "../../store.js";
 import type { TenancyMode } from "../../tenancy.js";
 import type { createMcpOAuthProtocol } from "./protocol.js";
 
+export type PersonalSignInColumn = boolean | ((executor: Pick<SqlExecutor, "query">) => Promise<boolean>);
+export async function personalSignInColumnAvailable(option: PersonalSignInColumn | undefined,
+  executor: Pick<SqlExecutor, "query">): Promise<boolean> {
+  return typeof option === "function" ? option(executor) : option !== false;
+}
+
 export const MCP_OAUTH_ACCESS_PREFIX = "mcp_at_";
 export const MCP_OAUTH_REFRESH_PREFIX = "mcp_rt_";
 const ACCESS_TTL_MS = 60 * 60 * 1_000;
@@ -55,14 +61,15 @@ function record(row: SessionRow): McpOAuthSessionRecord {
 export class McpOAuthSessions {
   constructor(readonly database: Database, readonly options: {
     protocol: ReturnType<typeof createMcpOAuthProtocol>; tenancyMode: TenancyMode; now?: () => Date;
+    personalSignInColumn?: PersonalSignInColumn;
   }) {}
 
   private now(): Date { return (this.options.now ?? (() => new Date()))(); }
 
   /** Caller owns the consent/redemption transaction and its user->org locks. */
-  async issue(tx: SqlExecutor, input: McpOAuthSessionOwner & { scopes: readonly string[] }): Promise<McpOAuthIssuedPair> {
+  async issue(tx: SqlExecutor, input: McpOAuthSessionOwner & { scopes: readonly string[]; personalSignIn?: boolean }): Promise<McpOAuthIssuedPair> {
     const context = await tx.query<{ scopes: string[] }>(`SELECT g.scopes FROM mcp_oauth_grants g
-      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id
+      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.role <> 'guest'
       JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
       WHERE g.id=$1 AND g.token_family_id=$2 AND g.user_id=$3 AND g.organization_id=$4 AND g.workspace_id=$5
         AND g.revoked_at IS NULL AND ($6::text='multi' OR NOT EXISTS
@@ -77,17 +84,19 @@ export class McpOAuthSessions {
   }
 
   /** The only session INSERT. A child row (parentSessionId set) is a stable-refresh access sibling of a root session. */
-  private async insert(tx: SqlExecutor, owner: McpOAuthSessionOwner, scopes: string[], createdAt: Date, refreshExpires: Date,
+  private async insert(tx: SqlExecutor, owner: McpOAuthSessionOwner & { personalSignIn?: boolean }, scopes: string[], createdAt: Date, refreshExpires: Date,
     parentSessionId: string | null): Promise<McpOAuthIssuedPair> {
     const sessionId = randomUUID();
     const accessToken = opaqueToken(MCP_OAUTH_ACCESS_PREFIX), refreshToken = opaqueToken(MCP_OAUTH_REFRESH_PREFIX);
     const accessExpires = new Date(createdAt.getTime()+ACCESS_TTL_MS);
+    const personalColumn = await personalSignInColumnAvailable(this.options.personalSignInColumn, tx);
     await tx.query(`INSERT INTO mcp_oauth_sessions
       (id,grant_id,token_family_id,user_id,organization_id,workspace_id,scopes,access_token_hash,refresh_token_hash,
-       access_token_expires_at,refresh_token_expires_at,created_at,updated_at,parent_session_id)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13)`,
+       access_token_expires_at,refresh_token_expires_at,created_at,updated_at,parent_session_id${personalColumn ? ",personal_sign_in" : ""})
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13${personalColumn ? ",$14" : ""})`,
     [sessionId,owner.grantId,owner.tokenFamilyId,owner.userId,owner.organizationId,owner.workspaceId,scopes,
-      hashSecret(accessToken),hashSecret(refreshToken),accessExpires,refreshExpires,createdAt,parentSessionId]);
+      hashSecret(accessToken),hashSecret(refreshToken),accessExpires,refreshExpires,createdAt,parentSessionId,
+      ...(personalColumn ? [owner.personalSignIn === true] : [])]);
     return { sessionId,tokenFamilyId:owner.tokenFamilyId,accessToken,refreshToken,
       accessTokenExpiresAt:accessExpires.toISOString(),refreshTokenExpiresAt:refreshExpires.toISOString(),scopes };
   }
@@ -119,7 +128,7 @@ export class McpOAuthSessions {
       WHERE s.refresh_token_hash=$1 AND prior.id=s.id AND s.parent_session_id IS NULL AND s.revoked_at IS NULL AND s.refresh_token_expires_at>$6
         AND s.grant_id=$7 AND s.token_family_id=$8 AND s.user_id=$9 AND s.organization_id=$10 AND s.workspace_id=$11
         AND g.id=s.grant_id AND g.revoked_at IS NULL
-        AND m.organization_id=s.organization_id AND m.user_id=s.user_id
+        AND m.organization_id=s.organization_id AND m.user_id=s.user_id AND m.role<>'guest'
         AND w.id=s.workspace_id AND w.organization_id=s.organization_id
         AND ($12::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))
       RETURNING s.id,s.scopes,prior.refresh_token_expires_at AS retired_expires_at`,[refreshTokenHash,hashSecret(accessToken),
@@ -150,7 +159,7 @@ export class McpOAuthSessions {
         AND s.refresh_token_expires_at>$5
         AND s.grant_id=$6 AND s.token_family_id=$7 AND s.user_id=$8 AND s.organization_id=$9 AND s.workspace_id=$10
         AND g.id=s.grant_id AND g.revoked_at IS NULL
-        AND m.organization_id=s.organization_id AND m.user_id=s.user_id
+        AND m.organization_id=s.organization_id AND m.user_id=s.user_id AND m.role<>'guest'
         AND w.id=s.workspace_id AND w.organization_id=s.organization_id
         AND ($11::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))
       RETURNING s.id,s.scopes,s.access_token_expires_at,s.refresh_token_expires_at`,[successorHash,hashSecret(accessToken),
@@ -175,22 +184,24 @@ export class McpOAuthSessions {
   async refreshStable(tx: SqlExecutor, refreshToken: string, expected: McpOAuthSessionOwner): Promise<McpOAuthIssuedPair | null> {
     if (!REFRESH_PATTERN.test(refreshToken)) return null;
     const now = this.now(), refreshExpires = new Date(now.getTime()+REFRESH_TTL_MS);
-    const result = await tx.query<{ id: string; scopes: string[] }>(`UPDATE mcp_oauth_sessions s
+    const personalColumn = await personalSignInColumnAvailable(this.options.personalSignInColumn, tx);
+    const result = await tx.query<{ id: string; scopes: string[]; personal_sign_in: boolean }>(`UPDATE mcp_oauth_sessions s
       SET refresh_token_expires_at=$2,last_refreshed_at=$3,updated_at=$3
       FROM mcp_oauth_grants g,organization_memberships m,workspaces w
       WHERE s.refresh_token_hash=$1 AND s.parent_session_id IS NULL AND s.revoked_at IS NULL AND s.refresh_token_expires_at>$3
         AND s.grant_id=$4 AND s.token_family_id=$5 AND s.user_id=$6 AND s.organization_id=$7 AND s.workspace_id=$8
         AND g.id=s.grant_id AND g.revoked_at IS NULL
-        AND m.organization_id=s.organization_id AND m.user_id=s.user_id
+        AND m.organization_id=s.organization_id AND m.user_id=s.user_id AND m.role<>'guest'
         AND w.id=s.workspace_id AND w.organization_id=s.organization_id
         AND ($9::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))
-      RETURNING s.id,s.scopes`,[hashSecret(refreshToken),refreshExpires,now,
+      RETURNING s.id,s.scopes${personalColumn ? ",s.personal_sign_in" : ""}`,[hashSecret(refreshToken),refreshExpires,now,
       expected.grantId,expected.tokenFamilyId,expected.userId,expected.organizationId,expected.workspaceId,this.options.tenancyMode]);
     const anchor = result.rows[0];
     if (!anchor) return null;
     await tx.query(`DELETE FROM mcp_oauth_sessions s WHERE s.parent_session_id=$1 AND s.refresh_token_expires_at<=$2
         AND NOT EXISTS (SELECT 1 FROM mcp_oauth_authorization_codes c WHERE c.issued_session_id=s.id)`,[anchor.id,now]);
-    const child = await this.insert(tx, expected, anchor.scopes, now, new Date(now.getTime()+ACCESS_TTL_MS), anchor.id);
+    const child = await this.insert(tx, { ...expected, personalSignIn: anchor.personal_sign_in }, anchor.scopes,
+      now, new Date(now.getTime()+ACCESS_TTL_MS), anchor.id);
     return { ...child,refreshToken,refreshTokenExpiresAt:refreshExpires.toISOString() };
   }
 
@@ -218,12 +229,13 @@ export class McpOAuthSessions {
     const result = await this.database.query<SessionRow & {
       email: string; user_name: string; organization_name: string; workspace_name: string; role: Principal["role"];
       agent_name: string; agent_remote_id: string | null; owner_inbox_read: boolean; current_pair_used_at: Date | string | null;
+      personal_sign_in: boolean;
     }>(`SELECT s.*,g.scopes AS grant_scopes,g.resource,g.client_id,g.revoked_at AS grant_revoked_at,
         g.agent_name,g.agent_remote_id,g.owner_inbox_read,u.email,u.name AS user_name,o.name AS organization_name,w.name AS workspace_name,m.role
       FROM mcp_oauth_sessions s JOIN mcp_oauth_grants g ON g.id=s.grant_id
       JOIN users u ON u.id=s.user_id JOIN organizations o ON o.id=s.organization_id
       JOIN workspaces w ON w.id=s.workspace_id AND w.organization_id=s.organization_id
-      JOIN organization_memberships m ON m.organization_id=s.organization_id AND m.user_id=s.user_id
+      JOIN organization_memberships m ON m.organization_id=s.organization_id AND m.user_id=s.user_id AND m.role <> 'guest'
       WHERE s.access_token_hash=$1 AND s.revoked_at IS NULL AND s.access_token_expires_at>$2
         AND g.revoked_at IS NULL AND g.resource=$3
         AND ($4::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))`,
@@ -241,7 +253,8 @@ export class McpOAuthSessions {
       sessionId:row.id,tokenFamilyId:row.token_family_id,userId:row.user_id,email:row.email,name:row.user_name,
       organizationId:row.organization_id,organizationName:row.organization_name,workspaceId:row.workspace_id,
       workspaceName:row.workspace_name,role:row.role,scopes,
-      pendingHandoff:false,handoff:false,
+      pendingHandoff:false,handoff:false,personalSignIn:row.personal_sign_in === true,
+      nonPersonalSignIn:row.personal_sign_in !== true,
     },grantId:row.grant_id,clientId:row.client_id,resource:row.resource,agentName:row.agent_name,agentRemoteId:row.agent_remote_id, ...(row.owner_inbox_read ? { ownerInboxRead: true } : {}) };
   }
 }

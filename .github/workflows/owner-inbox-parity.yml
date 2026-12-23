@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: AgentWorkforce/cloud
-          ref: ce22e62afe9998dba4c2c1cc8848b213592dd3d3
+          ref: 99f7a2bfbb19e665b17ef7eecd463c5aa21ea395
           token: ${{ steps.peer.outputs.token || github.token }}
           path: peer
       - name: Compare the canonical executable contract
@@ -56,20 +56,48 @@ jobs:
           cmp current/contracts/owner-inbox/v1/suite.mjs canonical/contracts/owner-inbox/v1/suite.mjs
           cmp current/contracts/owner-inbox/v1/source.json peer/contracts/owner-inbox/v1/source.json
           cmp current/contracts/owner-inbox/v1/suite.mjs peer/contracts/owner-inbox/v1/suite.mjs
+          # The portable Task Ledger module is one implementation with two thin adapters.
+          if [ "$GITHUB_REPOSITORY" = AgentWorkforce/cloud ]; then control=peer; cloud=current; else control=current; cloud=peer; fi
+          # Byte-identical except relative import specifiers: Control runs as Node ESM and needs "./engine.js";
+          # Cloud's Next.js bundlers (Turbopack has no extensionAlias) need the extensionless "./engine".
+          norm() { sed -E 's#(from "\.\.?/[^"]+)\.js"#\1"#g' "$1"; }
+          cmp <(norm "$control/src/human-inbox/task-ledger.ts") <(norm "$cloud/packages/web/lib/human-inbox/task-ledger.ts")
+          # Structured question choices (validation, selection and its confirmation digest) are one portable module too.
+          cmp <(norm "$control/src/human-inbox/choices.ts") <(norm "$cloud/packages/web/lib/human-inbox/choices.ts")
           node -e 'const fs=require("fs"),cp=require("child_process"),crypto=require("crypto"); const head=p=>cp.execFileSync("git",["-C",p,"rev-parse","HEAD"],{encoding:"utf8"}).trim(); fs.writeFileSync("owner-inbox-parity.json",JSON.stringify({repository:process.env.GITHUB_REPOSITORY,current_head:head("current"),peer_head:head("peer"),suite_sha256:crypto.createHash("sha256").update(fs.readFileSync("current/contracts/owner-inbox/v1/suite.mjs")).digest("hex")},null,2))'
+      - name: Select the Control contract runtime
+        id: control_runtime
+        shell: bash
+        run: |
+          cd "$CONTROL_DIR"
+          node <<'NODE'
+          const fs = require("node:fs");
+          const engine = JSON.parse(fs.readFileSync("package.json")).engines.node;
+          const locked = JSON.parse(fs.readFileSync("package-lock.json")).packages[""].engines.node;
+          if (engine !== locked || ![">=22", ">=24.5.0"].includes(engine)) throw Error("Unsupported Control engine");
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, "use24=" + (engine === ">=24.5.0") + "\n");
+          NODE
+      - uses: actions/setup-node@v4
+        if: steps.control_runtime.outputs.use24 == 'true'
+        with:
+          node-version: '>=24.5.0 <25'
       - name: Control contract against actual storage
         shell: bash
         run: |
           cd "$CONTROL_DIR"
           npm ci --ignore-scripts --no-audit --no-fund
-          node --import tsx --test --test-concurrency=1 test/owner-inbox-contract.test.ts test/owner-inbox-http.test.ts test/owner-inbox-delivery.test.ts
+          node --import tsx --test --test-concurrency=1 test/owner-inbox-contract.test.ts test/owner-inbox-http.test.ts test/owner-inbox-delivery.test.ts test/owner-inbox-task-ledger.test.ts
+      - uses: actions/setup-node@v4
+        if: steps.control_runtime.outputs.use24 == 'true'
+        with:
+          node-version: 22
       - name: Cloud contract against actual storage
         shell: bash
         run: |
           cd "$CLOUD_DIR"
           npm ci --no-audit --no-fund
           npm run build:core
-          npx vitest run --maxWorkers=1 --no-file-parallelism packages/web/lib/human-inbox/contract.pglite.test.ts packages/web/lib/human-inbox/http.pglite.test.ts packages/web/lib/human-inbox/delivery.pglite.test.ts
+          npx vitest run --maxWorkers=1 --no-file-parallelism packages/web/lib/human-inbox/contract.pglite.test.ts packages/web/lib/human-inbox/http.pglite.test.ts packages/web/lib/human-inbox/delivery.pglite.test.ts packages/web/lib/human-inbox/task-ledger.pglite.test.ts
       - uses: actions/upload-artifact@v4
         with:
           name: owner-inbox-parity-${{ github.run_id }}

@@ -38,7 +38,7 @@ test("unsupported and invisible receipts remain unconfirmed; authorization and o
 });
 
 test("malformed or mismatched receipt data cannot produce a confirmation", async () => {
-  for (const data of [{ message_id: "other", deliveries: [] }, { message_id: "123", deliveries: [{ id: "1", agent_id: "2", status: "acked", state: "read" }] },
+  for (const data of [{ message_id: "other", deliveries: [] }, { message_id: "123", deliveries: [{ id: "1", agent_id: "2", status: "acked", state: 42 }] },
     { message_id: "123", deliveries: [{ id: "1", agent_id: "2", status: "delivered", state: ["delivered"] }] }]) {
     const client = createRelaycastClient({ internalOrigin: "https://cast.example.test", fetchImpl: async () => Response.json({ ok: true, data }) });
     await assert.rejects(client.getMessageDeliveries("actor", "123"), RelaycastCallError);
@@ -51,4 +51,57 @@ test("receipt errors never echo provider credentials or private URLs", async () 
   const data = await client.getMessageDeliveries("actor", "123");
   assert.equal(JSON.stringify(data).includes("secret-token"), false);
   assert.equal(JSON.stringify(data).includes("private.example.test"), false);
+});
+
+import { receiptSummary } from "../src/messaging/delivery-status.js";
+
+test("sender status and DM send bind explicit consumption to the same message, delivery and recipient", async () => {
+  const accepted = "2026-12-16T01:00:00Z";
+  const read = "2026-12-16T01:01:00Z";
+  const evidence = { message_id: "123", delivery_id: "456", recipient_agent_id: "789", evidence_id: "e",
+    adapter: "private-adapter", session_id: "private-session", turn_id: "private-turn", consume_turn_id: "private-consume",
+    source_at: accepted, source_authority: "private-source",
+    observed_at: read, recorded_at: read, kind: "explicit_consume", extra: "withheld" };
+  for (const consume of [evidence, undefined, { ...evidence, message_id: "other" }, { ...evidence, delivery_id: "other" },
+    { ...evidence, session_id: "" }, { ...evidence, consume_turn_id: 42 }, { ...evidence, source_authority: null },
+    { ...evidence, recipient_agent_id: "other" }, { ...evidence, kind: "native_accepted" }, { ...evidence, recorded_at: "bad" }]) {
+    const delivery = { id: "456", agent_id: "789", status: "acked", state: "consumed", accepted_at: accepted,
+      read_at: read, acked_at: read, settlement: { ...evidence, kind: "native_accepted", recorded_at: accepted }, explicit_consume: consume };
+    const client = createRelaycastClient({ internalOrigin: "https://cast.example.test", fetchImpl: async url =>
+      Response.json({ ok: true, data: String(url).endsWith("/dm") ? { conversation_id: "c", message: { id: "123" }, delivery }
+        : String(url).endsWith("/replies") ? { id: "123", conversation_id: "c", delivery }
+        : { message_id: "123", deliveries: [delivery] } }) });
+    const [status] = (await client.getMessageDeliveries("sender", "123"))!;
+    assert.deepEqual(status?.settlement, { kind: "native_accepted", recorded_at: accepted });
+    const sent = await client.sendDirectMessage({ token: "sender", recipientId: "789", to: "receiver", text: "test", idempotencyKey: "key" });
+    const reply = await client.replyToMessage({ token: "sender", recipientId: "789", parentId: "100", text: "reply", idempotencyKey: "reply-key" });
+    for (const row of [sent.delivery, reply.delivery, status]) {
+      assert.deepEqual(row?.explicit_consume, consume === evidence ? { kind: "explicit_consume", recorded_at: read }
+        : consume === undefined ? undefined : null);
+      assert.doesNotMatch(JSON.stringify(row ?? null), /private-|session_id|turn_id|source_authority|evidence_id|adapter/);
+      assert.deepEqual(receiptSummary(row), { deliveredAt: accepted, readAt: consume === evidence ? read : null,
+        readStatus: consume === evidence ? "read" : "unknown" });
+      assert.equal(JSON.stringify(row ?? null).includes("withheld"), false);
+    }
+  }
+  assert.deepEqual(receiptSummary(null), { deliveredAt: null, readAt: null, readStatus: "unknown" });
+});
+
+test("legacy and unknown states preserve acceptance but never imply Read or issue writes", async () => {
+  const accepted = "2026-12-16T01:00:00Z";
+  const calls: string[] = [];
+  const client = createRelaycastClient({ internalOrigin: "https://cast.example.test", fetchImpl: async (url, init) => {
+    calls.push(String(init?.method) + " " + new URL(String(url)).pathname);
+    return Response.json({ ok: true, data: { message_id: "123",
+      deliveries: [undefined, null, "read"].map((state, i) => ({
+        id: String(i), agent_id: "789", status: "acked", state, accepted_at: accepted, read_at: accepted,
+      })) } });
+  } });
+  const rows = await client.getMessageDeliveries("sender", "123");
+  assert.equal(rows?.length, 3);
+  for (const row of rows ?? []) {
+    assert.equal(row.state, null);
+    assert.deepEqual(receiptSummary(row), { deliveredAt: accepted, readAt: null, readStatus: "unknown" });
+  }
+  assert.deepEqual(calls, ["GET /v1/messages/123/deliveries"]);
 });

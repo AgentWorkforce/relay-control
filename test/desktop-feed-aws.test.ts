@@ -232,7 +232,7 @@ test("feed config: off unless both signer and storage are set", () => {
   }), /not NODE_ENV=production/);
   assert.throws(() => loadDesktopFeedConfig({ SELFHOST_DESKTOP_FEED_STORAGE: "memory" }), /set together/);
   assert.deepEqual(loadDesktopFeedConfig({ SELFHOST_DESKTOP_FEED_SIGNER: "memory", SELFHOST_DESKTOP_FEED_STORAGE: "memory" }), {
-    signer: { kind: "memory", label: "dev" }, storage: { kind: "memory" }, publisherTokenHashes: {},
+    signer: { kind: "memory", label: "dev" }, storage: { kind: "memory" }, publisherTokenHashes: {}, siteProfiles: {},
   });
   const hash = "a".repeat(64);
   assert.deepEqual(loadDesktopFeedConfig({
@@ -246,6 +246,7 @@ test("feed config: off unless both signer and storage are set", () => {
     signer: { kind: "awskms", region: "eu-west-2", label: "k1", keyAliases: ALIASES },
     storage: { kind: "s3", bucket: "feed-bucket", region: "eu-west-2", prefix: "desktop-feed" },
     publisherTokenHashes: { acme: [hash] },
+    siteProfiles: {},
   });
   const kmsEnv = {
     SELFHOST_DESKTOP_FEED_SIGNER: "awskms", SELFHOST_DESKTOP_FEED_STORAGE: "memory", SELFHOST_DESKTOP_FEED_KMS_REGION: "eu-west-2",
@@ -265,6 +266,29 @@ test("feed config: off unless both signer and storage are set", () => {
     ...kmsEnv, SELFHOST_DESKTOP_FEED_KMS_KEY_ALIASES: ALIASES_JSON, SELFHOST_DESKTOP_FEED_STORAGE: "s3", SELFHOST_DESKTOP_FEED_S3_BUCKET: "dotted.bucket",
   }), /without dots/);
   assert.throws(() => loadDesktopFeedConfig({ SELFHOST_DESKTOP_FEED_SIGNER: "local", SELFHOST_DESKTOP_FEED_STORAGE: "memory" }), /awskms, file or memory/);
+});
+
+test("feed config: SELFHOST_DESKTOP_FEED_SITE_PROFILES pins each profile id to an owning organization", () => {
+  const base = { SELFHOST_DESKTOP_FEED_SIGNER: "memory", SELFHOST_DESKTOP_FEED_STORAGE: "memory" };
+  const sites = (value: string | undefined) => loadDesktopFeedConfig({ ...base, SELFHOST_DESKTOP_FEED_SITE_PROFILES: value })?.siteProfiles;
+  const org = "0b6f6d0e-6a55-4d1c-9a0e-3f1f2e6d7c8a";
+  const org2 = "1c7a7e1f-7b66-4e2d-8b1f-4a2a3f7e8d9b";
+  assert.deepEqual(sites(undefined), {});
+  assert.deepEqual(sites(""), {});
+  assert.deepEqual(sites("   "), {});
+  assert.deepEqual(sites(`acme:${org}`), { acme: org });
+  assert.deepEqual(sites(` acme:${org.toUpperCase()} , site2:${org2},acme:${org} `), { acme: org, site2: org2 });
+  const message = /SELFHOST_DESKTOP_FEED_SITE_PROFILES must be a comma list of <profileId>:<ownerOrgId>/;
+  for (const bad of [
+    "acme", `Acme:${org}`, `acme:${org},`, `,acme:${org}`, `acme:not-a-uuid`, `ac-me:${org}`, `${"a".repeat(33)}:${org}`,
+    `acme:${org}:x`, `:${org}`, "acme:",
+  ]) {
+    assert.throws(() => sites(bad), message, JSON.stringify(bad));
+  }
+  assert.throws(() => sites(`acme:${org},acme:${org2}`), /pins one profile id to two organizations/);
+  // Errors name the variable, never the value.
+  assert.throws(() => sites("Secretish:value"), (error: Error) => !error.message.includes("Secretish"));
+  assert.throws(() => sites(`acme:${org},acme:${org2}`), (error: Error) => !error.message.includes(org2) && !error.message.includes("acme:"));
 });
 
 test("S3 storage: copy is server-side, encrypted, and sees an error inside a 200", async (t) => {
