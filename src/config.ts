@@ -116,6 +116,13 @@ export type SelfhostConfig = {
    * mint/refresh bodies. Default off; enable only after the read API accepts it.
    */
   sessionReadMintIncludeRole?: boolean;
+  /**
+   * SELFHOST_SESSION_READ_TIMEOUT_MS: deadline in ms for each session read
+   * proxied to the read API (GET and POST reads and session access calls),
+   * 1000 to 58000, default 15000. Not used for read token mints or live streams.
+   * Absent means 15000.
+   */
+  sessionReadTimeoutMs?: number;
   /** SESSION_SEARCH_AGENT_TOKENS: read `@name` tokens in search text as agent filters. Default off. */
   sessionSearchAgentTokens?: boolean;
   /** The read API's public origin (equal to sessionReadApi.publicUrl). */
@@ -694,6 +701,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     sessionReadPointSummaryWorkspace: loadSessionReadPointSummaryWorkspace(env),
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
+    sessionReadTimeoutMs: loadSessionReadTimeoutMs(env),
     ...introspection,
     shepherdHistoryRequiresMTLS: env.RELAYCONTROL_INTROSPECTION_CLIENT_CA_FILE !== undefined,
     shepherdHistorySecrets: mcpOAuth?.shepherds?.some(binding => binding.historySync)
@@ -753,6 +761,18 @@ function loadSessionSearchAgentTokens(env: Env): boolean {
   if (!value || value === "false") return false;
   if (value !== "true") throw new Error("SESSION_SEARCH_AGENT_TOKENS must be true or false");
   return true;
+}
+
+export const DEFAULT_SESSION_READ_TIMEOUT_MS = 15_000;
+
+function loadSessionReadTimeoutMs(env: Env): number {
+  const raw = env.SELFHOST_SESSION_READ_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_SESSION_READ_TIMEOUT_MS;
+  const value = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isInteger(value) || value < 1_000 || value > 58_000) {
+    throw new Error("SELFHOST_SESSION_READ_TIMEOUT_MS must be an integer from 1000 to 58000");
+  }
+  return value;
 }
 
 function loadSessionReadMintIncludeRole(env: Env): boolean {

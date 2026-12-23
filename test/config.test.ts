@@ -269,6 +269,18 @@ test("the read API mint role is default off and strictly boolean", () => {
   assert.throws(() => loadConfig({ ...completeEnv, SESSION_READ_MINT_INCLUDE_ROLE: "1" }), /SESSION_READ_MINT_INCLUDE_ROLE/);
 });
 
+test("SELFHOST_SESSION_READ_TIMEOUT_MS defaults to 15000 and is bounded to 1000..58000", () => {
+  assert.equal(loadConfig(completeEnv).sessionReadTimeoutMs, 15_000);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_SESSION_READ_TIMEOUT_MS: "50000" }).sessionReadTimeoutMs, 50_000);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_SESSION_READ_TIMEOUT_MS: " 1000 " }).sessionReadTimeoutMs, 1_000);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_SESSION_READ_TIMEOUT_MS: "58000" }).sessionReadTimeoutMs, 58_000);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_SESSION_READ_TIMEOUT_MS: "" }).sessionReadTimeoutMs, 15_000);
+  for (const bad of ["999", "58001", "0", "-1", "1.5", "15s", "1e4", "abc", "0x3a98"]) {
+    assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_SESSION_READ_TIMEOUT_MS: bad }),
+      /SELFHOST_SESSION_READ_TIMEOUT_MS must be an integer from 1000 to 58000/, bad);
+  }
+});
+
 test("the session erase API is default off and requires its full configuration", () => {
   assert.equal(loadConfig(completeEnv).sessionErasureApi, null);
   const eraser = {
