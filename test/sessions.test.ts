@@ -1856,6 +1856,25 @@ test("owner origin lookup uses stored session ID after agent leaves roster and d
   assert.equal(missing.status, 200);
   assert.equal(missing.body.status, "unavailable");
   assert.equal(missing.body.session_url, null);
+
+  // A backend without summaries still links a recorded session; an outage is never read as a missing one.
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ status: 501,
+    body: { error: { code: "unsupported_by_backend", reason: "summary_unqualified" } } }));
+  const linked = await call(env.origin, path, { token: owner });
+  assert.equal(linked.status, 200);
+  assert.deepEqual(linked.body, { status: "available", session_id: "alpha-1", source: "codex",
+    session_url: found.body.session_url, summary: null });
+  const events = "/v1/sessions/alpha-1/events";
+  assert.deepEqual(lastRequest(env.history.requests, entry => entry.path === events)!.query,
+    { source: "codex", limit: "1", workspace: env.alpha });
+  for (const gone of [{ status: 404, body: { error: "missing" } }, { body: { events: [], nextCursor: null } }]) {
+    env.history.overrides.set(events, () => gone);
+    const absent = await call(env.origin, path, { token: owner });
+    assert.equal(absent.status, 200);
+    assert.deepEqual([absent.body.status, absent.body.session_url], ["unavailable", null]);
+  }
+  env.history.overrides.set(events, () => ({ status: 503, body: {} }));
+  assert.equal((await call(env.origin, path, { token: owner })).status, 503);
 });
 
 test("recorded summaries fail closed on missing provenance, tenant attestation and read API errors", async (t) => {

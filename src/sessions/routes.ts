@@ -610,8 +610,19 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     )).rows[0];
     if (!origin) throw ctx.httpError(404, "not_found", "Originating session not found");
     const source = origin.origin_session_kind;
-    const read = await readWorkspaceHistory(ctx.config, identityOf(access, ctx.request),
+    const read = await readHistory(ctx.config, identityOf(access, ctx.request),
       `/v1/sessions/${encodeURIComponent(sessionId)}/summary`, params({ source, kind: "short" }), { allowNotFound: true });
+    if (read.status === "unsupported") {
+      // This backend serves no summaries, which says nothing about the session: its own events do.
+      const events = await readWorkspaceHistory(ctx.config, identityOf(access, ctx.request),
+        `/v1/sessions/${encodeURIComponent(sessionId)}/events`, params({ source, limit: "1" }), { allowNotFound: true });
+      if (events.status === "ok" && !Array.isArray(events.body.events)) throw upstreamShape("RelayHistory returned invalid events");
+      const found = events.status === "ok" && (events.body.events as unknown[]).length > 0;
+      send({ status: found ? "available" : "unavailable", session_id: sessionId, source,
+        session_url: found ? citationPath(sessionId, source) : null, summary: null });
+      return true;
+    }
+    if (read.status === "agent_rejected") throw new AgentFilterRejected(read.code);
     if (read.status === "not_found") {
       send({ status: "unavailable", session_id: sessionId, source, session_url: null, summary: null });
       return true;

@@ -7333,7 +7333,7 @@ paths:
     get:
       operationId: lookupOwnerRequestOriginSession
       tags: [Sessions]
-      description: Owner-only lookup by verified origin session ID, scoped to an owner request in this workspace. Does not depend on the agent roster.
+      description: Owner-only lookup by verified origin session ID, scoped to an owner request in this workspace. Does not depend on the agent roster. When the session backend serves no summaries, a recorded session is still available with a null summary.
       security: [{bearerAuth: []}, {cookieAuth: []}]
       responses:
         "200":
