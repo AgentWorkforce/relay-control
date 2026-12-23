@@ -51,6 +51,10 @@ export type HostedDelivery = {
   created_at: string | null;
 };
 
+// The event worker can request proof metadata keyed by the exact object it
+// received. Never add it to the hosted inbox shape returned to other callers.
+export type WakeConversations = WeakMap<HostedDelivery, string | null>;
+
 export type RelayChannel = { id: string; name: string; topic: string | null; memberCount: number; archived: boolean };
 
 export type ChannelMessage = {
@@ -1044,7 +1048,7 @@ export function createRelaycastClient(input: {
     },
 
     /** Up to 100 unacknowledged deliveries for an agent token. */
-    async readHostedInbox(token: string, signal?: AbortSignal, afterSeq?: number): Promise<HostedDelivery[]> {
+    async readHostedInbox(token: string, signal?: AbortSignal, afterSeq?: number, wake?: WakeConversations): Promise<HostedDelivery[]> {
       const query = afterSeq === undefined ? "limit=100" : `limit=100&after_seq=${afterSeq}`;
       const data = await labeled("read_inbox", () => call("GET", `/v1/deliveries?${query}`, token, undefined, undefined, false, signal));
       if (!Array.isArray(data)) throw new RelaycastCallError(200, "", true);
@@ -1058,7 +1062,7 @@ export function createRelaycastClient(input: {
         if (afterSeq !== undefined && (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= afterSeq)) {
           throw new RelaycastCallError(200, "", true);
         }
-        return [{
+        const itemDelivery: HostedDelivery = {
           ...(afterSeq !== undefined && typeof seq === "number" ? { seq } : {}),
           delivery_id: id,
           message_id: messageId,
@@ -1066,11 +1070,13 @@ export function createRelaycastClient(input: {
           sender_id: text(message?.agent_id),
           text: typeof message?.text === "string" ? message.text : "",
           thread_id: text(message?.thread_id),
-          conversation_id: inboxConversationId(message?.conversation_id, delivery?.conversation_id),
+          conversation_id: text(delivery?.conversation_id),
           reason: text(delivery?.reason),
           channel_id: text(delivery?.channel_id) ?? text(message?.channel_id),
           created_at: text(message?.created_at),
-        }];
+        };
+        wake?.set(itemDelivery, inboxConversationId(message?.conversation_id, delivery?.conversation_id));
+        return [itemDelivery];
       });
     },
 

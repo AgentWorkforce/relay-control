@@ -4,7 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
-- Hosted inbox reads now preserve the DM conversation ID supplied on the Relaycast message, so verified shepherd replies can check the original conversation. Missing or conflicting IDs keep writer replies disabled for that DM.
+- Pinned shepherd DM wakes now preserve the conversation ID supplied on the Relaycast message, so verified replies can check the original conversation. Missing or conflicting IDs keep writer replies disabled for that DM.
 - Staging observers can opt in to a private GitHub summary on the first verified DM wake for `shepherd pr status` or `shepherd run <id>`. The feature defaults off and requires the existing pinned read installation and triage scope. No migration or new send rights.
 - Repo shepherds now report draft PRs and PRs labeled `merge-train:hold` separately in `shepherd_status`. Older observations count as unknown until refreshed. The first scan can report an update for each existing PR as it records draft state. No migration or change to callback permissions.
 - MCP sends and message status now report recipient acceptance and explicit consumption separately. ACKs alone leave Read unknown.

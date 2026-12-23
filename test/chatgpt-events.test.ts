@@ -17,7 +17,7 @@ import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
 import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
-import { createRelaycastClient } from "../src/messaging/relaycast.js";
+import { createRelaycastClient, type WakeConversations } from "../src/messaging/relaycast.js";
 import { waitingQuestion } from "./support/draft-request.js";
 import { listen } from "./support/harness.js";
 import {
@@ -472,7 +472,7 @@ test("the shared capability report directs ChatGPT to the enabled Events endpoin
   assert.ok(events?.tools.includes("release_relay_identity"));
 });
 
-test("hosted inbox preserves only unambiguous DM conversation IDs from Relaycast", async () => {
+test("hosted inbox keeps envelope IDs while pinned wake evidence uses only unambiguous IDs", async () => {
   const cases = [
     ["nested", undefined, "nested"], [undefined, "legacy", "legacy"], ["same", "same", "same"],
     ["one", "other", null], [undefined, undefined, null], ["", "legacy", null],
@@ -485,8 +485,13 @@ test("hosted inbox preserves only unambiguous DM conversation IDs from Relaycast
   const relay = createRelaycastClient({ internalOrigin: "https://fixture.invalid", fetchImpl: async () =>
     Response.json({ ok: true, data }) });
   for (const cursor of [undefined, 0]) {
-    const inbox = await relay.readHostedInbox("fixture", undefined, cursor);
-    assert.deepEqual(inbox.map(row => row.conversation_id), cases.map(([, , expected]) => expected));
+    const ordinary = await relay.readHostedInbox("fixture", undefined, cursor);
+    const wake: WakeConversations = new WeakMap();
+    const inbox = await relay.readHostedInbox("fixture", undefined, cursor, wake);
+    assert.deepEqual(inbox, ordinary);
+    assert.deepEqual(inbox.map(row => row.conversation_id), cases.map(([, envelope]) => envelope ?? null));
+    assert.ok(!JSON.stringify(inbox).includes("nested"));
+    assert.deepEqual(inbox.map(row => wake.get(row)), cases.map(([, , expected]) => expected));
   }
 });
 

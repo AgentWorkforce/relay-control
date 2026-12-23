@@ -6,11 +6,46 @@ import { loadMcpOAuthConfig } from "../src/mcp/oauth/config.js";
 import { chatSessionHash } from "../src/mcp/chatgpt-events/protocol.js";
 import { freezeWriter, advanceWriter, requireDispatchWriter } from "../src/shepherd/effect-fence.js";
 import { installTestWriter } from "./support/shepherd-writer-functions.js";
-import { rotatingWakeFixture } from "./chatgpt-events.fixture.js";
+import { rotatingWakeFixture, shepherdFixture } from "./chatgpt-events.fixture.js";
+
+// Real GET /v1/deliveries puts the conversation on the message only.
+function nestedInbox(f: Awaited<ReturnType<typeof shepherdFixture>>) {
+  const handle=f.world.handle;
+  f.world.handle=async (...args)=>{
+    const response=await handle(...args);
+    if (args[1]==="/v1/deliveries" && response?.status===200) {
+      const {data}=response.body as {data:{conversation_id?:string|null}[]};
+      for (const delivery of data) delete delivery.conversation_id;
+    }
+    return response;
+  };
+}
+
+test("only pinned observer DMs retain the nested conversation for a later writer", async t=>{
+  const f=await shepherdFixture(t);
+  nestedInbox(f);
+  const deliver=async (text:string)=>{
+    f.advance();
+    await f.dm(f.agent,text);
+    await f.worker.runOnce();
+    const row=(await f.database.query<{payload:{data:{conversationId:string|null;messageId:string}}}>(
+      "SELECT payload FROM mcp_chat_events WHERE participant_id=$1 AND payload#>>'{data,text}'=$2",
+      [f.binding.participantId,text])).rows[0]!;
+    const source=f.world.messages.get(row.payload.data.messageId)!.conversation_id;
+    assert.ok(source);
+    return {source,stored:row.payload.data.conversationId};
+  };
+  assert.equal((await deliver("unscoped")).stored,null);
+  f.binding.wakeSubscriptionIds=[f.subscription.id];
+  const observer=await deliver("queued");
+  assert.equal(observer.stored,observer.source);
+  assert.equal((await deliver('{"taskId":"test","generation":1,"sequence":2}')).stored,null);
+});
 
 async function setup(t: test.TestContext, app = false) {
   const repo = app ? "relay-app" : "relay-control";
   const f = await rotatingWakeFixture(t, undefined, "gpt-repo-" + repo + "-shepherd");
+  nestedInbox(f);
   const b = f.binding;
   b.repo = "AgentWorkforce/" + repo;
   b.repoId = app ? "1455893451" : "1450141592";
@@ -62,18 +97,21 @@ for (const session of ["work","secondary","rotating"]) test("writer replies only
   assert.equal((await f.database.query("SELECT wake_reply_message_id FROM mcp_chat_events WHERE id=$1",[canonical])).rows[0]?.wake_reply_message_id,sent.message_id);
 });
 
-test("a verified DM without its conversation stays notes-only even when the pair exists", async t=>{
+for (const cause of ["missing","conflicting"]) test("verified DM stays notes-only with "+cause+" conversation IDs", async t=>{
   const f=await setup(t);
   const handle=f.world.handle;
   f.world.handle=async (...args)=>{
     const response=await handle(...args);
     if (args[1]==="/v1/deliveries" && response?.status===200) {
-      const {data}=response.body as {data:{message:{conversation_id?:string|null}}[]};
-      for (const delivery of data) delete delivery.message.conversation_id;
+      const {data}=response.body as {data:{conversation_id?:string;message:{conversation_id?:string|null}}[]};
+      for (const delivery of data) {
+        if (cause==="missing") delete delivery.message.conversation_id;
+        else delivery.conversation_id="other-conversation";
+      }
     }
     return response;
   };
-  const {alias,reply}=await f.deliver("missing conversation");
+  const {alias,reply}=await f.deliver(cause+" conversation");
   const event=await f.get(alias,"rotating");
   assert.equal(event.data.conversationId,null);
   assert.equal(event.replyMode,"notes-only");
