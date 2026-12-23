@@ -15,7 +15,8 @@ either.
 uses Cloud's delegation error body, `{"error": "<message>", "code": "<code>"}`,
 with `Cache-Control: no-store`. An unexpected failure is `503 unavailable`.
 
-**Off by default.** Nothing changes until a workspace owner or admin sets
+New workspaces start with delegation enabled. Workspaces without a stored
+policy use the disabled fallback. An organization owner or admin can set
 `delegation_enabled` with `PUT /api/v1/workspaces/{ws}/delegates/policy`.
 Attestation also needs a signing key (below).
 
@@ -76,8 +77,7 @@ key and move the old public key into the previous list.
 
 ## Enablement checklist
 
-Delegation is off by default. Before a workspace turns `delegation_enabled`
-on in production, check each of these (decided 2026-11-23):
+Before using delegation in production, check each of these (decided 2026-11-23):
 
 - [ ] The real-Postgres delegation tests run in CI, not only locally (#286):
       they prove commit-safe audit paging, serialized consumption and the
@@ -153,9 +153,11 @@ code is `dlg_` followed by 24 random bytes in base64url. It is valid for 10
 minutes and stored only as its SHA-256. `claims/complete` answers
 `{claim_id, agent_id, owner_id}`. It refuses with:
 
-- `404 invalid_code` for an unknown, used or expired code;
-- `403 invalid_agent` when the token does not prove `agent_id`;
-- `409 already_bound`.
+- `404 invalid_code` when the pending code or the agent's Relaycast workspace
+  membership cannot be proven.
+- `403 not_enabled` when both proofs pass and delegation is disabled.
+- `409 already_bound` when the agent already has a binding or claim completion
+  loses a race.
 
 ## Grants
 
@@ -206,7 +208,14 @@ The self-hosted twin of Cloud's approver registry (cloud#6709). An approver
 is an owner-made grant with `kind: "approver"`, created through `POST
 /delegates` like any grant (human-only, for the owner's own bound agent):
 
-- `delegate_address` pins it to the exact `name@host` the agent is bound at
+- A principal-aware client sends the selected `delegate_principal_id` alongside
+  `delegate_agent_id`. Control resolves the owner binding in this workspace
+  and checks the exact live registration's server-issued `principal_id`.
+  A missing or conflicting principal refuses the request even if an address
+  matches. The address is display-only on this path. Code-owner checks still
+  apply. Control cannot issue an approver grant, and reports a null principal
+  on existing legacy approver grants.
+- For a legacy request without a principal, `delegate_address` pins it to the exact `name@host` the agent is bound at
   now, alongside its immutable agent id; any other address is `403
   identity_mismatch`. A claimed agent has no address, so it cannot be an
   approver.
@@ -223,9 +232,10 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   cannot confirm this and refuses every approver with `403 not_code_owner`,
   after the address pin and the repository check. That is a definite
   refusal, not an outage: approver grants are unavailable on this install
-  until it can read GitHub. As in Cloud, a name that is not exactly
-  `owner/repo` (an owner with `_` or `.`, a `.` or `..` repository name) is
-  `not_code_owner` too, because it has no governing branches.
+  until it can read GitHub. A name that is not exactly `owner/repo` (an
+  owner with `_` or `.`, a `.` or `..` repository name) is never on the
+  approver repository list, so it is `400 approver_repo_not_allowed` before
+  the code-owner check (see the write-time limits below).
 - Every refused approver grant is logged as `delegation.refused` with op
   `approver_grant` and only ids and a reason: `identity_unpinnable` (a
   claimed agent, no address), `identity_mismatch`,
@@ -242,24 +252,48 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   approvers. Its signed claims, the attestation and redeem audit rows and
   the redeem response carry `approver: {grant_id, agent_id, address,
   granted_by, granted_by_standing}`, as does a release gate's
-  `gate.redeemed` row. `granted_by_standing` is whether the granter is a
-  code owner of the action's target; Cloud judges it fresh at redeem, and
-  relay-control, reading no CODEOWNERS, always reports `none`.
-- Hard-limit classes (deploy, secret_change, destructive) are covered only
-  when the grant lists them; high-risk actions stay single use per action.
-- **What an approver can redeem here.** Cloud reads GitHub at redeem: on a
-  PR, and on a release against its previous release, it refuses commits it
-  cannot attribute to someone other than the approver (`self_approval`,
-  `unattributed_commit`) and changes to protected paths (`protected_path`;
-  the list lives in Cloud's `lib/delegation/attest.ts`, `APPROVER_PROTECTED_PATHS`,
-  and covers CODEOWNERS, the approval rules, `.github/`, `.claude/`,
-  migrations, merge-train and delegation code). relay-control reads no
-  GitHub state for delegation, so none of those can be checked: an
-  approver's merge, pr_ops and release redeems answer
-  `condition_unavailable`. A deploy, secret_change or destructive target
-  names no repository and commit, so it is `unattributable_target`, as in
-  Cloud. That leaves spend, external_comms, config_change and
-  prompt_approval. These rules also apply at a release-gate redeem.
+  `gate.redeemed` row. In Cloud, `granted_by_standing` is `code_owner`
+  when the granter owns the whole repository in CODEOWNERS on every
+  governing branch (the default branch and its configured merge targets),
+  judged fresh at redeem, and `none` otherwise. relay-control reads no
+  CODEOWNERS and always reports `none`, so repository rules never count an
+  approver redeemed here as a code owner's OK.
+- An approver grant holds only the `release` class (the write-time limits
+  below), so it never covers deploy, secret_change or destructive.
+  High-risk actions stay single use per action.
+- **What an approver can redeem here.** Cloud refuses a PR target outright
+  (`unattributable_target`, logged with cause `pusher_unprovable`: GitHub
+  records no pusher a redeem could check). On a release it reads GitHub
+  against the previous shipped release, and on a land against the default
+  branch. It refuses commits the approver authored or committed
+  (`self_approval`), commits it cannot attribute to a verified signer
+  (`unattributed_commit`), commits GitHub itself made
+  (`github_made_commit`), and changes off the repository's approver
+  allow-list or on its protected paths (`protected_path`). Both lists live
+  in Cloud's `lib/delegation/protected-paths.ts`
+  (`APPROVER_ALLOWED_PATHS`, `APPROVER_PROTECTED_PATHS`), and the
+  protected paths include CODEOWNERS, the approval rules, `.github/`,
+  `.claude/`, migrations, merge-train and delegation code. relay-control
+  reads no commits or changed files from GitHub, so none of those can be checked:
+  an approver's redeem of a PR target (merge, pr_ops) or of a release
+  whose target names a commit answers `condition_unavailable` (Cloud
+  refuses the PR targets as `unattributable_target`). Any other action,
+  including a release whose target names no commit, is
+  `unattributable_target`, as Cloud refuses every class but release: an
+  approver is only ever redeemed for a release or land. That includes
+  deploy, secret_change and destructive (their targets name no repository
+  and commit) and spend, external_comms, config_change and
+  prompt_approval, which an approver redeemed here before
+  (#owner-decisions 252264737111511040, 252273679358218240). So no
+  approver redeem succeeds on relay-control. These rules also apply at a
+  release-gate redeem.
+- **Write-time limits, as Cloud (cloud#6789).** Before the code-owner check,
+  `POST /delegates` with `kind: "approver"` refuses any scope class but
+  `release` (`400 approver_class_not_release`; a land is a release target)
+  and any repository other than `AgentWorkforce/cloud` and
+  `AgentWorkforce/relay-app` (`400 approver_repo_not_allowed`), both logged
+  as `delegation.refused`. Anything left still gets the `403
+  not_code_owner` above.
 - Migration `0101_delegation_approver_grants.sql` adds `kind` (default
   `delegate`), `delegate_address` and `approver_github_logins` (default
   `{}`): nullable, defaulted, no CHECK. A null kind reads as a delegate.
@@ -324,7 +358,9 @@ stripped. The cut is at 80 characters on a code point boundary, so an emoji is n
 - `own_owner`: the approval's owner is the recipient's owner.
 - `code_owners` (the relay-node default): additionally a code owner of each
   action's target.
-  - **Repo targets** (`owner/repo`, `owner/repo#N`) need CODEOWNERS from
+  - **Repo targets** (`owner/repo`, `owner/repo#N`, every `release`
+    target, and a `deploy` target that starts with a repo, such as
+    `owner/repo:prod`) need CODEOWNERS from
     GitHub, read through a verified, linked GitHub account. relay-control has
     no verified person-to-GitHub link, so these **fail closed** with
     `recipient_policy`. When they are supported, the rules are Cloud's: a
@@ -353,6 +389,20 @@ Cloud: a PR's number exists only once it is opened, so such a target could
 never be redeemed; it is refused at validation. A grant of `owner/repo`,
 `owner/repo#N` or `owner/*` covers every op on a covered PR. PR conditions and
 CODEOWNERS standing use the PR part.
+
+### push
+
+- **Approval target:** `owner/repo:<branch>@<40-hex sha>` (push that commit)
+  or `owner/repo:pr-open:<head>[-><base>]` (open a PR). The branch pushed, and
+  a PR's head, is never a shared branch such as `main`, `trunk` or `release/*`.
+- **Grant target:** `owner/repo` or `owner/*`, covering both operations.
+- **Conditions:** `not_before` only. Not single use by itself, but an approval
+  can be: one made through `request_owner_approval` always is, so a second
+  redeem answers `consumed`.
+- **Redeem:** opening a PR redeems. A branch push is always
+  `condition_unavailable` here: Cloud checks the live default branch and
+  protection first, which relay-control does not read.
+- No preset and no legacy rule covers it: name it in a custom role or a grant.
 
 ### config_change (§5.1, §5.3)
 
@@ -398,26 +448,46 @@ use as a whole, and only that choice sets the claims' `single_use` (a
 delegate's approval always has `single_use: false`). A multi-use action is
 re-checked on every redeem and never consumed. Control:
 
-- requires an earlier attestation of that approval to this recipient
-  (otherwise `no_approval`), and re-checks standing under that attestation's
-  `accept`;
+- requires an earlier attestation of that approval to this recipient, or an
+  approved owner approval request made by this exact token-proven agent
+  (otherwise `no_approval`), and re-checks standing under the attestation's
+  `accept` or `own_owner` for requester self-redeem;
 - re-checks revocation, the delegate's binding, scope, policy and expiry;
 - evaluates conditions:
   - `not_before` is checked here.
-  - `ci_green`, `head_sha`, `reviews_approved` and `mergeable` need the PR's
-    GitHub state, which relay-control does not read, so they **fail closed**
-    with `condition_unavailable`. (Cloud's `ci_green`, for reference: each
-    required check name needs at least one result, and every check run and
-    commit status under that name must pass.)
+  - `ci_green`, `head_sha`, `reviews_approved` and `mergeable` are read live
+    from GitHub, as Cloud (`src/delegation/conditions.ts`), and never cached:
+    through the workspace's GitHub connection when it has one, else the public
+    API (public repositories only, and 60 requests an hour for each egress
+    address; one redeem with every condition makes about 10).
+    - `ci_green`: each check the base branch requires has a passing result on
+      the head, and every result under its name passes. With none required,
+      something was reported and all of it passes. Results on the PR's test
+      merge commit must pass too.
+    - `reviews_approved`: at least `min` people approved the current head, each
+      an owner, member or collaborator and not a bot, and nobody's latest review
+      requests changes.
+    - `mergeable`: GitHub says so. While it is still computing, the condition
+      is unmet; try again.
+  - A condition that could not be read **fails closed** and does not consume:
+    - `github_no_access`: GitHub refused the read. The repository is private and
+      the workspace has no GitHub connection, the connection does not cover it
+      or lacks a permission, or (public API only) approvals exist but GitHub
+      hides whether the reviewers are members. Fix the connection.
+    - `github_unavailable`: an outage, a timeout (10 seconds for all requests),
+      a rate limit, or a connection that could not give a token. Retry; if it
+      persists, see `step` in the `delegation.dependency_failed` log line.
+    - `condition_unavailable`: the PR moved while it was read. Retry.
   - An unmet condition answers `condition_unmet` with `unmet` and does not
     consume the approval.
 
 The commit-point checks below run again before consuming, and a single-use
 action is consumed by one atomic insert in the same transaction, so a replay
 or a race with a revocation, a narrowing or a policy change is refused. The answer is
-`{ok:true, consumed}` or `{ok:false, reason, unmet?}`. Cloud also returns
-`checked.head_sha` for PR targets; relay-control never does, because it does
-not read GitHub (PR conditions are `condition_unavailable`).
+`{ok:true, consumed, checked?}` or `{ok:false, reason, unmet?}`.
+`checked.head_sha` is the PR head the GitHub conditions were judged on: merge
+exactly that commit. It is absent when no GitHub condition was checked (Cloud
+returns it for every PR target).
 
 ### Commit-point checks
 
@@ -499,8 +569,19 @@ human session mints the tier O approval, exactly as `POST
 delegates/approvals` would. The requester never mints anything.
 
 1. The delegate calls the MCP tool `request_owner_approval {actions, note?,
-   single_use?, expires_in_minutes?}` and gets `{request_id, approve_url,
+   single_use?, expires_in_minutes?, environment?, as?}` and gets `{request_id, approve_url,
    status: "pending", expires_at, ...}`. Nothing is approved yet.
+   On an install without `SELFHOST_APPROVALS_PAGE`, the tool refuses with
+   `approvals_unavailable` and nothing is requested, because its dashboard
+   may not serve the page the owner decides on. relay-web serves it from
+   AgentWorkforce/relay-web#205 on (`/dashboard/approvals/<request_id>`, plus
+   a **Needs your input** inbox at `#/approvals`); an older dashboard has no
+   such page. Set the flag once the deployed relay-webapp image includes it.
+   Without it, the owner gives an `owner_approval` directly instead.
+   A relaygate-only install also refuses a new requester approval: its hosted
+   relaygate token cannot yet be verified for self-redemption. Existing
+   requests remain readable; the owner must carry out the action through
+   another supported authority path.
 2. It gives its owner the `approve_url`
    (`<origin>/dashboard/approvals/<request_id>?workspace=<workspace_id>`).
 3. The owner approves or denies with `POST
@@ -509,11 +590,29 @@ delegates/approvals` would. The requester never mints anything.
 4. On approve, Control mints a tier O approval for exactly the requested
    actions (default 1-hour window from the approval, `single_use` as
    requested) and stores its `approval_id` on the request.
-5. The delegate polls `get_owner_approval_request {request_id}`. Once it is
-   approved, the delegate sends the actions with `owner_approval.approval_ref`
-   set to the `approval_id`, and attest and redeem decide as for any tier O
-   approval: that still needs a live grant and the owner's standing, and
-   redeem still runs right before acting.
+5. The requester polls `get_owner_approval_request {request_id}`. Once it is
+   approved, the same joined Relay identity calls `redeem_owner_approval
+   {request_id, action: {class, target}, target_environment?, as?}` before acting.
+   A named hosted participant, including a verified Cursor run, passes the
+   same `as` name used to file the request.
+   A Desktop-verified caller may also use the Desktop bearer redeem route.
+   A different recipient still needs a delivered
+   `owner_approval.approval_ref` and attestation. The requester self path
+   checks a live grant when one exists; otherwise the owner's own-identity
+   standing applies. All scope, standing, condition, expiry and single-use
+   checks run at redeem.
+
+An approval is scoped to the environment of the control plane that minted it.
+`SELFHOST_ENVIRONMENT` sets that environment (for example `staging` or
+`production`; default `production`). A requester may explicitly select another
+`environment` in `request_owner_approval`; the owner sees that choice in
+the request. Redeem accepts `target_environment` and refuses
+`wrong_environment` when it differs from the approval's stored environment.
+If omitted, `target_environment` means the issuing control plane's environment.
+The request read and redeem result return the stored environment.
+Owner Inbox review cards display that environment and bind it into the
+confirmation digest. Release gates apply the same environment check to
+`target_environment` before consuming an approval.
 
 Rules:
 
@@ -525,7 +624,19 @@ Rules:
   joined Cursor cloud agent run), as on `set_relay_agent_card`. A request is
   read back only by the identity that made it: another of the owner's agents
   (another OAuth grant's approved agent, say) cannot read its note, actions
-  or approval id. A workspace agent identity token has no person behind it,
+  or approval id. The poll is a read: it finds that identity only if it
+  already exists, and it renews, re-enrols, renames or pins nothing. A
+  hosted agent that reconnected to a new MCP session (its participant still
+  bound to the old one) polls with `as` set to the hosted name it made the
+  request as. On a gate-only install the poll reads only as a participant
+  relaygate already admitted this hosted client for, and an OAuth grant not
+  yet pinned to an agent never reads as one being retired after a
+  disconnect, as for every other call. A missing id, another identity's
+  request and a session with no identity all get the same answer, with that
+  reconnect hint. A read denied
+  for another identity is logged as `approval_request_read_denied` with ids
+  only, never the note, the actions or the approval id.
+  A workspace agent identity token has no person behind it,
   so it is not offered either tool, as in Cloud (the service also refuses
   one).
 - Actions are checked before anything is recorded: the mint body's action
@@ -722,7 +833,7 @@ dry_run?}`. Control checks, in order:
    - expiry;
    - the gate owner's standing (§5.4; the gate's owner stands where a
      recipient's owner would);
-   - conditions (`not_before`; GitHub conditions are `condition_unavailable`).
+   - conditions (`not_before`, and the GitHub conditions read live, as at redeem).
 
    Right after the action is found, a `release` is bound to the run's commit,
    as Cloud: the target's sha (the last segment for land and iOS, the source
@@ -794,7 +905,7 @@ dry_run?}`. Control checks, in order:
 `{ok:true, consumed:false, dry_run:true}` or `{ok:false, reason, dry_run:true}`.
 
 HTTP status, as Cloud: 200 for a redeem or any dry run; otherwise 401
-(`oidc_invalid`), 503 (`unavailable`, `condition_unavailable`: retry) or 403
+(`oidc_invalid`), 503 (`unavailable`, `condition_unavailable`, `github_unavailable`: retry) or 403
 (every other reason: final). The body is the same either way. A consuming
 redeem locks the approval `FOR NO KEY UPDATE`, so redeems of one approval run
 one at a time; a dry run takes no locks (it answers from the fresh re-read). `gate_unknown`, like `oidc_invalid`,
@@ -912,9 +1023,9 @@ A binding acts through system grants, exactly like the legacy rule did.
 | Standard | pr_ops, merge, deploy, destructive, secret_change | merge, deploy, destructive, secret_change | none |
 | Read-only | pr_ops | none | pr_ops `comment` only |
 
-**Required conditions fail closed here.** relay-control reads no GitHub
-state, so `ci_green` and `mergeable` answer `condition_unavailable` at
-redeem. A Trusted merge therefore cannot be redeemed through relay-control.
+**Required conditions** (`ci_green`, `mergeable`) are read live from GitHub at
+every redeem, whatever the approval named, and fail closed when they cannot be
+(see Redeem). A Trusted merge therefore redeems only while both hold.
 
 **Precedence.** The most specific binding wins, and nothing is unioned:
 1. an explicit grant;
@@ -1066,7 +1177,8 @@ Turning `delegation_enabled` off makes every attestation and redeem
 
 - `grant.created`, `grant.updated`, `grant.revoked`
 - `delegate.claimed`
-- `approval.minted` (with `request_id` when it decides an approval request), `approval.attested`, `approval.refused`
+- `approval.minted` (with `request_id` when it decides an approval request), `approval.attested`,
+  `approval.self_attested` (the requester self path's durable proof), `approval.refused`
 - `approval_request.requested`, `approval_request.approved`, `approval_request.denied`, `approval_request.expired`
 - `approval.redeemed`, `redeem.refused`
 - `policy.updated`, `target_owners.updated`
@@ -1205,7 +1317,7 @@ minted approval (`ON DELETE SET NULL`).
 - **Gate-only installs:** attest, redeem and claims answer `unavailable`, and
   prompt-delegates returns an empty list. Desktop identities there carry
   relaygate ids.
-- **No GitHub reads:** CODEOWNERS standing and GitHub conditions fail closed
+- **No CODEOWNERS or commit reads:** CODEOWNERS standing, approver redeems and branch pushes fail closed
   (see above).
 - **Not built yet:**
   - owner notices for each use;

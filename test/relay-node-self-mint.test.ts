@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import test, { type TestContext } from "node:test";
 import { createApp } from "../src/app.js";
+import { ApiTokenStore } from "../src/admin/api-tokens.js";
 import { createAdminModule } from "../src/admin/routes.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { migrate } from "../src/migrations.js";
@@ -331,6 +333,79 @@ test("DELETE revokes only the caller's own relay-node tokens; the broker then re
   const selfRevoked = events.filter((event) => event.action === "relay_node.token.self_revoked");
   assert.deepEqual(selfRevoked.map((event) => event.target), [`${own.body.id} (relay-node: node-a) host=alice-host`]);
   assert(events.some((event) => event.action === "api_token.revoke" && event.target?.startsWith(own.body.id)));
+});
+
+for (const ending of ["removed", "made a guest"] as const) {
+  test(`a member who is ${ending} loses their self-minted tokens at once; admin-minted ones stay`, async (t) => {
+    const ctx = await setup(t);
+    ctx.setReply(() => ({ status: 200, body: { ok: true, data: { id: "rw-1", name: "Relay WS" } } }));
+    const alice = await ctx.desktopMember("alice@acme.test", "alice-host");
+    const bob = await ctx.desktopMember("bob@acme.test", "bob-host");
+    const own = await ctx.selfMint(alice.token, { nodeName: "node-a" });
+    const bobs = await ctx.selfMint(bob.token, { nodeName: "node-b" });
+    const adminMinted = await ctx.adminMint({ label: "n", purpose: "relay-node", nodeName: "node-c" });
+    const works = async (minted: { body: Record<string, any> }) =>
+      (await ctx.broker("/relay-node/v1/workspace", minted.body.accessToken)).status;
+    assert.deepEqual([await works(own), await works(bobs), await works(adminMinted)], [200, 200, 200]);
+
+    const memberships = `/api/v1/organizations/${ctx.organizationId}/memberships`;
+    const ended = ending === "removed"
+      ? await request(ctx.origin, `${memberships}/${alice.userId}`, { method: "DELETE", token: BOOTSTRAP })
+      : await request(ctx.origin, memberships,
+        { method: "POST", token: BOOTSTRAP, body: { email: "alice@acme.test", name: "Alice", role: "guest" } });
+    assert.ok(ended.status < 300, ended.raw);
+    assert.deepEqual([await works(own), await works(bobs), await works(adminMinted)], [401, 200, 200]);
+    const revokes = (await ctx.audit()).filter((event) => event.action === "api_token.revoke" && event.target?.startsWith(own.body.id));
+    assert.deepEqual(revokes.map((event) => event.target), [`${own.body.id} (node-a) reason=member_removed`]);
+
+    // Coming back as a member does not bring the old token back.
+    await ctx.addMember("alice@acme.test");
+    assert.equal(await works(own), 401);
+  });
+}
+
+test("a self-minted token left over from an earlier removal is refused; an admin's outlives the admin", async (t) => {
+  const ctx = await setup(t);
+  ctx.setReply(() => ({ status: 200, body: { ok: true, data: { id: "rw-1", name: "Relay WS" } } }));
+  const alice = await ctx.desktopMember("alice@acme.test", "alice-host");
+  const own = await ctx.selfMint(alice.token, { nodeName: "node-a" });
+  const adminMinted = await ctx.adminMint({ label: "n", purpose: "relay-node", nodeName: "node-c" });
+  // As an older build left it: the membership gone, the token not revoked.
+  await ctx.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [alice.userId]);
+  await ctx.database.query("UPDATE workspace_api_tokens SET created_by_user_id = $2 WHERE id = $1", [adminMinted.body.id, alice.userId]);
+  assert.equal((await ctx.broker("/relay-node/v1/workspace", own.body.accessToken)).status, 401);
+  assert.equal((await ctx.broker("/relay-node/v1/workspace", adminMinted.body.accessToken)).status, 200);
+  // The migration revokes it, so that rejoining cannot bring it back.
+  const migration = await readFile(new URL("../migrations/0133_self_minted_relay_node_tokens.sql", import.meta.url), "utf8");
+  const current = await ctx.desktopMember("bob@acme.test", "bob-host");
+  const bobs = await ctx.selfMint(current.token, { nodeName: "node-b" });
+  await ctx.database.transaction(async (tx) => { for (const sql of migration.split(/;\s*$/m).filter((part) => /\S/.test(part))) await tx.query(sql); });
+  const revoked = async () => (await ctx.database.query<{ id: string }>(
+    "SELECT id FROM workspace_api_tokens WHERE purpose = 'relay-node' AND revoked_at IS NOT NULL")).rows.map((row) => row.id);
+  assert.deepEqual(await revoked(), [own.body.id]);
+  assert((await ctx.audit()).some((event) => event.target === `${own.body.id} (node-a) reason=member_removed`));
+  assert.equal((await ctx.broker("/relay-node/v1/workspace", bobs.body.accessToken)).status, 200);
+  await ctx.addMember("alice@acme.test");
+  assert.equal((await ctx.broker("/relay-node/v1/workspace", own.body.accessToken)).status, 401);
+  await ctx.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [alice.userId]);
+  await ctx.database.query("UPDATE workspace_api_tokens SET revoked_at = NULL WHERE id = $1", [own.body.id]);
+  // Erasing the person clears the creator; the token stays refused.
+  await ctx.database.query("UPDATE workspace_api_tokens SET created_by_user_id = NULL WHERE id = $1", [own.body.id]);
+  assert.equal((await ctx.broker("/relay-node/v1/workspace", own.body.accessToken)).status, 401);
+});
+
+test("a mint already past sign-in is refused once its caller is no longer a member", async (t) => {
+  const ctx = await setup(t);
+  const alice = await ctx.desktopMember("alice@acme.test", "alice-host");
+  const tokens = new ApiTokenStore(ctx.database);
+  const mint = () => tokens.createSelfMintedRelayNode({
+    workspaceId: ctx.workspaceId, organizationId: ctx.organizationId, nodeName: "node-a", label: undefined,
+    expiryDays: undefined, neverExpires: undefined, desktopHostName: "alice-host", actor: { kind: "user", userId: alice.userId },
+  });
+  await ctx.database.query("UPDATE organization_memberships SET role = 'guest' WHERE user_id = $1", [alice.userId]);
+  await assert.rejects(mint(), { status: 403 });
+  await ctx.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [alice.userId]);
+  await assert.rejects(mint(), { status: 403 });
 });
 
 test("400 for a bad body: expiryDays above 90, neverExpires, missing or bad nodeName", async (t) => {

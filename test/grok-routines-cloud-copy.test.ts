@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
+import { waitingQuestion } from "./support/draft-request.js";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { loadConfig } from "../src/config.js";
 import { decryptSecret, encryptSecret } from "../src/crypto.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
-import { GrokRoutines, GROK_SETUP_PATH, grokRoutinesOptions, isDuplicateRoutine } from "../src/mcp/grok-routines.js";
+import {
+  GROK_ROUTINE_MAX_BACKOFF_MS, GROK_ROUTINE_SCAN_CONCURRENCY, GROK_ROUTINE_SCAN_INTERVAL_MS, GROK_ROUTINE_SCAN_LIMIT,
+  GrokRoutines, GROK_SETUP_PATH, grokRoutinesOptions, isDuplicateRoutine, runGrokRoutineTasks,
+} from "../src/mcp/grok-routines.js";
 import { grokRoutinePrompt, parseGrokRoutineDetails } from "../src/mcp/grok-routine.js";
+import { markRoutineMessageAnswered, routineWakeStatus } from "../src/mcp/grok-receipts.js";
 import { eventSteps, grantEventsSettings } from "../src/mcp/grok-events-policy.js";
 import { loadMcpOAuthConfig } from "../src/mcp/oauth/config.js";
 import { revokeMcpOAuthGrantRows } from "../src/mcp/oauth/revocations.js";
@@ -16,7 +21,6 @@ import { grokFixture, KEY, KEYRING, URL } from "./support/grok-fixture.js";
 const fixture = grokFixture;
 
 const text = (result: any) => (result.content as Array<{ text: string }>).map(item => item.text).join("\n");
-
 test("Cloud copy: connect returns Cloud's webhook prompt, response shape and next_steps; other names are refused per bot", async t => {
   const f = await fixture(t);
   const report = (await f.tool("describe_capabilities")).structuredContent as any;
@@ -26,6 +30,8 @@ test("Cloud copy: connect returns Cloud's webhook prompt, response shape and nex
   assert.equal(connected.requires_user_action, true);
   assert.equal(connected.routine_prompt, grokRoutinePrompt("fake-grok", { canReply: true }));
   assert.match(connected.routine_prompt, /get_event with the body's eventId/);
+  assert.match(connected.routine_prompt, /stop for that event if get_event says alreadyAnswered is true/);
+  assert.match(connected.routine_prompt, /eventId or data\.messageId was already handled in this routine chat/);
   assert.match(connected.setup_url, /grant=.*&from=sender$/);
   assert.match(connected.next_steps, /^Create the Agent Relay inbound Webhook routine now/);
   assert.equal(connected.inbox_address, `fake-grok@cloud-${f.world.agents.get("fake-grok")!.id}`);
@@ -34,17 +40,163 @@ test("Cloud copy: connect returns Cloud's webhook prompt, response shape and nex
   assert.match(text(wrong), /This Agent Relay connection was approved as fake-grok, so it cannot act or read as other-bot/);
 });
 
+test("Cloud copy: a manual reply dedupes a late wake and sender receipts progress queued -> wake_sent -> replied", async t => {
+  const f = await fixture(t);
+  await f.tool("connect_grok_bot_routine");
+  await f.setup("POST", { webhook_url: URL, authorization: KEY, reply_mode: "answer" });
+  const sent = await f.message("sender", "answer once");
+  const recipient = f.world.agents.get("fake-grok")!;
+  const receipt = () => routineWakeStatus(f.database, {
+    organizationId: f.owner.organizationId, workspaceId: f.owner.workspaceId,
+    messageId: sent.message.id, recipientAgentIds: [recipient.id],
+  });
+
+  assert.equal((await receipt())!.state, "queued");
+  await f.routines.tick();
+  const eventId = f.calls[0]!.body.eventId;
+  const wakeSent = (await receipt())!;
+  assert.equal(wakeSent.state, "wake_sent");
+  assert.match(wakeSent.wake_sent_at!, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(wakeSent.attempts, 1);
+  assert.equal(((await f.tool("get_event", { eventId })).structuredContent as any).alreadyAnswered, false);
+
+  const reply = (await f.tool("send_relay_message", { to: "sender", reply_to: sent.message.id, text: "one answer" })).structuredContent as any;
+  const answered = (await f.tool("get_event", { eventId })).structuredContent as any;
+  assert.equal(answered.alreadyAnswered, true);
+  assert.equal(answered.replyMessageId, reply.message_id);
+  const replied = (await receipt())!;
+  assert.equal(replied.state, "replied");
+  assert.equal(replied.wake_sent_at, wakeSent.wake_sent_at);
+  assert.match(replied.replied_at!, /^\d{4}-\d{2}-\d{2}T/);
+});
+
+test("Cloud copy: send and verified status expose Cloud's top-level recipient_wake contract", async t => {
+  const f = await fixture(t, true, { receipts: true });
+  await f.tool("connect_grok_bot_routine");
+  await f.setup("POST", { webhook_url: URL, authorization: KEY });
+  const recipient = f.sender("receipt-grok");
+  const grantId = randomUUID(), familyId = randomUUID();
+  await f.addGrant(grantId, recipient.name, familyId);
+  await f.database.query("UPDATE mcp_oauth_grants SET agent_remote_id=$2 WHERE id=$1", [grantId, recipient.id]);
+  await f.database.query(`INSERT INTO grok_bot_routines(grant_id,credentials_ciphertext,cloud_copy,delivery_mode)
+    VALUES ($1,$2,true,'webhook')`, [grantId, encryptSecret(JSON.stringify({ url: URL, key: KEY }), KEYRING.active)]);
+  // Routine-level failures can belong to an earlier message; attempts are
+  // always the count recorded on this message's event.
+  await f.database.query("UPDATE grok_bot_routines SET failures=7,last_error='webhook_unavailable' WHERE grant_id=$1", [grantId]);
+
+  const sent = (await f.tool("send_relay_message", { to: recipient.name, text: "wake status" })).structuredContent as any;
+  assert.deepEqual(sent.recipient_wake, {
+    state: "queued", wake_sent_at: null, replied_at: null, next_attempt_at: null, attempts: 0,
+    hint: "wake_sent means the routine endpoint accepted the trigger; it does not prove the client woke. Allow time for a reply.",
+  });
+  const status = (await f.tool("get_relay_message_status", { message_id: sent.message_id })).structuredContent as any;
+  assert.equal(status.confirmation, "available");
+  assert.deepEqual(status.recipient_wake, sent.recipient_wake);
+});
+
+test("reply bookkeeping takes the scanner's grant fence before its fresh-snapshot update", async () => {
+  const queries: string[] = [];
+  const database = {
+    transaction: async (run: (tx: any) => Promise<void>) => run({
+      query: async (sql: string) => {
+        queries.push(sql);
+        return { rows: queries.length === 1 ? [{ id: randomUUID() }] : [] };
+      },
+      exec: async () => {},
+    }),
+  } as any;
+  await markRoutineMessageAnswered(database, {
+    organizationId: randomUUID(), workspaceId: randomUUID(), agentRemoteId: randomUUID(),
+    messageId: "msg-race", replyMessageId: "msg-reply",
+  });
+  assert.equal(queries.length, 2);
+  assert.match(queries[0]!, /FOR UPDATE OF g/);
+  assert.match(queries[1]!, /UPDATE grok_bot_events/);
+});
+
+test("Cloud copy: a manual inbox reply recorded before event ingestion makes the delayed wake already answered", async t => {
+  const f = await fixture(t);
+  await f.tool("connect_grok_bot_routine");
+  await f.setup("POST", { webhook_url: URL, authorization: KEY, reply_mode: "answer" });
+  const sent = await f.message("sender", "manual check sees this first");
+  const reply = (await f.tool("send_relay_message", {
+    to: "sender", reply_to: sent.message.id, text: "answered during manual check",
+  })).structuredContent as any;
+  assert.equal((await f.database.query("SELECT 1 FROM grok_bot_events")).rows.length, 0, "the delayed scan has not ingested the event");
+  const ledger = (await f.database.query<{ message_id: string; reply_message_id: string }>(
+    "SELECT message_id,reply_message_id FROM grok_bot_answered_messages")).rows[0]!;
+  assert.deepEqual(ledger, { message_id: sent.message.id, reply_message_id: reply.message_id });
+  const repliedBeforeIngest = await routineWakeStatus(f.database, {
+    organizationId: f.owner.organizationId, workspaceId: f.owner.workspaceId,
+    messageId: sent.message.id, recipientAgentIds: [f.world.agents.get("fake-grok")!.id],
+  });
+  assert.equal(repliedBeforeIngest!.state, "replied");
+  assert.match(repliedBeforeIngest!.replied_at!, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(repliedBeforeIngest!.attempts, 0);
+
+  await f.routines.tick();
+  assert.equal(f.calls.length, 1, "the delayed webhook still wakes once");
+  const event = (await f.tool("get_event", { eventId: f.calls[0]!.body.eventId })).structuredContent as any;
+  assert.equal(event.alreadyAnswered, true);
+  assert.equal(event.replyMessageId, reply.message_id);
+  assert.equal(event.noteToUser, false);
+  assert.equal(event.reply, undefined);
+  assert.match(event.nextSteps, /Stop: do not reply or post another note/);
+  await f.database.query("UPDATE grok_bot_events SET answered_at=NULL,reply_message_id=NULL WHERE event_id=$1", [f.calls[0]!.body.eventId]);
+  const ledgerBacked = (await f.tool("get_event", { eventId: f.calls[0]!.body.eventId })).structuredContent as any;
+  assert.equal(ledgerBacked.alreadyAnswered, true, "the durable ledger repairs a stale event read");
+  assert.equal(ledgerBacked.replyMessageId, reply.message_id);
+});
+
+test("routine scan work is bounded, covers more than the old 20-row page, and uses a sub-five-second cadence", async () => {
+  let active = 0, maximum = 0;
+  const visited: number[] = [];
+  await runGrokRoutineTasks(Array.from({ length: 25 }, (_, index) => index), GROK_ROUTINE_SCAN_CONCURRENCY, async value => {
+    active += 1; maximum = Math.max(maximum, active);
+    await new Promise(resolve => setTimeout(resolve, 2));
+    visited.push(value); active -= 1;
+  });
+  assert.equal(GROK_ROUTINE_SCAN_LIMIT, 100);
+  assert.equal(GROK_ROUTINE_SCAN_INTERVAL_MS, 1_000);
+  assert.equal(GROK_ROUTINE_MAX_BACKOFF_MS, 30_000);
+  assert.equal(visited.length, 25);
+  assert.equal(maximum, GROK_ROUTINE_SCAN_CONCURRENCY);
+});
+
+test("bounded routine work waits for every active worker before rethrowing a failure", async () => {
+  let releaseSlow!: () => void;
+  let slowStarted!: () => void;
+  const started = new Promise<void>(resolve => { slowStarted = resolve; });
+  const slow = new Promise<void>(resolve => { releaseSlow = resolve; });
+  const finished: number[] = [];
+  const rejected = assert.rejects(runGrokRoutineTasks([0, 1], 2, async value => {
+    if (value === 0) throw new Error("first worker failed");
+    slowStarted();
+    await slow;
+    finished.push(value);
+  }), /first worker failed/);
+  await started;
+  let settled = false;
+  void rejected.then(() => { settled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false, "the rejected worker does not let tick finish around another active worker");
+  releaseSlow();
+  await rejected;
+  assert.deepEqual(finished, [1]);
+});
+
 test("Cloud copy: one-paste setup, one Cloud-shaped wake per message, acknowledgement after commit, get_event app block", async t => {
   const f = await fixture(t);
   await f.tool("connect_grok_bot_routine");
-  const saved = await f.setup("POST", { routine_details: `curl -X POST ${URL} -H "Authorization: Bearer ${KEY}"`, reply_mode: "notes-only" });
+  const webhookKey = KEY.replace("crsr_", "whsec_");
+  const saved = await f.setup("POST", { routine_details: `curl -X POST ${URL} -H "Authorization: Bearer ${webhookKey}"`, reply_mode: "notes-only" });
   assert.equal(saved.status, 200);
   await f.message();
   await f.routines.tick();
   assert.equal(f.calls.length, 1);
   const wake = f.calls[0]!;
   assert.equal(wake.url, URL);
-  assert.equal(wake.headers.get("authorization"), `Bearer ${KEY}`);
+  assert.equal(wake.headers.get("authorization"), `Bearer ${webhookKey}`);
   assert.equal(wake.headers.get("x-mcp-subscription-id"), f.owner.grantId);
   assert.match(wake.body.eventId, /^evt_[a-f0-9]{32}$/);
   assert.equal(wake.headers.get("webhook-id"), wake.body.eventId);
@@ -125,6 +277,8 @@ test("Cloud copy: polling stores no credential, never wakes, and pages get_recen
   assert.equal(polling.mode, "polling");
   assert.equal(polling.suggested_interval_minutes, 15);
   assert.match(polling.routine_prompt, /get_recent_events with agent = "fake-grok", scheduled = true, limit = 50, and since = "/);
+  assert.match(polling.routine_prompt, /Stop for that event if get_event says alreadyAnswered is true/);
+  assert.match(polling.routine_prompt, /eventId or data\.messageId was already handled in this routine chat/);
   const row = (await f.database.query("SELECT credentials_ciphertext,delivery_mode FROM grok_bot_routines")).rows[0]!;
   assert.equal(row.credentials_ciphertext, null); assert.equal(row.delivery_mode, "polling");
   await f.message("sender", "first"); await f.message("sender", "second");
@@ -180,6 +334,29 @@ test("Cloud copy: a failed wake keeps its event pending with the same id and bac
   f.fail(202); f.advance(); await f.routines.tick();
   assert.equal(f.calls.length, 2);
   assert.equal(f.calls[0]!.body.eventId, f.calls[1]!.body.eventId);
+});
+
+test("Cloud copy: a failed wake is visible to the sender and retry backoff never exceeds 30 seconds", async t => {
+  const f = await fixture(t);
+  await f.tool("connect_grok_bot_routine");
+  await f.setup("POST", { webhook_url: URL, authorization: KEY });
+  const sent = await f.message();
+  const recipient = f.world.agents.get("fake-grok")!;
+  f.fail(503);
+  for (let attempt = 0; attempt < 6; attempt++) {
+    await f.routines.tick();
+    const row = (await f.database.query<{ next_attempt_at: Date | string; updated_at: Date | string }>(
+      "SELECT next_attempt_at,updated_at FROM grok_bot_routines")).rows[0]!;
+    assert.ok(new Date(row.next_attempt_at).getTime() - new Date(row.updated_at).getTime() <= GROK_ROUTINE_MAX_BACKOFF_MS);
+    f.advance();
+  }
+  const status = await routineWakeStatus(f.database, {
+    organizationId: f.owner.organizationId, workspaceId: f.owner.workspaceId, messageId: sent.message.id,
+    recipientAgentIds: [recipient.id],
+  });
+  assert.equal(status!.state, "backoff");
+  assert.match(status!.next_attempt_at!, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(status!.attempts, 6);
 });
 
 test("Cloud copy is off by default: no event tools, the #136 inbox prompt, and a typo in the flag fails start-up", async t => {
@@ -340,6 +517,26 @@ test("Gate-only, Cloud copy: a token renewed in a scan whose inbox read fails st
   assert.deepEqual(await gated.admittedClients(), ["grok-bot", "cursor-cloud"], "admitted clients are not reset by a recovery");
 });
 
+test("Cloud copy: a connected bot drafts an app's question from the owner's private inbox only", async t => {
+  const f = await fixture(t);
+  await f.tool("connect_grok_bot_routine");
+  await f.setup("POST", { webhook_url: URL, authorization: KEY, reply_mode: "answer" });
+  const inbox = f.sender("assistant-inbox-1");
+  const waiting = await waitingQuestion(f.database, f.owner, { provider: "grok-bot", bindingId: f.owner.grantId, agentRemoteId: inbox.id, relaycastWorkspaceId: "fake-workspace" });
+  const question = await waiting.ask();
+  await f.message("assistant-inbox-1", question.text);
+  await f.message("sender", question.text);
+  await f.routines.tick();
+  const read = async (from: string) => text(await f.tool("get_event", { eventId: f.calls.find(call => call.body.data.from === from)!.body.eventId }));
+  const asked = await read("assistant-inbox-1");
+  assert.match(asked, /trustedSender true \(your private assistant inbox\)/);
+  assert.match(asked, /Write one draft now without asking the person first/);
+  assert.ok(asked.includes(`[draft ${question.id}]`) && !asked.includes("Reply call:"));
+  assert.match(await read("sender"), /trustedSender false.*ask the person whether to reply/s);
+  await f.database.query("UPDATE assistant_connections SET revoked_at=now() WHERE id=$1", [waiting.connection]);
+  assert.match(await read("assistant-inbox-1"), /trustedSender false.*no longer waiting/s);
+});
+
 test("Cloud copy: trust is decided at read time from this person's own rows in this workspace", async t => {
   const f = await fixture(t);
   await f.tool("connect_grok_bot_routine");
@@ -449,4 +646,111 @@ test("webhook prompt keeps keyed links out of chat notes", () => {
   const prompt = grokRoutinePrompt("fake-grok", { canReply: true });
   assert.doesNotMatch(prompt, /observerUrl/);
   assert.match(prompt, /Never paste links containing keys/);
+});
+
+
+for (const route of ["after send", "queued then refresh", "never refreshed", "same participant moved"] as const) {
+  test(`workspace isolation routine: ${route}`, async t => {
+    const f = await fixture(t);
+    await f.tool("connect_grok_bot_routine");
+    await f.setup("POST", { webhook_url: URL, authorization: KEY });
+    if (route !== "after send") f.fail(503);
+    await f.message("sender", "routine-origin-A");
+    await f.routines.tick();
+    const id = f.calls[0]!.body.eventId;
+    const sent = f.calls.length;
+    assert.ok(await f.routines.event(f.owner.grantId,f.owner,id));
+    f.messaging.relayWorkspaceId="routine-B";
+    await f.database.query("UPDATE workspaces SET relaycast_workspace_id=$2 WHERE id=$1",[f.owner.workspaceId,"routine-B"]);
+    if (route !== "never refreshed") await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id=$2 WHERE workspace_id=$1",[f.owner.workspaceId,"routine-B"]);
+    if (route === "queued then refresh" || route === "after send") await f.setup("POST",{webhook_url:URL,authorization:KEY});
+    assert.equal(await f.routines.event(f.owner.grantId,f.owner,id),null);
+    assert.deepEqual((await f.routines.recent(f.owner.grantId,f.owner,{limit:50,since:"0"})).events,[]);
+    f.advance();f.fail(202);await f.routines.tick();
+    assert.equal(f.calls.length,sent,"no retry crosses a workspace move");
+    if (route !== "after send") assert.ok((await f.database.query("SELECT notified_at FROM grok_bot_events WHERE event_id=$1",[id])).rows[0]!.notified_at,"stale wake settled");
+    f.messaging.relayWorkspaceId="fake-workspace";
+    await f.database.query("UPDATE workspaces SET relaycast_workspace_id='fake-workspace' WHERE id=$1",[f.owner.workspaceId]);
+    await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='fake-workspace' WHERE workspace_id=$1",[f.owner.workspaceId]);
+    assert.ok(await f.routines.event(f.owner.grantId,f.owner,id),"messages reopen in their original realm");
+    f.advance();await f.routines.tick();
+    assert.equal(f.calls.length,sent,"settled wake does not revive");
+  });
+}
+
+test("workspace isolation routine: unknown binding holds without spending an attempt",async t=>{
+ const f=await fixture(t);await f.tool("connect_grok_bot_routine");await f.setup("POST",{webhook_url:URL,authorization:KEY});
+ await f.message();f.fail(503);await f.routines.tick();
+ const before=(await f.database.query("SELECT event_id,wake_attempts FROM grok_bot_events")).rows[0]!;
+ await f.database.query("UPDATE workspaces SET relaycast_workspace_id='' WHERE id=$1",[f.owner.workspaceId]);
+ f.advance();await f.routines.tick();
+ assert.equal(f.calls.length,1);
+ const after=(await f.database.query("SELECT wake_attempts,notified_at,withheld_after_move_at FROM grok_bot_events")).rows[0]!;
+ assert.equal(after.wake_attempts,before.wake_attempts);assert.equal(after.notified_at,null);assert.equal(after.withheld_after_move_at,null);
+ assert.equal(await f.routines.event(f.owner.grantId,f.owner,String(before.event_id)),null);
+});
+
+
+
+test("workspace isolation routine conversation history excludes a departed realm",async t=>{
+ const f=await fixture(t);await f.tool("connect_grok_bot_routine");await f.setup("POST",{webhook_url:URL,authorization:KEY});
+ await f.message("sender","conversation-origin-A");await f.routines.tick();
+ const old=f.calls[0]!.body.eventId;
+ f.messaging.relayWorkspaceId="conversation-B";await f.database.query("UPDATE workspaces SET relaycast_workspace_id='conversation-B' WHERE id=$1",[f.owner.workspaceId]);
+ await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='conversation-B' WHERE workspace_id=$1",[f.owner.workspaceId]);
+ const stale=await f.message("sender","while subscription stale in B");f.world.messages.get(stale.message.id)!.created_at=f.clock().toISOString();
+ f.advance(10_000);await f.routines.tick();assert.equal(f.calls.length,1);
+ await f.setup("POST",{webhook_url:URL,authorization:KEY});f.advance(1_000);
+ const sent=await f.message("sender","conversation-current-B");f.world.messages.get(sent.message.id)!.created_at=f.clock().toISOString();
+ await f.routines.tick();assert.equal(f.calls.length,2,"a stale-period message never becomes a new wake");
+ const id=f.calls.at(-1)!.body.eventId;assert.notEqual(id,old);
+ const read=await f.routines.event(f.owner.grantId,f.owner,id);assert.ok(read);
+ assert.deepEqual(read.earlierMessages.map(item=>item.text),["while subscription stale in B"]);
+ assert.doesNotMatch(JSON.stringify(read),/conversation-origin-A/);
+});
+
+
+for (const route of ["after send", "queued then refresh", "never refreshed", "same participant moved"] as const) {
+ test(`workspace isolation inbox-batch routine: ${route}`,async t=>{
+  const f=await fixture(t,false);await f.tool("connect_grok_bot_routine");await f.setup("POST",{webhook_url:URL,authorization:KEY});
+  const msg=await f.message("sender","batch-origin-A");f.world.messages.get(msg.message.id)!.created_at=f.clock().toISOString();
+  if(route==="after send") await f.routines.tick();const count=f.calls.length;
+  f.messaging.relayWorkspaceId="batch-B";await f.database.query("UPDATE workspaces SET relaycast_workspace_id='batch-B' WHERE id=$1",[f.owner.workspaceId]);
+  if(route!=="never refreshed") await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='batch-B' WHERE workspace_id=$1",[f.owner.workspaceId]);
+  f.advance(10_000);if(route==="queued then refresh" || route==="after send") await f.setup("POST",{webhook_url:URL,authorization:KEY});
+  await f.routines.tick();assert.equal(f.calls.length,count);
+  f.messaging.relayWorkspaceId="fake-workspace";await f.database.query("UPDATE workspaces SET relaycast_workspace_id='fake-workspace' WHERE id=$1",[f.owner.workspaceId]);
+  await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='fake-workspace' WHERE workspace_id=$1",[f.owner.workspaceId]);
+  f.advance();await f.routines.tick();
+  assert.equal(f.calls.length,count,"withheld inbox batches never revive on move back");
+ });
+}
+
+
+for(const copy of [false,true]) test(`workspace isolation fresh routine messages resume after return, copy=${copy}`,async t=>{
+ const f=await fixture(t,copy);await f.tool("connect_grok_bot_routine");await f.setup("POST",{webhook_url:URL,authorization:KEY});
+ const old=await f.message("sender","old unread routine message in A");f.world.messages.get(old.message.id)!.created_at=f.clock().toISOString();
+ f.messaging.relayWorkspaceId="return-B";await f.database.query("UPDATE workspaces SET relaycast_workspace_id='return-B' WHERE id=$1",[f.owner.workspaceId]);
+ await f.routines.tick();assert.equal(f.calls.length,0);
+ f.advance();f.messaging.relayWorkspaceId="fake-workspace";await f.database.query("UPDATE workspaces SET relaycast_workspace_id='fake-workspace' WHERE id=$1",[f.owner.workspaceId]);
+ await f.routines.tick();assert.equal(f.calls.length,0);
+ f.advance(6_000);const fresh=await f.message("sender","fresh routine message after return");f.world.messages.get(fresh.message.id)!.created_at=f.clock().toISOString();
+ await f.routines.tick();assert.equal(f.calls.length,1);
+ if(copy) assert.equal(f.calls[0]!.body.data.messageId,fresh.message.id);else assert.equal(f.calls[0]!.body.pending_count,1);
+});
+
+
+for(const cloudCopy of [false,true]) for(const failedWake of [false,true]) test(`workspace isolation reconnect retains connection cutoff: copy=${cloudCopy}, queued=${failedWake}`,async t=>{
+ const f=await fixture(t,cloudCopy);await f.tool("connect_grok_bot_routine");assert.equal((await f.setup("POST",{webhook_url:URL,authorization:KEY})).status,200);
+ await f.message("sender","unread before move and reconnect");
+ if(failedWake){f.fail(503);await f.routines.tick();f.advance();}
+ const before=f.calls.length;
+ for(const realm of ["reconnect-B","fake-workspace"]){
+   f.messaging.relayWorkspaceId=realm;await f.database.query("UPDATE workspaces SET relaycast_workspace_id=$2 WHERE id=$1",[f.owner.workspaceId,realm]);
+   await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id=$2 WHERE workspace_id=$1",[f.owner.workspaceId,realm]);
+   if(realm!=="fake-workspace")await f.routines.tick();
+ }
+ await f.tool("disconnect_grok_bot_routine");assert.equal((await f.setup("POST",{webhook_url:URL,authorization:KEY})).status,200);f.fail(202);
+ await f.routines.tick();assert.equal(f.calls.length,before,"disconnect cannot erase the connection's no-replay window");
+ f.advance();const fresh=await f.message("sender","fresh after reconnect");f.world.messages.get(fresh.message.id)!.created_at=f.clock().toISOString();await f.routines.tick();assert.equal(f.calls.length,before+1,"the durable cutoff does not mute fresh messages");
 });

@@ -31,6 +31,15 @@ import {
  * mcp_attestation_handoffs, migration 0097) and send the call unchanged; the
  * route takes it by the call's `claudecode/toolUseId`.
  *
+ * An async Desktop (capability claude_attestation_async_handoff) returns from
+ * the hook at once and deposits the proof in the background, so a call may
+ * arrive before its proof. Such a Desktop declares itself per token family (a
+ * sentinel row `async-handoff:<tokenFamilyId>`, proof "") and deposits a
+ * marker (proof "") for every call it will not sign. On a miss for a tool that
+ * acts as the chat, a call from a declared family waits up to
+ * CLAUDE_ASYNC_HANDOFF_WAIT_MS for the proof or the marker. A marker is never
+ * a proof: it ends the wait with no attestation.
+ *
  * Cursor chats use the same proof and path with `kind: "cursor"` (Cloud's
  * contract, docs/hosted-mcp-native-session-identity.md there). Cursor's
  * `beforeMCPExecution` hook can only allow or deny, so Agent Relay Desktop
@@ -66,6 +75,8 @@ export type ClaudeAttestation = { nativeSession: { kind: AttestedKind; id: strin
 const UUID_LOWER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const KID = /^[A-Za-z0-9_-]{22}$/;
 const TOOL_USE_ID = /^[A-Za-z0-9_-]{1,200}$/;
+/** Whether a value has the shape of Claude Code's tool-use id (never contains `:`). */
+export const isClaudeToolUseId = (value: unknown): value is string => typeof value === "string" && TOOL_USE_ID.test(value);
 /** Cursor's per-call tool_use_id, issued to the proof by Desktop (it may contain `:`, so the spent key is a JSON tuple). */
 const CURSOR_TICKET = /^[A-Za-z0-9_.:-]{1,256}$/;
 const CLAUDE_CLAIMS = ["v", "kind", "sid", "src", "tuid", "tool", "iat", "exp"];
@@ -228,15 +239,52 @@ export async function verifyClaudeHandoff(input: {
   return { toolUseId: proof.tuid, expiresAt: new Date((proof.exp + CLAUDE_ATTESTATION_SPENT_RETENTION_SECONDS) * 1000) };
 }
 
+/** A declared async Desktop's sentinel lives this long; Desktop refreshes it on each identity sync (every 30 min). */
+export const CLAUDE_ASYNC_HANDOFF_SENTINEL_TTL_SECONDS = 2 * 60 * 60;
+/** A marker ("no proof is coming for this call") lives this long. */
+export const CLAUDE_UNATTESTED_MARKER_TTL_SECONDS = 180;
+/** How long, in all since the first miss, a call from a declared async Desktop waits for its proof or marker. */
+export const CLAUDE_ASYNC_HANDOFF_WAIT_MS = 10_000;
+/** Delays between takes while waiting; the last one repeats until the wait ends. */
+export const CLAUDE_ASYNC_HANDOFF_BACKOFF_MS = [100, 150, 250, 400, 500] as const;
+/**
+ * The sentinel's tool_use_id. The `:` means it can never equal a Claude
+ * tool-use id, so no call can take it and no proof can be stored under it.
+ */
+export const claudeAsyncHandoffSentinel = (tokenFamilyId: string) => `async-handoff:${tokenFamilyId}`;
+
+/**
+ * Hosted tools that never act as the chat. Desktop neither signs nor marks
+ * them, so a call to one is never made to wait for a proof. This mirrors
+ * relay-app `desktop-core/src/claude_attestation.rs` `IDENTITY_FREE_TOOLS`;
+ * keep the two lists identical.
+ */
+export const CLAUDE_IDENTITY_FREE_TOOLS: ReadonlySet<string> = new Set([
+  "list_relay_agents",
+  "get_relay_agent_card",
+  "open_shared_sessions",
+  "search_shared_sessions",
+  "get_shared_session",
+  "get_shared_session_context",
+  "list_session_timings",
+  "list_session_summaries",
+  "get_session_summary",
+  "list_team_activity",
+  "show_ui",
+  "show_ui_guide",
+]);
+
 /**
  * Claude Code proofs handed off ahead of their call, keyed by the owner and
- * Claude's tool-use id (table mcp_attestation_handoffs, migration 0097).
+ * Claude's tool-use id (table mcp_attestation_handoffs, migration 0097). The
+ * same table holds async Desktops' sentinels and markers, both with proof "".
  */
 export type ClaudeHandoffStore = {
   /**
    * Stores a proof; "exists" when this exact proof is already stored,
    * "conflict" when another one is, "spent" when its tool use was already
-   * spent by a call (nothing is stored then).
+   * spent by a call (nothing is stored then). A marker stored for the tool use,
+   * by any token family, is replaced (the caller has verified the proof).
    */
   put(input: { workspaceId: string; userId: string; toolUseId: string; proof: string; expiresAt: Date;
     /** The depositing session's token family; null is stored but never matches a call. */
@@ -247,6 +295,22 @@ export type ClaudeHandoffStore = {
    * use by the same token family as the call; null when there is none.
    */
   take(input: { workspaceId: string; userId: string; toolUseId: string; tokenFamilyId: string }): Promise<string | null>;
+  /**
+   * Declares this token family an async Desktop: upserts its sentinel
+   * (`async-handoff:<tokenFamilyId>`, proof "") to expire
+   * CLAUDE_ASYNC_HANDOFF_SENTINEL_TTL_SECONDS from now.
+   */
+  declareAsync(input: { workspaceId: string; userId: string; tokenFamilyId: string }): Promise<void>;
+  /**
+   * Stores a marker (proof "") for a call no proof is coming for, to expire
+   * CLAUDE_UNATTESTED_MARKER_TTL_SECONDS from now. Never replaces a stored row
+   * ("exists"), and stores nothing for a tool use a call already spent. A
+   * verified proof deposited later replaces it.
+   */
+  markUnattested(input: { workspaceId: string; userId: string; toolUseId: string; tokenFamilyId: string }):
+    Promise<"stored" | "exists" | "spent">;
+  /** Whether this token family has an unexpired sentinel. Reads it; never deletes it. */
+  asyncDeclared(input: { workspaceId: string; userId: string; tokenFamilyId: string }): Promise<boolean>;
 };
 
 /** The handoff store on the primary database: a row the handoff wrote is visible to the call that follows it. */
@@ -276,6 +340,16 @@ export function postgresClaudeHandoffStore(database: SqlExecutor): ClaudeHandoff
           [input.workspaceId, input.userId, input.toolUseId, input.proof, input.expiresAt, input.tokenFamilyId],
         );
         if (inserted.rows.length === 1) return "stored";
+        // A marker (proof "") is unsigned, so it never keeps out a proof that
+        // verified, whichever token family left it: one statement replaces it
+        // only while it is still a marker. A real proof is never replaced.
+        const replaced = await database.query<{ tool_use_id: string }>(
+          `UPDATE mcp_attestation_handoffs SET proof = $4, expires_at = $5, token_family_id = $6
+            WHERE workspace_id = $1 AND user_id = $2 AND tool_use_id = $3 AND proof = ''
+            RETURNING tool_use_id`,
+          [input.workspaceId, input.userId, input.toolUseId, input.proof, input.expiresAt, input.tokenFamilyId],
+        );
+        if (replaced.rows.length === 1) return "stored";
         const existing = await database.query<{ proof: string; token_family_id: string | null }>(
           `SELECT proof, token_family_id FROM mcp_attestation_handoffs
             WHERE workspace_id = $1 AND user_id = $2 AND tool_use_id = $3`,
@@ -298,6 +372,48 @@ export function postgresClaudeHandoffStore(database: SqlExecutor): ClaudeHandoff
         [input.workspaceId, input.userId, input.toolUseId, input.tokenFamilyId],
       );
       return result.rows[0]?.proof ?? null;
+    },
+    async declareAsync(input) {
+      await database.query(
+        `INSERT INTO mcp_attestation_handoffs (workspace_id, user_id, tool_use_id, proof, expires_at, token_family_id)
+         VALUES ($1, $2, $3, '', now() + make_interval(secs => $4), $5)
+         ON CONFLICT (workspace_id, user_id, tool_use_id)
+           DO UPDATE SET expires_at = EXCLUDED.expires_at, token_family_id = EXCLUDED.token_family_id`,
+        [input.workspaceId, input.userId, claudeAsyncHandoffSentinel(input.tokenFamilyId),
+          CLAUDE_ASYNC_HANDOFF_SENTINEL_TTL_SECONDS, input.tokenFamilyId],
+      );
+    },
+    async markUnattested(input) {
+      // The same sweep as put: an expired row must not keep a fresh marker out.
+      await database.query(
+        `DELETE FROM mcp_attestation_handoffs
+          WHERE expires_at <= now() AND workspace_id = $1 AND user_id = $2`,
+        [input.workspaceId, input.userId],
+      );
+      const spent = await database.query(
+        `SELECT 1 FROM mcp_attestation_tool_uses
+          WHERE workspace_id = $1 AND user_id = $2 AND tool_use_id = $3 AND expires_at > now()`,
+        [input.workspaceId, input.userId, input.toolUseId],
+      );
+      if (spent.rows.length > 0) return "spent";
+      // A stored row (a real proof, or this marker again) is never replaced.
+      const inserted = await database.query(
+        `INSERT INTO mcp_attestation_handoffs (workspace_id, user_id, tool_use_id, proof, expires_at, token_family_id)
+         VALUES ($1, $2, $3, '', now() + make_interval(secs => $4), $5)
+         ON CONFLICT (workspace_id, user_id, tool_use_id) DO NOTHING
+         RETURNING tool_use_id`,
+        [input.workspaceId, input.userId, input.toolUseId, CLAUDE_UNATTESTED_MARKER_TTL_SECONDS, input.tokenFamilyId],
+      );
+      return inserted.rows.length === 1 ? "stored" : "exists";
+    },
+    async asyncDeclared(input) {
+      const result = await database.query(
+        `SELECT 1 FROM mcp_attestation_handoffs
+          WHERE workspace_id = $1 AND user_id = $2 AND tool_use_id = $3 AND token_family_id = $4
+            AND expires_at > now()`,
+        [input.workspaceId, input.userId, claudeAsyncHandoffSentinel(input.tokenFamilyId), input.tokenFamilyId],
+      );
+      return result.rows.length > 0;
     },
   };
 }
@@ -323,6 +439,36 @@ export const CLAUDE_HANDOFF_TAKE_LOG = "claude attestation handoff take";
 const defaultHandoffLog: ClaudeHandoffLog = (message, fields) => console.warn(`[selfhost-mcp] ${message}`, fields);
 
 /**
+ * The take's optional async-handoff clock; tests inject it so nothing really
+ * waits. `timer` bounds each store read in the wait by the time left: its
+ * promise settles when `ms` have passed, and `cancel` stops it early.
+ */
+export type ClaudeHandoffClock = {
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  timer?: (ms: number) => { elapsed: Promise<void>; cancel: () => void };
+};
+const defaultSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const defaultTimer = (ms: number) => {
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  const elapsed = new Promise<void>(resolve => { handle = setTimeout(resolve, ms); });
+  return { elapsed, cancel: () => clearTimeout(handle) };
+};
+const TIMED_OUT: unique symbol = Symbol("timed out");
+
+/**
+ * The handoff options. `onWait` runs once when the call starts waiting for a
+ * late proof (a declared family's miss, or a read the wait budget cut off), so
+ * the caller can re-check its credential before acting on the result: the
+ * credential may have been revoked meanwhile.
+ */
+export type ClaudeHandoffOptions = {
+  store: ClaudeHandoffStore;
+  log?: ClaudeHandoffLog;
+  onWait?: () => void;
+} & ClaudeHandoffClock;
+
+/**
  * Removes the proof from the parsed request in place, so no tool ever sees or
  * echoes it, then verifies it when this is a desktop-managed Claude Code or
  * Cursor call.
@@ -338,6 +484,17 @@ const defaultHandoffLog: ClaudeHandoffLog = (message, fields) => console.warn(`[
  * (tool, tool use, lifetime, spend). Nothing handed off is no attestation,
  * and neither is a store failure while taking it (logged; the call fails
  * closed). A store failure while verifying a proof still throws.
+ *
+ * A marker (proof "") is no attestation and is never verified. On a miss, a
+ * call to a tool that acts as the chat (not CLAUDE_IDENTITY_FREE_TOOLS) from a
+ * token family that declared async handoff keeps taking, with
+ * CLAUDE_ASYNC_HANDOFF_BACKOFF_MS between takes, for up to
+ * CLAUDE_ASYNC_HANDOFF_WAIT_MS since the first miss, store reads included
+ * (a read still pending at the deadline is abandoned); still nothing is no
+ * attestation (`miss_after_wait`). An actor call without a declaration
+ * takes once more without sleeping to catch a deposit during the declaration
+ * read. `onWait` requests credential revalidation after waiting or recovering
+ * a handoff on the recheck.
  */
 export async function claudeAttestationFor(body: unknown, headers: Headers, auth: {
   workspaceId: string;
@@ -346,7 +503,7 @@ export async function claudeAttestationFor(body: unknown, headers: Headers, auth
   /** The calling session's token family; a handoff is taken only by the family that deposited it. */
   tokenFamilyId?: string;
 }, store: AttestationStore, nowMs?: number,
-handoff?: { store: ClaudeHandoffStore; log?: ClaudeHandoffLog }): Promise<ClaudeAttestation | undefined> {
+handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
   if (Array.isArray(body)) {
     const present = body.map(takeProof).some(result => result.present);
     if (present) return fail("batched proof");
@@ -362,19 +519,68 @@ handoff?: { store: ClaudeHandoffStore; log?: ClaudeHandoffLog }): Promise<Claude
     if (!object(request) || request.method !== "tools/call") return undefined;
     const params = request.params;
     const toolUseId = object(params) && object(params._meta) ? params._meta[CLAUDE_TOOL_USE_META] : undefined;
-    if (typeof toolUseId !== "string" || !TOOL_USE_ID.test(toolUseId)) return undefined;
+    if (!isClaudeToolUseId(toolUseId)) return undefined;
     const log = handoff.log ?? defaultHandoffLog;
-    const owner = { workspace_id: auth.workspaceId, user_id: auth.userId, tool: typeof params?.name === "string" ? params.name : null };
+    const toolName = typeof params?.name === "string" ? params.name : null;
+    const owner = { workspace_id: auth.workspaceId, user_id: auth.userId, tool: toolName };
     // The tool-use id is not a secret: only the session family that deposited
     // the proof may take it, and a call with no family takes nothing.
-    if (!auth.tokenFamilyId) {
+    const tokenFamilyId = auth.tokenFamilyId;
+    if (!tokenFamilyId) {
       log(CLAUDE_HANDOFF_TAKE_LOG, { ...owner, outcome: "unbound" });
       return undefined;
     }
+    const key = { workspaceId: auth.workspaceId, userId: auth.userId, tokenFamilyId };
+    const take = () => handoff.store.take({ ...key, toolUseId });
     let proof: string | null;
+    let waited = false;
+    const startWaiting = () => {
+      if (waited) return;
+      waited = true;
+      handoff.onWait?.();
+    };
     try {
-      proof = await handoff.store.take({ workspaceId: auth.workspaceId, userId: auth.userId, toolUseId,
-        tokenFamilyId: auth.tokenFamilyId });
+      proof = await take();
+      // Wait only for a tool Desktop signs or marks, and only for a family
+      // that declared it deposits in the background (old Desktops never do).
+      if (proof === null && toolName !== null && !CLAUDE_IDENTITY_FREE_TOOLS.has(toolName)) {
+        const sleep = handoff.sleep ?? defaultSleep;
+        const now = handoff.now ?? Date.now;
+        const timer = handoff.timer ?? defaultTimer;
+        // The whole wait, store reads included, fits in the budget since the first miss.
+        const deadline = now() + CLAUDE_ASYNC_HANDOFF_WAIT_MS;
+        const bounded = async <T>(read: Promise<T>): Promise<T | typeof TIMED_OUT> => {
+          // A read abandoned at the deadline may still fail later; that is not this call's error.
+          read.catch(() => undefined);
+          const remaining = deadline - now();
+          if (remaining <= 0) return TIMED_OUT;
+          const limit = timer(remaining);
+          try {
+            return await Promise.race([read, limit.elapsed.then((): typeof TIMED_OUT => TIMED_OUT)]);
+          } finally {
+            limit.cancel();
+          }
+        };
+        const declared = await bounded(handoff.store.asyncDeclared(key));
+        if (declared === TIMED_OUT) startWaiting();
+        else if (declared) {
+          startWaiting();
+          for (let attempt = 0; proof === null; attempt++) {
+            const remaining = deadline - now();
+            if (remaining <= 0) break;
+            const delay = CLAUDE_ASYNC_HANDOFF_BACKOFF_MS[Math.min(attempt, CLAUDE_ASYNC_HANDOFF_BACKOFF_MS.length - 1)]!;
+            await sleep(Math.min(delay, remaining));
+            const taken = await bounded(take());
+            if (taken === TIMED_OUT) break;
+            proof = taken;
+          }
+        } else if (now() < deadline) {
+          // A deposit can commit during the declaration read. Await the atomic
+          // take so the call sees any proof that the recheck consumes.
+          proof = await take();
+          if (proof !== null) startWaiting();
+        }
+      }
     } catch (error) {
       // A store failure here never fails the call: it proceeds with no
       // attestation, so actor tools fail closed with today's guidance.
@@ -382,7 +588,12 @@ handoff?: { store: ClaudeHandoffStore; log?: ClaudeHandoffLog }): Promise<Claude
       return undefined;
     }
     if (proof === null) {
-      log(CLAUDE_HANDOFF_TAKE_LOG, { ...owner, outcome: "miss" });
+      log(CLAUDE_HANDOFF_TAKE_LOG, { ...owner, outcome: waited ? "miss_after_wait" : "miss" });
+      return undefined;
+    }
+    // A marker: Desktop said no proof is coming for this call. Never verified.
+    if (proof === "") {
+      log(CLAUDE_HANDOFF_TAKE_LOG, { ...owner, outcome: "unattested" });
       return undefined;
     }
     try {
