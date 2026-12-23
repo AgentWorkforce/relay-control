@@ -15,10 +15,14 @@ export type Checkpoint = { closures?:ClosureCheckpoint|null;generation:string;cy
 
 export async function checkpoint(tx:SqlExecutor,b:ShepherdBinding) {
   // Keep local scheduling metadata out of pagination and the GitHub cursor.
-  return (await tx.query<Checkpoint>(`SELECT generation::text,cursor - 'cycleStartedAt' - 'firstVerifiedAt' - 'closures' AS cursor, cursor->'closures' AS closures,
-    cursor->'firstVerifiedAt' AS "firstVerifiedAt",
+  return (await tx.query<Checkpoint>(`SELECT generation::text,
+    cursor - 'cycleStartedAt' - 'firstVerifiedAt' - 'firstOpenVerifiedAt' AS cursor,
+    CASE WHEN $4='pulls' THEN (SELECT c.cursor || CASE WHEN c.generation<>w.generation
+      THEN '{"lagging":true}'::jsonb ELSE '{}'::jsonb END FROM shepherd_watch c
+      WHERE c.workspace_id=$1 AND c.user_id=$2 AND c.repo_id=$3 AND c.workflow='closures') END AS closures,
+    coalesce(cursor->'firstOpenVerifiedAt',cursor->'firstVerifiedAt') AS "firstVerifiedAt",
     cursor->'cycleStartedAt' AS "cycleStartedAt",checked_at,completed_at,fault
-    FROM shepherd_watch WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4`,scope(b))).rows[0];
+    FROM shepherd_watch w WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4`,scope(b))).rows[0];
 }
 
 export async function observations(tx:SqlExecutor,b:ShepherdBinding,input:unknown) {
@@ -63,17 +67,30 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   // the entire new rotation before its first upsert if timestamps overlap,
   // even if the clock catches up by the time its last page arrives.
   const boundary=prior?.closures ?? closureStart(startedAt,prior?.checked_at);
-  const closureState=b.workflow!=="pulls" ? undefined : fault==="shepherd_repo_denied"
+  const closureState=b.workflow!=="pulls" || (!closures && !prior?.closures) ? undefined : fault==="shepherd_repo_denied"
     ? {from:boundary.from,since:boundary.since} : closures?.checkpoint ?? prior?.closures;
+  // Legacy readers must not classify terminal records as verified open
+  // PRs. Without their original boundary key they return unknown coverage.
+  const window=closureState ? {firstOpenVerifiedAt:firstVerifiedAt} : {firstVerifiedAt};
+  const complete=!incomplete && scan.wrapped && !closureState?.pending && !closureState?.lagging;
   const advance=await tx.query(`UPDATE shepherd_watch SET generation=generation+1, checked_at=$5,
     cursor=CASE WHEN $10::boolean AND EXISTS (
       SELECT 1 FROM shepherd_observations WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3
         AND workflow=$4 AND verified_at >= $5
-    ) THEN $6::jsonb - 'firstVerifiedAt' ELSE $6::jsonb END,
+    ) THEN $6::jsonb - 'firstVerifiedAt' - 'firstOpenVerifiedAt' ELSE $6::jsonb END,
     fault=$7, completed_at=CASE WHEN $8 THEN $5 ELSE completed_at END
     WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4 AND generation=$9 RETURNING generation`,
-    [...keys,now,JSON.stringify({...cursor,closures:closureState,cycleStartedAt:+cycleStartedAt,firstVerifiedAt}),fault,!incomplete&&scan.wrapped,prior?.generation??"0",!prior?.cursor.after]);
+    [...keys,now,JSON.stringify({...cursor,cycleStartedAt:+cycleStartedAt,...window}),fault,complete,prior?.generation??"0",!prior?.cursor.after]);
   if(!advance.rows.length) return;
+  // Older workers rebuild the open cursor. Keep the closure lower bound
+  // in its own workflow row, written only after winning the parent CAS.
+  if (closureState) await tx.query(`INSERT INTO shepherd_watch
+    (workspace_id,user_id,repo_id,workflow,generation,cursor,checked_at)
+    SELECT workspace_id,user_id,repo_id,'closures',generation,$5::jsonb,checked_at
+    FROM shepherd_watch WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4
+    ON CONFLICT(workspace_id,user_id,repo_id,workflow) DO UPDATE SET
+      generation=EXCLUDED.generation,cursor=EXCLUDED.cursor,checked_at=EXCLUDED.checked_at`,
+    [...keys,JSON.stringify(closureState)]);
   const changed:string[]=[];
   const reopened=new Map<string,string>();
   const valid=denied?[]:scan.items.filter(i=>!i.errors.length);
@@ -131,7 +148,7 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
       RETURNING ref_key,changed_at=$5 AS changed`,[...keys,now,JSON.stringify(records),+now]);
     for(const row of rows.rows) if(row.changed) changed.push(row.ref_key);
     if (b.workflow && fault !== "shepherd_repo_denied")
-      await invalidateWatchedHeads(tx,b,b.workflow,valid.filter(i=>!i.terminal || changed.includes(i.key)),startedAt,now);
+      await invalidateWatchedHeads(tx,b,b.workflow,valid,startedAt,now);
   }
   const closed=valid.filter(item=>item.terminal && changed.includes(item.key))
     .map(({number,head,terminal})=>({number,head,...terminal}));

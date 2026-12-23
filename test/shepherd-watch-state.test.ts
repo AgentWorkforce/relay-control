@@ -573,11 +573,12 @@ test("independent terminal observations fence prior reviews across edits and nev
   assert.equal(brief.verified?.refs,0);
   assert.equal(brief.historicalRefs,1);
   const mergedProof={...proof,head:final,prState:"merged" as const};
-  const fresh={...refresh,head:final,review:{...review,head:final,prState:"merged"},revision:1};
+  assert.equal((await get()).revision,2,"receipt replay repairs the skipped edit without another alert");
+  const fresh={...refresh,head:final,review:{...review,head:final,prState:"merged"},revision:2};
   await run(fresh,mergedProof);
   assert.equal((await get()).details.approvalRef,undefined);
   assert.equal(await record(now()),undefined);
-  await run({...close,head:final,revision:2});
+  await run({...close,head:final,revision:3});
   assert.equal((await get()).state,"done");
 });
 
@@ -680,4 +681,23 @@ test("a same-head reopen does not erase failing CI hidden by a concurrent task e
   await apply();
   await run({...refresh,revision:3},proof);
   await run({...close,revision:4});
+});
+
+test("legacy open-only polling cannot erase a pending closure boundary",async t=>{
+  const {db,b}=await setup(t);
+  const now=new Date();
+  const pending={until:+now-60_000,first:"anchor",after:"page",tail:+now-100_000,ties:[4],drift:false};
+  const lower=+now-3600_000;
+  const scan={items:[],wrapped:true,next:{},errors:[]};
+  await db.transaction(tx=>saveBatch(tx,b,now,{scan,closures:{items:[],checkpoint:{since:lower,from:lower,pending}}}));
+  const oldReader=await db.query(`SELECT completed_at,cursor->'firstVerifiedAt' AS boundary
+    FROM shepherd_watch WHERE workflow='pulls'`);
+  assert.deepEqual(oldReader.rows,[{completed_at:null,boundary:null}]);
+  await db.query(`UPDATE shepherd_watch SET generation=generation+1,
+    cursor=jsonb_build_object('firstVerifiedAt',$1::bigint),completed_at=checked_at WHERE workflow='pulls'`,[+now]);
+  const oldWrite=await checkpoint(db,b);
+  assert.equal(oldWrite?.closures?.since,lower);
+  assert.deepEqual(oldWrite?.closures?.pending,pending);
+  assert.equal(oldWrite?.closures?.lagging,true);
+  assert.equal((await readinessBrief(db,b,now)).github.coverage,"partial");
 });

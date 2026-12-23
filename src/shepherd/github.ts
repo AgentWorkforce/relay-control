@@ -282,7 +282,7 @@ export async function readLedgerPull(context: McpContext, scope: Repo, pullNumbe
 const closuresQuery = `query($id:ID!,$after:String) {
   node(id:$id) { ... on Repository {
     id nameWithOwner
-    newest:pullRequests(states:[CLOSED,MERGED],first:1,orderBy:{field:UPDATED_AT,direction:DESC}) {
+    newest:pullRequests(states:[CLOSED,MERGED],first:20,orderBy:{field:UPDATED_AT,direction:DESC}) {
       nodes { number updatedAt }
     }
     changes:pullRequests(states:[CLOSED,MERGED],first:20,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}) {

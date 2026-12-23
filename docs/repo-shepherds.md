@@ -275,9 +275,14 @@ For pull-based repositories the worker independently reads closed and merged
 PRs before open discovery. A new checkpoint starts ten minutes before the last
 attempt or initial cycle. The upper boundary trails the cycle by a minute to
 allow for indexing. Each cycle starts up to four additional pages of 20 within
-a 30-second scheduling budget. A continuation compares the newest PR number
-and update time. On drift it reads through the remaining pages before
+a 30-second scheduling budget. A continuation compares the first 20 PR numbers
+and update times. On drift it reads through the remaining pages before
 replaying the time window. A failed page restarts the window.
+The closure checkpoint lives on a separate `closures` workflow row under
+the same grant and open-scan transaction. Legacy writers cannot discard the
+time boundary. A generation mismatch signals an old writer. Older readers
+return unknown coverage on a new checkpoint. Drain legacy writers before
+rollout and rollback. Verify both workflows advance after a version change.
 A busy repository may remain partial. GitHub pagination is not a snapshot.
 A PR closed and reopened between reads can disappear from the closed feed.
 

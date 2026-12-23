@@ -140,13 +140,13 @@ export class ShepherdReconciler {
         const part=await scanClosures(client,b,at,closures?.checkpoint ?? prior?.closures,prior?.checked_at);
         if (part.error) {
           scan.errors.push(part.error);
-          closures=part;
+          closures={checkpoint:part.checkpoint,items:closures?.items ?? []};
           break;
         }
         const items:WatchScan["items"]=[...(closures?.items??[]),...part.items];
         if (new Set(items.map(i=>i.key)).size!==items.length) {
           scan.errors.push("duplicate_closure");
-          closures={checkpoint:{from:part.checkpoint.from,since:closures!.checkpoint.since},items:[]};
+          closures={checkpoint:{from:part.checkpoint.from,since:closures!.checkpoint.since},items:closures!.items};
           break;
         }
         closures={checkpoint:part.checkpoint,items};

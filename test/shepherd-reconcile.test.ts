@@ -214,3 +214,33 @@ test("an unreported merged PR wakes only its pinned observer once, even across r
   assert.equal((await db.query("SELECT id FROM mcp_chat_events")).rows.length,1);
   assert.deepEqual((await observations(db,binding,{since:new Date(+now+60000).toISOString()})).items,[]);
 });
+
+test("a later closure page failure retains earlier evidence without advancing coverage",async t=>{
+  const db=new PGliteDatabase();
+  t.after(()=>db.close());
+  await migrate(db);
+  const {b,now}=await enroll(db);
+  const binding={...b,workflow:"pulls" as const};
+  const closedAt=new Date(+now-120_000).toISOString();
+  const row={number:661,state:"CLOSED",headRefName:"topic",baseRefOid:"a".repeat(40),
+    headRefOid:"b".repeat(40),mergeCommit:null,closedAt,mergedAt:null,updatedAt:closedAt};
+  const worker=new ShepherdReconciler(db,[binding],{
+    token:async()=>"test-installation-token",
+    fetchImpl:async (url,init)=>{
+      if (String(url)!=="https://api.github.com/graphql")
+        return Response.json({id:45,node_id:"node45",full_name:b.repo});
+      const closed=String(init?.body).includes("CLOSED,MERGED");
+      if (closed && JSON.parse(String(init?.body)).variables.after) return Response.json({errors:[{}]});
+      const nodes=closed?[row]:[];
+      return Response.json({data:{node:{id:"node45",nameWithOwner:b.repo,newest:{nodes},
+        changes:{nodes,pageInfo:{hasNextPage:closed,endCursor:closed?"next":null}}}}});
+    },
+  });
+  assert.equal((await worker.runOnce(now))[0]?.queued,1);
+  const state=await checkpoint(db,binding);
+  assert.equal(state?.closures?.since,+now-600_000);
+  assert.equal(state?.closures?.pending,undefined);
+  assert.equal(state?.fault,"incomplete_github_read");
+  assert.equal((await observations(db,binding,{})).items?.length,1);
+  assert.equal((await worker.runOnce(new Date(+now+660_000)))[0]?.queued,0);
+});

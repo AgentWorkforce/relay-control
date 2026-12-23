@@ -41,11 +41,11 @@ export async function scanClosures(github:TaskGithub, b:Pick<ShepherdBinding,"re
   if (!result.node) return fail(result.error);
   if (!result.affected || result.affected.size) return fail();
   const parsed = page.safeParse(result.node.changes);
-  const newest = z.object({nodes:z.array(anchor).max(1)}).safeParse(result.node.newest);
+  const newest = z.object({nodes:z.array(anchor).max(20)}).safeParse(result.node.newest);
   if (!parsed.success || !newest.success) return fail();
   const {nodes,pageInfo:{hasNextPage,endCursor}} = parsed.data;
   const first=JSON.stringify(newest.data.nodes);
-  if (!prior.pending && first!==JSON.stringify(nodes.slice(0,1).map(r=>anchor.parse(r)))) return fail();
+  if (!prior.pending && first!==JSON.stringify(nodes.map(r=>anchor.parse(r)))) return fail();
   // Continue collecting older receipts even on a busy feed. If the top
   // changed, replay the whole interval before advancing the time boundary.
   const drift=!!prior.pending && (prior.pending.drift || first!==prior.pending.first);
