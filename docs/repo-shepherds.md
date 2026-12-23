@@ -345,15 +345,28 @@ Recheck the final head and post-merge checks before marking work done.
 
 For a pinned observer using the pulls watch, an operator may set
 `coalescePrEdits` to `true` on that binding. Omit the field to disable it.
-Upgrade all readers before enabling this field and remove it before rolling
-back to older strict configuration parsers.
+Upgrade all API and reconciliation replicas before enabling this field.
+To roll back, remove it from every replica first. Earlier reconcilers treat
+retained markers as delivery failures and can issue false missed-event
+alerts. Keep the marker-aware reconciler running until this count reaches
+zero through normal retention, or backport its exclusion before downgrade.
+Never purge the rows to expedite rollback. They prevent retry redirection.
+
+```sql
+SELECT count(*) FROM mcp_chat_event_deliveries
+WHERE disposition = 'coalesced_pr_edit';
+```
 
 Only the broad repository subscription is eligible. Control still records
 each distinct provider fact for the interactive inbox and explicit replay.
 It skips a new callback only when a complete healthy watch verified the
 open PR in the last 12 minutes and the same subscription already has an
 active or delivered callback for the same normalized edit within two
-minutes. Delivery IDs and update timestamps may differ. Comment edits
+minutes. A PR on an earlier page counts only if its own verification falls
+inside both the latest completed rotation and that 12-minute window.
+Delivery IDs and update timestamps may differ. For the V2 fallback reference
+at `/github/record`, only an ID equal to `github:<deliveryId>` is ignored.
+Other IDs, paths and URLs remain significant. Comment edits
 require an identified issue comment and its text. PR edits require the
 watched head and PR body. Missing or truncated evidence keeps delivery on.
 

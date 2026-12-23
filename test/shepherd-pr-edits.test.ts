@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseShepherds } from "../src/shepherd/bindings.js";
-import { saveBatch } from "../src/shepherd/watch-state.js";
+import { publishedEnvelope, publishedInput, PUBLISHED_WORKSPACE } from "./support/published-mcp-events.js";
+import { checkpoint, saveBatch } from "../src/shepherd/watch-state.js";
 import { eventEnvelope, rotatingWakeFixture, WEBHOOK_SECRET, DEFAULT_AGENT } from "./chatgpt-events.fixture.js";
 
 async function setup(t: test.TestContext) {
@@ -11,9 +12,9 @@ async function setup(t: test.TestContext) {
   b.wakeSubscriptionIds!.push(sub.id);
   b.workflow = "pulls";
   const head = "a".repeat(40);
-  await f.database.transaction(tx => saveBatch(tx, b, f.clock(), { scan: { errors: [], wrapped: true, next: {},
-    items: [{ key: "pull:7", number: 7, branch:"dev", base:"b".repeat(40), head, ci:"passing",
-      failedChecks:[], requested:[], unresolved:0, stale:false, ready:false, errors:[] }] } }));
+  const item = { key: "pull:7", number: 7, branch:"dev", base:"b".repeat(40), head, ci:"passing" as const,
+    failedChecks:[], requested:[], unresolved:0, stale:false, ready:false, errors:[] };
+  await f.database.transaction(tx => saveBatch(tx, b, f.clock(), { scan: { errors: [], wrapped: true, next: {}, items: [item] } }));
   let seq = 0;
   async function send(expected: number, body = "Current status", fields: Record<string, unknown> = {},
     commentId = 1, sha = head) {
@@ -27,7 +28,7 @@ async function setup(t: test.TestContext) {
         ...(fields.event === "pull_request" ? {} : {comment:{id:commentId,body,updatedAt}}) },
     })), [202,{queued:expected}],id);
   }
-  return { f, b, send, sub };
+  return { f, b, send, sub, item };
 }
 
 test("observed redundant edits stay in the bound journal without another wake", async t => {
@@ -154,4 +155,78 @@ test("coalesced edits do not degrade health or trigger missed-event wakes, but t
   assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{health: "delivery_failed", queued: 1}]);
   assert.deepEqual(await alerts(), [{ids: [failed.rows[0]!.event_id]}]);
   assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{health: "delivery_failed", queued: 0}]);
+});
+
+test("published GitHub edits ignore only delivery-derived fallback IDs and update clocks", async t => {
+  const { f, b, item } = await setup(t);
+  b.coalescePrEdits = true;
+  await f.database.query("UPDATE workspaces SET cloud_relay_workspace_id=$2 WHERE id=$1", [b.workspaceId, PUBLISHED_WORKSPACE]);
+  let seq = 0;
+  for (const kind of ["pull_request", "issue_comment"]) {
+    const post = async (queued: number, body: string, ref?: Record<string,string> | "native") => {
+      f.advance();
+      const updated_at = f.clock().toISOString();
+      const html_url = "https://github.com/acme/repo/pull/7";
+      const common = { number: 7, title: "Change", html_url, updated_at, user: { login: "author" } };
+      const source = publishedInput(kind + ".edited", {
+        action: "edited", repository: { full_name: b.repo }, sender: { login: "reviewer" },
+        ...(kind === "issue_comment" ? {
+          issue: { ...common, body: "Description", pull_request: { url: html_url } },
+          comment: { id: 71, body, updated_at, user: { login: "reviewer" }, html_url: html_url + "#issuecomment-71" },
+        } : { pull_request: { ...common, body, head: { sha: item.head }, base: { ref: "main" } } }),
+      });
+      const deliveryId = "edit-" + ++seq;
+      const { wire, entry, event } = await publishedEnvelope("github.pull_request", { ...source, deliveryId });
+      assert.equal(wire.recordRef?.id, "github:" + deliveryId);
+      assert.equal(wire.recordRef?.path, "/github/record");
+      // The package itself currently emits no reference. Also exercise the
+      // delivery-based fallback used by the V2 contract fixture.
+      const native = entry.projectFields(event.data, event);
+      assert.equal(native.recordRef, undefined);
+      const envelope = ref === "native" ? { ...wire, fields: native.fields, recordRef: native.recordRef }
+        : ref ? { ...wire, recordRef: { ...wire.recordRef, ...ref } } : wire;
+      assert.deepEqual(await f.post(envelope), [202, {queued}], kind + " " + deliveryId);
+    };
+    await post(1, "Original", "native");
+    await post(0, "Original", "native");
+    await post(1, "Initial", "native");
+    await post(1, "Initial");
+    await post(0, "Initial");
+    await post(1, "Changed");
+    await post(0, "Changed");
+    await post(1, "Changed", { id: "work-1" });
+    await post(1, "Changed", { id: "work-2" });
+    await post(1, "Changed", { path: "/github/work" });
+    await post(1, "Changed", { path: "/github/work" });
+    await post(1, "Changed", { url: "https://github.com/acme/repo/pull/7#other" });
+    await post(1, "Changed");
+  }
+});
+
+test("a clean multi-cycle watch covers fresh earlier pages but not historical, stale or partial observations", async t => {
+  const { f, b, send, item } = await setup(t);
+  b.coalescePrEdits = true;
+  const scan = async (wrapped: boolean, include: boolean) => {
+    f.advance();
+    await f.database.transaction(async tx => saveBatch(tx, b, f.clock(), {
+      prior: await checkpoint(tx, b),
+      scan: { errors: [], wrapped, next: wrapped ? {} : { after: "continue" }, items: include ? [item] : [] },
+      closures: { checkpoint: { from: +f.clock() - 600_000, since: +f.clock() - 60_000 }, items: [] },
+    }));
+  };
+  await scan(false, true);
+  await send(1);
+  await send(1);
+  f.advance(10 * 60_000);
+  await scan(true, false);
+  await send(1);
+  await send(0);
+  f.advance(2 * 60_000);
+  await send(1);
+  await send(1);
+  await scan(true, true);
+  await send(0);
+  await scan(true, false);
+  await send(1);
+  await send(1);
 });

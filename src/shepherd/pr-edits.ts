@@ -1,10 +1,19 @@
 import type { SqlExecutor } from "../database.js";
 import type { ShepherdBinding } from "./bindings.js";
+import { checkpoint } from "./watch-state.js";
 
 // Only transport identity and GitHub update clocks can differ. Never compare
 // summaries alone: a changed comment, head or review needs its own callback.
 function content(alias: string) {
-  return `(${alias}.payload - 'eventId' - 'cursor' - 'timestamp'
+  // V2 embeds its source ID in the fallback reference. Keep work refs,
+  // paths and URLs significant. Null cannot be an ingested record ID.
+  const payload = alias + ".payload";
+  return `((CASE WHEN ${payload}#>>'{recordRef,path}'='/github/record'
+      AND jsonb_typeof(${payload}#>'{detail,deliveryId}')='string'
+      AND ${payload}#>>'{detail,deliveryId}'<>''
+      AND ${payload}#>>'{recordRef,id}'=('github:' || (${payload}#>>'{detail,deliveryId}'))
+    THEN jsonb_set(${payload},'{recordRef,id}','null'::jsonb) ELSE ${payload} END)
+    - 'eventId' - 'cursor' - 'timestamp'
     #- '{detail,deliveryId}' #- '{detail,pullRequest,updatedAt}' #- '{detail,comment,updatedAt}')`;
 }
 
@@ -16,11 +25,18 @@ export async function redundantPrEdit(tx: SqlExecutor, b: ShepherdBinding, subsc
   const number = data.pullNumber;
   if (b.mode !== "observe" || b.workflow !== "pulls" || !Number.isSafeInteger(number) || Number(number) <= 0 ||
       data.truncated || typeof data.actor !== "string" || !data.actor || (data.event !== "issue_comment" && data.event !== "pull_request")) return false;
+  // Use the same complete rotation boundary as shepherd_status. Early
+  // pages keep their own verification time even when the final page is fresh.
+  const state = await checkpoint(tx, b);
+  const first = state?.firstVerifiedAt;
+  const complete = state?.completed_at;
+  if (!complete || !state.checked_at || +state.checked_at !== +complete || +complete > +now ||
+      state.fault || state.cursor.after || state.cursor.partial || state.closures?.pending || state.closures?.lagging ||
+      typeof first !== "number" || !Number.isSafeInteger(first) || first < 0 || first > +complete) return false;
   const rows = await tx.query(`
     SELECT 1 FROM mcp_chat_events e
     JOIN mcp_chat_event_positions pos ON pos.event_id=e.id
-    JOIN shepherd_watch w ON w.workspace_id=$1 AND w.user_id=$2 AND w.repo_id=$3 AND w.workflow='pulls'
-    JOIN shepherd_observations o USING (workspace_id,user_id,repo_id,workflow)
+    JOIN shepherd_observations o ON o.workspace_id=$1 AND o.user_id=$2 AND o.repo_id=$3 AND o.workflow='pulls'
     JOIN LATERAL (
       SELECT prev.payload,d.status FROM mcp_chat_events prev
       JOIN mcp_chat_event_positions p ON p.event_id=prev.id
@@ -35,9 +51,9 @@ export async function redundantPrEdit(tx: SqlExecutor, b: ShepherdBinding, subsc
       ORDER BY p.seq DESC LIMIT 1
     ) last_edit ON true
     WHERE e.id=$5 AND e.grant_id=$7 AND e.participant_id=$8
-      AND w.fault IS NULL AND w.checked_at=w.completed_at
-      AND w.completed_at BETWEEN $6::timestamptz - interval '12 minutes' AND $6
-      AND o.verified_at=w.completed_at AND o.ref_key=$9 AND NOT (o.evidence ? 'terminal')
+      AND o.verified_at BETWEEN $10 AND $11
+      AND o.verified_at >= $6::timestamptz - interval '12 minutes'
+      AND o.ref_key=$9 AND NOT (o.evidence ? 'terminal')
       AND o.evidence->'errors'='[]'::jsonb AND o.evidence->'number'=e.payload->'data'->'pullNumber'
       AND last_edit.status IN ('pending','sending','delivered')
       AND ${content("last_edit")}=${content("e")}
@@ -50,6 +66,6 @@ export async function redundantPrEdit(tx: SqlExecutor, b: ShepherdBinding, subsc
         AND e.payload#>'{detail,comment,body}'=e.payload#>'{detail,text}'
       ELSE e.payload#>>'{detail,pullRequest,headSha}'=o.evidence->>'head'
         AND e.payload#>'{detail,pullRequest,body}'=e.payload#>'{detail,text}' END`,
-  [b.workspaceId,b.userId,b.repoId,subscription,id,now,b.grantId,b.participantId,"pull:"+number]);
+  [b.workspaceId,b.userId,b.repoId,subscription,id,now,b.grantId,b.participantId,"pull:"+number,new Date(first),complete]);
   return rows.rows.length > 0;
 }
