@@ -3,7 +3,12 @@
 **Status:** Control's half is built and **off by default**, behind
 `SESSION_AUDIENCE_FENCES_ENABLED` and `SESSION_CREATED_INTAKE_ENABLED` (see
 [team-scoped-sessions.md](../team-scoped-sessions.md#defaults-for-new-sessions)).
-The race tests below are in `test/session-audience.test.ts`. Until the
+The race tests below are in `test/session-audience.test.ts` (PGlite, one
+connection) and, for the row-lock races, in
+`test/session-audience-postgres.test.ts` on real PostgreSQL with concurrent
+connections (`npm run test:postgres`). Both use a model of relaygate,
+compared rule by rule in
+[session-audience-fakegate.md](../session-audience-fakegate.md). Until the
 pipeline publishes the event and both flags are on, relaygate's
 `sessionDefaults` keep every new session private.
 
@@ -385,7 +390,11 @@ reads the current policy and writes over A's result if they differ.
      default.
    - Otherwise check eligibility, then resolve the default as of
      `accepted_at` from the history of the workspace setting and team
-     membership. `single_team` gives the team when the uploader was in
+     membership. The decision holds the creator's membership row `FOR SHARE`.
+     Every team or role change for that person holds the row `FOR UPDATE`,
+     and its history is effective from its own statement's clock, which can
+     fall before `accepted_at`. So a change in flight commits first, and the
+     decision is the one the committed history gives. `single_team` gives the team when the uploader was in
      exactly one, private when in several (teams are never unioned), and
      `workspace` when in none, recorded with reason `no_team`. A guest never
      gets `workspace`, and missing history means private.
