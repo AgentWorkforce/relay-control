@@ -414,6 +414,15 @@ CODEOWNERS standing use the PR part.
   protection first, which relay-control does not read.
 - No preset and no legacy rule covers it: name it in a custom role or a grant.
 
+### credential_lease
+
+- **Approval target:** `<provider>:<env>:<scope>`, e.g. `gcp:prod:readonly`
+  (see [credential-leases.md](credential-leases.md)).
+- **Grant target:** the same shape with whole-segment `*`, e.g. `gcp:prod:*`.
+- **Conditions:** `not_before` only. Always single use: one approval mints one
+  lease.
+- No preset and no legacy rule covers it.
+
 ### config_change (§5.1, §5.3)
 
 A session's own permissions, sandbox and configuration are delegable (§15,
@@ -451,7 +460,7 @@ The receiving agent redeems right before **every** action (§6.3), and every
 redeem is audited (`approval.redeemed`). Single use is **per action** (§5.1):
 each action of a single-use approval redeems once, and redeeming one never
 consumes another. Single-use classes are `release`, every `deploy`,
-`secret_change`, `destructive`, `spend` and `config_change`: each such action
+`secret_change`, `destructive`, `spend`, `config_change` and `credential_lease`: each such action
 is single use on its own, and never makes the rest of its approval single use.
 Only an owner-minted approval with an explicit `single_use: true` is single
 use as a whole, and only that choice sets the claims' `single_use` (a

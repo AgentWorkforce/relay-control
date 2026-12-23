@@ -1,3 +1,4 @@
+import type { LeaseDeps } from "./credential-lease/service.js";
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
@@ -490,6 +491,8 @@ const RELAYGATE_SESSION_ID = /^[A-Za-z0-9._:@-]{1,256}$/;
 
 export function createApp(input: {
   opAuthority?: OpAuthority;
+  /** The credential lease broker (docs/credential-leases.md). Unset or null: its routes answer 404 not_enabled. */
+  credentialLeases?: Omit<LeaseDeps, "database" | "now"> | null;
   /**
    * The default-audience engine (docs/proposals/session-created-v1-control.md). Unset: built from
    * the config, and null while SESSION_AUDIENCE_FENCES_ENABLED is off.
@@ -788,6 +791,7 @@ export function createApp(input: {
     now: input.now,
     // The trust rule's existing-connections backfill (POST /internal/v1/delegation/trust-backfill).
     internalServiceToken: config.internalServiceToken,
+    credentialLeases: input.credentialLeases ?? null,
   });
   const factory = input.factory ?? createFactoryModule({
     config,

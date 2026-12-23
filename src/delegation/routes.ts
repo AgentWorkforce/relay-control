@@ -27,6 +27,7 @@ import {
   ACTION_CLASSES,
   LEGACY_RULE_CLASSES,
   validPushPattern,
+  validCredentialLeasePattern,
   actionClass,
   APPROVAL_DEFAULT_MS,
   APPROVAL_MAX_MS,
@@ -111,6 +112,11 @@ import {
   type GroupRecord, type TrustRuleRow as BindingRow,
 } from "./service.js";
 import { trustPathFingerprint } from "./trust.js";
+import { ApprovalRequestRefused, openApprovalRequest, readApprovalRequest, approveUrl } from "./approval-requests.js";
+import {
+  LEASE_ID, LEASE_POLICY_ID, LeaseError, createLeasePolicy, leasePolicyCreateSchema, leaseRequestSchema, listAgentLeases,
+  listLeasePolicies, listWorkspaceLeases, requestLease, revokeLease, revokeLeasePolicy, type LeaseCaller, type LeaseDeps,
+} from "../credential-lease/service.js";
 import { secureEqual } from "../crypto.js";
 
 /**
@@ -176,6 +182,8 @@ export type DelegationRoutesInput = {
   now?: () => Date;
   /** SELFHOST_INTERNAL_TOKEN: the service bearer of the trust backfill (null: that route answers 404). */
   internalServiceToken?: string | null;
+  /** The credential lease broker (docs/credential-leases.md); null or absent: its routes answer 404 not_enabled. */
+  credentialLeases?: Omit<LeaseDeps, "database" | "now"> | null;
 };
 
 type AuthMethod = "session" | "desktop_bearer" | "ios_native_bearer";
@@ -222,9 +230,11 @@ const scopeSchema = z.object({
   scope.class === "prompt_approval" ? validPromptPattern(target)
     : scope.class === "config_change" ? validConfigPattern(target)
     : scope.class === "push" ? validPushPattern(target)
+    : scope.class === "credential_lease" ? validCredentialLeasePattern(target)
     : scope.class === "release" ? validReleasePattern(target) : validTargetPattern(target)),
 "`*` may only stand for a whole segment; prompt_approval and config_change targets are `<agent id>:*` or `*`; " +
   "push targets are `owner/repo` or `owner/*`; " +
+  "credential_lease targets are `<provider>:<env>:<scope>`, such as `gcp:prod:*`; " +
   "release targets name release fields, such as `owner/repo:stable:*:*:*` or `owner/*:land:*:*`");
 const scopesSchema = z.array(scopeSchema).min(1).max(ACTION_CLASSES.length)
   .refine(scopes => new Set(scopes.map(scope => scope.class)).size === scopes.length, "one scope per class");
@@ -505,8 +515,9 @@ export function isDelegationPath(path: string): boolean {
     || /^\/api\/v1\/workspaces\/[^/]+\/messaging\/owner-input\/attest$/.test(path)
     || path === TRUST_BACKFILL_PATH || path === ROLE_SEED_PATH || path === ROLE_QUIESCE_PATH
     || /^\/api\/v1\/workspaces\/[^/]+\/(delegates(\/.*)?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.test(path)
-    || OWNER_QUESTION_SOCKET_PATH.test(path);
+    || OWNER_QUESTION_SOCKET_PATH.test(path) || LEASE_AGENT_PATH.test(path);
 }
+
 
 /**
  * The owner-question socket (relay-node; Cloud's twin, cloud#7058, at the same
@@ -528,6 +539,22 @@ const ownerQuestionSocketBody = z.union([
   z.object({ request_id: questionIdSchema, cancel: z.literal(true), ...socketAgent }).strict(),
   z.object({ request_id: questionIdSchema, ...socketAgent }).strict(),
 ]);
+
+/**
+ * The credential lease agent routes (docs/credential-leases.md; Cloud's twin
+ * cloud#7285 at the same paths and shapes; relay-node's client relay#2536).
+ * The caller seam is the owner-question socket's: the owner's Desktop-verified
+ * bearer, and {agent_id, agent_token} naming the caller's own agent. Envelope
+ * {data} or {error: {code, message}}; never cached.
+ */
+const LEASE_AGENT_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/credential-leases(\/list|\/revoke)?$/;
+/** relay-node polls a pending approval every few seconds and refreshes leases for several agents. */
+const LEASE_AGENT_RATE = { limit: 600, windowMs: 60_000 };
+const leaseAgentBodies = {
+  request: leaseRequestSchema.extend(socketAgent).strict(),
+  list: z.object({ ...socketAgent, include_inactive: z.boolean().optional() }).strict(),
+  revoke: z.object({ ...socketAgent, lease_id: z.string().regex(LEASE_ID) }).strict(),
+};
 
 export function createDelegationHandler(input: DelegationRoutesInput) {
   const now = input.now ?? (() => new Date());
@@ -1007,6 +1034,93 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
         throw error;
       }
     }
+    const leasePath = LEASE_AGENT_PATH.exec(path);
+    if (leasePath) {
+      const reply = (status: number, body: unknown) => { input.json(response, status, body, true); return true; };
+      if (method !== "POST") return fail("method_not_allowed", "Method not allowed", 405);
+      let workspaceId: string;
+      try {
+        workspaceId = decodeURIComponent(leasePath[1]!);
+      } catch {
+        return fail("invalid_request", "Malformed path", 400);
+      }
+      const leases = input.credentialLeases;
+      // Gate-only installs have no redeem path (proveCallerAgent refuses), so no leases either.
+      if (!leases || input.gateOnly) return fail("not_enabled", "Credential leases are not enabled on this install", 404);
+      const token = bearer(request);
+      const caller = await desktopCaller(request, workspaceId);
+      input.rateLimit(response, `credential-lease:${caller.principal.userId}`, LEASE_AGENT_RATE);
+      const raw = await readJson(request);
+      const op = leasePath[2] === "/list" ? "list" : leasePath[2] === "/revoke" ? "revoke" : "request";
+      const parsed = leaseAgentBodies[op].safeParse(raw);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        return fail("invalid_request", `Invalid request at ${issue?.path.join(".") || "body"}`, 400);
+      }
+      const body = parsed.data as { agent_id: string; agent_token: string };
+      let agent: Awaited<ReturnType<typeof proveCallerAgent>>;
+      try {
+        agent = await proveCallerAgent(deps, { workspace: caller.workspace, callerUserId: caller.principal.userId,
+          recipientAgentId: body.agent_id, recipientToken: body.agent_token });
+      } catch (error) {
+        logUnavailable("credential_lease", error, { workspaceId });
+        return fail("unavailable", "Workspace messaging is unavailable", 503);
+      }
+      if (!agent) return fail("invalid_agent", "The agent credential does not match this workspace and agent", 403);
+      // The machine is the one this Desktop sign-in was issued to, never a body field.
+      const machineId = (token && (await sessionFacts(token))?.desktop_host_name) || null;
+      if (!machineId) return fail("forbidden", "Forbidden", 403);
+      const leaseDeps: LeaseDeps = { ...leases, database: input.database, now };
+      const origin = input.browserOrigins[0];
+      const custody = (tx: SqlExecutor) => caller.stillAuthorized(tx);
+      const leaseCaller: LeaseCaller = {
+        kind: "desktop_agent", authMethod: "desktop_agent", workspace: caller.workspace, ownerUserId: caller.principal.userId,
+        agentId: agent.agentId, agentName: agent.name, machineId, stillAuthorized: caller.stillAuthorized,
+        approvals: {
+          open: async ({ target, note, idempotencyKey }) => {
+            if (!origin) throw new LeaseError(503, "unavailable", "The owner inbox is unavailable");
+            try {
+              const opened = await openApprovalRequest(input.database, { workspaceId, ownerUserId: caller.principal.userId,
+                authMethod: "desktop_agent", requester: { agentId: agent!.agentId, name: agent!.name }, verifyCustody: custody,
+                request: { actions: [{ class: "credential_lease", target }], note, single_use: true,
+                  ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}) }, origin });
+              return { request_id: opened.request_id, status: opened.status, expires_at: opened.expires_at,
+                approval_id: "approval_id" in opened ? opened.approval_id : null,
+                approve_url: approveUrl(origin, workspaceId, opened.request_id) };
+            } catch (error) {
+              if (error instanceof ApprovalRequestRefused) {
+                throw new LeaseError(error.code === "idempotency_conflict" ? 409 : 403, error.code, error.message);
+              }
+              if (error instanceof ApprovalRequestMembershipGone) throw new LeaseError(403, "forbidden", "Forbidden");
+              if (error instanceof InboxError) throw new LeaseError(error.status, error.code, "The owner inbox refused the request");
+              throw error;
+            }
+          },
+          read: async requestId => {
+            const found = await readApprovalRequest(input.database, { workspaceId, ownerUserId: caller.principal.userId,
+              requestId, requesterAgentId: agent!.agentId, verifyCustody: custody });
+            return found && { ...found, ...(origin ? { approve_url: approveUrl(origin, workspaceId, found.request_id) } : {}) };
+          },
+          redeem: async (approvalId, target) => {
+            const result = await redeemApproval(deps, { workspace: caller.workspace, callerUserId: caller.principal.userId,
+              recipientAgentId: agent!.agentId, recipientToken: body.agent_token, approvalId,
+              action: { class: "credential_lease", target }, authMethod: "desktop_bearer", stillAuthorized: caller.stillAuthorized });
+            return result.ok ? { ok: true as const } : { ok: false as const, reason: result.reason };
+          },
+        },
+      };
+      if (op === "list") {
+        return reply(200, { data: await listAgentLeases(leaseDeps, leaseCaller,
+          (parsed.data as { include_inactive?: boolean }).include_inactive === true) });
+      }
+      if (op === "revoke") {
+        return reply(200, { data: await revokeLease(leaseDeps, { workspaceId, leaseId: (parsed.data as { lease_id: string }).lease_id,
+          who: { kind: "agent", agentId: agent.agentId, ownerUserId: caller.principal.userId }, authMethod: "desktop_agent" }) });
+      }
+      const { agent_id: _agentId, agent_token: _agentToken, ...leaseBody } = parsed.data as z.infer<typeof leaseAgentBodies.request>;
+      const result = await requestLease(leaseDeps, leaseCaller, leaseBody);
+      return reply(result.status, { data: result.data });
+    }
     const match = /^\/api\/v1\/workspaces\/([^/]+)\/(delegates(?:\/(.*))?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.exec(path);
     if (!match) return false;
     let workspaceId: string;
@@ -1440,6 +1554,60 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     const caller = await human(request, publicPath, workspaceId, { write: method !== "GET" });
     const { principal, workspace } = caller;
     const actor = { actorUserId: principal.userId, authMethod: caller.authMethod };
+
+    // Credential lease rules and the lease ledger (docs/credential-leases.md). Rules: any member reads, owners and
+    // admins write. Leases: admins see and revoke every lease, a member those of their own agents.
+    if (sub === "credential-lease-policies" || sub?.startsWith("credential-lease-policies/")
+      || sub === "credential-leases" || sub?.startsWith("credential-leases/")) {
+      const leases = input.credentialLeases;
+      if (!leases || input.gateOnly) return fail("not_enabled", "Credential leases are not enabled on this install", 404);
+      const leaseDeps: LeaseDeps = { ...leases, database: input.database, now };
+      const run = async <T>(work: () => Promise<T>): Promise<T> => {
+        try {
+          return await work();
+        } catch (error) {
+          if (error instanceof LeaseError) return fail(error.code, error.message, error.status);
+          throw error;
+        }
+      };
+      if (sub === "credential-lease-policies") {
+        if (method === "GET") {
+          json(200, await listLeasePolicies(input.database, workspace.id));
+          return true;
+        }
+        if (method !== "POST") fail("method_not_allowed", "Method not allowed", 405);
+        if (!caller.admin) fail("forbidden", "Only org owners and admins can set credential lease rules", 403);
+        const body = parse(leasePolicyCreateSchema, await readJson(request), "Invalid lease rule");
+        json(201, await run(() => createLeasePolicy(input.database, { workspaceId: workspace.id, userId: principal.userId,
+          authMethod: caller.authMethod, body })));
+        return true;
+      }
+      if (sub.startsWith("credential-lease-policies/")) {
+        const policyId = sub.slice("credential-lease-policies/".length);
+        if (!LEASE_POLICY_ID.test(policyId)) fail("not_found", "Lease rule not found", 404);
+        if (method !== "DELETE") fail("method_not_allowed", "Method not allowed", 405);
+        if (!caller.admin) fail("forbidden", "Only org owners and admins can set credential lease rules", 403);
+        json(200, await run(() => revokeLeasePolicy(input.database, { workspaceId: workspace.id, policyId, userId: principal.userId,
+          authMethod: caller.authMethod })));
+        return true;
+      }
+      if (sub === "credential-leases") {
+        if (method !== "GET") fail("method_not_allowed", "Method not allowed", 405);
+        const query = new URL(request.url ?? "/", "http://localhost").searchParams;
+        const all = query.get("all") === "1";
+        if (all && !caller.admin) fail("forbidden", "Only org owners and admins can list every lease", 403);
+        json(200, await listWorkspaceLeases(leaseDeps, { workspaceId: workspace.id, userId: principal.userId, admin: all,
+          includeInactive: query.get("include_inactive") === "1" }));
+        return true;
+      }
+      const revokePath = /^credential-leases\/([^/]+)\/revoke$/u.exec(sub);
+      if (!revokePath || !LEASE_ID.test(revokePath[1]!)) fail("not_found", "Not found", 404);
+      if (method !== "POST") fail("method_not_allowed", "Method not allowed", 405);
+      json(200, await run(() => revokeLease(leaseDeps, { workspaceId: workspace.id, leaseId: revokePath![1]!,
+        who: caller.admin ? { kind: "admin", userId: principal.userId } : { kind: "owner", userId: principal.userId },
+        authMethod: caller.authMethod })));
+      return true;
+    }
 
     if (sub === undefined) {
       if (method === "GET") {
@@ -2621,13 +2789,14 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       // DelegationHttpError, and the app's rate limiter (429 rate_limited).
       const known = error as { status?: unknown; code?: unknown; message?: unknown };
       // The owner-question socket keeps Cloud's envelope ({error: {code, message}}) for every failure, auth and limits included.
-      const socket = OWNER_QUESTION_SOCKET_PATH.test(path);
+      const socket = OWNER_QUESTION_SOCKET_PATH.test(path) || LEASE_AGENT_PATH.test(path);
       if (error instanceof DelegationHttpError || (typeof known?.status === "number" && typeof known.code === "string")) {
         input.json(response, known.status as number, socket ? { error: { code: known.code, message: String(known.message) } }
           : { error: String(known.message), code: known.code }, true);
         return true;
       }
-      input.json(response, 503, socket ? { error: { code: "unavailable", message: "The owner inbox is unavailable." } }
+      input.json(response, 503, socket ? { error: { code: "unavailable", message: LEASE_AGENT_PATH.test(path)
+        ? "The credential broker is unavailable." : "The owner inbox is unavailable." } }
         : { error: "Delegation is unavailable", code: "unavailable" }, true);
       return true;
     }

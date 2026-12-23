@@ -39,7 +39,7 @@
  */
 export type DelegationOp = "attest" | "redeem" | "gate_redeem" | "prompt_delegates" | "conditions" | "standing" |
   "github_oidc_jwks" | "retention" | "audit" | "gate_registry" | "trust_backfill" | "role_seed" | "role_quiesce" | "bindings" | "approver_grant" |
-  "approval_request" | "owner_question";
+  "approval_request" | "owner_question" | "credential_lease" | "credential_lease_revoke" | "credential_lease_rollback";
 
 export type SafeContext = {
   workspaceId?: string | null;

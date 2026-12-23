@@ -18,6 +18,8 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { createIntrospectionTlsServer, INTROSPECTION_TLS_PORT } from "./auth/introspection-tls.js";
 import { browserOriginsFor, createApp } from "./app.js";
+import { defaultMinters, loadLeaseConfig } from "./credential-lease/providers.js";
+import { sweepLeases } from "./credential-lease/service.js";
 import { createFactoryModule } from "./factory/routes.js";
 import { createAdminModule } from "./admin/routes.js";
 import { recordAudit } from "./admin/audit.js";
@@ -284,6 +286,21 @@ const inboxMaintenance = createInboxMaintenance(
   createInboxAlertJob(inbox.deps, value => decryptSecret(value, config.encryptionKeyring)),
   () => database.close(),
 );
+// Credential lease broker (docs/credential-leases.md): off unless CREDENTIAL_LEASE_CONFIG(_FILE) is set.
+// An invalid configuration stops startup, naming the field and never a value.
+const leaseConfig = loadLeaseConfig();
+const credentialLeases = leaseConfig ? { config: leaseConfig, minters: defaultMinters() } : null;
+if (credentialLeases) {
+  console.log("[credential-lease] broker enabled", { targets: Object.keys(credentialLeases.config.scopes).length });
+  let sweepingLeases = false;
+  setInterval(async () => {
+    if (sweepingLeases) return;
+    sweepingLeases = true;
+    try { await sweepLeases({ ...credentialLeases, database }); }
+    catch { console.error("[credential-lease] expiry sweep deferred"); }
+    finally { sweepingLeases = false; }
+  }, 60_000).unref();
+}
 const skip = skipProvider();
 if (skip.close) {
   const voiceCalls = new DesktopSkip(database, skip);
@@ -325,6 +342,7 @@ const workloadPruning = workloadRuntime ? setInterval(() => {
 }, 60_000).unref() : undefined;
 
 const app = createApp({
+  credentialLeases,
   messagingPolicySync,
   sessionAudienceEngine: audienceEngine,
   workloadOAuth: workloadRuntime?.workloadOAuth,
