@@ -127,6 +127,7 @@ function pullItem(raw: unknown, errors: string[]): WatchItem {
   const p = pull.parse(raw);
   const head = p.headRefOid;
   const mergeHold = mergeHoldEvidence(p.labels);
+  if (mergeHold === null) errors.push("labels_unverified");
   const last = tip.safeParse(p.commits);
   const result = checks(last.data?.nodes[0].commit, head, errors);
   const requested = unique(rows(p.reviewRequests, reviewer, errors, "requests").map(({ requestedReviewer: r }) =>

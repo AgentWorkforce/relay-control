@@ -515,7 +515,9 @@ export async function invalidateWatchedHeads(
     // Refusal must roll back the batch CAS and observations too. Otherwise
     // the next writer could lose the invalidation or change a pending intent.
     if (s.writerEpoch !== undefined) await requireDispatchWriter(tx, s, r.id);
-    await resetHead(tx, r, nextHead);
+    // A label-only block invalidates approval, not the historical review.
+    if (labelsOnly) delete d.approvalRef;
+    else await resetHead(tx, r, nextHead);
     if (reasons.length) d.watchBlock = { reasons, base };
     d.watchRefresh = workflow;
     // Older writers block completion on reviewRequired but ignore watchRefresh.

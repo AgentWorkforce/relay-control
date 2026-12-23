@@ -918,6 +918,12 @@ test("a partial held observation invalidates readiness without refreshing prior 
   assert.equal((held.evidence as WatchItem).mergeHold,true);
   assert.equal((held.evidence as WatchItem).ci,"passing");
   assert.equal((held.evidence as WatchItem).ready,false);
+  assert.equal((await get()).ci_state,"passing");
+  await apply({mergeHold:null,errors:["labels_unverified"],ready:false,head:"9".repeat(40)});
+  const incomplete=await read();
+  assert.deepEqual(incomplete.verified_at,before.verified_at);
+  assert.equal((incomplete.evidence as WatchItem).mergeHold,true);
+  assert.equal((incomplete.evidence as WatchItem).head,proof.head);
   assert.equal((await get()).details.approvalRef,undefined);
   await apply();
   await assert.rejects(run({ ...close, revision: (await get()).revision }), /verification_blocked/);
@@ -951,10 +957,13 @@ test("the PR hold applies to a new live head until a clear watch verifies it", a
 });
 
 test("a partial held reopen cannot hide behind a prior terminal observation", async t => {
-  const { apply, run, refresh, proof, now, get } = await readinessFixture(t,"pulls");
+  const { db, b, apply, run, refresh, proof, now, get } = await readinessFixture(t,"pulls");
   await apply({terminal:{state:"closed",closedAt:now().toISOString(),mergeCommit:null},
     ci:"unknown",ready:false,stale:null,unresolved:null});
   await apply({mergeHold:true,ready:false,errors:["checks_truncated"]});
+  const historical=(await observations(db,b,{})).items![0]!.evidence as WatchItem;
+  assert.equal(historical.terminal?.state,"closed");
+  assert.deepEqual(historical.errors,[]);
   await assert.rejects(run({...refresh,revision:(await get()).revision},proof),/verification_blocked/);
 });
 

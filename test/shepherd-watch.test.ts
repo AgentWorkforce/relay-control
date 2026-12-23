@@ -267,5 +267,6 @@ test("held and incomplete label evidence never produces a candidate or exposes a
   assert.match(f.queries[0]!.query, /labels\(first:50\)/);
   assert.deepEqual(result.items.map(row => [row.mergeHold, row.ready]),
     [[true,false],[false,true],[null,false],[null,false],[null,false],[null,false]]);
+  assert.ok(result.items.slice(2).every(item => item.errors.includes("labels_unverified")));
   assert.doesNotMatch(JSON.stringify(result), /untrusted text/);
 });

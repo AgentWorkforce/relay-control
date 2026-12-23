@@ -199,7 +199,9 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
           fingerprint=CASE WHEN o.evidence ? 'terminal' THEN o.fingerprint ELSE EXCLUDED.fingerprint END,
           evidence=o.evidence || jsonb_build_object(
             'mergeHold',CASE WHEN o.evidence->'mergeHold'='true' THEN 'true'::jsonb ELSE EXCLUDED.evidence->'mergeHold' END,
-            'ready',false,'errors',EXCLUDED.evidence->'errors','lastBlockedAt',EXCLUDED.evidence->'lastBlockedAt')
+            'ready',false,'lastBlockedAt',EXCLUDED.evidence->'lastBlockedAt') ||
+            CASE WHEN o.evidence ? 'terminal' THEN '{}'::jsonb
+              ELSE jsonb_build_object('errors',EXCLUDED.evidence->'errors') END
         RETURNING evidence, changed_at=$5 AS changed`,
         [...keys,now,JSON.stringify(records)]);
       for (const row of rows.rows) if (row.changed && !changed.includes(row.evidence.key)) changed.push(row.evidence.key);
