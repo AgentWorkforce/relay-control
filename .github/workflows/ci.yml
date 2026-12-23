@@ -136,7 +136,7 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Test
-        run: node --import tsx --test --test-concurrency=2 --test-shard=${{ matrix.shard }} test/*.test.ts
+        run: node --import tsx scripts/node-test-shard.ts ${{ matrix.shard }} test/*.test.ts
 
   # Keep the required status stable. A failed or skipped dependency must
   # fail this check, not cause GitHub to treat a skipped check as passing.
