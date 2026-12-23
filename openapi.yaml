@@ -14436,6 +14436,10 @@ components:
       required: [kind, request_id, status, severity, requester, action_digest, approve_url, created_at, expires_at]
       description: Unified v1 item. Only the human owner receives answers. Agent and OAuth reviewer projections omit answers and never carry confirmation capabilities.
       properties:
+        origin_session_id: { type: [string, "null"], readOnly: true, description: Verified originating native session; null for legacy or unverified calls. }
+        origin_session_kind: { type: [string, "null"], readOnly: true }
+        origin_run_id: { type: [string, "null"], readOnly: true, description: Verified run ID when available; otherwise null. }
+        origin_thread_id: { type: [string, "null"], readOnly: true, description: Verified native thread ID when available; currently null. }
         kind: { type: string, enum: [approval, question] }
         request_id: { type: string }
         status: { type: string, enum: [pending, approved, denied, answered, expired, cancelled] }
@@ -14840,6 +14844,10 @@ components:
       type: object
       required: [kind, request_id, requester, question, severity, status, answer, created_at, answered_at]
       properties:
+        origin_session_id: { type: [string, "null"], readOnly: true, description: Verified originating native session; null for legacy or unverified calls. }
+        origin_session_kind: { type: [string, "null"], readOnly: true }
+        origin_run_id: { type: [string, "null"], readOnly: true, description: Verified run ID when available; otherwise null. }
+        origin_thread_id: { type: [string, "null"], readOnly: true, description: Verified native thread ID when available; currently null. }
         kind: { type: string, enum: [question] }
         request_id: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" }
         requester:
@@ -14867,6 +14875,10 @@ components:
       type: object
       required: [request_id, status, actions, environment, note, severity, single_use, requester, approval_id, expires_at, created_at, decided_at]
       properties:
+        origin_session_id: { type: [string, "null"], readOnly: true, description: Verified originating native session; null for legacy or unverified calls. }
+        origin_session_kind: { type: [string, "null"], readOnly: true }
+        origin_run_id: { type: [string, "null"], readOnly: true, description: Verified run ID when available; otherwise null. }
+        origin_thread_id: { type: [string, "null"], readOnly: true, description: Verified native thread ID when available; currently null. }
         request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
         status: { type: string, enum: [pending, approved, denied, expired, cancelled] }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }

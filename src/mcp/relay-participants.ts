@@ -1,4 +1,5 @@
 import { InboxError } from "../human-inbox/engine.js";
+import type { OwnerRequestOrigin } from "../human-inbox/origin.js";
 import * as humanInbox from "../human-inbox/questions.js";
 import { resolveInputSchema, resolveOwnerRequest, taskLineageSchema, withTaskView, type EscalationInput, type TaskLineage } from "../human-inbox/task-ledger.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
@@ -1875,8 +1876,8 @@ function createRelayService(context: McpContext) {
    * set_relay_agent_card writes, `as` selecting the caller's own participant
    * (e.g. a joined Cursor cloud agent run), never someone else's.
    */
-  async function requesterIdentity(as?: string, allowSpawnedRequest = false): Promise<CardIdentity> {
-    return ownCardIdentity(as).catch((error: unknown) => {
+  async function requesterIdentity(as?: string, allowSpawnedRequest = false): Promise<CardIdentity & { origin?: OwnerRequestOrigin }> {
+    const identity = await ownCardIdentity(as).catch((error: unknown) => {
       if (error instanceof RelayToolError && error.message === CARD_NEEDS_IDENTITY) {
         throw new RelayToolError("An owner request is made as your own Agent Relay identity, and this MCP session has none yet. Call join_relay with desktop_address (from GET /whoami on the relay socket), or join_relay to create a hosted participant, then retry.");
       }
@@ -1885,6 +1886,13 @@ function createRelayService(context: McpContext) {
         agentId: actor.agentId, name: actor.name, linked: "desktop" as const, kind: DESKTOP_KIND, spawned: true as const, proof: actor.proof,
       }));
     });
+    // Identity selection proves ownership of a synced chat, but unsigned provider
+    // metadata can name a sibling chat. Only a route-verified per-call source
+    // attestation proves origin; keep actor selection unchanged.
+    const native = managed && desktopCall.nativeSourceId ? desktopCall.nativeSession : undefined;
+    if (native) return { ...identity, origin: { sessionId: native.id, sessionKind: native.kind,
+      ...(native.kind === "codex" ? { threadId: native.id } : {}) } };
+    return identity;
   }
 
   /**
@@ -2427,7 +2435,7 @@ function createRelayService(context: McpContext) {
       const identity = await requesterIdentity(as, true);
       try {
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
-          requester: { agentId: identity.agentId, name: identity.name },
+          requester: { agentId: identity.agentId, name: identity.name, origin: identity.origin },
           verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined,
           request: parsed.data, origin: context.origin, task: task?.data });
       } catch (error) {
