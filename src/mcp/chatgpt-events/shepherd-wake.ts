@@ -292,15 +292,22 @@ export async function wakeTool(
       // Callback reads bypass the interactive RPC recorder. Keep proof,
       // arguments and event data out of History, even in messages mode.
       if (read.firstRead && read.binding.historySync) {
+        const signal = AbortSignal.timeout(750);
         try {
-          await service.withGrant(oauth, async (tx, _grant, now) => {
+          const capture = service.withGrant(oauth, async (tx, _grant, now) => {
             const records = toolRecords(
               { ...read.binding, organizationId: context.workspace.organizationId },
               "get_event", {}, { result: { isError: false } }, started, now,
             );
             await enqueueHistory(tx, read.binding, records, now, service.keyring, service.historyOrigin,
               read.row.relaycast_workspace_id);
-          });
+          }, signal);
+          // The signal cancels checked-out PostgreSQL work. Also bound the
+          // wait for pool checkout, which cannot itself be interrupted.
+          await Promise.race([capture, new Promise<never>((_, reject) => {
+            signal.throwIfAborted();
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          })]);
         } catch {
           console.warn("[shepherd-history] wake read capture unavailable");
         }

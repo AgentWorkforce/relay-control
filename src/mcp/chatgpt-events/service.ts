@@ -115,11 +115,11 @@ export class ChatEvents {
     readonly providerEventsEnabled = false, transport?: typeof fetch, readonly shepherds: readonly ShepherdBinding[] = [], readonly historyOrigin?: string) { this.verifier = new CallbackVerifier(transport); }
   private readonly verifier: CallbackVerifier;
 
-  async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>) {
+  async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>, signal?: AbortSignal) {
     return this.database.transaction(async tx => {
       await oauth.lock(tx);
       return work(tx, oauth.access.grantId, this.clock());
-    });
+    }, signal);
   }
 
   async resolveSession(oauth: McpOAuthConnection, session: string, relay: string) {

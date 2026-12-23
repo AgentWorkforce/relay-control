@@ -3320,6 +3320,26 @@ test("wake History stays off without a pin and a failed enqueue cannot undo a ve
   assert.equal((await f.database.query("SELECT 1 FROM shepherd_history_outbox")).rows.length, 0);
 });
 
+test("PostgreSQL wake History times out a locked outbox without losing the read or holding the grant", {
+  skip: !process.env.TEST_DATABASE_URL, timeout: 30_000,
+}, async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias } = await f.deliver("read while locked");
+  f.binding.historySync = "activity";
+  await f.database.transaction(async tx => {
+    await tx.exec("LOCK TABLE shepherd_history_outbox IN ACCESS EXCLUSIVE MODE");
+    const result = await Promise.race([
+      f.get(alias, "fresh-wake"),
+      delay(5000, undefined, { ref: false }).then(() => assert.fail("read blocked by outbox")),
+    ]);
+    assert.equal(result.data.text, "read while locked");
+    await tx.exec("SET LOCAL lock_timeout='2s'");
+    await tx.query("SELECT id FROM mcp_oauth_grants WHERE id=$1 FOR UPDATE", [f.binding.grantId]);
+  });
+  await f.get(alias, "fresh-wake");
+  assert.equal((await f.database.query("SELECT 1 FROM shepherd_history_outbox")).rows.length, 0);
+});
+
 test("rotating shepherd wake accepts only one pinned secondary proof with no interactive access", async t => {
   const f = await secondaryFixture(t);
   const identities = async () => (await f.database.query(
