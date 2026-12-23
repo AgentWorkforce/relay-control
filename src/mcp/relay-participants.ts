@@ -1673,14 +1673,19 @@ function createRelayService(context: McpContext) {
       const row = await findDesktopIdentityByAddress(tx, workspaceId, userId, address);
       if (!row) {
         const at = address.lastIndexOf("@");
-        const named = at > 0 ? await findDesktopIdentityByName(tx, workspaceId, userId, address.slice(0, at)) : null;
-        throw new RelayToolError(named ? desktopAliasHint(named.address) : DESKTOP_NOT_SYNCED);
+        const named = at > 0
+          ? await findDesktopIdentityByName(tx, workspaceId, userId, relayWorkspaceId, address.slice(0, at)) : null;
+        // A direct Desktop address carries the immutable relay agent ID.
+        // A similarly named registration on this endpoint is not its alias.
+        const agentId = /-(\d+)$/.exec(address.slice(at + 1))?.[1];
+        throw new RelayToolError(named && (!agentId || agentId === named.agentRemoteId)
+          ? desktopAliasHint(named.address) : DESKTOP_NOT_SYNCED);
       }
       const identity = await verifiedDesktop(row);
       const current = await findDesktopIdentityBySession(tx, workspaceId, userId, linkedSession);
       const bind = async () => {
         try {
-          await bindDesktopSession(tx, { ...owned, identityId: row.id });
+          await bindDesktopSession(tx, { ...owned, identityId: row.id, expected: row });
         } catch (error) {
           if (error instanceof DesktopIdentityUnavailable) throw new RelayToolError(error.message);
           throw error;
