@@ -31,9 +31,13 @@ export async function decideAsOf(
   const workspace = await tx.query("SELECT 1 FROM workspaces WHERE id = $1 AND organization_id = $2", [input.workspaceId, input.orgId]);
   if (!workspace.rows.length) return privately("workspace_not_in_org");
 
-  // The creator against the org's members, now and as of accepted_at.
+  // The creator against the org's members, now and as of accepted_at. The row is held FOR SHARE:
+  // a team or role change for this person holds it FOR UPDATE until it commits, and its history
+  // rows are effective from their statement's clock, which can be before accepted_at. Waiting
+  // here means the reads below (each its own READ COMMITTED snapshot) see that change, so the
+  // decision is the one the committed history gives as of accepted_at.
   const now = await tx.query<{ role: string }>(
-    "SELECT role FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
+    "SELECT role FROM organization_memberships WHERE organization_id = $1 AND user_id = $2 FOR SHARE",
     [input.orgId, input.userId],
   );
   inputs.creatorMemberNow = now.rows[0] ? { role: now.rows[0].role } : null;
