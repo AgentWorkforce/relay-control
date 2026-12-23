@@ -951,7 +951,9 @@ The dashboard session endpoints are deliberately not a general proxy:
   preserving the dashboard's inclusive upper bound. A `project` pick narrows
   with `projectContains`, then retains exact recorded project IDs; continue
   `nextCursor` even if a page contains no exact matches. Project IDs over
-  the reader's 200-character bound remain explicitly unsupported.
+  the reader's 200-character bound remain explicitly unsupported. `owner=me`
+  lists only sessions the signed-in person uploaded; Desktop uses it to offer
+  their sessions from other computers.
 - `GET /api/v1/workspaces/:id/sessions/members` returns `{ members: [{ id, name }] }`
   (organization members, display names only, no email) and never reads History;
   it is meant for a dashboard that reads sessions directly from the read API.
@@ -963,6 +965,10 @@ The dashboard session endpoints are deliberately not a general proxy:
   lasts about 30 seconds and the client reconnects with the last `cursor`, so
   workspace access is checked again each time. A refusal keeps its status and
   code (404, 409, 429, 501, 503), and the client reads `/events` pages instead.
+- `GET /api/v1/workspaces/:id/reflex/sessions/:sessionId/records?source=` gives
+  Desktop a session's stored records, a page at a time, to continue it on another
+  computer. The read API answers only the person who uploaded the session (403
+  `not_session_owner` to anyone else). A refusal keeps its status and code.
 - `GET /cloud/api/v1/workspaces/:id/sessions/:sessionId/summary` accepts the
   required `source` and optional `kind=short`. It returns the backend's recorded
   description, model and generation time; missing provenance is an upstream

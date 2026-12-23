@@ -182,6 +182,13 @@ export type HistoryRead =
    */
   | { status: "unsupported"; reason: string };
 
+/** A refusal the caller asked to pass on (`options.refusals`): its status and code, nothing else. */
+export class HistoryRefused extends Error {
+  constructor(readonly status: number, readonly reason: string, readonly retryAfter: string | null) {
+    super("RelayHistory refused the read");
+  }
+}
+
 export const UNSUPPORTED_BY_BACKEND = "unsupported_by_backend";
 
 const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/u;
@@ -260,7 +267,7 @@ export async function readWorkspaceHistory(
   identity: HistoryIdentity,
   path: string,
   params: URLSearchParams,
-  options: { allowNotFound?: boolean; agentFilter?: boolean; requireNestedContractReason?: boolean } = {},
+  options: { allowNotFound?: boolean; agentFilter?: boolean; requireNestedContractReason?: boolean; refusals?: readonly number[]; timeoutMs?: number } = {},
 ): Promise<HistoryRead> {
   const query = new URLSearchParams(params);
   query.delete("workspace");
@@ -274,7 +281,7 @@ export async function readWorkspaceHistory(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const accessToken = await readToken(config, identity);
     let response: Response;
-    const signal = AbortSignal.timeout(sessionReadTimeoutMs(config));
+    const signal = AbortSignal.timeout(options.timeoutMs ?? sessionReadTimeoutMs(config));
     try {
       response = await globalThis.fetch(url, {
         method: "GET",
@@ -296,6 +303,10 @@ export async function readWorkspaceHistory(
       const key = cacheKey(identity);
       if (cache.get(key)?.accessToken === accessToken) cache.delete(key);
       continue;
+    }
+    if (options.refusals?.includes(response.status)) {
+      const { reason, retryAfter } = await refusal(response);
+      throw new HistoryRefused(response.status, reason, retryAfter);
     }
     if (response.status === 404 && options.allowNotFound) {
       await response.body?.cancel().catch(() => {});
@@ -334,6 +345,16 @@ export async function readWorkspaceHistory(
     return { status: "ok", body: normalizeReadIncomplete(body, response.headers.get(READ_INCOMPLETE_HEADER)), agentMatch: response.headers.get(AGENT_MATCH_HEADER) };
   }
   throw new UpstreamError("read", 401);
+}
+
+/** An upstream refusal's code token and retry delay: nothing else of it reaches the caller. */
+async function refusal(response: Response): Promise<{ reason: string; retryAfter: string | null }> {
+  const retryAfter = response.headers.get("retry-after");
+  const reason = await unsupportedReason(response);
+  return {
+    reason: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unavailable",
+    retryAfter: retryAfter && /^\d{1,4}$/.test(retryAfter) ? retryAfter : null,
+  };
 }
 
 /** Longest a relayed live stream may stay open; the read API ends each one itself after 30 seconds. */
@@ -384,14 +405,7 @@ export async function openWorkspaceStream(
       continue;
     }
     if ([404, 409, 429, 501, 503].includes(response.status)) {
-      const retryAfter = response.headers.get("retry-after");
-      const reason = await unsupportedReason(response);
-      return {
-        status: response.status as LiveRefusal["status"],
-        // A code token only: nothing else of an upstream refusal reaches the caller.
-        reason: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unavailable",
-        retryAfter: retryAfter && /^\d{1,4}$/.test(retryAfter) ? retryAfter : null,
-      };
+      return { status: response.status as LiveRefusal["status"], ...await refusal(response) };
     }
     if (!response.ok || !response.body || !(response.headers.get("content-type") ?? "").startsWith("text/event-stream")) {
       await response.body?.cancel().catch(() => {});

@@ -1200,6 +1200,48 @@ test("live session stream: frames reach the caller as they are sent, for the aut
   }
 });
 
+test("session records: pages and refusals pass through for the authorized workspace only", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const path = reflexEvents(env.alpha, "alpha-1/records");
+  const upstream = "/v1/sessions/alpha-1/records";
+  const record = { kind: "tool_call", revision: "18446744073709551615", payload: { args_json: "{}" } };
+  env.history.overrides.set(upstream, () => ({ body: { records: [record], nextCursor: "b96r1:next", correlationId: "x" } }));
+  const page = await call(env.origin, `${path}?source=codex&cursor=b96r1%3Aabc&workspace=spoof`, { token });
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("cache-control"), "no-store");
+  assert.deepEqual(page.body, { sessionId: "alpha-1", records: [record], nextCursor: "b96r1:next" });
+  assert.deepEqual(lastRequest(env.history.requests, (entry) => entry.path === upstream)?.query,
+    { workspace: env.alpha, source: "codex", cursor: "b96r1:abc" });
+
+  const before = env.history.requests.length;
+  assert.equal((await call(env.origin, path, { token })).status, 400);
+  assert.equal((await call(env.origin, `${path}?source=codex`)).status, 401);
+  assert.equal((await call(env.origin, `${reflexEvents(env.beta, "beta-1/records")}?source=claude`, { token })).status, 404);
+  assert.equal(env.history.requests.length, before);
+
+  for (const [status, code] of [[403, "not_session_owner"], [404, "not_found"], [409, "records_changed"], [501, "records_not_configured"], [503, "not_configured"]] as const) {
+    env.history.overrides.set(upstream, () => ({ status, body: { error: { code, message: "Beta secret" } } }));
+    const refused = await call(env.origin, `${path}?source=codex`, { token });
+    assert.deepEqual([refused.status, refused.body.reason], [status, code]);
+    assert(!JSON.stringify(refused.body).includes("Beta secret"));
+  }
+  env.history.overrides.set(upstream, () => ({ status: 429, headers: { "retry-after": "7" }, body: { error: { code: "rate_limited", message: "Beta secret" } } }));
+  const limited = await call(env.origin, `${path}?source=codex`, { token });
+  assert.deepEqual([limited.status, limited.body.reason, limited.headers.get("retry-after")], [429, "rate_limited", "7"]);
+  assert(!JSON.stringify(limited.body).includes("Beta secret"));
+  for (const answer of [
+    { headers: { "x-relayhistory-workspace-id": env.beta }, body: { records: ["Beta secret"], nextCursor: null } },
+    { body: { records: "Beta secret", nextCursor: null } },
+    { body: { records: ["Beta secret"] } },
+  ]) {
+    env.history.overrides.set(upstream, () => answer);
+    const refused = await call(env.origin, `${path}?source=codex`, { token });
+    assert.equal(refused.status, 502);
+    assert(!JSON.stringify(refused.body).includes("Beta secret"));
+  }
+});
+
 test("live session stream: refusals keep their status and code, and an unattested stream is never relayed", async (t) => {
   const env = await setup(t);
   const token = await env.login(env.ownerId, env.alpha);
@@ -1583,6 +1625,30 @@ test("recorded agent list opt-in forwards exactly once with scoped auth and pres
   const legacyAgain = await call(env.origin, `${base}?metadata=deferred`, { token });
   assert.deepEqual(legacyAgain.body, legacy.body);
   assert.equal(seen[2]!.search, seen[0]!.search);
+});
+
+test("owner=me lists only the signed-in person's sessions and takes no other name", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.memberId, env.alpha);
+  const base = `/cloud/api/v1/workspaces/${env.alpha}/sessions`;
+  const seen: URL[] = [];
+  env.history.overrides.set("/v1/sessions", (_request, url) => {
+    seen.push(url);
+    return { body: { sessions: [{ sessionId: "alpha-1", source: "codex", machineIds: ["laptop"] }] } };
+  });
+
+  const mine = await call(env.origin, `${base}?owner=me&source=codex`, { token });
+  assert.equal(mine.status, 200);
+  assert.deepEqual(mine.body.items[0].machineIds, ["laptop"]);
+  assert.deepEqual(seen[0]!.searchParams.getAll("user"), [env.memberId]);
+  assert.equal(seen[0]!.searchParams.get("source"), "codex");
+  assert.equal((await call(env.origin, base, { token })).status, 200);
+  assert.equal(seen[1]!.searchParams.has("user"), false, "the shared list is unchanged");
+
+  for (const suffix of ["owner=", "owner=ME", `owner=${env.ownerId}`, "owner=me&owner=me", `user=${env.ownerId}`]) {
+    assert.equal((await call(env.origin, `${base}?${suffix}`, { token })).status, 400, suffix);
+  }
+  assert.equal(seen.length, 2);
 });
 
 test("recorded agent list opt-in rejects invalid or duplicate values before any upstream request", async (t) => {
