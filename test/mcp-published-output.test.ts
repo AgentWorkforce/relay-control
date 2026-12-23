@@ -50,6 +50,19 @@ test("every published event is covered, with no optional dependency skip", () =>
   assert.deepEqual(PUBLISHED_EVENT_FIXTURES.map(row => row.name).sort(), MCP_EVENT_REGISTRY.list().map(entry => entry.name).sort());
 });
 
+test("published workflow fixture reaches the selected name and its 4096-byte omission boundary", async () => {
+  const row = PUBLISHED_EVENT_FIXTURES.find(row => row.name === "github.workflow_run")!;
+  for (const name of ["Fixture workflow name", "", "é".repeat(2048), "é".repeat(2048) + "x"]) {
+    const { wire } = await publishedEnvelope(row.name, row.make(name));
+    const omitted = Buffer.byteLength(name) > 4096;
+    const workflow = wire.detail.workflow as Record<string, unknown>;
+    assert.equal(workflow.name, omitted ? null : name, "fixture input must reach the workflow metadata the normalizer selects");
+    assert.equal(wire.detail.truncated === true, omitted);
+    assert.equal(wire.truncated, undefined, "detail-only omission must not mark the root");
+    assertBounds(wire);
+  }
+});
+
 test("published summary provenance distinguishes 200/201 UTF-16 characters and never splits emoji", async () => {
   const row = PUBLISHED_EVENT_FIXTURES.find(row => row.name === "slack.message.created")!;
   for (const [text, cut] of [["s".repeat(200), false], ["s".repeat(201), true], ["s".repeat(199) + "😀", true]] as const) {

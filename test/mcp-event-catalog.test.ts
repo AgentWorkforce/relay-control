@@ -128,7 +128,7 @@ test("the pinned package has the limits Control enforces and documents", () => {
 
 test("Control knows every published event, by the published rules", () => {
   assert.equal(EVENT_CATALOG.version, published.MCP_EVENT_CATALOG_VERSION);
-  assert.deepEqual(EVENT_CATALOG.events.map(event => event.name), ["github.branch", "github.issue", "github.pull_request", "gitlab.merge_request",
+  assert.deepEqual(EVENT_CATALOG.events.map(event => event.name), ["github.branch", "github.issue", "github.pull_request", "github.workflow_run", "gitlab.merge_request",
     "jira.comment", "jira.issue", "linear.comment", "linear.issue", "notion.page.updated", "slack.message.created"]);
   for (const entry of published.MCP_EVENT_REGISTRY.list()) {
     const event = catalogEvent(entry.name)!;

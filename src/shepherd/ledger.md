@@ -80,27 +80,71 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   Pulls match a claimed PR in the assigned repository and any explicitly
   linked branch must match exactly. A branch-only claim cannot match a
   pull from a fork by name. Branch watch matches exact `review/` refs.
-  A task edited during a scan waits for the next verified read.
+  A task edited during a scan waits for the next verified read before
+  mutation. The observation retains the latest blocking time across green
+  scans, head changes and branch base changes. A check must be newer than
+  this time, even when the task revision did not change.
+- On an unchanged head, verified pending or failing CI, fresh review
+  requests, changes requested, unresolved threads or a stale review branch
+  invalidate prior readiness. A different main SHA also invalidates a
+  checked review branch even when the comparison still looks clean.
+  `github_readiness_blocked` records the reasons and advances revision
+  once per distinct blocking state. Inspect `details.watchBlock`.
+  Repeated observations preserve the revision and checkpoint. A later
+  green scan alone cannot accept the work. Check the sources independently.
 - On `details.watchRefresh`, reload before editing. For `pulls` submit
   a fresh `check.review` with the current GitHub `head.sha`. If a final
   push and merge occurred between scans, use `prState:"merged"` and
   the PR head SHA, excluding the merge commit SHA. A failed read or
   mismatched review leaves the task unchanged. For `branches` include
   the observed `head` and an explicit `staleBranch` in `check`. If the
-  branch advanced, wait for the next scan. Neither `ready` nor `landed` on an
-  observation substitutes for independent verification.
+  branch advanced, wait for the next scan. For watched `review/` branches,
+  `staleBranch:false` with the exact head and clean comparison binds
+  `reviewedBase` to main. Use `staleBranch:false` after independent
+  verification that no rebase is needed, including when the exact tip has
+  landed and main has advanced. A subsequent main change still requires
+  a fresh check. Existing tasks need this check before completion.
+  After a CI failure or pending check, verify passing CI before clearing
+  the watch block. An unknown rollup for that head preserves the CI
+  requirement. A fresh check after a skipped regression retires the
+  previous approval reference. Watched PRs require passing CI and zero unresolved
+  feedback. An open PR's clean review cannot contradict the observed
+  blockers on its head. A newer open-PR observation after a terminal
+  review or on another head requires a fresh review, including when a
+  concurrent edit prevented a watch update. Control records `pr_checked_at`
+  at preflight before GitHub I/O and checks freshness under lock again at
+  settlement and completion. Ties fail closed. A later
+  verified terminal PR can supersede the open-only watch. Neither `ready` nor `landed` substitutes for independent verification.
 - A task tracks one head. In a `branches` workflow use separate branch
   and PR tasks with a dependency or link. Combining these claims returns
   `separate_branch_and_pull` even when both SHAs currently match. In a
   `pulls` workflow the branch on a PR task constrains the PR head ref name.
   Only the PR watch supplies that task's head.
 - To delegate to an existing verified worker, `reserve_dispatch` first.
-  Send once, including task ID, generation and reporting instructions.
+  In ordinary lead mode send one new direct message to the assigned agent.
+  Copy the returned `manualRoot` exactly as the first line. Put the instructions
+  on subsequent lines and require reports as replies to that root. The marker
+  includes the task ID, generation and dispatch ID. A reload also shows it in
+  `task.details.dispatch.manualRoot`. The synthetic pilot still uses its own
+  exact `pilotRoot` with no extra text.
   Record `receipt` with `dispatchId` from `task.details.dispatch.id`,
   `delivery` (sent, failed or uncertain), `note` and `messageId` for sent.
   For a timeout or interrupted send inspect original delivery evidence.
   Record failed only on proof of non-delivery. A pending reservation blocks
-  blind retries, reassignment and closure.
+  blind retries, reassignment and closure. A failed proof check leaves the
+  reservation pending. Resolve the original receipt without sending again.
+  Control checks the named sender, exact two agents, root and marker before
+  settling sent. The interactive chat may reconcile after returning to
+  observe. A departed worker's original DM can still settle the receipt
+  when Relay proves the exact pair, root and marker. Reminders and reports
+  still require current membership. This read cannot send a message or
+  enable observer automation.
+
+  Drain older writers before upgrading or rolling back. Older binaries do
+  not enforce these checks. Pre-upgrade reservations without a marker can
+  still record receipts and import reports interactively. They never drive
+  automated report intake or worker DMs on the upgraded binary. No receipt
+  is backfilled from history. A due ledger wake can still prompt inspection.
 - To launch an unassigned task use the dispatch tool with `action:spawn`,
   `taskId`, `revision`, `target_node`, `worker_cwd`, `cli` and optional
   `model` and `reasoning_effort`. Only configured targets and interactive
@@ -121,8 +165,11 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
 
   In lead mode with an explicitly pinned rotating wake subscription, Control
   processes a fresh report during DM intake. Both Relay scopes must be live.
-  A manual assignment requires a sent receipt and a verified workspace
-  member or agent. Threaded reports must reply to that dispatch. A launched
+  A manual assignment requires a server-verified sent receipt. Only replies
+  by the assigned verified agent in the same Relay workspace, conversation
+  and exact dispatch thread qualify. Standalone messages require interactive
+  review. Follow-ups independently recheck the original root before sending.
+  A launched
   worker must own the same confirmed, ready spawn. Uncertain sends, holds,
   pending owner decisions and tasks already in review require an interactive
   check. Lead mode suppresses automatic replies to reports. Observe mode

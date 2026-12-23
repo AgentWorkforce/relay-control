@@ -90,7 +90,8 @@ test("verified watch invalidates only the live exact ledger claim and requires n
   const {db,b} = await setup(t);
   let clock = Date.now();
   const now = () => new Date(++clock);
-  const run = (input: unknown, proof?: PullProof) => db.transaction(tx => runLedger(tx,b,input,now(),proof));
+  const run = (input: unknown, proof?: PullProof, startedAt = now()) =>
+    db.transaction(tx => runLedger(tx,b,input,now(),proof && { ...proof, startedAt }));
   const create = {action:"create",title:"Investigate",source:"issue",doneWhen:"verified",nextStep:"check"};
   const branch = "review/Pilot";
   const old = "a".repeat(40);
@@ -347,4 +348,356 @@ test("readiness rejects a clock rollback through catch-up and accepts real scan 
     await db.query(`UPDATE shepherd_observations SET evidence=evidence-'base' WHERE workflow=$1`, [workflow]);
     assert.equal((await readinessBrief(db, scope, new Date(time + 200))).github.coverage, "unknown");
   }
+});
+
+async function readinessFixture(t: TestContext, workflow: "pulls" | "branches") {
+  const { db, b } = await setup(t);
+  b.workflow = workflow;
+  let clock = Date.now();
+  const now = () => new Date(++clock);
+  const head = "a".repeat(40), branch = "review/Exact";
+  const item: WatchScan["items"][number] = {
+    ...(workflow === "pulls" ? { key: "pull:4", number: 4 } : { key: "branch:" + branch, landed: false }),
+    branch, head, base: "b".repeat(40), ci: "passing", failedChecks: [], requested: [], unresolved: 0,
+    stale: false, ready: true, errors: [],
+  };
+  const apply = (patch: Partial<typeof item> = {}, startedAt = now()) => db.transaction(async tx =>
+    saveBatch(tx, b, now(), { startedAt, prior: await checkpoint(tx, b),
+      scan: { items: [{ ...item, ...patch }], wrapped: true, next: {}, errors: [] } }));
+  const proof: PullProof = { workspaceId: b.workspaceId, repoId: b.repoId, repo: b.repo, pullNumber: 4, head, branch, prState: "open" };
+  const run = (input: unknown, live?: PullProof, startedAt = now()) =>
+    db.transaction(tx => runLedger(tx, b, input, now(), live && { ...live, startedAt }));
+  const created = await run({ action: "create", title: "Check", source: "issue", doneWhen: "checked",
+    nextStep: "review", workKey: "test", branch, head, pullNumber: item.number, owner: { id: "worker", name: "worker" } });
+  const taskId = (created.task as { id: string }).id;
+  const get = async () => (await run({ action: "get", taskId })).task as {
+    revision: number; state: string; ci_state: string | null;
+    details: { approvalRef?: string; hold?: boolean; watchBlock?: { reasons: string[] }; reviewedBase?: string;
+      reviewRequired?: boolean; dispatch: { id: string; state: string } };
+  };
+  const review = { pullNumber: 4, head, prState: "open", ciState: "passing", unresolvedFeedback: 0, source: "live-checks" };
+  const check = { action: "check", taskId, note: "verified", nextStep: "check", head };
+  const refresh = workflow === "pulls" ? { ...check, review } : { ...check, staleBranch: false };
+  const close = { action: "close", taskId, outcome: "done", head, note: "reviewed", evidence: ["source"] };
+  return { db, b, taskId, now, apply, run, get, proof, review, check, refresh, close };
+}
+
+test("same-head pull regressions fence completion until independent review without revision churn", async t => {
+  const { now, apply, run, get, proof, review, refresh, close, taskId } = await readinessFixture(t, "pulls");
+  const started = now();
+  await run({ ...refresh, revision: 0, state: "review", approvalRef: "old" }, proof);
+  await apply({ ci: "failing", errors: ["checks_invalid"] });
+  await apply({ ci: "failing" }, started);
+  assert.equal((await get()).revision, 1, "a late scan does not overwrite a concurrent edit");
+  await assert.rejects(run({ ...close, revision: 1 }), /verification_blocked/);
+  let revision = 1;
+  for (const [patch, reason] of [
+    [{ ci: "failing" }, "ci_failing"], [{ ci: "pending" }, "ci_pending"],
+    [{ unresolved: 2 }, "unresolved_feedback"], [{ requested: ["reviewer"] }, "review_requested"],
+    [{ reviewDecision: "CHANGES_REQUESTED" }, "changes_requested"],
+    [{ verdicts: ["CHANGES_REQUESTED@" + proof.head] }, "changes_requested"],
+  ] as const) {
+    const negative = { ...patch, ready: false } as Partial<WatchScan["items"][number]>;
+    await apply(negative);
+    const blocked = await get();
+    assert.equal(blocked.revision, ++revision);
+    assert.equal(blocked.state, "active");
+    assert.equal(blocked.details.approvalRef, undefined);
+    assert.equal(blocked.ci_state, null);
+    assert.deepEqual(blocked.details.watchBlock?.reasons, [reason]);
+    await apply(negative);
+    assert.deepEqual(await get(), blocked);
+    await assert.rejects(run({ ...close, revision: revision - 1 }), /revision_conflict/);
+    await assert.rejects(run({ ...close, revision }), /verification_blocked/);
+    await assert.rejects(run({ ...refresh, revision }, proof), /verification_blocked/);
+    await apply();
+    assert.deepEqual(await get(), blocked, "green evidence is not acceptance");
+    await assert.rejects(run({ ...close, revision }), /verification_blocked/);
+    await run({ ...refresh, revision: revision++, state: "review", approvalRef: "new" }, proof);
+  }
+  const history = (await run({ action: "history", taskId })).items as {action: string}[];
+  assert.equal(history.filter(h => h.action === "github_readiness_blocked").length, 6);
+  await apply({ unresolved: 1 });
+  const merged = { ...review, prState: "merged" };
+  await assert.rejects(run({ ...refresh, revision: ++revision, review: merged }, proof), /head_mismatch/);
+  await run({ ...refresh, revision: revision++, review: merged }, { ...proof, prState: "merged" });
+  await run({ ...close, revision });
+  await apply({ ci: "failing" });
+  assert.equal((await get()).state, "done");
+});
+
+test("branch review is bound to main and CI without releasing a hold or an uncertain assignment", async t => {
+  const { apply, run, get, taskId, refresh, check, close } = await readinessFixture(t, "branches");
+  await apply();
+  await run({ action: "reserve_dispatch", taskId, revision: 0 });
+  const dispatchId = (await get()).details.dispatch.id;
+  await run({ action: "receipt", taskId, dispatchId, revision: 1, delivery: "uncertain", note: "lost receipt" });
+  await run({ ...refresh, revision: 2, state: "blocked", approvalRef: "old" });
+  const base = "c".repeat(40);
+  await apply({ base });
+  const held = await get();
+  assert.equal(held.revision, 4);
+  assert.equal(held.state, "blocked");
+  assert.equal(held.details.hold, true);
+  assert.equal(held.details.dispatch.state, "uncertain");
+  assert.deepEqual(held.details.watchBlock?.reasons, ["base_changed"]);
+  await apply({ base });
+  assert.deepEqual(await get(), held);
+  await assert.rejects(run({ ...close, revision: 4 }), /unresolved_dispatch/);
+  await run({ action: "receipt", taskId, dispatchId, revision: 4, delivery: "failed", note: "confirmed absent" });
+  await run({ ...refresh, revision: 5 });
+  assert.equal((await get()).details.reviewedBase, base);
+  await assert.rejects(run({ ...close, revision: 6 }), /verification_blocked/);
+  await run({ ...check, revision: 6, state: "active" });
+  await apply({ base, stale: true, ready: false });
+  assert.deepEqual((await get()).details.watchBlock?.reasons, ["stale_branch"]);
+  await assert.rejects(run({ ...refresh, revision: 8 }), /verification_blocked/);
+  await apply({ base, ci: "failing", ready: false });
+  await assert.rejects(run({ ...refresh, revision: 9 }), /verification_blocked/);
+  await apply({ base, ci: "unknown", ready: false });
+  await assert.rejects(run({ ...refresh, revision: 9 }), /verification_blocked/);
+  await apply({ base });
+  await assert.rejects(run({ ...close, revision: 9 }), /verification_blocked/);
+  await run({ ...refresh, revision: 9 });
+  await run({ ...close, revision: 10 });
+  assert.equal((await get()).state, "done");
+});
+
+test("a late open-PR observation fences stale heads and reopened terminal reviews even after an unrelated edit", async t => {
+  for (const prState of ["open", "closed"] as const) {
+    const { now, apply, run, get, proof, review, refresh, check, close } = await readinessFixture(t, "pulls");
+    const snapshot = { ...proof, prState };
+    const verified = { ...refresh, review: { ...review, prState } };
+    await run({ ...verified, revision: 0 }, snapshot);
+    const started = now();
+    await run({ ...check, revision: 1, note: "unrelated edit" });
+    const head = prState === "open" ? "c".repeat(40) : proof.head;
+    await apply({ ci: "failing", ready: false, head }, started);
+    assert.equal((await get()).revision, 2, "do not clobber concurrent edits");
+    await assert.rejects(run({ ...close, revision: 2 }), /verification_blocked/);
+    // Even a clean scan of the different head or reopened PR is not a review.
+    await apply({ head }, started);
+    await assert.rejects(run({ ...close, revision: 2 }), /verification_blocked/);
+    await run({ ...verified, revision: 2 }, snapshot);
+    await run({ ...close, revision: 3 });
+    assert.equal((await get()).state, "done", "new provider proof supersedes older open-only discovery");
+  }
+});
+
+test("green scans cannot erase a late readiness regression missed by the task edit fence", async t => {
+  for (const workflow of ["pulls", "branches"] as const) {
+    const { now, apply, run, get, proof, refresh, check, close } = await readinessFixture(t, workflow);
+    const live = workflow === "pulls" ? proof : undefined;
+    await apply();
+    await run({ ...refresh, revision: 0 }, live);
+    let revision = 1;
+    for (const patch of [{ ci: "failing" as const }, workflow === "pulls" ? { unresolved: 1 } : { base: "c".repeat(40) },
+      { head: "d".repeat(40) }]) {
+      const startedAt = now();
+      await run({ ...check, revision: revision++, note: "unrelated edit" });
+      const preflight = now();
+      await apply(patch, startedAt);
+      assert.equal((await get()).revision, revision);
+      await apply();
+      await apply();
+      assert.equal((await get()).revision, revision, "retained regressions do not churn the task");
+      await assert.rejects(run({ ...close, revision }), /verification_blocked/);
+      if (live) await assert.rejects(run({ ...refresh, revision }, live, preflight), /verification_blocked/);
+      await run({ ...refresh, revision: revision++ }, live);
+    }
+    await apply();
+    await run({ ...close, revision });
+    assert.equal((await get()).state, "done");
+  }
+});
+
+test("a landed tip behind main still requires independent verification against the current base", async t => {
+  const { apply, run, get, refresh, close } = await readinessFixture(t, "branches");
+  const landed = { stale: true, landed: true, ready: false };
+  await apply(landed);
+  assert.equal((await get()).revision, 0);
+  await assert.rejects(run({ ...close, revision: 0 }), /verification_blocked/);
+  await run({ ...refresh, revision: 0 });
+  await apply(landed);
+  assert.equal((await get()).revision, 1);
+  await apply({ ...landed, base: "c".repeat(40) });
+  assert.deepEqual((await get()).details.watchBlock?.reasons, ["base_changed"]);
+  await assert.rejects(run({ ...close, revision: 2 }), /verification_blocked/);
+  await run({ ...refresh, revision: 2 });
+  await run({ ...close, revision: 3 });
+  assert.equal((await get()).state, "done");
+});
+
+test("a skipped CI failure needs passing evidence and retires approvals before review", async t => {
+  for (const workflow of ["pulls", "branches"] as const) {
+    const { now, apply, run, get, proof, refresh, check, close } = await readinessFixture(t, workflow);
+    const live = workflow === "pulls" ? proof : undefined;
+    await apply();
+    await run({ ...refresh, revision: 0, approvalRef: "before" }, live);
+    const started = now();
+    await run({ ...check, revision: 1 });
+    await apply({ ci: "failing", ready: false }, started);
+    for (let i = 0; i < 2; i++) {
+      await apply({ ci: "unknown", ready: false });
+      await assert.rejects(run({ ...refresh, revision: 2 }, live), /verification_blocked/);
+      await assert.rejects(run({ ...close, revision: 2 }), /verification_blocked/);
+    }
+    await apply();
+    await run({ ...refresh, revision: 2 }, live);
+    assert.equal((await get()).details.approvalRef, undefined);
+    await run({ ...close, revision: 3 });
+    assert.equal((await get()).state, "done");
+  }
+});
+
+test("independent terminal observations fence prior reviews across edits and never complete work",async t=>{
+  const {db,b,now,run,get,proof,review,refresh,close}=await readinessFixture(t,"pulls");
+  const earlier=now();
+  await run({...refresh,revision:0,state:"review",approvalRef:"old"},proof);
+  const final="c".repeat(40);
+  const receipt={key:"pull:4",number:4,branch:proof.branch,head:final,base:"d".repeat(40),
+    terminal:{state:"merged" as const,closedAt:now().toISOString(),mergeCommit:"e".repeat(40)},
+    ci:"unknown" as const,requested:[],failedChecks:[],unresolved:null,stale:null,ready:false,errors:[]};
+  const record=(startedAt:Date,pending=false)=>db.transaction(async tx=>saveBatch(tx,b,now(),{
+    startedAt,prior:await checkpoint(tx,b),scan:{items:[],wrapped:true,errors:[],next:{}},
+    closures:{items:[receipt],checkpoint:{since:1,from:0,pending:pending?{after:"a",first:"b",until:2,tail:1,ties:[4],drift:false}:undefined}},
+  }));
+  await record(earlier,true);
+  assert.equal((await get()).revision,1);
+  assert.equal((await readinessBrief(db,b,now())).github.coverage,"partial");
+  await assert.rejects(run({...close,revision:1}),/verification_blocked/);
+  await assert.rejects(run({...refresh,revision:1},proof,earlier),/verification_blocked/);
+  assert.equal(await record(now()),undefined);
+  const brief=(await readinessBrief(db,b,now())).github;
+  assert.equal(brief.coverage,"complete");
+  assert.equal(brief.verified?.refs,0);
+  assert.equal(brief.historicalRefs,1);
+  const mergedProof={...proof,head:final,prState:"merged" as const};
+  assert.equal((await get()).revision,2,"receipt replay repairs the skipped edit without another alert");
+  const fresh={...refresh,head:final,review:{...review,head:final,prState:"merged"},revision:2};
+  await run(fresh,mergedProof);
+  assert.equal((await get()).details.approvalRef,undefined);
+  assert.equal(await record(now()),undefined);
+  await run({...close,head:final,revision:3});
+  assert.equal((await get()).state,"done");
+});
+
+test("terminal discovery drops stale approval and schedules verification on a matching active claim",async t=>{
+  const {apply,run,get,proof,refresh,close}=await readinessFixture(t,"pulls");
+  await run({...refresh,revision:0,state:"review",approvalRef:"old"},proof);
+  await apply({terminal:{state:"closed",closedAt:new Date().toISOString(),mergeCommit:null},
+    ci:"unknown",ready:false,stale:null,unresolved:null});
+  const changed=await get();
+  assert.equal(changed.revision,2);
+  assert.equal(changed.details.approvalRef,undefined);
+  assert.equal(changed.details.reviewRequired,true);
+  assert.deepEqual(changed.details.watchBlock?.reasons,["pull_closed"]);
+  await assert.rejects(run({...close,revision:2}),/verification_blocked/);
+});
+
+test("a close and reopen on the same tip cannot revive a pre-close review after an edit race",async t=>{
+  const {apply,run,get,proof,refresh,close,now}=await readinessFixture(t,"pulls");
+  const started=now();
+  await run({...refresh,revision:0,state:"review",approvalRef:"old"},proof);
+  await apply({terminal:{state:"closed",closedAt:now().toISOString(),mergeCommit:null},
+    ci:"unknown",ready:false,stale:null,unresolved:null},started);
+  await apply();
+  assert.equal((await get()).revision,1);
+  await assert.rejects(run({...close,revision:1}),/verification_blocked/);
+  await run({...refresh,revision:1},proof);
+  assert.equal((await get()).details.approvalRef,undefined);
+});
+
+test("a same-sweep reopen changes the alert once even with an unchanged green head",async t=>{
+  const {db,b}=await setup(t);
+  const item={key:"pull:4",number:4,branch:"feature",head:"a".repeat(40),base:"b".repeat(40),
+    ci:"passing" as const,failedChecks:[],requested:[],unresolved:0,stale:false,ready:true,errors:[]};
+  const scan={items:[item],next:{},wrapped:true,errors:[]};
+  const now=Date.now();
+  const closure={...item,terminal:{state:"closed" as const,closedAt:new Date(now-60000).toISOString(),mergeCommit:null}};
+  const apply=(n:number,closed:boolean)=>db.transaction(async tx=>saveBatch(tx,b,new Date(now+n),{
+    prior:await checkpoint(tx,b),scan,
+    closures:{items:closed?[closure]:[],checkpoint:{from:0,since:now+n}},
+  }));
+  await apply(0,false);
+  assert.deepEqual((await apply(1,true))?.changed,["pull:4"]);
+  assert.equal(await apply(2,false),undefined);
+  assert.equal(await apply(3,true),undefined);
+  const row=(await db.query<{evidence:{reopenedAfter:string;lastBlockedAt:number};changed_at:Date}>(
+    "SELECT evidence,changed_at FROM shepherd_observations WHERE ref_key='pull:4'")).rows[0]!;
+  assert.equal(+row.changed_at,now+1);
+  assert.equal(row.evidence.reopenedAfter,closure.terminal.closedAt);
+  assert.equal(row.evidence.lastBlockedAt,now+1);
+});
+
+test("a later same-head close invalidates a prior closed review even if the reopen was missed",async t=>{
+  const {apply,run,get,proof,review,refresh,close,now}=await readinessFixture(t,"pulls");
+  await apply();
+  const started=now();
+  const closed={...proof,prState:"closed" as const};
+  await run({...refresh,revision:0,review:{...review,prState:"closed"},approvalRef:"old"},closed);
+  const terminal={state:"closed" as const,closedAt:now().toISOString(),mergeCommit:null};
+  await apply({terminal,ci:"unknown",ready:false,stale:null,unresolved:null},started);
+  assert.equal((await get()).revision,1);
+  await assert.rejects(run({...close,revision:1}),/verification_blocked/);
+  await run({...refresh,revision:1,review:{...review,prState:"closed"}},closed);
+  assert.equal((await get()).details.approvalRef,undefined);
+});
+
+test("fresh same-head reopen evidence supersedes a terminal receipt without a complete open scan",async t=>{
+  const {apply,run,get,proof,refresh,close,now}=await readinessFixture(t,"pulls");
+  await run({...refresh,revision:0,approvalRef:"old"},proof);
+  const started=now();
+  await apply({terminal:{state:"closed",closedAt:now().toISOString(),mergeCommit:null},
+    ci:"unknown",ready:false,stale:null,unresolved:null});
+  await apply({errors:["checks_truncated"]});
+  await assert.rejects(run({...refresh,revision:2},proof,started),/verification_blocked/);
+  await run({...refresh,revision:2},proof);
+  assert.equal((await get()).details.approvalRef,undefined);
+  await run({...close,revision:3});
+});
+
+test("discovering an independently verified final push later does not invalidate it",async t=>{
+  const {apply,run,get,proof,review,refresh,close,now}=await readinessFixture(t,"pulls");
+  await apply();
+  const head="9".repeat(40);
+  const terminal={state:"merged" as const,closedAt:now().toISOString(),mergeCommit:"8".repeat(40)};
+  await run({...refresh,head,revision:0,review:{...review,head,prState:"merged"}},{...proof,head,prState:"merged"});
+  await apply({terminal,head,ci:"unknown",ready:false,stale:null,unresolved:null});
+  assert.equal((await get()).revision,1);
+  await run({...close,head,revision:1});
+});
+
+test("a same-head reopen does not erase failing CI hidden by a concurrent task edit",async t=>{
+  const {now,apply,run,proof,refresh,check,close}=await readinessFixture(t,"pulls");
+  await apply();
+  await run({...refresh,revision:0,approvalRef:"before"},proof);
+  const started=now();
+  await run({...check,revision:1});
+  await apply({ci:"failing",ready:false},started);
+  await apply({terminal:{state:"closed",closedAt:now().toISOString(),mergeCommit:null},
+    ci:"unknown",ready:false,stale:null,unresolved:null});
+  await assert.rejects(run({...refresh,revision:3},proof),/verification_blocked/);
+  await apply();
+  await run({...refresh,revision:3},proof);
+  await run({...close,revision:4});
+});
+
+test("legacy open-only polling cannot erase a pending closure boundary",async t=>{
+  const {db,b}=await setup(t);
+  const now=new Date();
+  const pending={until:+now-60_000,first:"anchor",after:"page",tail:+now-100_000,ties:[4],drift:false};
+  const lower=+now-3600_000;
+  const scan={items:[],wrapped:true,next:{},errors:[]};
+  await db.transaction(tx=>saveBatch(tx,b,now,{scan,closures:{items:[],checkpoint:{since:lower,from:lower,pending}}}));
+  const oldReader=await db.query(`SELECT completed_at,cursor->'firstVerifiedAt' AS boundary
+    FROM shepherd_watch WHERE workflow='pulls'`);
+  assert.deepEqual(oldReader.rows,[{completed_at:null,boundary:null}]);
+  await db.query(`UPDATE shepherd_watch SET generation=generation+1,
+    cursor=jsonb_build_object('firstVerifiedAt',$1::bigint),completed_at=checked_at WHERE workflow='pulls'`,[+now]);
+  const oldWrite=await checkpoint(db,b);
+  assert.equal(oldWrite?.closures?.since,lower);
+  assert.deepEqual(oldWrite?.closures?.pending,pending);
+  assert.equal(oldWrite?.closures?.lagging,true);
+  assert.equal((await readinessBrief(db,b,now)).github.coverage,"partial");
 });

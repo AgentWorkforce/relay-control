@@ -442,7 +442,7 @@ paths:
                     providerAccountId: { type: string, minLength: 1, maxLength: 256, description: "The provider's own id for the installation (GitHub installation id, Slack team id). Finds the connection that connectionId filters name." }
                     sourceId: { type: string, minLength: 1, maxLength: 512, description: "Dedupe identity, the same for retries and for every ingress route." }
                     deliveryId: { type: string }
-                    occurredAt: { type: [string, "null"], format: date-time }
+                    occurredAt: { type: [string, "null"], format: date-time, description: "The normalized occurrence time, or null to use Control's stored initial arrival. For github.workflow_run this is the completion snapshot updated_at proxy, caller time or null; never a commit or run-start time." }
                     fields:
                       type: object
                       maxProperties: 32
@@ -456,7 +456,7 @@ paths:
                     detail: { type: object, description: "Returned by get_event only. At most 64 KiB." }
                     recordRef:
                       type: object
-                      description: "Where the full provider record is. Returned by get_event only."
+                      description: "Where the full provider record is. Returned by get_event only. For github.workflow_run preserve the published repository/run/attempt work identity; sourceId separately identifies the delivery observation."
                       properties:
                         id: { type: string, maxLength: 512 }
                         url: { type: string, maxLength: 4096, description: "At most 4096 UTF-16 code units." }
@@ -3951,6 +3951,204 @@ paths:
         "404": { description: Workspace not found or not the token's workspace }
         "429": { description: "`rate_limited`" }
         "502": { description: "`workspace_leaders_unavailable`: the Relaycast engine is unreachable or failed" }
+  /api/v1/workspaces/{workspaceId}/messaging-scope/me:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: getMyMessagingScope
+      description: |
+        The caller's own "who can message my agents" setting and its effective scope (the narrower of
+        it and the workspace default). Any member, owner or admin; guests get 403 `guest_forbidden`.
+        Settings only: nothing enforces them yet. See docs/messaging-scope.md.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: The caller's setting
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessagingScopeMe" }
+        "401": { description: Missing, invalid, bootstrap or non-user token }
+        "403": { description: "`guest_forbidden` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+    put:
+      operationId: putMyMessagingScope
+      description: |
+        Set the caller's own scope. `allow` (only with `only`) names internal members of the same
+        organization, matched case-insensitively and deduplicated, at most 50; the caller's own id is
+        dropped. Audited as `messaging_scope.set`; an unchanged setting writes nothing. Cookie callers
+        must send JSON from an allowed Origin. See docs/messaging-scope.md.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [scope]
+              properties:
+                scope: { type: string, enum: [everyone, teams, only] }
+                allow: { type: array, maxItems: 200, items: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The stored setting
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessagingScopeMe" }
+        "400": { description: "`invalid_request` (shape, unknown field, allow without `only`, more than 50 people) or `invalid_allow` (not an internal member of this organization)" }
+        "401": { description: Missing, invalid, bootstrap or non-user token }
+        "403": { description: "`guest_forbidden`, `csrf_rejected` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+  /api/v1/workspaces/{workspaceId}/messaging-policy:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: getMessagingPolicy
+      description: |
+        The workspace's messaging rollout mode, default scope and policy generation. Any member, or
+        the bootstrap bearer. The bootstrap bearer and the workspace's owners and admins also get
+        `sync`, the state of the push to the Relaycast engine (SELFHOST_MESSAGING_POLICY_SYNC); members
+        never do. See docs/messaging-scope.md.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: The policy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessagingPolicy" }
+        "401": { description: Missing or invalid token }
+        "403": { description: "`guest_forbidden` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+    patch:
+      operationId: patchMessagingPolicy
+      description: |
+        `defaultScope`: workspace owner/admin or the bootstrap bearer. `mode`: the bootstrap bearer
+        only (owner/admin get 403 `operator_only`, and the whole body is refused). Each changed field is
+        audited (`messaging_policy.default_scope.set`, `messaging_policy.mode.set`) and the generation
+        advances once. Cookie callers must send JSON from an allowed Origin. The answer carries `sync`
+        as GET does. See docs/messaging-scope.md.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                defaultScope: { type: string, enum: [everyone, teams] }
+                mode: { type: string, enum: ["off", audit, enforce] }
+      responses:
+        "200":
+          description: The policy after the change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessagingPolicy" }
+        "400": { description: "`invalid_request`" }
+        "401": { description: Missing or invalid token }
+        "403": { description: "`forbidden` (member), `operator_only` (mode), `guest_forbidden`, `csrf_rejected` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+  /api/v1/workspaces/{workspaceId}/messaging-policy/sync/adopt:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      operationId: adoptEngineMessagingPolicy
+      description: |
+        The bootstrap bearer only. Lets the next push of this workspace's policy move past a policy
+        the Relaycast engine already holds that this Control did not write (sync `lastError`
+        `foreign_policy`), once, and clears the backoff so it is tried now. Audited as
+        `messaging_policy.sync.adopt`. Answers as GET /messaging-policy does for the operator. See
+        docs/messaging-scope.md, "Sync to the engine".
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The policy, with `sync` (`adoptPending` true until the next push)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessagingPolicy" }
+        "401": { description: Missing or invalid token }
+        "403": { description: "`operator_only` (any other caller), `guest_forbidden` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found }
+  /api/v1/workspaces/{workspaceId}/messaging-policy/guest-grants:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listMessagingGuestGrants
+      description: Owner/admin. The live grants that let a guest message one person's agents. See docs/messaging-scope.md.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Live grants, by guest then person
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grants]
+                properties:
+                  grants: { type: array, items: { $ref: "#/components/schemas/MessagingGuestGrant" } }
+        "401": { description: Missing, invalid, bootstrap or non-user token }
+        "403": { description: "`forbidden`, `guest_forbidden` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+  /api/v1/workspaces/{workspaceId}/messaging-policy/guest-grants/{guestId}/{personId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: guestId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: personId, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      operationId: putMessagingGuestGrant
+      description: |
+        Owner/admin. Let the guest message the person's agents. Idempotent (`created: false` for an
+        existing grant). Audited as `messaging_guest_grant.add`. A cookie call needs an allowed Origin.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: The grant
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant, created]
+                properties:
+                  grant: { $ref: "#/components/schemas/MessagingGuestGrant" }
+                  created: { type: boolean }
+        "400": { description: "`invalid_request` (not user ids) or `invalid_grant` (not a guest, or not an internal member, of this organization)" }
+        "401": { description: Missing, invalid, bootstrap or non-user token }
+        "403": { description: "`forbidden`, `guest_forbidden`, `csrf_rejected` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
+    delete:
+      operationId: deleteMessagingGuestGrant
+      description: Owner/admin. Revoke the grant. Audited as `messaging_guest_grant.revoke` when one was removed.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Whether a grant was removed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked: { type: boolean }
+        "400": { description: "`invalid_request`" }
+        "401": { description: Missing, invalid, bootstrap or non-user token }
+        "403": { description: "`forbidden`, `guest_forbidden`, `csrf_rejected` or `handoff_not_exchanged`" }
+        "404": { description: Workspace not found or not the token's workspace }
   /.well-known/relay-delegation-keys.json:
     get:
       operationId: getDelegationKeys
@@ -15395,6 +15593,66 @@ components:
             join: { $ref: "#/components/schemas/WorkspacePolicySection" }
             delivery: { $ref: "#/components/schemas/WorkspacePolicySection" }
             analytics: { $ref: "#/components/schemas/WorkspacePolicySection" }
+    MessagingScopeMe:
+      type: object
+      required: [scope, allow, effectiveScope, defaultScope, updatedAt]
+      properties:
+        scope: { type: string, enum: [everyone, teams, only] }
+        allow: { type: array, items: { type: string, format: uuid } }
+        effectiveScope: { type: string, enum: [everyone, teams, only] }
+        defaultScope: { type: string, enum: [everyone, teams] }
+        updatedAt: { type: [string, "null"], format: date-time }
+    MessagingPolicy:
+      type: object
+      required: [mode, defaultScope, generation, updatedAt]
+      properties:
+        mode: { type: string, enum: ["off", audit, enforce] }
+        defaultScope: { type: string, enum: [everyone, teams] }
+        generation: { type: integer, minimum: 0 }
+        updatedAt: { type: [string, "null"], format: date-time }
+        sync:
+          description: |
+            The bootstrap bearer and workspace owners and admins only: what the Relaycast engine last
+            acknowledged for this workspace (docs/messaging-scope.md, "Sync to the engine").
+          type: object
+          additionalProperties: false
+          required: [enabled, relaycastWorkspaceId, verifiedRelaycastWorkspaceId, ackedGeneration, ackedMode, lastPushAt, lastAttemptAt, lastError, failures, nextAttemptAt, ownedAgents, ambiguousAgents, adoptPending, sharedBinding]
+          properties:
+            enabled: { type: boolean, description: SELFHOST_MESSAGING_POLICY_SYNC }
+            relaycastWorkspaceId: { type: [string, "null"], description: The Relaycast workspace the acknowledged push went to }
+            verifiedRelaycastWorkspaceId:
+              type: [string, "null"]
+              description: The Relaycast workspace the engine confirmed the workspace's stored key belongs to; nothing is pushed to any other
+            ackedGeneration: { type: [integer, "null"], minimum: 1, description: "null: never pushed" }
+            ackedMode: { type: [string, "null"], enum: ["off", audit, enforce, null] }
+            lastPushAt: { type: [string, "null"], format: date-time }
+            lastAttemptAt: { type: [string, "null"], format: date-time }
+            lastError:
+              type: [string, "null"]
+              description: |
+                null after a successful push. Otherwise a code, optionally followed by `:` and the engine's
+                error code or the broken cap: `engine_not_found` (404: an engine older than relaycast#787 or
+                an unknown Relaycast workspace), `unauthorized`, `rejected`, `unavailable`, `timeout`,
+                `unreachable`, `stale_generation`, `foreign_policy` (the engine holds a policy this Control
+                did not write; see .../sync/adopt), `key_mismatch` or `key_rejected` (the stored key does
+                not belong to the bound Relaycast workspace, or is an observer token:
+                `:observer_token`, `:not_workspace_key`), `shared_binding`, `over_limit` (`:people`, `:allow`,
+                `:allow_total`, `:teams`, `:teams_total`, `:guest_grants`, `:agents`, `:generation`, `:relaycast_workspace_id`, `:id`,
+                `:body_bytes`) or `snapshot_failed`.
+            failures: { type: integer, minimum: 0, description: Consecutive failed attempts }
+            nextAttemptAt: { type: [string, "null"], format: date-time, description: "Backing off until then; null: due" }
+            ownedAgents: { type: [integer, "null"], minimum: 0, description: "Agents with one attested owner in the last push; null: never pushed" }
+            ambiguousAgents: { type: [integer, "null"], minimum: 0, description: "Agent ids sources gave to different people, left unowned, in the last push" }
+            adoptPending: { type: boolean, description: "The operator allowed the next push to move past the engine's policy" }
+            sharedBinding: { type: boolean, description: "Another Control workspace is bound to the same Relaycast workspace, so neither is synced (shared_binding)" }
+    MessagingGuestGrant:
+      type: object
+      required: [guestId, personId, grantedBy, createdAt]
+      properties:
+        guestId: { type: string, format: uuid }
+        personId: { type: string, format: uuid }
+        grantedBy: { type: [string, "null"], format: uuid }
+        createdAt: { type: string, format: date-time }
     WorkspaceLeaders:
       type: object
       additionalProperties: false

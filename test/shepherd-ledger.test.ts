@@ -258,8 +258,15 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
   await run({ ...finish, taskId: guarded.id, outcome: "failed", revision: 6 });
   await t.test("a requester question during follow-up preparation blocks settlement, automation and stale-link clearing", async () => {
     const candidate = await task({ ...create, workKey: "follow-up", owner });
-    const attempt = await task({ ...reserve, taskId: candidate.id });
-    await run({ ...receipt, taskId: candidate.id, dispatchId: attempt.details.dispatch.id, delivery: "sent", messageId: "117" });
+    const lead = { ...s, mode: "lead" as const };
+    const { task: attempt, manualRoot } = await run({ ...reserve, taskId: candidate.id }, lead) as
+      { task: Awaited<ReturnType<typeof task>>; manualRoot: string };
+    const sent = { ...receipt, taskId: candidate.id, dispatchId: attempt.details.dispatch.id, delivery: "sent", messageId: "117" };
+    await assert.rejects(run(sent, lead), /unverified_dispatch_receipt/);
+    await db.transaction(tx => runLedger(tx, lead, sent, now, undefined, {
+      taskId: candidate.id, revision: attempt.revision, recipient: owner.id, name: owner.name, parent:"117",
+      manualRoot, manualProof:"server-verified",
+    }));
     const targets: FollowUp[] = [];
     await db.transaction(tx => sweepLedger(tx, s, later(16), targets));
     const target = targets.find(item => item.taskId === candidate.id);

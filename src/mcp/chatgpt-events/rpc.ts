@@ -87,10 +87,26 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     // A rotating session that has redeemed a callback must not fall back
     // to the grant default, even after a reply or when "as" is omitted.
     if (session && ["events/subscribe","events/unsubscribe","tools/call"].includes(method)) {
-      const claimed = await service.withGrant(oauth,async (tx,grant) =>
-        (await tx.query(`SELECT 1 FROM shepherd_wake_sessions WHERE session_hash=$1 AND grant_id=$2`,
-          [session,grant])).rows.length > 0);
-      if (claimed) {
+      // Classify the transport under the grant lock, before subscription
+      // mutations or interactive tools. A secondary is never an assigned chat.
+      const route = await service.withGrant(oauth, async (tx, grant) => {
+        const secondary = service.shepherds.some(b => b.grantId === grant && b.wakeOnlyIdentityId);
+        const [row] = (await tx.query<{ pooled: boolean; named: string | null }>(`SELECT
+          EXISTS(SELECT 1 FROM shepherd_wake_sessions WHERE session_hash=$1 AND grant_id=$2) AS pooled,
+          CASE WHEN $3 THEN (SELECT id FROM mcp_chat_identities WHERE grant_id=$2 AND session_hash=$1) END AS named`,
+          [session, grant, secondary])).rows;
+        if (!row) throw Error();
+        if (row.pooled) return "pooled";
+        if (row.named && service.shepherds.some(b => b.grantId === grant && b.wakeOnlyIdentityId === row.named))
+          return row.named;
+      });
+      if (route && route !== "pooled") {
+        if (method !== "tools/call" || (params.name !== "get_event" && params.name !== "send_relay_message"))
+          return error(-32003, "This session is restricted to its wake.");
+        wakeDiagnostic(params.name === "get_event" ? "read_secondary_session" : "reply_secondary_session");
+        return ok(await wakeTool(service, context, session, params.name, args, true, { kind: "secondary", id: route }));
+      }
+      if (route === "pooled") {
         if (method === "tools/call" && (params.name === "send_relay_message" || params.name === "get_event")) {
           if (pilot) wakeDiagnostic(params.name === "get_event" ? "read_claimed_session" : "reply_claimed_session");
           return ok(await wakeTool(service,context,session,params.name,args,Boolean(pilot)));
@@ -109,7 +125,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
             return error(-32003, "Use only the original wake session.");
           }
           wakeDiagnostic("read_primary_session");
-          return ok(await wakeTool(service,context,session,"get_event",args,true,current.id));
+          return ok(await wakeTool(service,context,session,"get_event",args,true,{ kind: "primary", id: current.id }));
         }
         wakeDiagnostic("read_fresh_session");
         return ok(await wakeTool(service,context,session,"get_event",args,true));
@@ -204,7 +220,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         return error(-32003, "Use only the original wake session.");
       }
       wakeDiagnostic("reply_primary_session");
-      return ok(await wakeTool(service,context,session,tool,args,true,current.id));
+      return ok(await wakeTool(service,context,session,tool,args,true,{ kind: "primary", id: current.id }));
     }
     if (autoReply && session && !current) wakeDiagnostic("reply_unclaimed_session");
     if (method === "tools/call" && session && !current && service.shepherds.some(b => b.wakeSubscriptionIds)) {
@@ -284,7 +300,10 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       if (!session) {
         return identityError("This chat can't have its own Relay identity: only ChatGPT chats can, and this request did not say which chat it came from. Connect a separate Agent Relay app for it instead.");
       }
-      const named = await relayService(context).nameChat(session, name, service.clock(), (...args) => service.moveNamedChat(...args))
+      const wakeOnlyIds = service.shepherds.flatMap(b =>
+        b.grantId === oauth.access.grantId && b.wakeOnlyIdentityId ? [b.wakeOnlyIdentityId] : []);
+      const named = await relayService(context).nameChat(session, name, service.clock(),
+        (...args) => service.moveNamedChat(...args), wakeOnlyIds)
         .catch((error: unknown) => error instanceof RelayToolError ? error : new Error("Couldn't set this chat's Relay identity. Try again."));
       if (named instanceof Error) return identityError(named.message);
       if (named.own && !named.previous) {

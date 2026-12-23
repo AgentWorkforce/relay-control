@@ -4,7 +4,7 @@ import test from "node:test";
 import { migrate } from "../src/migrations.js";
 import { parseShepherds } from "../src/shepherd/bindings.js";
 import { runLedger } from "../src/shepherd/ledger.js";
-import { checkpoint, saveBatch } from "../src/shepherd/watch-state.js";
+import { checkpoint, observations, saveBatch } from "../src/shepherd/watch-state.js";
 import { ShepherdReconciler } from "../src/shepherd/reconcile.js";
 import { PGliteDatabase } from "./support/harness.js";
 
@@ -128,12 +128,14 @@ test("ten-minute GitHub cadence survives slow reads, variable repo ordering dela
   let delay=45_000;
   const worker=()=>new ShepherdReconciler(db,bindings,scope=>({
     allowed:true,optionalReads:[],token:async()=>"synthetic-token",
-    fetchImpl:async url=>{
+    fetchImpl:async (url,init)=>{
       if (String(url)!=="https://api.github.com/graphql")
         return Response.json({id:Number(scope.repoId),node_id:"node"+scope.repoId,full_name:scope.repo});
-      calls.push(scope.repoId);
-      t.mock.timers.setTime(Date.now()+(scope.repoId==="45"?delay:5_000));
-      return Response.json({data:{node:{id:"node"+scope.repoId,nameWithOwner:scope.repo,
+      if (!String(init?.body).includes("CLOSED,MERGED")) {
+        calls.push(scope.repoId);
+        t.mock.timers.setTime(Date.now()+(scope.repoId==="45"?delay:5_000));
+      }
+      return Response.json({data:{node:{id:"node"+scope.repoId,nameWithOwner:scope.repo,newest:{nodes:[]},
         changes:{nodes:[],pageInfo:{hasNextPage:false,endCursor:null}}}}});
     },
   }));
@@ -171,4 +173,74 @@ test("ten-minute GitHub cadence survives slow reads, variable repo ordering dela
   assert.deepEqual(await worker().runOnce(),ok);
   assert.equal(calls.length,8);
   assert.equal((await checkpoint(db,bindings[1]!))!.cycleStartedAt,start+3*period+6_000);
+});
+
+test("an unreported merged PR wakes only its pinned observer once, even across rollback and restart", async t => {
+  const db=new PGliteDatabase();
+  t.after(()=>db.close());
+  await migrate(db);
+  const {b,now}=await enroll(db);
+  const binding={...b,workflow:"pulls" as const};
+  const closedAt=new Date(+now-120_000).toISOString();
+  const head="d".repeat(40), merge="a".repeat(40);
+  const row={number:661,state:"MERGED",headRefName:"topic",baseRefOid:head,headRefOid:head,mergeCommit:{oid:merge},
+    closedAt,mergedAt:closedAt,updatedAt:closedAt,title:"untrusted"};
+  const worker=()=>new ShepherdReconciler(db,[binding],{
+    token:async()=>"test-installation-token",
+    fetchImpl:async (url,init)=>{
+      if (String(url)!=="https://api.github.com/graphql")
+        return Response.json({id:45,node_id:"node45",full_name:b.repo});
+      const nodes=String(init?.body).includes("CLOSED,MERGED") ? [row] : [];
+      return Response.json({data:{node:{id:"node45",nameWithOwner:b.repo,newest:{nodes},
+        changes:{nodes,pageInfo:{hasNextPage:false,endCursor:null}}}}});
+    },
+  });
+  await db.query("ALTER TABLE mcp_chat_event_deliveries ADD CONSTRAINT outage CHECK(false)");
+  assert.equal((await worker().runOnce(now))[0]!.health,"sweep_failed");
+  assert.equal(await checkpoint(db,binding),undefined);
+  await db.query("ALTER TABLE mcp_chat_event_deliveries DROP CONSTRAINT outage");
+  assert.deepEqual(await worker().runOnce(now),[{health:"ok",queued:1}]);
+  const expected=[{number:661,head,closedAt,mergeCommit:merge,state:"merged"}];
+  const change=await observations(db,binding,{});
+  assert.equal(change.closures?.partial,false);
+  assert.equal(change.items?.length,1);
+  assert.deepEqual((change.items?.[0] as any).evidence.terminal,{closedAt,mergeCommit:merge,state:"merged"});
+  assert.equal((await observations(db,{...binding,repoId:"46"},{})).closures,undefined);
+  const alerts=await db.query(`SELECT payload#>'{detail,github,closed}' AS receipts FROM mcp_chat_events
+    WHERE grant_id=$1 AND participant_id=$2`, [b.grantId,b.participantId]);
+  assert.deepEqual(alerts.rows,[{receipts:expected}]);
+  row.updatedAt=new Date(+now+120_000).toISOString();
+  assert.deepEqual(await worker().runOnce(new Date(+now+660_000)),[{health:"ok",queued:0}]);
+  assert.equal((await db.query("SELECT id FROM mcp_chat_events")).rows.length,1);
+  assert.deepEqual((await observations(db,binding,{since:new Date(+now+60000).toISOString()})).items,[]);
+});
+
+test("a later closure page failure retains earlier evidence without advancing coverage",async t=>{
+  const db=new PGliteDatabase();
+  t.after(()=>db.close());
+  await migrate(db);
+  const {b,now}=await enroll(db);
+  const binding={...b,workflow:"pulls" as const};
+  const closedAt=new Date(+now-120_000).toISOString();
+  const row={number:661,state:"CLOSED",headRefName:"topic",baseRefOid:"a".repeat(40),
+    headRefOid:"b".repeat(40),mergeCommit:null,closedAt,mergedAt:null,updatedAt:closedAt};
+  const worker=new ShepherdReconciler(db,[binding],{
+    token:async()=>"test-installation-token",
+    fetchImpl:async (url,init)=>{
+      if (String(url)!=="https://api.github.com/graphql")
+        return Response.json({id:45,node_id:"node45",full_name:b.repo});
+      const closed=String(init?.body).includes("CLOSED,MERGED");
+      if (closed && JSON.parse(String(init?.body)).variables.after) return Response.json({errors:[{}]});
+      const nodes=closed?[row]:[];
+      return Response.json({data:{node:{id:"node45",nameWithOwner:b.repo,newest:{nodes},
+        changes:{nodes,pageInfo:{hasNextPage:closed,endCursor:closed?"next":null}}}}});
+    },
+  });
+  assert.equal((await worker.runOnce(now))[0]?.queued,1);
+  const state=await checkpoint(db,binding);
+  assert.equal(state?.closures?.since,+now-600_000);
+  assert.equal(state?.closures?.pending,undefined);
+  assert.equal(state?.fault,"incomplete_github_read");
+  assert.equal((await observations(db,binding,{})).items?.length,1);
+  assert.equal((await worker.runOnce(new Date(+now+660_000)))[0]?.queued,0);
 });

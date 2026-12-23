@@ -389,7 +389,8 @@ agent's own thread can wake it, subject to channel and thread caps.
 #### GitHub and Slack events
 
 An installation with a verified provider publisher can also deliver
-`github.pull_request`, `github.issue`, `github.branch` and `slack.message.created`.
+`github.pull_request`, `github.issue`, `github.branch`, `github.workflow_run` and
+`slack.message.created`.
 Their public event definitions are returned by `events/list`. Keep provider signature
 verification and connected-workspace routing at the producer. The Control
 endpoint consumes envelopes after those checks, applies each active
@@ -405,7 +406,7 @@ The endpoint remains absent without the credential. This contract requires
 an upstream publisher. Enabling the credential does not create or configure
 GitHub or Slack webhook subscriptions.
 
-##### GitHub issue and branch subscriptions
+##### GitHub issue, branch and workflow subscriptions
 
 `github.branch` listens for newly created branches by default. For the Relay App
 review lane, use `{ "repo": "AgentWorkforce/relay-app", "branchPrefix": "review/*" }`.
@@ -421,6 +422,33 @@ an `unlabeled` event. Both new event definitions, parsers and read instructions
 come from the pinned `@relayfile/mcp-events` package. Existing pull-request and
 Slack parsing remains on its compatibility path, including the Slack channel-ID
 rule. Provider verification and normalization stay at the publisher.
+
+`github.workflow_run` selects completed GitHub Actions workflow-run snapshots.
+It requires `repo`; optional AND selectors are `headRepo`, full 40-character
+`headSha`, exact `branch` or `branchPrefix`, `workflowId`, `runId`, `runAttempt`
+(requires `runId`), and any-of `conclusions`. Omission includes every completed
+outcome; missing or unfamiliar provider conclusions become `unknown`.
+Run/workflow IDs are canonical decimal strings and branch matching keeps case.
+For example, `{ "repo": "acme/api", "branchPrefix": "review/*",
+"conclusions": ["failure", "timed_out"] }` watches failed review-branch runs.
+The same host-only `chat` listen key can bind the subscription to a named inbox.
+
+Each delivery is an immutable observation. `headSha` is the head GitHub reports
+for the run, not proof of the commit a job checked out. Call `get_event`, validate
+that full SHA, and use `recordRef.id` (repository ID + run ID + attempt) for work
+identity; `eventId`/the original GitHub delivery ID identify the observation.
+Different deliveries for one attempt, late attempts and conflicting SHAs stay
+separate; Control does not label one as the latest CI state. Selected detail
+excludes logs, inputs, artifacts, tokens and arbitrary webhook objects. Its
+`occurredAtSource` distinguishes the provider's completion-snapshot `updated_at`
+proxy from caller time or host-arrival fallback.
+
+The GitHub App owner must separately enable the `workflow_run` webhook event
+and grant **Actions: read**, then ensure the verified publisher forwards completed
+run envelopes and preserves delivery identity. See the
+[GitHub webhook requirements](https://docs.github.com/en/webhooks/webhook-events-and-payloads#workflow_run).
+The package bump and Control configuration do not subscribe an App or change its
+permissions; no Actions write, rerun, cancel or deployment capability is needed.
 
 `relay_events_status.subscriptions` reports each subscription's canonical
 `arguments`, including `repo` and `branchPrefix` or issue filters, along with
@@ -532,7 +560,7 @@ AgentWorkforce/relay-control#581.
   publisher must retry it.
 
 The catalogue and the limits come from `@relayfile/mcp-events`, pinned to one
-exact version in `package.json` (currently 0.3.1). Published reference projection
+exact version in `package.json` (currently 0.4.0). Published reference projection
 leaves out an oversized URL and marks the root; the full URL can remain in
 `detail`. Detail-only truncation does not mark the root. The URL and depth
 guards use the package constants, with independent numerical boundary tests.
@@ -542,7 +570,9 @@ can only subscribe to the events that `events/list` offers. To move the pin:
 1. Run `npm install --save-exact --ignore-scripts @relayfile/mcp-events@<version>`
    and commit `package.json` and `package-lock.json` together.
 2. Run `node --import tsx --test test/mcp-event-catalog.test.ts test/mcp-published-output.test.ts`,
-   then the `published 0.3.1` cases in `test/chatgpt-events.test.ts`. These use the
+   then run the package and workflow cases across the Events suites with
+   `node --import tsx --test --test-name-pattern="published 0[.]4[.]0|workflow_run" test/chatgpt-events*.test.ts`.
+   These tests use the
    installed package, never skip a missing export, and cover normalized output,
    delivery, deduplication and full reads. The catalogue comparison fails when
    a limit or the list of events changed. Update the numbers there, here and in

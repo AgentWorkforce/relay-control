@@ -13,15 +13,18 @@ automation has been verified independently.
 2. Use a unique test DM and verify a threaded reply in the original
    conversation. Compare the identityId seen by the interactive chat with
    the one returned from relay_events_status during two real wakes. If
-   the latter is distinct and stable, explicitly pin it in automationIdentityIds.
-   For rotating wake sessions, verify the interactive enrollment twice
+   the latter is distinct and stable, use automationIdentityIds only when
+   explicitly granting full interactive access. For callback-only access
+   use the secondary option below. For rotating wake sessions, verify
+   the interactive enrollment twice
    and pin only the exact active thisChat subscription IDs in wakeSubscriptionIds.
    Never approve a name alone. Treat evt_w callback values as credentials.
    In each wake, call get_event first with that value. Never log,
    quote or save it. The first session to redeem it can read that single
    delivered event for ten minutes from dispatch. The session can be unbound
-   or the exact primary chat pinned to that subscription. Other named chats
-   cannot redeem it. Only unbound sessions become permanently wake-only.
+   or the exact primary chat pinned to that subscription. An observer can
+   also use one explicitly pinned secondary. Other named chats cannot
+   redeem it. Only unbound sessions become permanently wake-only.
    The primary retains interactive tools and manual messaging. Its automatic
    replies always require a redeemed wake. Only a verified DM with
    replyMode answer allows one threaded send_relay_message attempt. Use
@@ -84,6 +87,38 @@ The relay-control worker does not ingest provider webhooks. Provision
 the authenticated publisher in relayfile-control separately. No staging
 provider credential is included. Never infer full coverage from a working DM.
 
+## Optional named secondary for callbacks
+
+Leave `wakeOnlyIdentityId` absent unless the host runs callbacks as a
+second existing named chat. Confirm its UUID independently against the
+same grant, participant and workspace as the primary. A matching name
+or a `read_named_session` diagnostic alone is insufficient. In observe mode
+with `wakeSubscriptionIds`, set this single UUID on the relevant binding.
+It must be distinct from every primary, automation, participant and
+other secondary ID. Keep subscriptions pinned to the primary. Do not
+rename, remove or create identities to make a callback work.
+
+While configured, the secondary can redeem a fresh private callback
+and attempt its permitted reply once. Each claim lasts at most ten
+minutes from dispatch and stays with the redeeming session. The pin
+grants no journal, history, ledger, manual messaging or subscription
+access. Moving the identity or losing consent prevents a pending send.
+Verify a fresh probe and the primary's progress counters. The static
+`read_secondary_session` and `reply_secondary_session` diagnostics indicate
+routing only. Recheck the enrollment after identity changes or pruning.
+
+Upgrade every API and worker with the field absent first. Older configuration
+parsers reject this field. Remove it before rolling back binaries.
+Drain in-flight requests and allow outstanding proofs to expire before
+adding, changing or removing this pin on all workers and API replicas.
+Changing the pin invalidates the previous proof audience. For rollback
+remove only the secondary pin and verify a fresh primary wake. A secondary
+claim cannot be used without its pin or transferred to the primary.
+While pinned, the secondary is excluded from idle and count pruning.
+A successful secondary read refreshes ordinary last-seen time. It never
+renames the chat or writes a permanent session restriction. Removing
+the pin restores only its prior standing.
+
 ## Reading the compact status
 
 Call `shepherd_status` once for the bound chat. Its existing mode and target
@@ -125,7 +160,8 @@ the saved cursor. It rechecks the grant and subscription before committing
 a page batch and its alert together. A version check rejects stale results.
 One watch alert lists up to 20 changed keys. Use shepherd_changes with
 since and offset to inspect the rest. A changed base alone does not wake
-the model if the head and review signals stayed unchanged.
+the model through the discovery alert if head and review signals stayed
+unchanged. A linked branch task still requires a new check when main moves.
 
 The ten-minute interval is measured from a shared cycle start. Each committed
 checkpoint stores it in cursor metadata, separate from the GitHub page token.
@@ -140,7 +176,8 @@ the exact ref, current head, checks, unresolved threads and independent
 review evidence before declaring work ready. Pagination across moving
 refs is not an atomic snapshot. Entries missing from later pages might
 have closed, moved, been deleted or changed visibility. Recheck the source
-directly. No watcher writes task state or authorizes a landing.
+directly. The watcher can invalidate readiness on linked open tasks and
+schedule a new check. It cannot accept work or authorize a landing.
 
 ## Dedicated GitHub App for shepherd reads
 
@@ -231,3 +268,29 @@ callbacks and requests cannot be correlated from these logs.
   `reply_refused`, `reply_error` or `reply_success`. A successful send
   confirms a Relay receipt only. An error may follow an accepted write.
   Reconcile the original message before taking any further action.
+
+### Missed PR closures
+
+For pull-based repositories the worker independently reads closed and merged
+PRs before open discovery. A new checkpoint starts ten minutes before the last
+attempt or initial cycle. The upper boundary trails the cycle by a minute to
+allow for indexing. Each cycle starts up to four additional pages of 20 within
+a 30-second scheduling budget. A continuation compares the first 20 PR numbers
+and update times. On drift it reads through the remaining pages before
+replaying the time window. A failed page restarts the window.
+The closure checkpoint lives on a separate `closures` workflow row under
+the same grant and open-scan transaction. Legacy writers cannot discard the
+time boundary. A generation mismatch signals an old writer. Older readers
+return unknown coverage on a new checkpoint. Drain legacy writers before
+rollout and rollback. Verify both workflows advance after a version change.
+A busy repository may remain partial. GitHub pagination is not a snapshot.
+A PR closed and reopened between reads can disappear from the closed feed.
+
+Use `shepherd_changes` and follow `nextOffset` to read persisted observations.
+The closures section reports the time window and partial coverage.
+An observation with `evidence.terminal` includes the state, close time and
+merge commit (null for an unmerged close). Check the current PR independently.
+A reopen replaces the terminal observation. Terminal records count as historical
+and cannot be readiness candidates. An alert includes at most 20 closure
+receipts. No closure grants approval, completes a task or changes its assignee.
+Recheck the final head and post-merge checks before marking work done.

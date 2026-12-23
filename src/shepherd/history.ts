@@ -304,7 +304,7 @@ export class HistoryPump {
     private send: typeof fetch = globalThis.fetch,
   ) {}
 
-  async runOnce() {
+  async runOnce(expiringOnly = false) {
     // Do not retain encrypted prose indefinitely during a prolonged outage.
     if (this.nextPurge <= Date.now()) {
       await this.db.query(`UPDATE shepherd_history_outbox SET status='failed',settled_at=now(),
@@ -320,12 +320,13 @@ export class HistoryPump {
         `WITH candidate AS (
       SELECT identity_id,event_id FROM shepherd_history_outbox
       WHERE status='pending' AND due_at<=now() AND created_at>now()-interval '24 hours'
+        AND (NOT $4::boolean OR created_at<=now()-interval '24 hours'+interval '30 seconds')
         AND (identity_id::text,capture_mode) IN (SELECT * FROM unnest($2::text[], $3::text[]))
       ORDER BY due_at,identity_id,event_id LIMIT 1 FOR UPDATE SKIP LOCKED
     ) UPDATE shepherd_history_outbox o SET attempts=attempts+1,token_hash=$1,
       gate_checked_at=NULL,consumed_at=NULL,expires_at=NULL,due_at=now()+interval '45 seconds'
       FROM candidate c WHERE c.identity_id=o.identity_id AND c.event_id=o.event_id RETURNING o.*`,
-        [hash, pins.map(b => b.identityId), pins.map(b => b.historySync)],
+        [hash, pins.map(b => b.identityId), pins.map(b => b.historySync), expiringOnly],
       )
     ).rows[0];
     if (!row) return false;
@@ -405,10 +406,13 @@ export class HistoryPump {
 
   start() {
     if (this.timer || this.active || this.controller.signal.aborted) return;
+    // Service routing can lag startup. Defer ordinary work for 15s but
+    // keep polling rows inside their final 30s lease window immediately.
+    const readyAt = Date.now() + 15_000;
     const cycle = () => {
       this.timer = undefined;
       let delay = 3000;
-      this.active = this.runOnce()
+      this.active = this.runOnce(Date.now() < readyAt)
         .then((work) => {
           if (work) delay = 100;
         })

@@ -5,7 +5,7 @@ import type { RelayEvent } from "../mcp/chatgpt-events/service.js";
 import { verifiedMember } from "../mcp/chatgpt-events/replies.js";
 import { RelayTaskError } from "../mcp/relay-task-input.js";
 import type { ShepherdBinding } from "./bindings.js";
-import { recordLedgerReport, workerProgress } from "./ledger.js";
+import { matchesManualThread, recordLedgerReport, workerProgress } from "./ledger.js";
 
 // The sender, receipt, workspace and task scope always come from Relay.
 // The interactive importer may reconcile an early report against a manual
@@ -30,7 +30,8 @@ export async function applyWorkerReport(
       if (b.mode !== "lead" || dispatch?.state !== "sent" || !dispatch.receipt || task.state === "review" ||
           task.details.ownerRequestId || task.details.hold || task.details.blocker) return false;
       if (dispatch.kind !== "spawn" && dispatch.kind !== "manual") return false;
-      if (dispatch.kind === "manual" && data.threadId != null && data.threadId !== dispatch.receipt) return false;
+      if (dispatch.kind === "manual" && (sender !== task.owner_agent_id || data.from !== task.owner_agent_name ||
+          !matchesManualThread(b, task, relay, data.conversationId, data.threadId))) return false;
       if (dispatch.kind === "spawn" && dispatch.receipt !== task.spawn_id) return false;
     }
     if ((!automatic || dispatch?.kind === "manual") && await verifiedMember(tx, b.workspaceId, relay, sender)) return true;

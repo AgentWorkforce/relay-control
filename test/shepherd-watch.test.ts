@@ -1,3 +1,4 @@
+import { scanClosures } from "../src/shepherd/closures.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { TaskGithub } from "../src/mcp/relay-task-github.js";
@@ -212,4 +213,45 @@ test("a discovery page has a shared continuation budget", async () => {
   assert.equal(f.calls.length, 14);
   assert.equal(scan.items.filter(i => i.ready).length, 12);
   assert.ok(scan.items.slice(12).every(i => i.errors.includes("reviews_truncated") && i.unresolved === null));
+});
+
+test("closed PR pagination freezes the window and restarts on reorder or partial data",async()=>{
+  const now=new Date("2026-12-23T04:00:00Z");
+  const closedAt="2026-12-23T03:58:00Z";
+  const row={number:7,state:"CLOSED",headRefName:"branch",headRefOid:head,baseRefOid:base,
+    closedAt,updatedAt:closedAt,mergedAt:null,mergeCommit:{oid:base}};
+  const closedPage=(changes:unknown, latest=row, errors?:unknown[])=>{
+    const result=response(changes,errors);
+    return { ...result,data:{node:{...result.data.node,newest:{nodes:[latest]}}} };
+  };
+  const f=fixture([repo,closedPage(page([row],true,"next")),
+    repo,closedPage(page([{...row,number:8},{...row,number:9,closedAt:"2026-12-23T03:49:00Z"}]))]);
+  const first=await scanClosures(f.github,scope,now);
+  assert.deepEqual(first.items[0]?.terminal,{state:"closed",closedAt,mergeCommit:null});
+  assert.equal(first.checkpoint.pending?.after,"next");
+  const later=new Date(+now+600_000);
+  const next=await scanClosures(f.github,scope,later,first.checkpoint);
+  assert.equal(next.checkpoint.since,+now-60_000);
+  assert.equal(next.checkpoint.lagging,true);
+  const shifted=fixture([repo,closedPage(page([{...row,number:10}]),{...row,number:99})]);
+  const drift=await scanClosures(shifted.github,scope,later,first.checkpoint);
+  assert.equal(drift.checkpoint.lagging,true);
+  assert.equal(drift.checkpoint.since,first.checkpoint.since);
+  assert.equal(drift.checkpoint.pending,undefined);
+  assert.deepEqual(drift.items.map(i=>i.number),[10]);
+  assert.deepEqual(next.items.map(r=>r.number),[8]);
+  assert.deepEqual(f.queries.map(q=>q.variables.after),[undefined,"next"]);
+  assert.match(f.queries[0]!.query,/states:\[CLOSED,MERGED\]/);
+  for (const replies of [
+    [{...repo,id:13}], [repo,closedPage(page([{...row,state:"MERGED",mergedAt:closedAt,mergeCommit:null}]))],
+    [repo,closedPage(page([{...row,headRefOid:"bad"}]))],[repo,closedPage(page([],true,"next"))],
+    [repo,closedPage(page([row]),row,[{path:["node","changes","nodes",0]}])],
+    [repo,closedPage(page([row]))], [repo,closedPage(page([{...row,number:8,updatedAt:"2026-12-23T03:59:00Z"}]))], [repo,closedPage(page([row,row]))],
+  ]) {
+    const invalid=await scanClosures(fixture(replies).github,scope,later,first.checkpoint);
+    assert.ok(invalid.error);
+    assert.deepEqual(invalid.items,[]);
+    assert.equal(invalid.checkpoint.since,first.checkpoint.since);
+    assert.equal(invalid.checkpoint.pending,undefined);
+  }
 });

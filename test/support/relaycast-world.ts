@@ -82,8 +82,8 @@ export function createRelaycastWorld(roster: unknown[]) {
   function syncRoster(): void {
     roster.splice(0, roster.length, ...[...agents.values()].map(rosterEntry));
   }
-  function addAgent(name: string, metadata: Record<string, unknown> = {}): Agent {
-    const agent = { id: `ag_${next()}`, name, type: "agent", metadata, token: `at_${name}_${next()}`, status: "online" };
+  function addAgent(name: string, metadata: Record<string, unknown> = {}, type = "agent"): Agent {
+    const agent = { id: `ag_${next()}`, name, type, metadata, token: `at_${name}_${next()}`, status: "online" };
     agents.set(name, agent);
     syncRoster();
     return agent;

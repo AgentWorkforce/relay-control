@@ -68,12 +68,16 @@ export async function providerChatIdentity(tx: SqlExecutor, grant: string, relay
   return identity;
 }
 
-export async function pruneChatSessions(tx: SqlExecutor, grant: string, participant: string, sessionHash: string, now: Date) {
+export async function pruneChatSessions(tx: SqlExecutor, grant: string, participant: string, sessionHash: string, now: Date,
+  wakeOnlyIds: readonly string[] = []) {
   await tx.query(`WITH candidates AS (
     SELECT i.id, i.last_seen_at, row_number() OVER (ORDER BY i.last_seen_at DESC, i.id DESC) AS rank
     FROM mcp_chat_identities i
     WHERE i.grant_id = $1 AND i.participant_id = $2 AND i.session_hash <> $3
       AND i.last_seen_at < $4
+      -- Explicit wake-only identities have no subscription of their own.
+      -- Exclude them before both the age and idle-count eviction rules.
+      AND NOT (i.id = ANY($8::uuid[]))
       AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_subscriptions s WHERE s.chat_identity_id = i.id AND s.refresh_before > $7
         AND s.status IN ('active', 'superseded'))
       AND i.id <> (SELECT first.id FROM mcp_chat_identities first WHERE first.grant_id = $1 AND first.participant_id = $2
@@ -81,5 +85,5 @@ export async function pruneChatSessions(tx: SqlExecutor, grant: string, particip
   )
   DELETE FROM mcp_chat_identities WHERE id IN (
     SELECT id FROM candidates WHERE rank > $5 OR last_seen_at < $6)`,
-  [grant, participant, sessionHash, new Date(now.getTime() - 60 * 60_000), MAX_IDLE_SESSIONS_PER_NAME - 1, new Date(now.getTime() - 30 * DAY_MS), now]);
+  [grant, participant, sessionHash, new Date(now.getTime() - 60 * 60_000), MAX_IDLE_SESSIONS_PER_NAME - 1, new Date(now.getTime() - 30 * DAY_MS), now, wakeOnlyIds]);
 }
