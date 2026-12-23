@@ -5,7 +5,7 @@
 // (docs/specs/grok-bot-dynamic-prompt.md, Phase 1). Keep the strings identical.
 
 /** Cloud also has "workspace member" and "in your trusted group"; this copy trusts only the person's own agents. */
-export type SenderTrustReason = "your agent";
+export type SenderTrustReason = "your agent" | "your private assistant inbox";
 export type SenderTrust = { trusted: boolean; reason: SenderTrustReason | null };
 export const UNTRUSTED: SenderTrust = Object.freeze({ trusted: false, reason: null });
 
@@ -55,6 +55,7 @@ export function repliesAutomatically(settings: Pick<EventsSettings, "replyConsen
 /** How a woken chat is told who Agent Relay verified, per trust reason. */
 const VERIFIED_AS: Record<SenderTrustReason, string> = {
   "your agent": "one of the person's own agents",
+  "your private assistant inbox": "the person's own private assistant inbox",
 };
 
 /**

@@ -218,6 +218,19 @@ test("bounded public requests, CSRF and per-peer registration limits apply befor
   assert.equal(redirect.searchParams.get("state"),"");
 });
 
+test("consent from the configured dashboard origin is accepted on a split API/dashboard install",async()=>{
+  // Provider sign-in finishes on the dashboard host (relay-control #429), so Connect posts from there.
+  const dashboard="https://app.selfhosted.company";
+  const {module,calls}=harness({resources:[SHARED],oidc:{SELFHOST_DASHBOARD_URL:dashboard+"/"}});
+  const consent={params,decision:"approve",workspace_id:principal.workspaceId,agent_name:"fake-agent"};
+  const approved=(await module.handle(web(API+"/authorize",consent,{origin:dashboard})))!;
+  assert.equal(approved.status,200);
+  assert.equal(new URL((await approved.json()).redirect_to).searchParams.get("code"),"mcpac_fake");
+  calls.length=0;
+  assert.equal((await module.handle(web(API+"/authorize",consent,{origin:"https://evil.example.test"})))!.status,403);
+  assert.equal(calls.includes("code"),false);
+});
+
 test("token, refresh and revocation for known clients never consume the registration limit",async()=>{
   const {module,calls}=harness({resources:[SHARED]});
   for(let index=0;index<500;index++) {
@@ -455,4 +468,16 @@ test("launch disclosure appears above Connect only for launch-enabled owner/admi
       if (html.includes(warning)) assert.ok(html.indexOf(warning) < html.indexOf('type="submit">Connect'));
     }
   }
+});
+
+test("a Grok callback gets its own validated cookie name and an explicit change step",async()=>{
+  const callback = "https://www.cursor.com/agents/test/callback";
+  const { module } = harness({resources:[SHARED],redirectUris:[callback]});
+  const requested = new URL(pagePath,ORIGIN);
+  requested.searchParams.set("redirect_uri",callback);
+  const hint = {id:"11111111-1111-1111-1111-111111111111",agentName:"my-test-bot",expiresAt:Date.now()+60_000};
+  const response = await module.handle(new Request(requested,{headers:{cookie:"relay_grok_name_hint="+encodeURIComponent(JSON.stringify(hint))}}));
+  const html = await response!.text();
+  assert.match(html,/value="my-test-bot" readonly/);
+  assert.match(html,/Use a different name/);
 });

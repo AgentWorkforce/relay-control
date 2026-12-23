@@ -9,6 +9,62 @@ unchanged. The feature is off by default; with it off the tools are not
 registered and `describe_capabilities` reports `can_launch: false` with the
 setting that enables it.
 
+## Model and reasoning effort
+
+Use `model_options_by_harness` in `list_relay_spawn_targets` to find the
+available settings. Each listed CLI accepts `model` and its `reasoning_efforts`
+list gives the recognized levels. The older `model_options_supported` flag
+covers only Claude and Codex. Both `spawn_relay_agent` and `spawn_relay_task_agent`
+accept either field independently. Omit a field to keep the harness default.
+
+```json
+{ "cli": "claude", "model": "fable", "reasoning_effort": "high" }
+```
+
+```json
+{ "cli": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "ultra" }
+```
+
+```json
+{ "cli": "opencode", "model": "openai/gpt-5", "reasoning_effort": "high" }
+```
+
+Model IDs start with an ASCII letter or digit and have at most 128 characters.
+Dots, underscores and hyphens are allowed. Except for Codex, IDs may also
+contain colons, slashes and the at sign. Only Claude accepts the `[1m]` suffix.
+On the [native Relay node](https://github.com/AgentWorkforce/relay/pull/2522),
+OpenCode uses `provider/model` and treats effort as a variant. Grok, Muse
+and Antigravity (`agy`) use launch flags. Devin needs a session that offers
+the requested effort. The native node blocks managed Factory Droid launches
+until it can isolate MCP startup. The service follows the target's declarations
+so a node that resolves the isolation issue can offer Droid without a server change.
+
+An empty effort list allows model-only overrides. Malformed or duplicate
+declarations put the CLI in `invalid_model_options`. Overrides for that CLI
+are refused even when the legacy flag is present. Check node registration
+for duplicate capabilities or unknown effort values.
+
+Unsupported target selections return `spawn_model_options_unsupported`.
+Actual availability depends on the model and account.
+Relay forwards the selector
+without checking the provider catalog. Launch receipts and status show
+`requested_model` and `requested_reasoning_effort` when set. Readiness
+confirms the launch only. Check the provider for the actual settings.
+Relay does not retry with a different model on a launch error.
+
+For `spawn_relay_agent`, retry a lost response with the same key and
+identical options. Use a fresh key only for a separate launch. During
+rollback keep a compatible MCP endpoint serving retries until all override
+requests are accounted for. An older endpoint cannot recover a lost
+receipt by replaying a request with fields it does not recognize.
+
+For `spawn_relay_task_agent`, the task supplies the key. A bound task
+returns its existing launch state. Only the original launch authority gets
+`spawn_model_options_conflict` for conflicting explicit overrides. Other
+authorized callers always receive the same limited state for a valid retry,
+regardless of whether the requested options match. No retry starts another agent. Create a
+new task or use a separate direct launch to change settings.
+
 ## Who can launch
 
 - A **current workspace owner or admin**. The role is read again on every MCP
@@ -54,6 +110,15 @@ before broker, then free capacity and measured load. With the memory policy
 at `rank` or `enforce`, a target that would take the launch now (free slots
 and memory) ranks above everything but permission; see [Free memory](#free-memory).
 
+Each target also carries `usage`, per harness, when its relay node reports the
+subscription usage of that harness's login (`metadata.live.usage`: `used_percent`,
+`exhausted`, `limited_until`, `plan`, `observed_at` and up to six `windows`;
+malformed readings are dropped). When you pass `harness` and that harness's
+login is exhausted with no `limited_until` or one still ahead, the target has
+`admissible: false`, is not offered as an alternative, and ranks after every
+target that is not limited, permission still first. Another harness's usage
+never counts, and launches are not refused for usage.
+
 ## Using the tools
 
 1. `list_relay_spawn_targets`: choose an `allowed` `target_node` and one of its
@@ -63,7 +128,7 @@ and memory) ranks above everything but permission; see [Free memory](#free-memor
    `task` (at most
    8,192 UTF-8 bytes), optional `worker_cwd` (literal absolute path) and a
    stable `idempotency_key`. Optional `approval_profile` accepts `interactive`,
-   `requester`, or `full_access`; omit it to preserve the node default. `accepted` means dispatch receipt, not readiness.
+   `requester`, or `full_access`; omit it for the node default (on nodes that advertise `relay:spawn-approval-default:v1`: full access where the machine owner enabled it for the harness, otherwise `requester`, where approvable prompts go to the spawning agent for harnesses that send them over Relay, such as Codex and Claude, and other harnesses refuse what would ask). `accepted` means dispatch receipt, not readiness.
    Refusals (`spawn_target_not_allowed`, `spawn_target_offline`,
    `spawn_target_unavailable`, `spawn_harness_unavailable`,
    `spawn_capacity_exceeded`, `spawn_memory_low` (retryable; under the
@@ -203,6 +268,42 @@ unconfirmed launches. An operator must drain those workers and reconcile their
 journal rows before the deferred cleanup can finish; it never marks a live
 worker released merely because the grant was revoked.
 
+## When the person leaves
+
+Removing someone from the organization, or making them a guest, ends the agents
+they launched, on any machine:
+
+- Their live launches are queued in the same transaction
+  (`relay_spawn_retirements`, migration 0134), and their unused launch and
+  hosted credentials are deleted. A credential of someone who is not a member,
+  or is a guest, also introspects as `unknown`. A launch already past its role
+  check is refused when it is journaled.
+- Right after the commit, Control acts with the workspace key: it revokes the
+  agent's Relaycast token, then releases the agent by its immutable id.
+- If the next attempt, normally a minute later, does not confirm the release
+  either, or it fails, Control removes the agent from Relaycast. Until then that machine
+  could recover the agent's identity; afterwards nothing can. The process
+  itself may keep running on a machine that ignores the release, without
+  access.
+- An unreachable Relaycast is retried with doubling waits up to an hour. Rejoining does not
+  cancel it. A launch that was still starting is released once its agent
+  appears, and given up after 24 hours if none does.
+- Each pass also queues live launches whose person is not a member, so agents
+  of people who left before this version end after the upgrade.
+- Audit event `relay_launch.owner_left`, with the outcome: `released`,
+  `absent` (already gone), `never_started`, or `workspace_mismatch` (the
+  workspace now uses another Relaycast workspace, so nothing was done).
+
+Only launches made through Control are covered. An agent that a launched agent
+started itself, with its own Relaycast token, is not recorded here: check the
+agent list after removing someone who could launch agents. A launch already
+recorded as `failed` is not followed either, and until a launch's status has
+been read once, its agent is recognised by the `fleet` entry in its Relaycast
+metadata, so one that changed that entry is not found.
+
+On a gate-only install relaygate ends the agent's own token as well
+([identity.md](identity.md#membership-check)).
+
 ## Free memory
 
 Each relay node reports its free and total memory with every heartbeat.
@@ -263,8 +364,9 @@ the existing node default and keep pre-profile idempotency hashes unchanged.
 Explicit profile changes under an existing key are refused as a different launch.
 
 `interactive` excludes the spawning requester; the owner and independently
-authorized workspace leaders retain access. `requester` also permits the
-authenticated spawning agent to answer over Relay, subject to the node's
+authorized workspace leaders retain access. On nodes without
+`relay:spawn-approval-default:v1`, `requester` also permits the authenticated
+spawning agent to answer over Relay, subject to the node's
 requester/native-input controls. `full_access` disables prompts only when the
 machine owner enabled full access for that harness. The node enforces approval
 authorization and competing answers; the control plane does not grant it.
@@ -276,7 +378,28 @@ remain recoverable and omitted profiles preserve the prior path.
 
 The reservation audit and spawn/status receipts include `approval_profile`, or
 `node_default` for omitted profiles and older rows. This records the requested
-policy rather than proving what a node applied. A profile refusal from an older
+policy rather than proving what a node applied. With `node_default`, on a node
+advertising `relay:spawn-approval-default:v1`, the reservation also records the
+target's advertised `full_access` for the harness (capability
+`metadata.configured.full_access`) when it reports one for that harness.
+Only then do receipts before readiness add `node_default_profile` (`full_access`
+or `requester`) and, when full access is off, `full_access_available: false` with a one-line `full_access_note` on
+turning it on once in the node's spawn settings. Once the spawn is ready, the
+node's own `approval_profile`, `approval_profile_source` and `prompts_to`
+replace the advertisement (`applied_approval_profile`,
+`applied_approval_profile_source`, `prompts_to`, and `node_default_profile`
+derived from them, also when no `full_access` was advertised); the node's
+free-text note is never kept. The reservation records `approval_default: true`
+for such a target, and only then is a default described after readiness:
+`node_default_profile` is the profile the node applied, with the full-access
+note only for `requester`. A launch that failed or was released without becoming ready describes no default, since it was never confirmed ready. A ready spawn whose node reported no applied profile describes no default either, since what was advertised at reservation is not known to be what the node applied. Older nodes keep their earlier default, and no default is described
+for them, before or after readiness. `list_relay_spawn_targets` shows the per-harness `full_access`.
+
+On nodes that advertise `relay:spawn-approval-default:v1`, explicit `requester`
+sends approvable prompts to the authenticated spawning agent, not to the machine owner, who may still answer and is sent them only if
+the spawning agent cannot answer them. That holds for harnesses that send
+prompts over Relay; on others, such as opencode, actions that would ask are
+refused, and the ready result says which in `prompts_to`. A profile refusal from an older
 or owner-restricted node is terminal for that receipt (`spawn_failed`,
 `retryable: false`), with any allowed alternatives. Retain the original receipt
 for investigation; only a new intentional launch uses a new key.

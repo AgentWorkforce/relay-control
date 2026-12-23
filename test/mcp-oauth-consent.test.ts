@@ -10,13 +10,13 @@ const ORIGIN = "https://relay.example.test";
 const SHARED = "/api/v1/mcp/shared-sessions";
 const EVENTS = "/api/v1/mcp/relay-events";
 const client = { clientId: "mcpc_fake", clientName: "fake-client", redirectUris: ["https://client.example.test/cb"] };
-const principal = { userId: "fake-user", organizationId: "fake-org", workspaceId: "fake-workspace", scopes: ["account"] };
+const principal = { userId: "fake-user", organizationId: "fake-org", workspaceId: "fake-workspace", scopes: ["account"], nonPersonalSignIn: false };
 const params = { client_id: client.clientId, response_type: "code", redirect_uri: client.redirectUris[0]!,
   code_challenge: pkceS256("fake-verifier"), code_challenge_method: "S256", resource: `${ORIGIN}/cloud${SHARED}`, state: "" };
 const body = { params, decision: "approve", workspace_id: principal.workspaceId, agent_name: "fake-agent" };
 
 function harness(options: { session?: McpConsentSession | null; access?: boolean; grok?: boolean; connected?: boolean;
-  continuationError?: boolean; nameTakenError?: boolean;
+  continuationError?: boolean; nameTakenError?: boolean; browserOrigins?: string[];
   availability?: "available" | "yours" | "taken" | "unknown" | Error } = {}) {
   const calls: Array<{ operation: string; input?: unknown }> = [];
   const protocol = createMcpOAuthProtocol({ publicOrigin: ORIGIN, enabledResources: [SHARED, EVENTS] });
@@ -41,6 +41,7 @@ function harness(options: { session?: McpConsentSession | null; access?: boolean
       async listConnectedAgentNames(owner) { calls.push({ operation: "connected", input: owner });
         return options.connected ? [{ workspaceId: principal.workspaceId, agentName: "fake-agent" }] : []; },
     },
+    ...(options.browserOrigins ? { browserOrigins: options.browserOrigins } : {}),
     now: () => Date.parse("2026-01-01T00:00:00Z"),
   });
   return { handlers, calls };
@@ -64,7 +65,31 @@ test("consent binds code to the authenticated tenant, ignoring user/org fields a
   assert.equal(redirect.searchParams.get("iss"), `${ORIGIN}/cloud`);
   const call = calls.find(call => call.operation === "code")!.input as { owner: unknown };
   assert.deepEqual(call.owner, { userId: principal.userId, organizationId: principal.organizationId,
-    workspaceId: principal.workspaceId, agentName: "fake-agent" });
+    workspaceId: principal.workspaceId, agentName: "fake-agent", personalSignIn: true });
+});
+
+test("OAuth consent records whether the browser session was provisioned", async () => {
+  const { handlers, calls } = harness({ session: { transport: "cookie",
+    principal: { ...principal, provisionedByTokenId: "enrollment-key" } } });
+  assert.equal((await handlers.authorize(request())).status, 200);
+  const call = calls.find(entry => entry.operation === "code")!.input as { owner: { personalSignIn: boolean } };
+  assert.equal(call.owner.personalSignIn, false);
+});
+
+test("OAuth consent from a derived browser session is not personal", async () => {
+  const { handlers, calls } = harness({ session: { transport: "cookie",
+    principal: { ...principal, nonPersonalSignIn: true } } });
+  assert.equal((await handlers.authorize(request())).status, 200);
+  const call = calls.find(entry => entry.operation === "code")!.input as { owner: { personalSignIn: boolean } };
+  assert.equal(call.owner.personalSignIn, false);
+});
+
+test("consent read before the origin column appears cannot record personal consent after it appears", async () => {
+  const stalePrincipal = { ...principal, nonPersonalSignIn: undefined };
+  const { handlers, calls } = harness({ session: { transport: "cookie", principal: stalePrincipal } });
+  assert.equal((await handlers.authorize(request())).status, 200);
+  const code = calls.find(entry => entry.operation === "code")!.input as { owner: { personalSignIn: boolean } };
+  assert.equal(code.owner.personalSignIn, false);
 });
 
 test("bearer, absent session, legacy scopes and both handoff classes cannot consent via browser headers", async () => {
@@ -87,6 +112,19 @@ test("consent origin is the configured origin; missing/foreign origins fail befo
     assert.equal((await handlers.authorize(request(body, { origin }))).status, 403);
     assert.equal(calls.length, 0);
   }
+});
+
+test("consent accepts this install's other configured site origins (split API/dashboard hosts)", async () => {
+  // Provider sign-in finishes on the dashboard host, so the consent page posts from there.
+  const DASHBOARD = "https://app.relay.example.test";
+  const { handlers, calls } = harness({ browserOrigins: [ORIGIN, DASHBOARD] });
+  assert.equal((await handlers.authorize(request(body, { origin: DASHBOARD }))).status, 200);
+  const before = calls.length;
+  const foreign = await handlers.authorize(request(body, { origin: "https://evil.example.test" }));
+  assert.equal(foreign.status, 403);
+  assert.equal(calls.length, before, "a foreign origin fails before store access");
+  // Without the configured list only the OAuth origin is accepted.
+  assert.equal((await harness().handlers.authorize(request(body, { origin: DASHBOARD }))).status, 403);
 });
 
 test("another workspace and revoked live access cannot issue a code", async () => {
@@ -141,7 +179,7 @@ test("Grok hint correlation never supplies identity and consumes only the matchi
   const cookie = `relay_grok_name_hint=${encodeURIComponent(JSON.stringify({ id, agentName: "fake-hint", expiresAt: Date.parse("2026-01-01T00:05:00Z") }))}`;
   for (const matches of [true, false]) {
     const { handlers, calls } = harness({ grok: true });
-    const response = await handlers.authorize(request(grokBody({ name_handoff_id: matches ? id : "another-tab" }), { cookie }));
+    const response = await handlers.authorize(request(grokBody({ confirm_name_change: true, name_handoff_id: matches ? id : "another-tab" }), { cookie }));
     assert.equal(Boolean(response.headers.get("set-cookie")), matches);
     const payload = await response.json();
     assert.equal(Object.hasOwn(payload, "setup_url"), false);
@@ -197,4 +235,15 @@ test("an unknown name check fails closed and an explicit continuation skips it",
   const continued = harness({ availability: "yours" });
   assert.equal((await continued.handlers.authorize(request({ ...body, continue_grant_id: "fake-existing-grant" }))).status, 200);
   assert.equal(continued.calls.some(call => call.operation === "name"), false);
+});
+
+test("a Grok name hint cannot be changed silently", async () => {
+  const { handlers, calls } = harness({grok:true});
+  const hinted = grokBody();
+  const params = {...hinted.params, agent_name:"original-bot"};
+  const declined = await handlers.authorize(request({...hinted, params}));
+  assert.equal(declined.status,400);
+  assert.ok(!calls.some(call=>call.operation==="code"));
+  const approved = await handlers.authorize(request({...hinted, params, confirm_name_change:true}));
+  assert.equal(approved.status,200);
 });

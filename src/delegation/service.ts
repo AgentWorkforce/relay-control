@@ -29,12 +29,12 @@ import {
   isUndelegableSetting,
   CLAIM_TTL_MS,
   DEFAULT_TIER_O_CLASSES,
-  GITHUB_CONDITIONS,
   HIGH_RISK_CLASSES,
   highRisk,
   ownerApprovalSchema,
   ownerDisplay,
   PR_TARGET,
+  releaseTargetSha,
   REPO_TARGET,
   repoPart,
   sameActions,
@@ -44,9 +44,15 @@ import {
   type ActionClass,
   type Condition,
   type ReasonCode,
+  type ApprovalEnvironment,
+  approvalEnvironment,
+  issuingApprovalEnvironment,
   type Scope,
 } from "./scope.js";
 import { ACTION_CLASSES } from "./scope.js";
+import { parsePushTarget } from "./push-target.js";
+import { evaluateConditions } from "./conditions.js";
+import type { GithubReader } from "./github.js";
 import {
   PR_OPS_OPS, PRINCIPAL_KINDS, REQUIRED_CONDITION_TYPES, ROLES, coversNothing, decide, grantedTierO, requiredConditionsOf, sameScopes,
   systemScopes, systemScopesCover, type Authority, type BindingFields, type BindingView, type Decision, type PrOp,
@@ -114,6 +120,8 @@ export type DelegationDeps = {
   /** Server-held key for quote digests (§8); never exported. */
   quoteKey: Buffer;
   now: () => Date;
+  /** A GitHub reader for one redeem's PR conditions, through the workspace's connection. Absent: they fail closed. */
+  github?: (workspaceId: string) => GithubReader;
   /** The stored ownership records the trust rule's chain is walked over (default: SQL on `database`). */
   trustReader?: TrustReader;
 };
@@ -149,7 +157,65 @@ export type GrantRow = {
   trust_rule_id?: string | null;
   /** The ownership chain proven when the system grant was created, for audit. */
   trust_path?: TrustPath | null;
+  /** `approver` for a granted approver (0101); null or `delegate` otherwise. */
+  kind?: string | null;
+  /** A granted approver's pinned Relay address. */
+  delegate_address?: string | null;
+  /** GitHub logins a granted approver acts as (it never approves their PRs). */
+  approver_github_logins?: string[] | null;
 };
+
+/** Whether a grant makes its agent a granted approver (owner-made, pinned to agent id and address), as Cloud's isApproverGrant. */
+export function isApproverGrant(grant: Pick<GrantRow, "kind">): boolean {
+  return grant.kind === "approver";
+}
+
+/**
+ * Who granted an approver and the exact identity it is pinned to, carried by
+ * its claims, audit and redeem response. `granted_by_standing` is whether the
+ * grant's owner is a code owner of the action's target (Cloud's twin,
+ * cloud#6730). Cloud judges it on CODEOWNERS; relay-control reads no
+ * CODEOWNERS, so it is always "none" here, and repository rules never count an
+ * approver redeemed here as a code owner's OK.
+ */
+export type ApproverClaim = { grant_id: string; agent_id: string; address: string; granted_by: string;
+  granted_by_standing: "code_owner" | "none" };
+
+export function approverClaim(grant: GrantRow): ApproverClaim | undefined {
+  return isApproverGrant(grant) && grant.delegate_address ? { grant_id: grant.id, agent_id: grant.delegate_agent_id,
+    address: grant.delegate_address, granted_by: grant.owner_user_id, granted_by_standing: "none" } : undefined;
+}
+
+/**
+ * `owner/repo` split into its two parts, or null for anything else: an extra
+ * segment, an empty part, or a name GitHub never allows (`.`, `..`). As
+ * Cloud's standing.splitRepository (cloud#6730).
+ */
+export function splitRepository(repo: string): [string, string] | null {
+  const parts = repo.split("/");
+  if (parts.length !== 2) return null;
+  const [owner, name] = parts as [string, string];
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,99}$/u.test(owner) || !/^[A-Za-z0-9_.-]{1,100}$/u.test(name) || name === "." || name === "..") return null;
+  return [owner, name];
+}
+
+/**
+ * The repository each scope target of a granted approver names, lowercased,
+ * or null when any target names none concretely (Cloud's twin, cloud#6730).
+ * An approver is granted per repository, by a code owner of each, so every
+ * target must start with an exact `owner/repo` (`owner/repo`, `owner/repo#…`,
+ * `owner/repo:…`); an owner wildcard (`owner/*`, `*`) or a target with no
+ * repository (a deploy environment, a secret) is refused.
+ */
+export function approverScopeRepositories(scopes: ReadonlyArray<{ targets: readonly string[] }>): string[] | null {
+  const repos = new Set<string>();
+  for (const target of scopes.flatMap(scope => scope.targets)) {
+    const match = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,99})\/([A-Za-z0-9_.-]{1,100})(?=$|[#:])/u.exec(target);
+    if (!match) return null;
+    repos.add(`${match[1]}/${match[2]}`.toLowerCase());
+  }
+  return repos.size ? [...repos] : null;
+}
 
 /** An owner's set-once trust rule (docs/owner-delegates.md, "Trust rule"). */
 export type TrustRuleRow = {
@@ -182,6 +248,8 @@ export const TRUST_RULE_GRANT_EXPIRY = new Date("9999-12-31T00:00:00.000Z");
  * gap in coverage, so it does not floor the replacement grant (Cloud's CHAIN_CHANGED).
  */
 export const CHAIN_CHANGED = "chain_changed";
+/** The revoke reason of a system grant whose bindings no longer cover its delegate. */
+export const BINDING_CHANGED = "binding_changed";
 /** The revoke reason of a system grant a person revoked: the rule does not cover that agent again. */
 export const OWNER_EXCLUDED = "owner_excluded";
 
@@ -269,6 +337,7 @@ export type ApprovalRow = {
   grant_id: string | null;
   message_id: string | null;
   actions: Action[];
+  environment: ApprovalEnvironment | null;
   single_use: boolean;
   expires_at: Date | string;
   invalidated_at: Date | string | null;
@@ -297,11 +366,13 @@ export function grantView(row: GrantRow, now = new Date()) {
     revoked_reason: row.revoked_reason,
     trust_rule_id: row.trust_rule_id ?? null,
     trust_path: row.trust_path ?? null,
+    ...(isApproverGrant(row) ? { kind: "approver" as const, delegate_principal_id: null, delegate_address: row.delegate_address ?? null,
+      github_logins: row.approver_github_logins ?? [] } : {}),
   };
 }
 
 /** A fresh opaque id with a type prefix (`grt_`, `apv_`, `apq_`, `clm_`, `gate_`, `dtr_`), as Cloud's mintId. */
-export function mintId(prefix: "grt" | "apv" | "apq" | "clm" | "gate" | "dtr" | "grp"): string {
+export function mintId(prefix: "grt" | "apv" | "apq" | "huq" | "clm" | "gate" | "dtr" | "grp"): string {
   return `${prefix}_${base62(randomBytes(16))}`;
 }
 
@@ -357,7 +428,13 @@ export function grantFitsPolicy(grant: Pick<GrantRow, "scopes" | "expires_at" | 
  */
 export async function resolveBinding(executor: SqlExecutor, workspaceId: string, relaycastWorkspaceId: string,
   agentId: string, includePerson: boolean): Promise<AgentBinding | null> {
-  const rows = (await executor.query<BindingRow>(
+  return bindingFrom(await bindingRows(executor, workspaceId, relaycastWorkspaceId, agentId, includePerson));
+}
+
+/** Every binding row resolveBinding weighs (at most 3), for its uniqueness rule. */
+async function bindingRows(executor: SqlExecutor, workspaceId: string, relaycastWorkspaceId: string,
+  agentId: string, includePerson: boolean): Promise<BindingRow[]> {
+  return (await executor.query<BindingRow>(
     `SELECT 'desktop'::text AS source, user_id::text, agent_remote_id AS agent_id, agent_name, address, true AS verified
        FROM desktop_relay_identities
       WHERE workspace_id = $1 AND relaycast_workspace_id = $2 AND agent_remote_id = $3
@@ -380,6 +457,9 @@ export async function resolveBinding(executor: SqlExecutor, workspaceId: string,
      LIMIT 3`,
     [workspaceId, relaycastWorkspaceId, agentId, includePerson],
   )).rows;
+}
+
+function bindingFrom(rows: BindingRow[]): AgentBinding | null {
   if (rows.length !== 1) return null;
   const row = rows[0]!;
   if (!row.verified) return null;
@@ -398,14 +478,13 @@ export async function connectorRootProven(prove: TrustProver, ownerUserId: strin
   return proof && proof.path.root.kind === "connector" && !proof.path.hops.length ? proof : null;
 }
 
-/** Whether any Control binding (of anyone) names this agent id. */
-export async function anyBinding(executor: SqlExecutor, workspaceId: string, relaycastWorkspaceId: string,
+/** Whether any identity or spawn binding names this agent id. */
+export async function hasNonClaimBinding(executor: SqlExecutor, workspaceId: string, relaycastWorkspaceId: string,
   agentId: string): Promise<boolean> {
   const rows = (await executor.query(
     `SELECT 1 FROM desktop_relay_identities WHERE relaycast_workspace_id = $2 AND agent_remote_id = $3
      UNION ALL SELECT 1 FROM hosted_relay_participants WHERE relaycast_workspace_id = $2 AND agent_remote_id = $3
      UNION ALL SELECT 1 FROM relay_spawns WHERE workspace_id = $1 AND relaycast_workspace_id = $2 AND worker_id = $3
-     UNION ALL SELECT 1 FROM delegation_agent_bindings WHERE relaycast_workspace_id = $2 AND agent_id = $3
      UNION ALL SELECT 1 FROM person_identities WHERE relaycast_workspace_id = $2 AND agent_remote_id = $3
      LIMIT 1`,
     [workspaceId, relaycastWorkspaceId, agentId],
@@ -413,7 +492,7 @@ export async function anyBinding(executor: SqlExecutor, workspaceId: string, rel
   return rows.length > 0;
 }
 
-/** The person's live role in the workspace's organization, or null when they are not a member. */
+/** The person's live role in the workspace's organization, or null when they are not a member or are a guest, who holds no delegation authority. */
 export async function memberRole(executor: SqlExecutor, workspaceId: string, userId: string,
   lock = false): Promise<string | null> {
   if (!UUID.test(userId)) return null;
@@ -421,7 +500,7 @@ export async function memberRole(executor: SqlExecutor, workspaceId: string, use
   // concurrent removal serializes with what the transaction commits.
   const row = (await executor.query<{ role: string }>(
     `SELECT m.role FROM workspaces w
-       JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2
+       JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2 AND m.role <> 'guest'
        JOIN organizations o ON o.id = w.organization_id
       WHERE w.id = $1${lock ? " FOR SHARE OF m" : ""}`,
     [workspaceId, userId],
@@ -1126,8 +1205,16 @@ export async function expireLapsed(executor: SqlExecutor, workspaceId: string, o
   }
 }
 
+/**
+ * Safe detail on a refusal, for the server log only (never the answer): which
+ * check refused and counts, sources or field names, never ids or tokens.
+ * Several checks share one answer (`not_pending`), so without the step an
+ * operator cannot tell them apart (relay#2479).
+ */
+export type RefusalDetail = Record<string, string | number | boolean>;
+
 export class Refusal extends Error {
-  constructor(readonly reason: ReasonCode) {
+  constructor(readonly reason: ReasonCode, readonly step?: string, readonly detail?: RefusalDetail) {
     super(reason);
   }
 }
@@ -1138,9 +1225,14 @@ export class ConditionUnmet extends Error {
   }
 }
 
-export const refuse = (reason: ReasonCode): never => {
-  throw new Refusal(reason);
+export const refuse = (reason: ReasonCode, step?: string, detail?: RefusalDetail): never => {
+  throw new Refusal(reason, step, detail);
 };
+
+/** The log fields of a refusal's step, when it names one. */
+export function refusalStep(error: unknown): RefusalDetail {
+  return error instanceof Refusal && error.step ? { step: error.step, ...error.detail } : {};
+}
 
 export type Standing = "own_owner" | "code_owner";
 export type AcceptMode = "code_owners" | "own_owner";
@@ -1158,6 +1250,12 @@ export type AttestationClaims = {
   tier: "D" | "O";
   actions: Action[];
   standing: Standing;
+  /**
+   * Set when the sender is a granted approver. Shipped desktops ignore it; its
+   * standing is always own_owner until the rules text and the desktop line
+   * name approvers (cloud#6709).
+   */
+  approver?: ApproverClaim;
   single_use: boolean;
   /** §16.4: the stored quote, or null once redacted (or never given). */
   quote: string | null;
@@ -1183,7 +1281,7 @@ export async function loadTargetOwners(executor: SqlExecutor, workspaceId: strin
  * owner always has standing. Under `code_owners`, another person must be a
  * code owner of each target:
  *
- * - Repo targets (`owner/repo`, `owner/repo#N`) resolve from CODEOWNERS
+ * - Repo targets (`owner/repo`, `owner/repo#N`, any release, a deploy of `owner/repo:env`) resolve from CODEOWNERS
  *   through a verified, linked GitHub account. relay-control has no verified
  *   person-to-GitHub link, so they fail closed.
  * - Other targets use the admin target-owners table: an entry whose
@@ -1268,25 +1366,55 @@ type RecipientInput = {
  */
 async function proveRecipient(deps: DelegationDeps, input: RecipientInput): Promise<AgentBinding> {
   const { workspace } = input;
-  if (!await memberRole(deps.database, workspace.id, input.callerUserId)) refuse("not_pending");
+  if (!await memberRole(deps.database, workspace.id, input.callerUserId)) refuse("not_pending", "caller_membership");
   // No Relaycast call precedes the owner check, so a foreign recipient cannot
   // probe whether a message or agent exists.
-  const recipient = await resolveBinding(deps.database, workspace.id, workspace.relaycastWorkspaceId,
+  const rows = await bindingRows(deps.database, workspace.id, workspace.relaycastWorkspaceId,
     input.recipientAgentId, false);
-  if (!recipient || recipient.userId !== input.callerUserId) refuse("not_pending");
+  const recipient = bindingFrom(rows);
+  if (!recipient || recipient.userId !== input.callerUserId) {
+    // Counts and source kinds only: which rows made the binding ambiguous,
+    // unverified or someone else's, never whose.
+    refuse("not_pending", "recipient_binding", { binding_rows: rows.length,
+      binding_sources: rows.map(row => row.source).sort().join(",") || "none",
+      binding_verified: rows.length === 1 && rows[0]!.verified, binding_resolved: Boolean(recipient),
+      binding_owner_match: recipient?.userId === input.callerUserId });
+  }
   let authenticated;
   try {
     authenticated = await deps.relaycast.authenticatedAgent(input.recipientToken);
   } catch (error) {
-    if (error instanceof RelaycastCallError && [401, 403, 404].includes(error.status)) return refuse("not_pending");
+    if (error instanceof RelaycastCallError && [401, 403, 404].includes(error.status)) {
+      return refuse("not_pending", "recipient_token", { relaycast_status: error.status });
+    }
     throw error;
   }
-  if (authenticated.id !== recipient!.agentId || authenticated.name !== recipient!.name ||
-      (recipient!.address && authenticated.address !== recipient!.address) ||
-      (authenticated.workspaceId && authenticated.workspaceId !== workspace.relaycastWorkspaceId)) {
-    refuse("not_pending");
+  const mismatched = [
+    authenticated.id !== recipient!.agentId && "id",
+    authenticated.name !== recipient!.name && "name",
+    recipient!.address && authenticated.address !== recipient!.address && "address",
+    authenticated.workspaceId && authenticated.workspaceId !== workspace.relaycastWorkspaceId && "workspace",
+  ].filter((field): field is string => Boolean(field));
+  if (mismatched.length) {
+    refuse("not_pending", "recipient_identity", { mismatched: mismatched.join(","), binding_source: recipient!.source ?? "unknown" });
   }
   return recipient!;
+}
+
+/**
+ * A Desktop caller's own agent: the recipient proof attest, redeem and
+ * prompt-delegates use. The agent's binding must be the caller's and its
+ * Relaycast token must authenticate as that exact agent. Null on any refusal,
+ * so a foreign agent and a missing one look the same.
+ */
+export async function proveCallerAgent(deps: DelegationDeps, input: RecipientInput): Promise<AgentBinding | null> {
+  if (deps.gateOnly || !input.workspace.relaycastWorkspaceId) return null;
+  try {
+    return await proveRecipient(deps, input);
+  } catch (error) {
+    if (error instanceof Refusal) return null;
+    throw error;
+  }
 }
 
 /**
@@ -1515,6 +1643,12 @@ export function grantCovers(grant: Pick<GrantRow, "scopes" | "trust_rule_id">, a
   return grant.trust_rule_id ? systemScopesCover(grant.scopes, action) : actionsCovered(grant.scopes, [action]);
 }
 
+function outsideOwnSession(action: Action, recipientAgentId: string): boolean {
+  return ((action.class === "prompt_approval" || action.class === "config_change") &&
+    !action.target.startsWith(`${recipientAgentId}:`)) ||
+    (action.class === "config_change" && isUndelegableSetting(configTarget(action.target)?.setting ?? ""));
+}
+
 /** Why an action list is outside the grant or the policy, or null (Cloud's scopeRefusal). */
 export function scopeRefusal(actions: readonly Action[], grant: GrantRow, policy: DelegationPolicy,
   recipientAgentId: string): ReasonCode | null {
@@ -1523,14 +1657,7 @@ export function scopeRefusal(actions: readonly Action[], grant: GrantRow, policy
     if (!actionIsValid(action)) return "out_of_scope";
     if (policy.allowed_classes && !policy.allowed_classes.includes(action.class)) return "out_of_scope";
     if (!grantCovers(grant, action)) return "out_of_scope";
-    // A prompt_approval or config_change names exactly the session it
-    // applies to: this recipient.
-    if ((action.class === "prompt_approval" || action.class === "config_change") &&
-        !action.target.startsWith(`${recipientAgentId}:`)) return "out_of_scope";
-    // The recipient's own delegation settings are never delegable (§5.3).
-    if (action.class === "config_change" && isUndelegableSetting(configTarget(action.target)?.setting ?? "")) {
-      return "out_of_scope";
-    }
+    if (outsideOwnSession(action, recipientAgentId)) return "out_of_scope";
   }
   return null;
 }
@@ -1557,7 +1684,7 @@ export type DecisionState = { member: boolean; policy: DelegationPolicy; grant: 
  * rows in the same order, so a change committing meanwhile decides the answer.
  */
 export async function decideUnderLocks<T>(database: Database, input: { workspaceId: string; memberUserIds: string[];
-  grantId: string | null; approvalId: string; consuming?: boolean;
+  grantId: string | null; approvalId: string; consuming?: boolean; requestId?: string;
   /**
    * The grant's owner (review D1, as Cloud bd7359b4a). Their membership is
    * share-locked in the same sorted pass as memberUserIds, before the policy:
@@ -1598,6 +1725,11 @@ export async function decideUnderLocks<T>(database: Database, input: { workspace
     // cascade reaches launches, grants and approvals, so it queues behind a
     // decision instead of deleting rows the decision then waits on.
     await tx.query("SELECT 1 FROM workspaces WHERE id = $1 FOR KEY SHARE", [input.workspaceId]);
+    // Approval-request decisions lock the request before memberships and the
+    // approval. Self redemption follows that order.
+    if (input.requestId) await tx.query(
+      "SELECT 1 FROM delegation_approval_requests WHERE workspace_id = $1 AND id = $2 FOR SHARE",
+      [input.workspaceId, input.requestId]);
     let member = true;
     let ownerMember: boolean | undefined;
     const members = new Set(input.memberUserIds);
@@ -1649,6 +1781,7 @@ export function freshRefusal(state: DecisionState, input: { actions: readonly Ac
   if (!state.policy.delegation_enabled) return "not_enabled";
   if (!state.approval || state.approval.invalidated_at || legacySpentStamp(state.approval)) return "revoked";
   if (input.noGrant) {
+    if (input.actions.some(action => outsideOwnSession(action, input.recipientAgentId))) return "out_of_scope";
     if (time(state.approval.expires_at) <= input.nowMs) return "expired";
     if (state.policy.allowed_classes && input.actions.some(action => !state.policy.allowed_classes!.includes(action.class))) {
       return "out_of_scope";
@@ -1680,6 +1813,78 @@ export function freshRefusal(state: DecisionState, input: { actions: readonly Ac
  * Desktop-verified bearer of a current member of `workspace`;
  * `stillAuthorized` re-proves it after the network lookups.
  */
+/**
+ * A granted approver must still be the exact identity it was pinned to: bound
+ * now, to its granter, at the grant's agent id and at the same address, and
+ * Relaycast's live agent for that binding must carry the same id and address
+ * (as Cloud's approverIdentityRefusal, cloud#6709 db101362). A name is never
+ * compared on its own.
+ */
+export async function approverIdentityRefusal(deps: DelegationDeps, workspace: DelegationWorkspace, grant: GrantRow): Promise<ReasonCode | null> {
+  if (!isApproverGrant(grant)) return null;
+  const binding = await resolveBinding(deps.database, workspace.id, workspace.relaycastWorkspaceId, grant.delegate_agent_id, true);
+  if (!binding || binding.agentId !== grant.delegate_agent_id || binding.userId !== grant.owner_user_id) return "identity_mismatch";
+  if (!binding.address || binding.address !== grant.delegate_address) return "identity_mismatch";
+  const live = await deps.relaycast.getRosterAgent(workspace.relaycastApiKey, binding.name);
+  if (!live || live.id !== grant.delegate_agent_id || live.address !== grant.delegate_address || live.status === "released") {
+    return "identity_mismatch";
+  }
+  return null;
+}
+
+/**
+ * The repositories an approver can be granted for, as Cloud's APPROVER_ALLOWED_PATHS keys (lowercased): only
+ * these have an approver allow-list, so a change an approver ships from any other is refused at redeem anyway
+ * (Khaliq, #owner-decisions 252264737111511040, 252273679358218240; tighter, pre-approved under 252219350137679872).
+ */
+export const APPROVER_REPOSITORIES: ReadonlySet<string> = new Set(["agentworkforce/cloud", "agentworkforce/relay-app"]);
+
+/**
+ * Why a granted approver's scopes can never be written, or null, as Cloud's approverScopeRefusal (cloud#6789):
+ * any class but release (a land is a release target), or a repository without an approver allow-list.
+ * `repos` is approverScopeRepositories(scopes).
+ */
+export function approverScopeRefusal(scopes: ReadonlyArray<{ class: string }>, repos: readonly string[]):
+  { code: "approver_class_not_release" | "approver_repo_not_allowed"; error: string } | null {
+  if (scopes.some(scope => scope.class !== "release")) {
+    return { code: "approver_class_not_release", error: "An approver can only be granted the release class (a land is a release target)" };
+  }
+  const unlisted = repos.find(repo => !APPROVER_REPOSITORIES.has(repo));
+  if (unlisted !== undefined) {
+    return { code: "approver_repo_not_allowed", error: `Approvers can't be granted for ${unlisted}: only AgentWorkforce/cloud and AgentWorkforce/relay-app have an approver allow-list` };
+  }
+  return null;
+}
+
+/**
+ * Why a granted approver may not redeem this action here, if it may not (the
+ * twin of Cloud's approver target refusals). Cloud refuses a PR target
+ * outright (unattributable_target, cause pusher_unprovable). For a release it
+ * compares against the previous shipped release, and for a land against the
+ * default branch, refusing a commit a listed login authored or committed
+ * (self_approval), one it cannot attribute (unattributed_commit), one GitHub
+ * itself made (github_made_commit) or a file off the allow-list or on a
+ * protected path (protected_path). relay-control reads no GitHub state for
+ * delegation, so none of those checks can run. Here a PR target (merge, pr_ops)
+ * and a release whose target names a commit fail closed with
+ * condition_unavailable: an unchecked exclusion never counts as passed. Any
+ * other action, including a release whose target names no commit, is refused
+ * as unattributable_target, as Cloud refuses every class but release (its
+ * approverActionCause, cloud#6765 and cloud#6789): an approver is only ever
+ * redeemed for a release or land. That includes deploy, secret_change
+ * and destructive, whose targets name no repository and commit, and spend,
+ * external_comms, config_change and prompt_approval, which an approver redeemed
+ * here before (Khaliq, #owner-decisions 252264737111511040, 252273679358218240;
+ * tighter, pre-approved under 252219350137679872). So on relay-control no approver
+ * redeem succeeds: a release would need GitHub reads it does not make.
+ */
+export function approverTargetRefusal(grant: GrantRow, action: Pick<Action, "class" | "target">): ReasonCode | null {
+  if (!isApproverGrant(grant)) return null;
+  if (PR_TARGET.test(repoPart(action))) return "condition_unavailable";
+  if (action.class !== "release") return "unattributable_target";
+  return releaseTargetSha(action.target) ? "condition_unavailable" : "unattributable_target";
+}
+
 export async function attestDelegation(deps: DelegationDeps, input: RecipientInput & {
   messageId: string;
   accept: AcceptMode;
@@ -1704,12 +1909,19 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
     try {
       delivered = await deps.relaycast.pendingDeliveryForMessage(input.recipientToken, input.messageId);
     } catch (error) {
-      if (error instanceof RelaycastCallError && [401, 403, 404].includes(error.status)) return refuse("not_pending");
+      if (error instanceof RelaycastCallError && [401, 403, 404].includes(error.status)) {
+        return refuse("not_pending", "pending_delivery", { relaycast_status: error.status });
+      }
       throw error;
     }
     const senderId = delivered?.sender_agent_id ?? null;
-    if (!delivered || !senderId || delivered.workspace_id !== workspace.relaycastWorkspaceId ||
-        delivered.message_id !== input.messageId) refuse("not_pending");
+    if (!delivered) refuse("not_pending", "pending_delivery", { delivery: "absent" });
+    const deliveryMismatch = [
+      !senderId && "sender",
+      delivered!.workspace_id !== workspace.relaycastWorkspaceId && "workspace",
+      delivered!.message_id !== input.messageId && "message",
+    ].filter((field): field is string => Boolean(field));
+    if (deliveryMismatch.length) refuse("not_pending", "pending_delivery", { mismatched: deliveryMismatch.join(",") });
     context.senderId = senderId!;
     if (!delivered!.owner_approval) refuse("no_approval");
     const parsed = ownerApprovalSchema.safeParse(delivered!.owner_approval);
@@ -1742,6 +1954,8 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
       }
     }
     if (unbound) refuse(unbound);
+    const mismatch = await approverIdentityRefusal(deps, workspace, grant);
+    if (mismatch) refuse(mismatch);
     const current = await currentSystemGrant(deps, workspace, prove, grant);
     if (typeof current === "string") refuse(current);
     if ((current as GrantRow).id !== grant.id) {
@@ -1822,14 +2036,20 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
       approvalOwnerId: approval.owner_id, recipientOwnerId: input.callerUserId, accept: input.accept, actions,
     });
     if (!standing) return refuse("recipient_policy");
+    // A granted approver attests only as its granter's own OK to the granter's
+    // own agents (own_owner). Shipped desktops ignore the approver claim and
+    // would print "(code owner)" for code_owner standing, which today's rules
+    // read as a code owner's OK: that waits for the rules text and a desktop
+    // line that names approvers (cloud#6709).
+    if (isApproverGrant(grant) && standing !== "own_owner") return refuse("recipient_policy");
     if (tier === "D") {
       await deps.database.query(
         `INSERT INTO delegation_approvals
-           (id, workspace_id, owner_user_id, tier, grant_id, message_id, actions, single_use, expires_at)
-         VALUES ($1, $2, $3, 'D', $4, $5, $6::jsonb, $7, $8)
+           (id, workspace_id, owner_user_id, tier, grant_id, message_id, actions, single_use, expires_at, environment)
+         VALUES ($1, $2, $3, 'D', $4, $5, $6::jsonb, $7, $8, $9)
          ON CONFLICT (id) DO NOTHING`,
         [context.approvalId, workspace.id, approval.owner_id, grant.id, input.messageId,
-          JSON.stringify(actions), singleUse, new Date(expiresAt)],
+          JSON.stringify(actions), singleUse, new Date(expiresAt), issuingApprovalEnvironment()],
       );
       const stored = (await deps.database.query<ApprovalRow>(
         "SELECT * FROM delegation_approvals WHERE id = $1 AND workspace_id = $2",
@@ -1843,8 +2063,8 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
     }
     // Check again after network calls: a membership or bearer revoked during
     // resolution must not result in a positive verdict.
-    if (!await memberRole(deps.database, workspace.id, input.callerUserId) ||
-        (input.stillAuthorized && !await input.stillAuthorized())) refuse("not_pending");
+    if (!await memberRole(deps.database, workspace.id, input.callerUserId)) refuse("not_pending", "recheck_membership");
+    if (input.stillAuthorized && !await input.stillAuthorized()) refuse("not_pending", "recheck_session");
 
     const owner = (await deps.database.query<{ name: string | null }>(
       "SELECT name FROM users WHERE id = $1", [approval.owner_id],
@@ -1859,11 +2079,11 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
       async (state, tx) => {
       const stale = freshRefusal(state, { actions, tier, policy, recipientAgentId: recipient.agentId,
         nowMs: deps.now().getTime() });
-      if (stale) refuse(stale);
+      if (stale) refuse(stale, "locked_state");
       const actingNow = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
         actingAgentId: recipient.agentId, grant, tier, actions, now: deps.now() });
       if (actingNow) refuse(actingNow);
-      if (input.stillAuthorized && !await input.stillAuthorized(tx)) refuse("not_pending");
+      if (input.stillAuthorized && !await input.stillAuthorized(tx)) refuse("not_pending", "locked_session");
       // Standing against the target owners as committed now (relay-control
       // reads them locally, so this costs no external call).
       if (await standingFor(tx, workspace.id, { approvalOwnerId: approval.owner_id, recipientOwnerId: input.callerUserId,
@@ -1890,6 +2110,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
         tier,
         actions: actions.map(canonicalAction),
         standing,
+        ...(approverClaim(grant) ? { approver: approverClaim(grant) } : {}),
         single_use: singleUse,
         quote: quoteRedacted ? null : approval.quote ?? null,
         iat,
@@ -1911,7 +2132,8 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
         actorAgentId: senderId, messageId: input.messageId, recipientAgentId: input.recipientAgentId,
         data: { actions: claims.actions, tier, standing, single_use: singleUse, jti: claims.jti, kid: deps.signer!.kid,
           quote_source: approval.quote_source ?? null, quoted_at: approval.quoted_at ?? null,
-          ...(grant.trust_rule_id ? { trust_rule_id: grant.trust_rule_id } : {}) },
+          ...(grant.trust_rule_id ? { trust_rule_id: grant.trust_rule_id } : {}),
+          ...(claims.approver ? { approver: claims.approver } : {}) },
         quote: approval.quote ?? null,
         quoteHash: approval.quote ? quoteDigest(deps.quoteKey, workspace.id, approval.quote) : null,
         quoteRedacted,
@@ -1949,26 +2171,195 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
       quoteHash: context.quote ? quoteDigest(deps.quoteKey, workspace.id, context.quote) : null,
     })).catch((auditError: unknown) => logAuditWriteFailed("attest", auditError, { workspaceId: workspace.id,
       approvalId: context.approvalId ?? null, grantId: context.grantId ?? null, event: "approval.refused", reason }));
-    logRefused("attest", { workspaceId: workspace.id, reason });
+    logRefused("attest", { workspaceId: workspace.id, reason, ...refusalStep(error) });
     return { verdict: "none", reason };
   }
 }
 
 export type RedeemResult =
-  | { ok: true; consumed: boolean }
-  | { ok: false; reason: ReasonCode; unmet?: Condition[] };
+  | { ok: true; consumed: boolean; environment: ApprovalEnvironment; approver?: ApproverClaim;
+      /** The PR head the GitHub conditions were judged on, when there were any. */
+      checked?: { head_sha: string } }
+  | { ok: false; reason: ReasonCode; environment?: ApprovalEnvironment; target_environment?: ApprovalEnvironment;
+      unmet?: Condition[] };
+
+type RedeemInput = RecipientInput & {
+  approvalId: string;
+  action: { class: ActionClass; target: string };
+  targetEnvironment?: ApprovalEnvironment;
+  authMethod: string;
+  stillAuthorized?: (executor?: SqlExecutor) => Promise<boolean>;
+};
 
 /**
- * §5.5 conditions at redeem. `not_before` is checked here. The GitHub
- * conditions need the PR's state through a GitHub reader relay-control does
- * not have for delegation, so they fail closed with `condition_unavailable`.
+ * An approved request made by this exact, token-proven agent is an alternate
+ * attestation path. It never applies to an approval another agent requested.
  */
-export function evaluateConditions(conditions: readonly Condition[], now: Date):
-  { kind: "met" } | { kind: "unmet"; unmet: Condition[] } | { kind: "unavailable" } {
-  if (!conditions.length) return { kind: "met" };
-  if (conditions.some(condition => GITHUB_CONDITIONS.has(condition.type))) return { kind: "unavailable" };
-  const unmet = conditions.filter(condition => condition.type === "not_before" && now.getTime() < Date.parse(condition.at));
-  return unmet.length ? { kind: "unmet", unmet } : { kind: "met" };
+async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, approval: ApprovalRow,
+  policy: DelegationPolicy, now: Date, initialBinding: AgentBinding): Promise<RedeemResult> {
+  const { workspace } = input;
+  let verified = false;
+  let grant: GrantRow | null = null;
+  const environment = approvalEnvironment(approval.environment);
+  const recipientStillBound = async (tx: SqlExecutor) => {
+    const current = await resolveBinding(tx, workspace.id, workspace.relaycastWorkspaceId,
+      input.recipientAgentId, false);
+    return !!current && current.userId === input.callerUserId && current.agentId === initialBinding.agentId &&
+      current.name === initialBinding.name && current.address === initialBinding.address &&
+      current.source === initialBinding.source;
+  };
+  const grantAppeared = async (tx: SqlExecutor) => !grant &&
+    (await tx.query<{ present: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM delegation_grants
+        WHERE workspace_id = $1 AND owner_user_id = $2 AND delegate_agent_id = $3
+          AND status = 'active' AND expires_at > $4) AS present`,
+      [workspace.id, approval.owner_user_id, input.recipientAgentId, deps.now()],
+    )).rows[0]?.present === true;
+  try {
+    const matches = (await deps.database.query<{ id: string; status: string; requester_agent_id: string;
+      owner_user_id: string; cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(
+      `SELECT id, status, requester_agent_id, owner_user_id::text AS owner_user_id, cancelled_at, environment, actions
+         FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2 LIMIT 2`,
+      [workspace.id, approval.id],
+    )).rows;
+    const request = matches.length === 1 ? matches[0] : undefined;
+    if (!request || request.status !== "approved" || request.cancelled_at ||
+        request.requester_agent_id !== input.recipientAgentId ||
+        request.owner_user_id !== approval.owner_user_id ||
+        request.owner_user_id !== input.callerUserId || approval.tier !== "O") refuse("no_approval");
+    verified = true;
+    if (approvalEnvironment(request!.environment) !== environment) refuse("no_approval");
+    if (approval.invalidated_at || legacySpentStamp(approval)) refuse("revoked");
+    if (time(approval.expires_at) <= now.getTime()) refuse("expired");
+    if ((input.targetEnvironment ?? issuingApprovalEnvironment()) !== environment) refuse("wrong_environment");
+    const action = approval.actions.find(item => item.class === input.action.class && item.target === input.action.target);
+    if (!action) refuse("out_of_scope");
+    if (!request!.actions.some(item => item.class === action!.class && item.target === action!.target)) refuse("out_of_scope");
+    const prove = trustProver(deps, workspace, true);
+    const found = liveGrant(await grantsFor(deps.database, workspace.id, approval.owner_user_id, input.recipientAgentId), now);
+    grant = typeof found === "string" ? await ruleBackedGrant(deps, workspace, prove, approval.owner_user_id,
+      input.recipientAgentId) : found;
+    if (grant) {
+      const unbound = await delegateStillBound(deps, workspace, grant, true, { prove });
+      if (unbound) refuse(unbound);
+      const identity = await approverIdentityRefusal(deps, workspace, grant);
+      if (identity) refuse(identity);
+      const current = await currentSystemGrant(deps, workspace, prove, grant);
+      if (typeof current === "string" || current.id !== grant.id) refuse("revoked");
+      const related = await ruleRelationRefusal(prove, grant, input.recipientAgentId, input.callerUserId);
+      if (related) refuse(related);
+      const scope = scopeRefusal([action!], grant, policy, input.recipientAgentId);
+      if (scope) refuse(scope);
+      if (isApproverGrant(grant)) {
+        const target = approverTargetRefusal(grant, action!);
+        if (target) refuse(target);
+      }
+      const acting = await actingRefusal(deps, prove, { workspace, actingOwnerId: input.callerUserId,
+        actingAgentId: input.recipientAgentId, grant, tier: "O", actions: [action!], now });
+      if (acting) refuse(acting);
+    } else if ((policy.allowed_classes && !policy.allowed_classes.includes(action!.class)) ||
+        outsideOwnSession(action!, input.recipientAgentId)) {
+      refuse("out_of_scope");
+    }
+    const checkedConditions: Condition[] = [...(action!.conditions ?? []),
+      ...(grant?.trust_rule_id ? requiredConditionsOf(grant.scopes, action!.class)
+        .filter(condition => !(action!.conditions ?? []).some(own => own.type === condition.type)) as Condition[] : [])];
+    const standingInput = { approvalOwnerId: approval.owner_user_id, recipientOwnerId: input.callerUserId,
+      accept: "own_owner" as const, actions: [action!] };
+    if (!await standingFor(deps.database, workspace.id, standingInput)) refuse("recipient_policy");
+    const singleUse = approval.single_use || highRisk(action!);
+    if (singleUse && await actionConsumed(deps.database, approval.id, action!)) refuse("consumed");
+    // Whether a branch is the default or protected is GitHub state, which no reader here checks: a branch
+    // push fails closed. Opening a PR changes no branch, so it redeems.
+    if (action!.class === "push" && parsePushTarget(action!.target)?.op !== "pr_open") refuse("condition_unavailable");
+    const { github } = deps;
+    const conditions = await evaluateConditions(action!, checkedConditions, github && (() => github(workspace.id)), now);
+    if (conditions.kind === "unavailable") return refuse(conditions.reason);
+    if (conditions.kind === "unmet") throw new ConditionUnmet(conditions.unmet);
+    const checked = conditions.headSha ? { checked: { head_sha: conditions.headSha } } : {};
+    if (!await memberRole(deps.database, workspace.id, input.callerUserId) ||
+        (input.stillAuthorized && !await input.stillAuthorized())) refuse("not_pending");
+    const proof = grant ? await reliedProof(prove, grant) : null;
+    await decideUnderLocks(deps.database, { workspaceId: workspace.id, memberUserIds: [input.callerUserId],
+      grantId: grant?.id ?? null, approvalId: approval.id, requestId: request!.id, consuming: true,
+      grantOwnerUserId: approval.owner_user_id,
+      trustRuleId: grant?.trust_rule_id ?? null, chain: grant ? chainUnderLock(workspace, grant, proof) : undefined },
+      async (state, tx) => {
+        // The request was locked before membership and approval. Decision and
+        // cancellation must still be current when consumption commits.
+        const lockedMatches = (await tx.query<{ id: string; status: string; requester_agent_id: string; owner_user_id: string;
+          approval_id: string | null; cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(
+          `SELECT id, status, requester_agent_id, owner_user_id::text AS owner_user_id, approval_id, cancelled_at, environment, actions
+             FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2 LIMIT 2`,
+          [workspace.id, approval.id])).rows;
+        const currentRequest = lockedMatches.length === 1 ? lockedMatches[0] : undefined;
+        if (!currentRequest || currentRequest.id !== request!.id || currentRequest.status !== "approved" || currentRequest.cancelled_at ||
+            currentRequest.requester_agent_id !== input.recipientAgentId ||
+            currentRequest.owner_user_id !== input.callerUserId || currentRequest.approval_id !== approval.id ||
+            approvalEnvironment(currentRequest.environment) !== approvalEnvironment(state.approval?.environment ?? null) ||
+            state.approval?.tier !== "O") refuse("no_approval");
+        if (!currentRequest!.actions.some(item => item.class === action!.class && item.target === action!.target)) refuse("out_of_scope");
+        if ((input.targetEnvironment ?? issuingApprovalEnvironment()) !== approvalEnvironment(state.approval!.environment)) {
+          refuse("wrong_environment");
+        }
+        if (!await recipientStillBound(tx)) refuse("not_pending");
+        // A grant created while the earlier lookup ran must be considered on
+        // a fresh call, rather than letting this one use owner identity alone.
+        if (await grantAppeared(tx)) refuse("unavailable");
+        const stale = freshRefusal(state, { actions: [action!], tier: "O", policy,
+          recipientAgentId: input.recipientAgentId, nowMs: deps.now().getTime(), noGrant: !grant });
+        if (stale) refuse(stale);
+        if (grant) {
+          const actingNow = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
+            actingAgentId: input.recipientAgentId, grant, tier: "O", actions: [action!], now: deps.now() });
+          if (actingNow) refuse(actingNow);
+        }
+        if (input.stillAuthorized && !await input.stillAuthorized(tx)) refuse("not_pending");
+        if (!await recipientStillBound(tx)) refuse("not_pending");
+        if (!await standingFor(tx, workspace.id, standingInput)) refuse("recipient_policy");
+        const late = freshRefusal(state, { actions: [action!], tier: "O", policy,
+          recipientAgentId: input.recipientAgentId, nowMs: deps.now().getTime(), noGrant: !grant });
+        if (late) refuse(late);
+        if (grant) {
+          const actingLate = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
+            actingAgentId: input.recipientAgentId, grant, tier: "O", actions: [action!], now: deps.now() });
+          if (actingLate) refuse(actingLate);
+        }
+        if (await grantAppeared(tx)) refuse("unavailable");
+        if (singleUse && !await consumeAction(tx, { approvalId: approval.id, workspaceId: workspace.id,
+          action: action!, consumedBy: input.recipientAgentId })) refuse("consumed");
+        // This durable audit event is the self path's attestation equivalent.
+        await recordDelegationAudit(tx, { workspaceId: workspace.id, event: "approval.self_attested",
+          actorUserId: input.callerUserId, actorAgentId: input.recipientAgentId, authMethod: input.authMethod,
+          ownerUserId: approval.owner_user_id, grantId: grant?.id ?? null, approvalId: approval.id,
+          recipientAgentId: input.recipientAgentId, data: { request_id: request!.id, accept: "own_owner" } });
+        await recordDelegationAudit(tx, { workspaceId: workspace.id, event: "approval.redeemed",
+          actorUserId: input.callerUserId, authMethod: input.authMethod, ownerUserId: approval.owner_user_id,
+          grantId: grant?.id ?? null, approvalId: approval.id, recipientAgentId: input.recipientAgentId,
+          data: { action: input.action, consumed: singleUse, conditions: checkedConditions, ...checked, tier: "O",
+            path: "requester_self", request_id: request!.id, environment } });
+      });
+    return { ok: true, consumed: singleUse, environment, ...checked };
+  } catch (error) {
+    const reason: ReasonCode = error instanceof ConditionUnmet ? "condition_unmet"
+      : error instanceof Refusal ? error.reason : "unavailable";
+    const unmet = error instanceof ConditionUnmet ? error.unmet : undefined;
+    if (!(error instanceof ConditionUnmet) && !(error instanceof Refusal)) logUnavailable("redeem", error,
+      { workspaceId: workspace.id, approvalId: approval.id, grantId: grant?.id ?? null });
+    if (verified && !await redeemRefusedRecently(deps.database, { workspaceId: workspace.id,
+      approvalId: approval.id, recipientAgentId: input.recipientAgentId, action: input.action, reason }).catch(() => false)) {
+      await recordDelegationAudit(deps.database, { workspaceId: workspace.id, event: "redeem.refused",
+        actorUserId: input.callerUserId, authMethod: input.authMethod, ownerUserId: approval.owner_user_id,
+        grantId: grant?.id ?? null, approvalId: approval.id, recipientAgentId: input.recipientAgentId,
+        reason, data: { action: input.action, path: "requester_self", ...(unmet ? { unmet } : {}) } })
+        .catch(auditError => logAuditWriteFailed("redeem", auditError, { workspaceId: workspace.id,
+          approvalId: approval.id, grantId: grant?.id ?? null, event: "redeem.refused", reason }));
+    }
+    logRefused("redeem", { workspaceId: workspace.id, reason, ...refusalStep(error) });
+    return { ok: false, reason, ...(verified ? { environment } : {}),
+      ...(reason === "wrong_environment" ? { target_environment: input.targetEnvironment ?? issuingApprovalEnvironment() } : {}),
+      ...(unmet ? { unmet } : {}) };
+  }
 }
 
 /**
@@ -1978,21 +2369,16 @@ export function evaluateConditions(conditions: readonly Condition[], now: Date):
  * approval is consumed with one conditional UPDATE, so a replay or a race with
  * a revocation is refused.
  */
-export async function redeemApproval(deps: DelegationDeps, input: RecipientInput & {
-  approvalId: string;
-  action: { class: ActionClass; target: string };
-  authMethod: string;
-  /** Re-proves the caller's bearer; given a transaction, under a share lock on its session row. */
-  stillAuthorized?: (executor?: SqlExecutor) => Promise<boolean>;
-}): Promise<RedeemResult> {
+export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): Promise<RedeemResult> {
   const { workspace } = input;
   const now = deps.now();
-  const context: { ownerUserId?: string; grantId?: string; attested?: boolean } = {};
+  const context: { ownerUserId?: string; grantId?: string; attested?: boolean;
+    environment?: ApprovalEnvironment } = {};
   try {
     const policy = await loadPolicy(deps.database, workspace.id);
     if (!policy.delegation_enabled) refuse("not_enabled");
     if (deps.gateOnly) refuse("unavailable");
-    await proveRecipient(deps, input);
+    const recipient = await proveRecipient(deps, input);
     const approval = (await deps.database.query<ApprovalRow>(
       "SELECT * FROM delegation_approvals WHERE id = $1 AND workspace_id = $2",
       [input.approvalId, workspace.id],
@@ -2005,10 +2391,11 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
         ORDER BY issued_at DESC LIMIT 1`,
       [workspace.id, input.approvalId, input.recipientAgentId],
     )).rows[0];
-    if (!attested) refuse("no_approval");
+    if (!attested) return redeemRequesterSelf(deps, input, approval!, policy, now, recipient);
     context.attested = true;
     context.ownerUserId = approval!.owner_user_id;
     context.grantId = attested!.grant_id;
+    context.environment = approvalEnvironment(approval!.environment);
     if (approval!.invalidated_at || legacySpentStamp(approval!)) refuse("revoked");
     const grant = (await deps.database.query<GrantRow>(
       "SELECT * FROM delegation_grants WHERE id = $1 AND workspace_id = $2", [attested!.grant_id, workspace.id],
@@ -2018,6 +2405,8 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
     const prove = trustProver(deps, workspace, true);
     const unbound = await delegateStillBound(deps, workspace, grant!, true, { prove });
     if (unbound) refuse(unbound);
+    const mismatch = await approverIdentityRefusal(deps, workspace, grant!);
+    if (mismatch) refuse(mismatch);
     // The attested grant must still be what the bindings decide now: a superseded one redeems nothing.
     const current = await currentSystemGrant(deps, workspace, prove, grant!);
     if (typeof current === "string" || current.id !== grant!.id) refuse("revoked");
@@ -2025,6 +2414,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
     if (related) refuse(related);
     const proof = await reliedProof(prove, grant!);
     if (time(approval!.expires_at) <= now.getTime()) refuse("expired");
+    if ((input.targetEnvironment ?? issuingApprovalEnvironment()) !== context.environment) refuse("wrong_environment");
     const action = approval!.actions.find(item => item.class === input.action.class && item.target === input.action.target);
     if (!action) refuse("out_of_scope");
     const outOfScope = scopeRefusal([action!], grant!, policy, input.recipientAgentId);
@@ -2035,8 +2425,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
     if (acting) refuse(acting);
     // A binding's required conditions (Trusted: ci_green and mergeable on a
     // merge) are checked with the action's own conditions, whatever the
-    // approval named. relay-control reads no GitHub state, so they answer
-    // condition_unavailable here: a binding that requires them fails closed.
+    // approval named.
     const required: RequiredCondition[] = grant!.trust_rule_id ? requiredConditionsOf(grant!.scopes, action!.class) : [];
     const checkedConditions: Condition[] = [...(action!.conditions ?? []),
       ...required.filter(condition => !(action!.conditions ?? []).some(own => own.type === condition.type)) as Condition[]];
@@ -2044,14 +2433,25 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
       approvalOwnerId: approval!.owner_user_id, recipientOwnerId: input.callerUserId,
       accept: attested!.accept === "own_owner" ? "own_owner" as const : "code_owners" as const, actions: [action!],
     };
-    if (!await standingFor(deps.database, workspace.id, standingInput)) refuse("recipient_policy");
+    const standingNow = await standingFor(deps.database, workspace.id, standingInput);
+    if (!standingNow) refuse("recipient_policy");
+    if (isApproverGrant(grant!)) {
+      if (standingNow !== "own_owner") refuse("recipient_policy");
+      const target = approverTargetRefusal(grant!, action!);
+      if (target) refuse(target);
+    }
     const singleUse = approval!.single_use || highRisk(action!);
     if (singleUse && await actionConsumed(deps.database, approval!.id, action!)) refuse("consumed");
-    const conditions = evaluateConditions(checkedConditions, now);
-    if (conditions.kind === "unavailable") refuse("condition_unavailable");
+    // Whether a branch is the default or protected is GitHub state, which no reader here checks: a branch
+    // push fails closed. Opening a PR changes no branch, so it redeems.
+    if (action!.class === "push" && parsePushTarget(action!.target)?.op !== "pr_open") refuse("condition_unavailable");
+    const { github } = deps;
+    const conditions = await evaluateConditions(action!, checkedConditions, github && (() => github(workspace.id)), now);
+    if (conditions.kind === "unavailable") return refuse(conditions.reason);
     if (conditions.kind === "unmet") throw new ConditionUnmet(conditions.unmet);
-    if (!await memberRole(deps.database, workspace.id, input.callerUserId) ||
-        (input.stillAuthorized && !await input.stillAuthorized())) refuse("not_pending");
+    const checked = conditions.headSha ? { checked: { head_sha: conditions.headSha } } : {};
+    if (!await memberRole(deps.database, workspace.id, input.callerUserId)) refuse("not_pending", "recheck_membership");
+    if (input.stillAuthorized && !await input.stillAuthorized()) refuse("not_pending", "recheck_session");
     // The lookups above take time: the membership, policy, grant and approval
     // are re-checked under locks, and a single-use action is consumed in the
     // same transaction.
@@ -2062,18 +2462,18 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
       async (state, tx) => {
       const stale = freshRefusal(state, { actions: [action!], tier: approval!.tier, policy,
         recipientAgentId: input.recipientAgentId, nowMs: deps.now().getTime() });
-      if (stale) refuse(stale);
+      if (stale) refuse(stale, "locked_state");
       const actingNow = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
         actingAgentId: input.recipientAgentId, grant: grant!, tier: approval!.tier, actions: [action!], now: deps.now() });
       if (actingNow) refuse(actingNow);
-      if (input.stillAuthorized && !await input.stillAuthorized(tx)) refuse("not_pending");
+      if (input.stillAuthorized && !await input.stillAuthorized(tx)) refuse("not_pending", "locked_session");
       if (!await standingFor(tx, workspace.id, standingInput)) refuse("recipient_policy");
       // The bearer check can itself wait on a session lock (cloud#6603
       // 0592d777c): read the clock again and re-check expiry (and the rest of
       // the locked state) right before consuming.
       const late = freshRefusal(state, { actions: [action!], tier: approval!.tier, policy,
         recipientAgentId: input.recipientAgentId, nowMs: deps.now().getTime() });
-      if (late) refuse(late);
+      if (late) refuse(late, "late_state");
       // The acting agent's own authority again, at the time read by this final check: an explicit grant that
       // expired, or an ask-first change, while the bearer check waited decides the answer too.
       const actingLate = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
@@ -2089,13 +2489,17 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
         workspaceId: workspace.id, event: "approval.redeemed", actorUserId: input.callerUserId,
         authMethod: input.authMethod, ownerUserId: approval!.owner_user_id, grantId: grant!.id,
         approvalId: input.approvalId, recipientAgentId: input.recipientAgentId,
-        data: { action: input.action, consumed: singleUse, conditions: checkedConditions,
+        data: { action: input.action, consumed: singleUse, conditions: checkedConditions, ...checked,
+          environment: approvalEnvironment(approval!.environment),
           // Who minted the approval: a delegated (Tier D) approval is traceable to its grant and delegate.
           tier: approval!.tier, minter: { grant_id: grant!.id, delegate_agent_id: grant!.delegate_agent_id,
-            owner_id: grant!.owner_user_id, ...(grant!.trust_rule_id ? { binding_id: grant!.trust_rule_id } : {}) } },
+            owner_id: grant!.owner_user_id, ...(grant!.trust_rule_id ? { binding_id: grant!.trust_rule_id } : {}) },
+          ...(approverClaim(grant!) ? { approver: approverClaim(grant!) } : {}) },
       });
     });
-    return { ok: true, consumed: singleUse };
+    const approver = approverClaim(grant!);
+    return { ok: true, consumed: singleUse, environment: approvalEnvironment(approval!.environment),
+      ...(approver ? { approver } : {}), ...checked };
   } catch (error) {
     const reason: ReasonCode = error instanceof ConditionUnmet ? "condition_unmet"
       : error instanceof Refusal ? error.reason : "unavailable";
@@ -2121,8 +2525,10 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
       data: { action: input.action, ...(unmet ? { unmet } : {}) },
     }).catch((auditError: unknown) => logAuditWriteFailed("redeem", auditError, { workspaceId: workspace.id,
       approvalId: input.approvalId, grantId: context.grantId ?? null, event: "redeem.refused", reason }));
-    logRefused("redeem", { workspaceId: workspace.id, reason });
-    return unmet ? { ok: false, reason, unmet } : { ok: false, reason };
+    logRefused("redeem", { workspaceId: workspace.id, reason, ...refusalStep(error) });
+    return { ok: false, reason, ...(reason === "wrong_environment"
+      ? { environment: context.environment, target_environment: input.targetEnvironment ?? issuingApprovalEnvironment() } : {}),
+      ...(unmet ? { unmet } : {}) };
   }
 }
 
@@ -2191,6 +2597,14 @@ export async function promptDelegates(deps: DelegationDeps, input: RecipientInpu
       return "unavailable" as const;
     });
     if (unbound) continue;
+    // A granted approver is offered only while it is the exact identity
+    // pinned: one that moved address keeps its agent id and binding, but its
+    // answer would be refused identity_mismatch at attestation.
+    const moved = await approverIdentityRefusal(deps, workspace, grant).catch((error: unknown) => {
+      logUnavailable("prompt_delegates", error, { workspaceId: workspace.id, grantId: grant.id });
+      return "unavailable" as const;
+    });
+    if (moved) continue;
     delegates.push({ agent_id: grant.delegate_agent_id, grant_id: grant.id });
   }
   return { delegates };
@@ -2788,7 +3202,9 @@ export async function materializeRuleGrant(database: Database, input: { workspac
   ownerUserId: string; delegateAgentId: string; delegateAgentName: string; trustPath: TrustPath; provenAt: Date;
   claimId?: string;
   /** Test hook: runs once the binding and grant locks are held. */
-  onLocked?: () => Promise<void> }): Promise<GrantRow | null> {
+  onLocked?: () => Promise<void>;
+  /** Test hook: runs after a first decision that covers nothing, before the grant locks. */
+  onUncovered?: () => Promise<void> }): Promise<GrantRow | null> {
   const { workspace } = input;
   const pair = [workspace.id, input.ownerUserId, input.delegateAgentId];
   const run = () => database.transaction(async (tx): Promise<GrantRow | null> => {
@@ -2796,10 +3212,44 @@ export async function materializeRuleGrant(database: Database, input: { workspac
     await lockOwnerBindings(tx, workspace.id, input.ownerUserId, "shared");
     if (!(await loadPolicy(tx, workspace.id, true)).delegation_enabled) return null;
     const state = await bindingState(tx, workspace.id, input.ownerUserId, "share");
-    const decision = decideFor(state, input.delegateAgentId, input.trustPath, new Date());
-    const shape = grantShape(decision);
-    if (!shape || (input.ruleId && shape.binding.id !== input.ruleId)) return null;
-    const rule = state.rows.find(row => row.id === shape.binding.id)!;
+    let decision = decideFor(state, input.delegateAgentId, input.trustPath, new Date());
+    let shape = grantShape(decision);
+    if (!shape) {
+      // Nothing covers the agent, yet it may still hold a system grant from
+      // before resolution changed (a worker whose spawn default now leaves it
+      // no usable action): that grant is retired with its approvals, so the
+      // binding no longer lists the agent as covered (Cloud, review of
+      // cloud#6676).
+      await input.onUncovered?.();
+      await lockGrantAndClaims(tx, workspace.id, input.ownerUserId, input.delegateAgentId);
+      const held = (await tx.query<{ id: string; trust_rule_id: string | null; expires_at: Date; trust_path: TrustPath | null }>(
+        `SELECT id, trust_rule_id, expires_at, trust_path FROM delegation_grants
+          WHERE workspace_id = $1 AND owner_user_id = $2 AND delegate_agent_id = $3 AND status = 'active' ORDER BY id`, pair,
+      )).rows;
+      // Decided again once those grants are locked (review of cloud#6681):
+      // every grant read here was committed before this time, and a binding
+      // only ever expires, so a grant another attest made after a restrictive
+      // binding lapsed is covered again here and is kept.
+      const at = new Date();
+      decision = decideFor(state, input.delegateAgentId, input.trustPath, at);
+      shape = grantShape(decision);
+      if (!shape) {
+        // Left alone: an owner-made grant; a lapsed one, which the expiry
+        // sweep ends without cancelling the owner approvals carried under it;
+        // and one standing on another chain, which its own chain check
+        // re-proves (review of relay-control#346).
+        const stale = held.filter(row => row.trust_rule_id && new Date(row.expires_at).getTime() > at.getTime() &&
+          (!row.trust_path || trustPathFingerprint(row.trust_path) === trustPathFingerprint(input.trustPath)));
+        if (stale.length) {
+          await revokeGrants(tx, { workspaceId: workspace.id, grantIds: stale.map(row => row.id), actorUserId: null,
+            reason: BINDING_CHANGED, authMethod: "system" });
+        }
+        return null;
+      }
+    }
+    const covered = shape;
+    if (input.ruleId && covered.binding.id !== input.ruleId) return null;
+    const rule = state.rows.find(row => row.id === covered.binding.id)!;
     await lockGrantAndClaims(tx, workspace.id, input.ownerUserId, input.delegateAgentId);
     if (input.claimId) {
       // A claim root: its claim is re-read under its lock (releaseClaim's order).

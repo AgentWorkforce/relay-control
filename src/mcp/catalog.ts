@@ -1,8 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import type { ProviderStatus } from "../providers/registry.js";
+import { PROVIDER_MANAGEMENT_PROFILE } from "./provider-management-profile.js";
 import { GROK_EVENT_TOOLS, GROK_ROUTINE_TOOLS } from "./grok-routine.js";
+import { SLASHY_INBOX_TOOLS } from "./slashy.js";
 import { AGENT_RULES_TOOLS } from "./agent-rules-tools.js";
 import { MCP_HISTORY_SCOPE } from "./oauth/protocol.js";
+import { PERSON_APPROVALS_PER_WINDOW, WEB_SESSION_APPROVALS_PER_WINDOW } from "../auth/web-session-limits.js";
 
 /**
  * The shared-sessions MCP tool catalog, ported from Cloud's
@@ -19,6 +23,7 @@ const TOOL_TITLE_WORDS: Readonly<Record<string, string>> = {
   api: "API",
   capy: "Capy",
   grok: "Grok",
+  slashy: "Slashy",
   mcp: "MCP",
   relay: "Relay",
   replicas: "Replicas",
@@ -44,17 +49,18 @@ export function ensureToolTitles(server: McpServer): void {
 
 export const RELAY_TOOLS = ["list_relay_agents", "get_relay_agent_card", "set_relay_agent_card", "send_relay_message", "get_relay_message_status", "read_relay_conversation", "join_relay", "leave_relay",
   "relay_status", "check_relay_inbox", "list_relay_channels", "subscribe_relay_channel", "unsubscribe_relay_channel",
-  "post_relay_channel", "read_relay_channel", "request_owner_approval", "get_owner_approval_request"] as const;
+  "post_relay_channel", "read_relay_channel", "become_workspace_leader", "leave_workspace_leader", "request_owner_approval", "get_owner_approval_request", "redeem_owner_approval", "ask_owner_question", "get_owner_question", "cancel_owner_request", "resolve_owner_request", "file_task_escalation"] as const;
 /**
  * One-tap Tier O approval requests ask the caller's own person. A workspace
  * agent identity token has none, so it is not offered them (as Cloud,
  * cloud#6704 c2ddd8ed).
  */
-export const APPROVAL_REQUEST_TOOLS: readonly string[] = ["request_owner_approval", "get_owner_approval_request"];
-const AGENT_IDENTITY_RELAY_TOOLS: readonly string[] = RELAY_TOOLS.filter(tool => !APPROVAL_REQUEST_TOOLS.includes(tool));
+export const APPROVAL_REQUEST_TOOLS: readonly string[] = ["request_owner_approval", "get_owner_approval_request", "redeem_owner_approval"];
+const PERSON_ONLY_RELAY_TOOLS = [...APPROVAL_REQUEST_TOOLS, "cancel_owner_request", "resolve_owner_request", "file_task_escalation"];
+const AGENT_IDENTITY_RELAY_TOOLS: readonly string[] = RELAY_TOOLS.filter(tool => !PERSON_ONLY_RELAY_TOOLS.includes(tool));
 /** Directory reads do not act as the managed chat, so they survive a missing synced Desktop identity. */
 const RELAY_DIRECTORY_TOOLS = ["list_relay_agents", "get_relay_agent_card"] as const;
-const RELAY_SPAWN_TOOLS = ["list_relay_spawn_targets", "spawn_relay_agent", "get_relay_spawn_status", "release_relay_agent"] as const;
+const RELAY_SPAWN_TOOLS = ["list_relay_spawn_targets", "spawn_relay_agent", "get_relay_spawn_status", "release_relay_agent", "create_relay_task", "list_relay_tasks", "update_relay_task", "spawn_relay_task_agent"] as const;
 const AMP_TOOLS = ["list_amp_threads", "bind_amp_thread", "unbind_amp_thread"] as const;
 const WEBHOOK_INBOX_TOOLS = ["link_webhook_inbox", "unlink_webhook_inbox"] as const;
 const FACTORY_TOOLS = ["list_factory_sessions", "bind_factory_session", "unbind_factory_session"] as const;
@@ -64,36 +70,50 @@ const CAPY_BINDING_TOOLS = ["bind_capy_thread", "unbind_capy_thread"] as const;
 const CAPY_SPAWN_TOOLS = ["list_capy_projects", "spawn_capy_thread", "get_capy_thread_spawn"] as const;
 export const SHARED_SESSION_READ_TOOLS = ["open_shared_sessions", "search_shared_sessions", "get_shared_session",
   "get_shared_session_context", "list_session_timings", "list_session_summaries", "get_session_summary"] as const;
+export const SESSION_SHARE_TOOLS = ["create_share", "list_shares", "revoke_share", "open_share"] as const;
 /** Read-only proxies for the read API's /v1/relayfacts routes (relayfacts.ts). */
 export const RELAYFACTS_TOOLS = ["relayfacts_list", "relayfacts_get"] as const;
 const SCREEN_TOOLS = ["show_ui", "show_ui_guide"] as const;
-const EVENT_TOOLS = ["get_event", "get_recent_events",
-  "connect_muse_polling", "disconnect_muse_polling",
-  "answer_reply_question", "relay_events_status", "use_relay_identity"] as const;
+const EVENT_TOOLS = ["get_event", "get_recent_events", "relay_events_status", "answer_reply_question",
+  "use_relay_identity", "list_relay_identities", "release_relay_identity"] as const;
 const INBOX_APP_TOOLS = ["relay_inbox", "relay_inbox_tab", "relay_inbox_refresh", "relay_inbox_conversation"] as const;
 const EVENTS_SETTINGS_TOOLS = ["settings.read", "settings.update"] as const;
-const CONNECT_TOOLS = ["create_connect", "host_connect_agent", "join_connect", "connect_send", "connect_inbox", "connect_status",
-  "extend_connect", "create_connect_observer", "list_connect_observers", "revoke_connect_observer", "end_connect"] as const;
+const CONNECT_TOOLS = ["create_connect", "join_connect", "recover_connect", "connect_send", "connect_inbox", "connect_status", "leave_connect", "remove_connect_guest", "extend_connect", "connect_opt_out", "end_connect"] as const;
+export const OWNER_INBOX_REVIEW_TOOLS = ["list_owner_requests", "get_owner_request", "approve_owner_request", "deny_owner_request", "answer_owner_question"] as const;
 export const CAPABILITY_DISCOVERY_TOOL = "describe_capabilities";
+/** A Claude Code on the web session approving its own device sign-in (Cloud #6898/#6902). */
+export const DEVICE_APPROVAL_TOOL = "approve_relay_device";
+export const DEVICE_APPROVAL_TOOLS = [DEVICE_APPROVAL_TOOL] as const;
+/**
+ * Kill switch for approve_relay_device, as in Cloud: MCP_DEVICE_APPROVAL=off
+ * (or false, 0, disabled) refuses every call, which then falls back to the
+ * approval page; the tool stays registered and describe_capabilities reports
+ * it restricted. Read on every request; on by default.
+ */
+export function deviceApprovalEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  const value = env.MCP_DEVICE_APPROVAL?.trim().toLowerCase();
+  return !(value === "off" || value === "false" || value === "0" || value === "disabled");
+}
 /** Who may read one session, managed in relaygate (session-access.ts). */
 export const SESSION_ACCESS_TOOLS = ["get_session_access", "set_session_access", "reset_session_access",
   "get_session_access_history"] as const;
 
 export type ToolGroupId =
-  | "shared_session_reads" | "team_activity" | "relayfacts" | "relay_messaging" | "hosted_launch" | "replicas" | "amp" | "factory" | "webhook_inbox" | "capy_binding"
-  | "customer_support" | "capy_launch" | "connect" | "events" | "grok_routines" | "grok_events" | "agent_rules" | "relay_inbox_app" | "screens" | "events_settings"
-  | "session_access" | "capability_discovery";
+  | "shared_session_reads" | "session_shares" | "team_activity" | "relayfacts" | "relay_messaging" | "hosted_launch" | "replicas" | "amp" | "factory" | "webhook_inbox" | "capy_binding"
+  | "customer_support" | "capy_launch" | "connect" | "events" | "grok_routines" | "grok_events" | "agent_rules" | "slashy_inbox" | "relay_inbox_app" | "screens" | "events_settings"
+  | "session_access" | "device_approval" | "owner_inbox_review" | "capability_discovery";
 
 type GroupDefinition = {
   title: string;
   tools: readonly string[];
-  /** Cloud serves the group only on its relay-events endpoint, which self-host does not run. */
+  /** The shared sessions facade does not register this group. */
   relayEventsOnly?: boolean;
 };
 
 /** Every group, in the order describe_capabilities reports them (Cloud's order). */
 export const TOOL_GROUPS: Readonly<Record<ToolGroupId, GroupDefinition>> = {
   shared_session_reads: { title: "Shared session search and transcripts", tools: SHARED_SESSION_READ_TOOLS },
+  session_shares: { title: "One-session share links", tools: SESSION_SHARE_TOOLS },
   team_activity: { title: "Workspace team activity", tools: ["list_team_activity"] },
   relayfacts: { title: "Relayfacts topics", tools: RELAYFACTS_TOOLS },
   relay_messaging: { title: "Relay messaging and channels", tools: RELAY_TOOLS },
@@ -111,17 +131,26 @@ export const TOOL_GROUPS: Readonly<Record<ToolGroupId, GroupDefinition>> = {
   // SELFHOST_GROK_ROUTINES_CLOUD_COPY: the event reads Cloud's copied routine prompt calls.
   grok_events: { title: "Grok Bot routine events (Cloud copy)", tools: GROK_EVENT_TOOLS },
   agent_rules: { title: "Agent Relay operating rules", tools: AGENT_RULES_TOOLS },
+  slashy_inbox: { title: "Slashy inbox reminder", tools: SLASHY_INBOX_TOOLS },
   relay_inbox_app: { title: "Relay inbox app", tools: INBOX_APP_TOOLS, relayEventsOnly: true },
   screens: { title: "Live screens (show_ui)", tools: SCREEN_TOOLS },
   events_settings: { title: "Event handling settings", tools: EVENTS_SETTINGS_TOOLS, relayEventsOnly: true },
   session_access: { title: "Session access management", tools: SESSION_ACCESS_TOOLS },
+  device_approval: { title: "Agent Relay device sign-in approval (Claude Code on the web)", tools: DEVICE_APPROVAL_TOOLS },
+  owner_inbox_review: { title: "Private owner inbox review", tools: OWNER_INBOX_REVIEW_TOOLS },
   capability_discovery: { title: "Capability discovery", tools: [CAPABILITY_DISCOVERY_TOOL] },
 };
 
 export type ToolPlanEntry = { group: ToolGroupId; tools: readonly string[] };
 
+function enabledRelayTools(tools: readonly string[]): readonly string[] {
+  return workspaceLeaderSelfEnabled() ? tools : tools.filter(tool => tool !== "become_workspace_leader" && tool !== "leave_workspace_leader");
+}
+
 /** The self-host shared-sessions plan, in registration order. */
-export function planToolGroups(options: { amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean } = {}): ToolPlanEntry[] {
+export function planToolGroups(options: { providerManagement?: boolean; amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; connect?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; sessionShares?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean;
+  /** An OAuth connection whose request named a valid Claude Code on the web session (X-Agent-Relay-Web-Session). */
+  deviceApproval?: boolean; ownerInboxReview?: boolean } = {}): ToolPlanEntry[] {
   // A staff read grant (docs/staff-read-grants.md) reaches the shared-session
   // reads and capability discovery only, whatever else the server enables.
   if (options.staffReadGrant) {
@@ -130,29 +159,39 @@ export function planToolGroups(options: { amp?: boolean; factory?: boolean; repl
   // A workspace agent identity token (docs/identity.md) reaches Relay
   // messaging and capability discovery only, whatever else the server enables.
   if (options.agentIdentity) {
-    return [{ group: "relay_messaging", tools: AGENT_IDENTITY_RELAY_TOOLS }, { group: "capability_discovery", tools: TOOL_GROUPS.capability_discovery.tools }];
+    return [{ group: "relay_messaging", tools: enabledRelayTools(AGENT_IDENTITY_RELAY_TOOLS) }, { group: "capability_discovery", tools: TOOL_GROUPS.capability_discovery.tools }];
   }
   const groups: ToolGroupId[] = ["shared_session_reads", "team_activity", "relayfacts", "relay_messaging", "customer_support"];
+  if (options.sessionShares) groups.push("session_shares");
   // Launch tools exist only when SELFHOST_FEATURES selects launch; role and
   // connection kind are checked on every call.
   if (options.launch) groups.push("hosted_launch");
+  if (options.connect) groups.push("connect");
   // Amp tools exist only when SELFHOST_AMP_ENABLED is on.
-  if (options.amp) groups.push("amp");
+  if (options.providerManagement && options.amp) groups.push("amp");
   // Factory tools exist only when SELFHOST_FACTORY_ENABLED is on.
-  if (options.factory) groups.push("factory");
+  if (options.providerManagement && options.factory) groups.push("factory");
   // Replicas tools exist only when SELFHOST_REPLICAS_ENABLED is on.
-  if (options.replicas) groups.push("replicas");
+  if (options.providerManagement && options.replicas) groups.push("replicas");
   // Webhook inbox links exist only while the events_shim feature is selected.
   if (options.webhookInbox) groups.push("webhook_inbox");
-  if (options.capyPermits) groups.push("capy_binding");
+  if (options.providerManagement && options.capyPermits) groups.push("capy_binding");
   if (options.grokRoutines) groups.push("grok_routines");
   if (options.grokRoutines && options.grokEvents) groups.push("grok_events");
   if (options.agentRules) groups.push("agent_rules");
+  // A Slashy OAuth connection gets its one-call inbox reminder setup.
+  if (options.slashy) groups.push("slashy_inbox");
   // Session access tools exist only where the read API is relaygate and the
   // connection is a person's own session (src/sessions/access.ts).
   if (options.sessionAccess) groups.push("session_access");
+  // Only an OAuth connection from a Claude Code on the web session: other
+  // clients can never use it and should not see a device-approval tool.
+  // Registered even while the kill switch is off, so a cached client gets the
+  // handler's disabled refusal rather than an unknown-tool error.
+  if (options.deviceApproval) groups.push("device_approval");
+  if (options.ownerInboxReview) groups.push("owner_inbox_review");
   groups.push("capability_discovery");
-  return groups.map(group => ({ group, tools: TOOL_GROUPS[group].tools }));
+  return groups.map(group => ({ group, tools: group === "relay_messaging" ? enabledRelayTools(TOOL_GROUPS[group].tools) : TOOL_GROUPS[group].tools }));
 }
 
 export type ToolPlanRegistrars = { [G in ToolGroupId]?: (entry: ToolPlanEntry) => void };
@@ -189,7 +228,7 @@ const AUTH_MODE_LABELS: Readonly<Record<McpAuthMode, string>> = {
   agent_identity: "workspace agent identity token (Relay messaging only, as one named agent)",
 };
 
-export type WorkspaceRole = "owner" | "admin" | "member" | "none" | null;
+export type WorkspaceRole = "owner" | "admin" | "member" | "guest" | "none" | null;
 
 export type CapabilityGroup = {
   id: ToolGroupId;
@@ -200,6 +239,7 @@ export type CapabilityGroup = {
   restricted_tools?: Array<{ name: string; reason: string }>;
   reason?: string;
   how_to_enable?: string;
+  other_endpoint?: string;
   call_requirements?: string;
 };
 
@@ -218,9 +258,8 @@ export type CapabilityReport = {
 
 /**
  * What this connection can use and, for everything else, why not. Derived
- * from the same plan the server registered. Cloud's report also names its
- * relay-events endpoint (`other_endpoint`); self-host does not serve one, so
- * the field is omitted. `can_launch` is true only when the launch feature is
+ * from the same plan the server registered. The separate ChatGPT Events
+ * endpoint is listed when enabled. `can_launch` is true only when the launch feature is
  * selected and the consenting person's role read at
  * admission is owner or admin; each launch call checks again.
  */
@@ -230,18 +269,28 @@ export function describeCapabilities(input: {
   scopes: readonly string[];
   workspaceId: string;
   role: WorkspaceRole;
+  providerManagement?: boolean;
   amp?: boolean;
   factory?: boolean;
   replicas?: boolean;
   webhookInbox?: boolean;
   launch?: boolean;
+  connect?: boolean;
   capyPermits?: boolean;
   customerSupport?: boolean;
   grokRoutines?: boolean;
   grokEvents?: boolean;
+  chatEventsEndpoint?: string;
   agentRules?: boolean;
+  /** An OAuth connection classified as Slashy (context.slashy). */
+  slashy?: boolean;
+  /** The request named a valid Claude Code on the web session (context.webSessionId). */
+  webSession?: boolean;
   /** Whether this connection was given the session access tools (see planToolGroups). */
   sessionAccess?: boolean;
+  sessionShares?: boolean;
+  /** The owner's explicit read-only inbox consent for this OAuth connection. */
+  ownerInboxReview?: boolean;
   /** Whether a managed native call resolves to its synced Desktop identity. */
   nativeAuthorityAvailable?: boolean;
   /** Safe reason and remedy when the managed native identity cannot be used. */
@@ -251,9 +300,12 @@ export function describeCapabilities(input: {
 }): CapabilityReport {
   const launchRole = input.role === "owner" || input.role === "admin";
   const canLaunch = Boolean(input.launch) && launchRole;
-  const planned = new Map(planToolGroups({ amp: input.amp, factory: input.factory, replicas: input.replicas, webhookInbox: input.webhookInbox, launch: input.launch,
-    capyPermits: input.capyPermits && input.authMode === "oauth", grokRoutines: input.grokRoutines, grokEvents: input.grokEvents, agentRules: input.agentRules, sessionAccess: input.sessionAccess,
-    staffReadGrant: input.authMode === "staff_read_grant", agentIdentity: input.authMode === "agent_identity" })
+  const planned = new Map(planToolGroups({ providerManagement: input.providerManagement, amp: input.amp, factory: input.factory, replicas: input.replicas, webhookInbox: input.webhookInbox, launch: input.launch, connect: input.connect,
+    capyPermits: input.capyPermits && input.authMode === "oauth", grokRoutines: input.grokRoutines, grokEvents: input.grokEvents, agentRules: input.agentRules, sessionAccess: input.sessionAccess, sessionShares: input.sessionShares,
+    staffReadGrant: input.authMode === "staff_read_grant", agentIdentity: input.authMode === "agent_identity",
+    slashy: input.slashy && input.authMode === "oauth",
+    deviceApproval: input.authMode === "oauth" && Boolean(input.webSession),
+    ownerInboxReview: input.authMode === "oauth" && input.ownerInboxReview })
     .map(item => [item.group, item]));
   const groups = (Object.keys(TOOL_GROUPS) as ToolGroupId[]).map((id): CapabilityGroup => {
     const definition = TOOL_GROUPS[id];
@@ -272,6 +324,12 @@ export function describeCapabilities(input: {
         reason: "This connection is a workspace agent identity token: Relay messaging as one named agent and capability discovery, nothing else.",
         how_to_enable: "Use a person's Agent Relay sign-in for these tools." };
     }
+    if (!input.providerManagement && ((id === "amp" && input.amp) || (id === "factory" && input.factory) ||
+        (id === "replicas" && input.replicas) || (id === "capy_binding" && input.capyPermits && input.authMode === "oauth"))) {
+      return { ...base, status: "unavailable", tools: [...definition.tools],
+        reason: "This connection uses the standard tool list.",
+        how_to_enable: `Reconnect using ${input.endpointUrl}?${PROVIDER_MANAGEMENT_PROFILE}. Workspace permissions still apply.` };
+    }
     if (id === "customer_support" && !input.customerSupport) return { ...base, status: "unavailable", tools: [...definition.tools],
       reason: "The customer support backend is not configured on this installation.",
       how_to_enable: "Configure SELFHOST_CUSTOMER_SUPPORT_URL and SELFHOST_CUSTOMER_SUPPORT_TOKEN for the support service." };
@@ -284,12 +342,13 @@ export function describeCapabilities(input: {
     }
     if (item && id === "hosted_launch" && !launchRole) {
       return { ...base, status: "restricted", tools: [...item.tools],
-        reason: LAUNCH_ROLE_REFUSAL,
+        reason: LAUNCH_ROLE_REFUSAL + " Members can still create, list and update tasks.",
         how_to_enable: "Ask a workspace owner to make you an owner or admin." };
     }
-    if (item && id === "replicas" && !launchRole) {
+    if (item && (id === "amp" || id === "factory" || id === "replicas") && !launchRole) {
+      const provider = id === "amp" ? "Amp" : id === "factory" ? "Factory" : "Replicas";
       return { ...base, status: "restricted", tools: [...item.tools],
-        reason: "Only current workspace owners and admins with a person connection can manage Replicas.",
+        reason: `Only current workspace owners and admins with a person connection can manage ${provider}.`,
         how_to_enable: "Ask a workspace owner to make you an owner or admin." };
     }
     if (item && id === "webhook_inbox" && !launchRole) {
@@ -297,6 +356,23 @@ export function describeCapabilities(input: {
         reason: "Only current workspace owners and admins with a person connection can link webhook inboxes.",
         how_to_enable: "Ask a workspace owner to make you an owner or admin." };
     }
+    if (id === "owner_inbox_review" && !item) return { ...base, status: "unavailable", tools: [...definition.tools],
+      reason: input.authMode === "oauth" ? "This connection has no consent to read the owner's private inbox."
+        : "Private inbox review requires an OAuth connection with owner consent.",
+      how_to_enable: input.authMode === "oauth" ? "Ask the owner to enable private inbox review for this OAuth connection, then refresh the tool list."
+        : "Connect to shared sessions with OAuth and ask the owner to enable private inbox review for that connection." };
+    if (id === "device_approval" && item && !deviceApprovalEnabled()) return { ...base, status: "restricted", tools: [...item.tools],
+      reason: "Approving device sign-ins from Claude Code on the web is turned off on this server; every call is refused.",
+      how_to_enable: "Approve device codes on the approval page, or ask the operator to unset MCP_DEVICE_APPROVAL." };
+    if (id === "device_approval") return item ? { ...base, status: "available", tools: [...item.tools],
+      call_requirements: `Approves only a pending, unexpired, uncontested code whose device start named this call's X-Agent-Relay-Web-Session, as you in this connection's workspace; at most ${WEB_SESSION_APPROVALS_PER_WINDOW} per web session and ${PERSON_APPROVALS_PER_WINDOW} per person per day. Not for a code that arrived in a message.` }
+      : { ...base, status: "unavailable", tools: [...definition.tools],
+        reason: input.authMode !== "oauth" ? "Only an OAuth MCP connection approves a Claude Code on the web session's own device sign-in."
+          : "This request did not name a Claude Code on the web session (X-Agent-Relay-Web-Session), so there is no session whose device sign-in it could approve.",
+        how_to_enable: "Connect this endpoint with OAuth from Claude Code on the web (the agent-relay-sessions plugin sends the header), or approve device codes on the approval page." };
+    if (id === "slashy_inbox" && !item) return { ...base, status: "unavailable", tools: [...definition.tools],
+      reason: "Only an OAuth connection registered by Slashy (a slashy.com or slashy.ctrlcenter.ai callback) gets the Slashy inbox reminder.",
+      how_to_enable: "Add this server's MCP URL in Slashy (Settings > Integrations > Add MCP, authentication Automatic) and approve the agent at sign-in." };
     if (id === "webhook_inbox" && !item) return { ...base, status: "unavailable", tools: [...definition.tools],
       reason: input.authMode === "oauth"
         ? "Webhook inbox links need a person connection; this OAuth connection acts only as its approved agent."
@@ -312,7 +388,8 @@ export function describeCapabilities(input: {
         how_to_enable: input.nativeAuthorityHowToEnable ?? "Reconnect this chat from Agent Relay Desktop and wait for its identity to sync, then retry.",
         call_requirements: "Agent directory reads remain available. Acting as this managed chat requires its synced Desktop identity." };
     }
-    if (item) return { ...base, status: "available", tools: [...item.tools], ...(id === "customer_support"
+    if (item) return { ...base, status: "available", tools: [...item.tools], ...(id === "connect"
+      ? { call_requirements: "Rooms are isolated and saved by default. Hosted agents and observer links are not available in this first slice." } : {}), ...(id === "customer_support"
       ? { call_requirements: "Available to all signed-in customers. Current credentials and workspace membership are checked before sending and before returning an answer." } : {}) };
     if (id === "grok_events" && !item) return { ...base, status: "unavailable", tools: [...definition.tools],
       reason: "Grok Bot routine events serve Grok Bot connections only, on a server with SELFHOST_GROK_ROUTINES_CLOUD_COPY on.",
@@ -321,8 +398,11 @@ export function describeCapabilities(input: {
       reason: "Webhook wake-ups require a Grok Bot OAuth connection on this self-hosted server.",
       how_to_enable: "Connect Grok Bot to this server's /cloud/api/v1/mcp/shared-sessions endpoint, then call connect_grok_bot_routine." };
     if (id === "events") return { ...base, status: "unavailable", tools: [...definition.tools],
-      reason: "The MCP Events endpoint is not available here. Self-hosted Grok Bot webhook wake-ups use the grok_routines group on this connection.",
-      how_to_enable: "Use connect_grok_bot_routine from a Grok Bot OAuth connection to this server's /cloud/api/v1/mcp/shared-sessions endpoint." };
+      ...(input.chatEventsEndpoint ? { other_endpoint: input.chatEventsEndpoint } : {}),
+      reason: "ChatGPT Relay Events uses a separate OAuth resource.",
+      how_to_enable: input.chatEventsEndpoint
+        ? "Connect from ChatGPT to the Events endpoint with relay:events."
+        : "Ask the operator to enable SELFHOST_MCP_EVENTS, then connect from ChatGPT with relay:events." };
     if (id === "replicas") return { ...base, status: "unavailable", tools: [...definition.tools],
       reason: "Replicas agents are not enabled on this self-hosted installation.",
       how_to_enable: "An operator sets SELFHOST_REPLICAS_ENABLED=true and an owner or admin connects Replicas in Settings → Connections." };
@@ -336,14 +416,12 @@ export function describeCapabilities(input: {
         ? "Session access management needs your own Agent Relay sign-in; an OAuth connection cannot use it."
         : "Session access management needs relaygate's sessions listener as this installation's session read API, and your own exchanged Agent Relay sign-in.",
       how_to_enable: "An operator points the session read API URL at relaygate's sessions listener, makes read token mints carry the reader kind (SESSION_READ_MINT_INCLUDE_READER_KIND=true, or unset with SELFHOST_RELAYGATE_PUBLIC_URL set) and sets SESSION_READ_API_MCP_READS=true; then connect with your own Agent Relay sign-in. relaygate still decides who is a session access administrator." };
-    if (id === "connect") {
-      // Connect rooms have no self-host implementation yet. The hosted edition
-      // serves them; a public hosted invite is joined from Agent Relay Desktop,
-      // which never goes through this server.
-      return { ...base, status: "unavailable", tools: [...definition.tools],
-        reason: "Relay Connect rooms are not available on this self-hosted installation.",
-        how_to_enable: "There is no setting for this on the self-hosted server. Joining a public hosted Connect invite from Agent Relay Desktop is separate and does not use this server." };
-    }
+    if (id === "session_shares") return { ...base, status: "unavailable", tools: [...definition.tools],
+      reason: "One-session sharing is disabled here or this connection lacks session history read permission.",
+      how_to_enable: "An operator sets SESSION_SHARES_ENABLED=true and configures the owner-scoped session read API; connect with a personal history-readable sign-in or an OAuth grant with relay:history." };
+    if (id === "connect" && !input.connect) return { ...base, status: "unavailable", tools: [...definition.tools],
+      reason: "Relay Connect is off on this installation.",
+      how_to_enable: "An operator adds connect to SELFHOST_FEATURES (chart selectedFeatures)." };
     return { ...base, status: "unavailable", tools: [...definition.tools],
       reason: `${definition.title} are not part of the self-hosted Agent Relay edition.`,
       how_to_enable: "Use the hosted Agent Relay Cloud for these tools." };

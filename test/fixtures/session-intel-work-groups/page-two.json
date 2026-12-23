@@ -1,0 +1,116 @@
+{
+  "contract": "session-intel-work-groups/1",
+  "workspace": "example-workspace",
+  "snapshotId": "example-snapshot",
+  "asOf": "2000-01-01T00:01:00Z",
+  "groups": [
+    {
+      "id": "suggested.example-anchor",
+      "kind": "suggested",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "eventId": "example-inference",
+          "kind": "inference",
+          "observedAt": "1999-12-01T00:00:00Z"
+        }
+      ],
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "pending",
+          "role": "unknown",
+          "displayName": "Example contributor",
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-inference",
+              "kind": "inference",
+              "observedAt": "1999-12-01T00:00:00Z"
+            }
+          ]
+        }
+      ],
+      "edges": [],
+      "pullRequests": [],
+      "ownerSessions": [],
+      "state": "completed",
+      "summary": "Document export behavior",
+      "decisions": [
+        {
+          "id": "example-request",
+          "owner": "example-reviewer",
+          "action": "Review proposed change",
+          "status": "reopened",
+          "resolution": null,
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-request",
+              "kind": "request",
+              "observedAt": "1999-12-01T00:00:00Z"
+            },
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-resolved",
+              "kind": "resolved",
+              "observedAt": "1999-12-02T00:00:00Z"
+            },
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-reopened",
+              "kind": "reopened",
+              "observedAt": "1999-12-03T00:00:00Z"
+            }
+          ]
+        }
+      ],
+      "outcome": {
+        "state": "succeeded",
+        "reason": "Review finished",
+        "evidence": [
+          {
+            "session": {
+              "source": "synthetic",
+              "sessionId": "example-a"
+            },
+            "eventId": "example-terminal",
+            "kind": "terminal",
+            "observedAt": "1999-12-01T00:00:00Z"
+          }
+        ]
+      }
+    }
+  ],
+  "nextCursor": null,
+  "sourceCoverage": [
+    {
+      "source": "synthetic",
+      "status": "partial",
+      "through": "2000-01-01T00:01:00Z"
+    }
+  ]
+}
