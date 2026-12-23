@@ -551,6 +551,41 @@ test("oidc: the admin email signs in as owner through the full code + PKCE flow"
   assert.equal(google.headers.get("location"), `/login?next=${encodeURIComponent("/cloud/api/v1/cli/login")}`);
 });
 
+test("workload confirmation keeps the original password and email time across waits and provisioning", async t => {
+  const ctx = await setup(t, { multi: true });
+  let now = Date.now();
+  const delayed: typeof ctx.database = Object.create(ctx.database);
+  delayed.transaction = run => {
+    now += 301_000; // Waiting to enter a transaction must not refresh the sign-in.
+    return ctx.database.transaction(run);
+  };
+  const times: Array<number | undefined> = [];
+  const store = new IdentityStore(delayed, KEYRING, {
+    inviteTtlMs: ctx.identityConfig.inviteTtlMs,
+    autoJoinDomains: [],
+    tenancy: ctx.identityConfig.tenancy,
+    now: () => now,
+    provisioner: {
+      async create() {
+        now += 301_000;
+        return { id: "rw_delayed", apiKey: "rk_delayed" };
+      },
+      async remove() {},
+    },
+    issueSession(tx, session) {
+      times.push(session.browserAuthenticatedAt?.getTime());
+      return ctx.store.issueBrowserSession(tx, session);
+    },
+  });
+  const first = now;
+  const account = { email: "delayed@elsewhere.test", name: "Delayed", inviteTokenHash: null };
+  await store.signIn({ ...account, method: "email" });
+  assert.equal(now, first + 3 * 301_000); // Initial selection, provisioning and second selection.
+  const second = now;
+  await store.signIn({ ...account, method: "password" });
+  assert.deepEqual(times, [first, second]);
+});
+
 test("workload confirmation requests fresh OIDC auth and only records verified auth_time", async t => {
   const ctx = await setup(t);
   const now = Math.floor(Date.now() / 1000);
