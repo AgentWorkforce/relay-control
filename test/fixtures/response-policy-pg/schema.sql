@@ -1,0 +1,5 @@
+CREATE TABLE rp_grant(workspace text NOT NULL, grant_ref text NOT NULL, kind text NOT NULL CHECK(kind IN ('self-person','owned-agent')), subject text NOT NULL, generation text NOT NULL, closed boolean NOT NULL DEFAULT false, PRIMARY KEY(workspace,grant_ref));
+CREATE TABLE rp_binding(workspace text NOT NULL, grant_ref text NOT NULL, kind text NOT NULL, subject text NOT NULL, service text NOT NULL, person text NOT NULL, capability text NOT NULL, active boolean NOT NULL, PRIMARY KEY(workspace,grant_ref,kind,subject,service,person,capability), FOREIGN KEY(workspace,grant_ref) REFERENCES rp_grant);
+CREATE TABLE rp_closure(workspace text, service text, person text, kind text, subject text, operation_id text, grant_ref text NOT NULL, generation text NOT NULL, PRIMARY KEY(workspace,service,person,kind,subject,operation_id));
+CREATE TABLE rp_receipt(workspace text, receipt_key text, grant_ref text NOT NULL, generation text NOT NULL, digest text NOT NULL, PRIMARY KEY(workspace,receipt_key));
+CREATE TABLE rp_outbox(workspace text, receipt_key text, PRIMARY KEY(workspace,receipt_key), FOREIGN KEY(workspace,receipt_key) REFERENCES rp_receipt);

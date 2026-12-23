@@ -121,3 +121,17 @@ test("get_shared_session groups twins and counts returned rows in events_returne
   assert.equal(value.page_overview.events_returned, 2);
   assert.deepEqual(value.events[0].also_recorded_as.map((twin: any) => twin.event_id).sort(), ["h1", "t1"]);
 });
+
+
+test("agent search preserves reason-only incomplete metadata and rejects malformed indicators", async t => {
+  let incomplete: unknown = { reason: "session_partial", sessions: ["excluded-private-session"], count: 9 };
+  const f = await fixture(t, () => ({ sessions: [], nextCursor: null, incomplete }));
+  const value = data(await call(f.client, "search_shared_sessions", { agent: "builder" }));
+  assert.deepEqual(value.incomplete, { reason: "session_partial" });
+  assert.ok(!JSON.stringify(value).includes("excluded-private-session"));
+  incomplete = { reason: "unknown-private-reason" };
+  const failed = await call(f.client, "search_shared_sessions", { agent: "builder" });
+  assert.equal(failed.isError, true);
+  assert.equal(failed.structuredContent, undefined);
+  assert.ok(!JSON.stringify(failed).includes("unknown-private-reason"));
+});

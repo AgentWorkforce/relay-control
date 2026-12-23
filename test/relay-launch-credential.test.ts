@@ -8,6 +8,7 @@ import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { NO_FEATURES } from "../src/features.js";
 import { relayLaunchCredentials } from "../src/mcp/relay-launch-credentials.js";
+import { relayHostedCredentials } from "../src/mcp/relay-hosted-credentials.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
@@ -132,7 +133,7 @@ async function setup(t: TestContext, options: { gate?: boolean } = {}) {
     `INSERT INTO fleet_node_owners (id, workspace_id, organization_id, relaycast_workspace_id, node_id, node_name, user_id)
      VALUES ($1, $2, $3, 'rc-first', $4, $4, $5)`, [randomUUID(), workspaceId, orgId, nodeId, ownerId]);
 
-  return { world, database, credentials, issue, introspect, redeemedAt, audits, connect, claim,
+  return { post, world, database, credentials, issue, introspect, redeemedAt, audits, connect, claim,
     ownerId, orgId, workspaceId, otherWorkspaceId: other.body.id as string };
 }
 
@@ -292,4 +293,61 @@ test("without SELFHOST_RELAYGATE_PUBLIC_URL a launch mints nothing and sh_lt_ is
   // Even a credential that exists is not honoured while the gate is off.
   const { token } = await env.issue();
   assert.deepEqual((await env.introspect({ token, aud: GATE })).body, { active: false, reason: "unknown" });
+});
+
+test("a launch or hosted credential of someone who left or became a guest is dead, and is deleted with the membership", async (t) => {
+  const env = await setup(t);
+  const hosted = relayHostedCredentials(env.database);
+  const launcher = env.ownerId;
+  const issueHosted = () => hosted.issue({ workspaceId: env.workspaceId, organizationId: env.orgId, userId: launcher, agentName: "chat-1", client: "chatgpt" });
+  const setRole = (role: string) => env.database.query("UPDATE organization_memberships SET role = $1 WHERE user_id = $2", [role, launcher]);
+
+  // Straight in the database: even a credential the membership change missed is refused.
+  const missed = await env.issue();
+  const missedHosted = await issueHosted();
+  await setRole("guest");
+  for (const token of [missed.token, missedHosted.token]) {
+    assert.deepEqual((await env.introspect({ token, aud: GATE })).body, { active: false, reason: "unknown" });
+  }
+  assert.equal((await env.redeemedAt(missed.spawnId)).redeemed_at, null);
+  assert.equal((await env.credentials.redeem(missed.token)).state, "unknown");
+  assert.equal((await hosted.redeem(missedHosted.token)).state, "unknown");
+  assert.equal(await env.credentials.sealedFor(missed.spawnId), null);
+  // A plain member keeps what they already launched.
+  await setRole("member");
+  assert.equal((await env.introspect({ token: missed.token, aud: GATE })).body.active, true);
+  assert.equal((await env.introspect({ token: missedHosted.token, aud: GATE })).body.active, true);
+
+  // Through the API: unused ones go with the membership, so rejoining does not bring them back.
+  await setRole("owner");
+  const unused = await env.issue("reviewer-2");
+  const unusedHosted = await issueHosted();
+  const second = await env.post(`/api/v1/organizations/${env.orgId}/memberships`, { email: "second@example.test", name: "Second", role: "owner" });
+  assert.equal(second.status, 200);
+  assert.equal((await env.post(`/api/v1/organizations/${env.orgId}/memberships`, { email: "owner@example.test", name: "Owner", role: "guest" })).status, 200);
+  assert.equal((await env.post(`/api/v1/organizations/${env.orgId}/memberships`, { email: "owner@example.test", name: "Owner", role: "admin" })).status, 200);
+  for (const token of [unused.token, unusedHosted.token]) {
+    assert.deepEqual((await env.introspect({ token, aud: GATE })).body, { active: false, reason: "unknown" });
+  }
+});
+
+test("the membership check answers each person's current role to relaygate only", async (t) => {
+  const env = await setup(t);
+  const PATH = "/internal/v1/auth/membership";
+  const ask = (members: unknown, token = INTROSPECT_SECRET, path = PATH) => env.post(path, { members }, token);
+  const nobody = randomUUID();
+  const org = env.orgId;
+  const answer = await ask([{ user: nobody, org }, { user: env.ownerId, org }, { user: env.ownerId.toUpperCase(), org: randomUUID() }]);
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.members.map((entry: { role: string | null }) => entry.role), [null, "owner", null]);
+  assert.equal(answer.body.members[0].user, nobody);
+  assert.deepEqual((await ask([{ user: env.ownerId, org: null }, { user: nobody, org: null }])).body.members.map((entry: { role: string | null }) => entry.role), ["owner", null]);
+  await env.database.query("UPDATE organization_memberships SET role = 'guest' WHERE user_id = $1", [env.ownerId]);
+  assert.equal((await ask([{ user: env.ownerId, org }])).body.members[0].role, "guest");
+
+  for (const bad of [undefined, [], [{ user: "x", org }], [{ user: nobody }], [null], Array.from({ length: 101 }, () => ({ user: nobody, org }))]) {
+    assert.equal((await ask(bad)).status, 400);
+  }
+  assert.equal((await ask([{ user: nobody, org }], "wrong-secret-wrong-secret-wrong-secret")).status, 401);
+  assert.equal((await ask([{ user: nobody, org }], INTROSPECT_SECRET, `/cloud${PATH}`)).status, 404);
 });

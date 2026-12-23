@@ -42,5 +42,6 @@ change that doesn't fit the project's direction.
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the
-Functional Source License 1.1, ALv2 Future License (FSL-1.1-ALv2; see LICENSE), the license of this repository.
+For contributions outside `ee/`, you agree that your contributions are licensed under the
+Business Source License 1.1 (BUSL-1.1; see LICENSE), the license of this repository.
+See [ee/LICENSE](ee/LICENSE) for the separate Enterprise terms.

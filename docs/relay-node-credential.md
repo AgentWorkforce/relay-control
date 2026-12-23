@@ -45,7 +45,9 @@ target `<token id> (relay-node: <nodeName>)`.
 
 To rotate: mint a successor for the same `nodeName`, place it on the node,
 restart the node, then `DELETE .../deployment-api-tokens/{oldTokenId}`.
-Revocation takes effect on the next broker request.
+Revocation takes effect on the next broker request, and ends an open node
+socket within about 30 seconds (close code 1008), or at the first check that
+succeeds if the database is failing.
 
 On a gate-only install a member's signed-in Agent Relay Desktop can also mint
 its own relay-node token, with no admin step: see
@@ -205,6 +207,14 @@ DELETE /api/v1/workspaces/{id}/relay-node/self-tokens/{tokenId}
   (another member's, an admin-minted one, another purpose) is
   `404 token_not_found`.
 
+A self-minted token works only while the person who minted it is a member.
+Removing them, or making them a guest, revokes it (audited `api_token.revoke`
+with `reason=member_removed`), and joining again does not restore it. That
+includes an owner or admin who minted from Desktop: use the admin route for a
+shared node. Tokens
+they minted through the admin route belong to the workspace and stay: revoke
+those yourself if the person held a copy.
+
 Who may call: only a redeemed Agent Relay Desktop session, that is a session
 whose row carries the Desktop host name (a Desktop sign-in with host consent,
 after its PKCE exchange, or a desktop-enrollment key exchange). Device-code
@@ -234,6 +244,7 @@ Caps, checked in one transaction:
 | 403 | `self_mint_disabled` | `SELFHOST_RELAY_NODE_SELF_MINT` is off |
 | 404 | `not_found` | Not a gate-only install |
 | 404 | `token_not_found` | DELETE of a token that is not the caller's own live relay-node token |
+| 403 | `forbidden` | The caller stopped being a member while the request was in flight |
 | 409 | `node_name_taken` | Another person holds a live relay-node token for this `nodeName` |
 | 409 | `too_many_tokens` | The caller already holds 3 live relay-node tokens |
 | 429 | `rate_limited` | More than 10 mints in an hour |

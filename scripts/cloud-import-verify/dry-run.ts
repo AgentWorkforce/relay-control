@@ -49,8 +49,13 @@ try {
   if (init.status !== 0) throw new Error(`initdb_failed${init.error ? `_${(init.error as NodeJS.ErrnoException).code}` : ""}`);
   const port = await unusedPort();
   const fd = openSync(log,"a",0o600);
+  // Each test resets the fully migrated target with one DROP SCHEMA ... CASCADE, which takes a
+  // lock per relation in a single transaction. The shared lock table holds about
+  // max_locks_per_transaction x (max_connections + background slots) entries; with
+  // max_connections=10 and the default of 64 the whole schema no longer fits, so raise it.
   postgres = spawn(pgBinary("postgres"), ["-D",data,"-h","127.0.0.1","-p",String(port),
     "-c","unix_socket_directories=", "-c","shared_buffers=16MB", "-c","max_connections=10",
+    "-c","max_locks_per_transaction=256",
     "-c","work_mem=1MB", "-c","maintenance_work_mem=8MB", "-c","max_parallel_workers=0",
     "-c","fsync=off", "-c","log_statement=none"], { stdio: ["ignore",fd,fd] });
   closeSync(fd);

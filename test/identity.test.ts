@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
-import { createServer, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { migrate } from "../src/migrations.js";
+import { loadPolicy } from "../src/delegation/service.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { loadIdentityConfig, type IdentityConfig } from "../src/identity/config.js";
 import { OidcClient, type FetchLike, type OidcError } from "../src/identity/oidc.js";
-import { IdentityStore } from "../src/identity/store.js";
+import { IdentityStore, roleAtLeast } from "../src/identity/store.js";
 import { createIdentityModule } from "../src/identity/routes.js";
+import { loginPage } from "../src/identity/pages.js";
 import { bootstrapOnce, relaycastProvisioner, startBootstrap, type RelaycastProvisioner } from "../src/identity/bootstrap.js";
 import type { Mailer, OutgoingEmail } from "../src/identity/mailer.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
@@ -154,6 +156,30 @@ function fakeMailer(): Mailer & { sent: OutgoingEmail[]; fail: boolean } {
 
 type Res = { status: number; body: any; text: string; headers: Headers; cookies: Record<string, string> };
 
+/** Reach a loopback test server while preserving the public Host under test. */
+async function callAsHost(origin: string, host: string, path: string, cookie?: string) {
+  const local = new URL(origin);
+  return new Promise<{ status: number; location: string; cookies: string[]; text: string }>((resolve, reject) => {
+    const req = httpRequest({
+      hostname: local.hostname,
+      port: local.port,
+      path,
+      headers: { host, ...(cookie ? { cookie } : {}) },
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({
+        status: res.statusCode ?? 0,
+        location: String(res.headers.location ?? ""),
+        cookies: res.headers["set-cookie"] ?? [],
+        text: Buffer.concat(chunks).toString("utf8"),
+      }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 async function call(origin: string, path: string, init: {
   method?: string;
   cookie?: string;
@@ -194,6 +220,7 @@ async function call(origin: string, path: string, init: {
 
 async function setup(t: test.TestContext, options: {
   env?: Record<string, string>;
+  extraSites?: SelfhostConfig["extraSites"];
   mailer?: boolean;
   bootstrap?: boolean;
   /** SELFHOST_TENANCY=multi: the stores get the tenancy and the Relaycast provisioner. */
@@ -238,6 +265,7 @@ async function setup(t: test.TestContext, options: {
     internalServiceToken: null,
     oauthRedirectUrl: `${origin}/api/v1/integrations/oauth/callback`,
     dashboardUrl: `${origin}/`,
+    ...(options.extraSites ? { extraSites: options.extraSites } : {}),
     port: 0,
     host: "127.0.0.1",
   };
@@ -407,6 +435,7 @@ test("bootstrap: creates org, owner and Relaycast-bound workspace once (idempote
   assert.equal(workspaces.body.workspaces.length, 1);
   assert.equal(workspaces.body.workspaces[0].name, "Default");
   assert.equal(workspaces.body.workspaces[0].relaycastWorkspaceId, "243577773879731");
+  assert.equal((await loadPolicy(ctx.database, workspaces.body.workspaces[0].id)).delegation_enabled, true);
   assert.equal(ctx.relaycast.state.creates, 1);
 
   // A restart repeats nothing.
@@ -520,6 +549,236 @@ test("oidc: the admin email signs in as owner through the full code + PKCE flow"
   const google = await call(ctx.origin, "/cloud/api/auth/google/start?next=%2Fapi%2Fv1%2Fcli%2Flogin");
   assert.equal(google.status, 302);
   assert.equal(google.headers.get("location"), `/login?next=${encodeURIComponent("/cloud/api/v1/cli/login")}`);
+});
+
+test("oidc: a start on another host of the install restarts on the redirect URI's host", async (t) => {
+  // Split API/dashboard installs: MCP OAuth sends the browser to /login on the
+  // API host, but the provider returns to the dashboard host. The attempt
+  // cookie must be set on the host the callback reaches.
+  const ctx = await setup(t, { env: { SELFHOST_OIDC_REDIRECT_URL: "https://dash.acme.test/login/oidc/callback" } });
+  const next = "/cloud/oauth/authorize?client_id=c&state=s";
+  const invite = `sh_inv_${"a".repeat(24)}`;
+  const start = await call(ctx.origin, `/login/oidc/start?next=${encodeURIComponent(next)}&invite=${invite}`);
+  assert.equal(start.status, 302);
+  const location = new URL(start.headers.get("location")!);
+  assert.equal(location.origin + location.pathname, "https://dash.acme.test/login/oidc/start");
+  assert.equal(location.searchParams.get("next"), next);
+  assert.equal(location.searchParams.get("invite"), invite);
+  assert.equal(start.cookies.agent_relay_oidc, undefined, "no attempt cookie on the wrong host");
+});
+
+test("oidc: both configured dashboard hosts derive their own callback and keep attempt and session cookies on that host", async (t) => {
+  const alias = "https://app.agentrelay.test";
+  const ctx = await setup(t, { extraSites: [{ dashboardOrigin: alias, apiOrigin: alias }] });
+  for (const site of [ctx.origin, alias]) {
+    const host = new URL(site).host;
+    const start = await callAsHost(ctx.origin, host, "/login/oidc/start");
+    assert.equal(start.status, 302, start.text);
+    assert.equal(new URL(start.location).searchParams.get("redirect_uri"), `${site}/login/oidc/callback`);
+    const attempt = start.cookies.find((value) => value.startsWith("agent_relay_oidc="))?.split(";")[0];
+    assert(attempt, "OIDC attempt cookie on the initiating host");
+    assert.doesNotMatch(start.cookies.join("\n"), /Domain=/i, "attempt cookie remains host-only");
+    const approved = ctx.idp.approve(start.location, { email: "admin@acme.test" });
+    const callback = await callAsHost(ctx.origin, host,
+      `/login/oidc/callback?code=${encodeURIComponent(approved.code)}&state=${encodeURIComponent(approved.state)}`,
+      attempt);
+    assert.equal(callback.status, 303, callback.text);
+    assert.match(callback.cookies.join("\n"), /agent_relay_session=.*Path=\/cloud.*HttpOnly/);
+    assert.doesNotMatch(callback.cookies.join("\n"), /Domain=/i, "session cookie remains host-only");
+
+  }
+});
+
+test("microsoft: both configured dashboard hosts derive their own callback and keep cookies on that host", async (t) => {
+  const alias = "https://app.agentrelay.test";
+  const ctx = await setup(t, { microsoft: {}, extraSites: [{ dashboardOrigin: alias, apiOrigin: alias }] });
+  for (const site of [ctx.origin, alias]) {
+    const host = new URL(site).host;
+    const login = await callAsHost(ctx.origin, host, "/login");
+    assert.equal(login.status, 200);
+    assert.match(login.text, /Continue with Acme SSO/);
+    assert.match(login.text, /Continue with Microsoft/);
+    const start = await callAsHost(ctx.origin, host, "/login/microsoft/start");
+    assert.equal(start.status, 302, start.text);
+    assert.equal(new URL(start.location).searchParams.get("redirect_uri"), `${site}/login/microsoft/callback`);
+    const attempt = start.cookies.find((value) => value.startsWith("agent_relay_microsoft="))?.split(";")[0];
+    assert(attempt, "Microsoft attempt cookie on the initiating host");
+    assert.doesNotMatch(start.cookies.join("\n"), /Domain=/i, "attempt cookie remains host-only");
+    const approved = ctx.msIdp!.approve(start.location, msAccount("admin@acme.test"));
+    const callback = await callAsHost(ctx.origin, host,
+      `/login/microsoft/callback?code=${encodeURIComponent(approved.code)}&state=${encodeURIComponent(approved.state)}`,
+      attempt);
+    assert.equal(callback.status, 303, callback.text);
+    assert.match(callback.cookies.join("\n"), /agent_relay_session=.*Path=\/cloud.*HttpOnly/);
+    assert.doesNotMatch(callback.cookies.join("\n"), /Domain=/i, "session cookie remains host-only");
+  }
+});
+
+test("microsoft: a new-host-only registration leaves the existing host's login unchanged", async (t) => {
+  const alias = "https://app.agentrelay.test";
+  const ctx = await setup(t, {
+    microsoft: {},
+    extraSites: [{ dashboardOrigin: alias, apiOrigin: alias }],
+    env: { SELFHOST_MICROSOFT_SITE_ORIGINS: alias },
+  });
+  const oldHost = new URL(ctx.origin).host;
+  const newHost = new URL(alias).host;
+  const oldLogin = await callAsHost(ctx.origin, oldHost, "/login");
+  assert.doesNotMatch(oldLogin.text, /Continue with Microsoft/);
+  const oldConfig = await callAsHost(ctx.origin, oldHost, "/cloud/api/v1/auth/login-config");
+  assert.equal(JSON.parse(oldConfig.text).microsoft, null);
+  assert.equal((await callAsHost(ctx.origin, oldHost, "/login/microsoft/start")).status, 404);
+  const oldDesktopStart = await callAsHost(ctx.origin, oldHost, "/cloud/api/auth/microsoft/start?next=%2Fapi%2Fv1%2Fcli%2Flogin");
+  assert.equal(oldDesktopStart.location, "/login?next=%2Fcloud%2Fapi%2Fv1%2Fcli%2Flogin");
+
+  const newLogin = await callAsHost(ctx.origin, newHost, "/login");
+  assert.match(newLogin.text, /Continue with Microsoft/);
+  const newConfig = await callAsHost(ctx.origin, newHost, "/cloud/api/v1/auth/login-config");
+  assert.deepEqual(JSON.parse(newConfig.text).microsoft, { displayName: "Microsoft" });
+  const start = await callAsHost(ctx.origin, newHost, "/login/microsoft/start");
+  assert.equal(start.status, 302, start.text);
+  assert.equal(new URL(start.location).searchParams.get("redirect_uri"), `${alias}/login/microsoft/callback`);
+  const attempt = start.cookies.find((value) => value.startsWith("agent_relay_microsoft="))?.split(";")[0];
+  assert(attempt);
+  const approved = ctx.msIdp!.approve(start.location, msAccount("admin@acme.test"));
+  const callback = await callAsHost(ctx.origin, newHost,
+    `/login/microsoft/callback?code=${encodeURIComponent(approved.code)}&state=${encodeURIComponent(approved.state)}`,
+    attempt);
+  assert.equal(callback.status, 303, callback.text);
+});
+
+test("microsoft: an invite from the old host can continue on the enabled dashboard", async (t) => {
+  const alias = "https://app.agentrelay.test";
+  const ctx = await setup(t, {
+    microsoft: {},
+    extraSites: [{ dashboardOrigin: alias, apiOrigin: alias }],
+    env: { SELFHOST_MICROSOFT_SITE_ORIGINS: alias },
+  });
+  const { organizationId, token, inviteUrl } = await ownerInvite(ctx, "x@outlook.com");
+  assert.equal(new URL(inviteUrl).origin, ctx.origin);
+
+  const oldLogin = await callAsHost(ctx.origin, new URL(ctx.origin).host, `/login?next=%2Fsettings&invite=${token}`);
+  assert.equal(oldLogin.status, 200);
+  assert.doesNotMatch(oldLogin.text, /<a class="btn[^>]*>.*Continue with Microsoft/);
+  assert(oldLogin.text.includes(`href="${alias}/login?next=%2Fsettings&amp;invite=${token}" rel="noreferrer"`), oldLogin.text);
+
+  const newHost = new URL(alias).host;
+  const newLogin = await callAsHost(ctx.origin, newHost, `/login?next=%2Fsettings&invite=${token}`);
+  assert.match(newLogin.text, /Continue with Microsoft/);
+  const start = await callAsHost(ctx.origin, newHost, `/login/microsoft/start?next=%2Fsettings&invite=${token}`);
+  assert.equal(start.status, 302, start.text);
+  assert.equal(new URL(start.location).searchParams.get("redirect_uri"), `${alias}/login/microsoft/callback`);
+  const attempt = start.cookies.find((value) => value.startsWith("agent_relay_microsoft="))?.split(";")[0];
+  assert(attempt);
+  const approved = ctx.msIdp!.approve(start.location, msAccount("x@outlook.com"));
+  const callback = await callAsHost(ctx.origin, newHost,
+    `/login/microsoft/callback?code=${encodeURIComponent(approved.code)}&state=${encodeURIComponent(approved.state)}`,
+    attempt);
+  assert.equal(callback.status, 303, callback.text);
+  assert.equal(callback.location, "/settings");
+  const session = callback.cookies.find((value) => value.startsWith("agent_relay_session="))?.split(";")[0];
+  assert(session);
+  const me = await callAsHost(ctx.origin, newHost, "/cloud/api/v1/auth/whoami", session);
+  assert.equal(me.status, 200, me.text);
+  assert.equal(JSON.parse(me.text).currentOrganization.id, organizationId);
+});
+
+test("microsoft invite handoff counts as an available sign-in path", () => {
+  const input: Parameters<typeof loginPage>[0] = {
+    next: "/", invite: "sh_inv_test", banner: {
+      kind: "valid", organizationName: "Acme", inviterName: null, role: "member", email: "x@outlook.com",
+    },
+    oidc: null, microsoft: null, emailLogin: false, password: false,
+    userCode: "ABCD-1234", pollIntervalMs: 5_000,
+  };
+  const handoff = loginPage({ ...input, microsoftHandoff: {
+    url: "https://app.agentrelay.test/login?next=%2F&invite=sh_inv_test", host: "app.agentrelay.test",
+  } });
+  assert.match(handoff, /Continue on app\.agentrelay\.test/);
+  assert.doesNotMatch(handoff, /No sign-in method is configured/);
+  assert.match(handoff, /<details><summary>Operator sign-in<\/summary>/);
+
+  const unavailable = loginPage(input);
+  assert.match(unavailable, /No sign-in method is configured/);
+  assert.match(unavailable, /<details open><summary>Operator sign-in<\/summary>/);
+});
+
+const LOGIN_BASE: Parameters<typeof loginPage>[0] = {
+  next: "/", invite: null, banner: null, oidc: null, microsoft: null, emailLogin: false,
+  userCode: "ABCD-1234", pollIntervalMs: 5_000,
+};
+const SSO_AND_PASSWORD: Parameters<typeof loginPage>[0] = {
+  ...LOGIN_BASE,
+  oidc: { displayName: "Google" },
+  microsoft: { displayName: "Microsoft" },
+  password: true,
+  passwordLinks: { forgot: "/forgot", register: "/register" },
+};
+
+test("login page: works-with row draws each agent logo with its name for screen readers", () => {
+  const html = loginPage(SSO_AND_PASSWORD);
+  const row = /<div class="login-works-with"><p>Works with all your agents<\/p><ul>(.*?)<\/ul><\/div>/s.exec(html)?.[1];
+  assert(row, html);
+  const names = [...row.matchAll(/<li title="([^"]+)"><svg class="agent-logo" viewBox="[^"]+" role="img" aria-label="([^"]+)"><title>([^<]+)<\/title>/g)]
+    .map((m) => { assert.equal(m[1], m[2]); assert.equal(m[2], m[3]); return m[1]; });
+  assert.deepEqual(names, ["Claude", "Codex", "OpenCode", "Gemini", "GitHub Copilot", "Cursor", "Grok", "Muse"]);
+  assert.equal(row.match(/<li /g)?.length, 8);
+  assert.doesNotMatch(row, /<li[^>]*>[A-Za-z]/, "no plain-text names left in the row");
+  // Self-contained: no image or external fetch (the login CSP has no img-src).
+  assert.doesNotMatch(row, /<img|href=|src=|url\((?!#ar-login-)/);
+});
+
+test("login page: with an SSO button, password and operator sign-in sit behind one closed disclosure", () => {
+  const html = loginPage(SSO_AND_PASSWORD);
+  const providers = html.indexOf(`<div class="login-providers">`);
+  const icons = html.indexOf(`<div class="login-works-with">`);
+  const more = html.indexOf(`<details class="login-more"><summary>Other sign-in options</summary>`);
+  assert(providers >= 0 && icons > providers && more > icons, html);
+  const disclosure = html.slice(more);
+  for (const piece of [`action="/login/password"`, `href="/forgot">Forgot password?`, `href="/register">Create an account`, `<summary>Operator sign-in</summary>`]) {
+    assert(html.indexOf(piece) > more, piece);
+    assert(disclosure.includes(piece), piece);
+  }
+  assert.doesNotMatch(html, /<div class="or">or<\/div>/, "no inline 'or' divider beside the SSO buttons");
+  assert.equal(html.match(/<details class="login-more"/g)?.length, 1);
+
+  // Email links and the setup key also move behind it; a live setup key opens it.
+  const setup = loginPage({ ...SSO_AND_PASSWORD, emailLogin: true, setupKey: true });
+  assert.match(setup, /<details class="login-more" open><summary>Other sign-in options<\/summary>/);
+  assert(setup.indexOf(`action="/login/email"`) > setup.indexOf(`class="login-more"`));
+  assert(setup.indexOf(`action="/login/setup"`) > setup.indexOf(`class="login-more"`));
+
+  // Microsoft alone counts as a provider too.
+  const microsoftOnly = loginPage({ ...SSO_AND_PASSWORD, oidc: null });
+  assert.match(microsoftOnly, /<details class="login-more"><summary>Other sign-in options<\/summary>/);
+});
+
+test("login page: a failed password re-renders with the disclosure open and the error shown", () => {
+  const html = loginPage({ ...SSO_AND_PASSWORD, notice: { kind: "error", text: "Incorrect email or password." } });
+  assert.match(html, /<div class="notice error">Incorrect email or password\.<\/div>/);
+  assert.match(html, /<details class="login-more" open><summary>Other sign-in options<\/summary>/);
+  assert(html.indexOf(`action="/login/password"`) > html.indexOf(`class="login-more"`));
+
+  const invite = loginPage({
+    ...SSO_AND_PASSWORD, invite: "sh_inv_test", inviteSetPassword: { minLength: 12 },
+    banner: { kind: "valid", organizationName: "Acme", inviterName: null, role: "member", email: "x@acme.test" },
+  });
+  assert.match(invite, /<details class="login-more" open>/, "an invite choosing its first password stays visible");
+  assert.match(invite, /action="\/login\/password\/invite"/);
+});
+
+test("login page: password-only installs keep the inline password form, with no disclosure", () => {
+  const html = loginPage({ ...LOGIN_BASE, password: true, passwordLinks: { forgot: "/forgot", register: "/register" } });
+  const body = html.slice(html.indexOf("<body"));
+  assert.doesNotMatch(body, /class="login-more"|Other sign-in options|class="login-works-with"|class="login-providers"/);
+  assert.match(html, /<form method="post" action="\/login\/password">/);
+  assert.match(html, /<button class="btn" type="submit">Sign in with password<\/button>/);
+  assert.match(html, /<a href="\/forgot">Forgot password\?<\/a> · <a href="\/register">Create an account<\/a>/);
+  assert.match(html, /<details><summary>Operator sign-in<\/summary>/);
+  const failed = loginPage({ ...LOGIN_BASE, password: true, notice: { kind: "error", text: "Incorrect email or password." } });
+  assert.match(failed, /<div class="notice error">Incorrect email or password\.<\/div>/);
+  assert.match(failed, /action="\/login\/password"/);
+  assert.doesNotMatch(failed.slice(failed.indexOf("<body")), /class="login-more"/);
 });
 
 test("oidc: refuses strangers, other domains, unverified email, forged state and bad tokens", async (t) => {
@@ -870,7 +1129,7 @@ async function ownerInvite(ctx: Awaited<ReturnType<typeof setup>>, email: string
     method: "POST", cookie: owner, json: { email, role },
   });
   assert.equal(created.status, 201, created.text);
-  return { organizationId, owner, token: new URL(created.body.inviteUrl).searchParams.get("invite")! };
+  return { organizationId, owner, token: new URL(created.body.inviteUrl).searchParams.get("invite")!, inviteUrl: created.body.inviteUrl as string };
 }
 
 test("microsoft config: pairs, tenant, redirect URL, coexists with SELFHOST_OIDC_*", () => {
@@ -879,6 +1138,23 @@ test("microsoft config: pairs, tenant, redirect URL, coexists with SELFHOST_OIDC
   assert.throws(() => loadIdentityConfig({ SELFHOST_MICROSOFT_CLIENT_ID: "a" }), /must be set together/);
   assert.throws(() => loadIdentityConfig({ SELFHOST_MICROSOFT_CLIENT_SECRET: "b" }), /must be set together/);
   const microsoft = loadIdentityConfig(base).microsoft!;
+  assert.deepEqual(loadIdentityConfig(base).microsoftSiteOrigins, []);
+  assert.deepEqual(loadIdentityConfig({ ...base, SELFHOST_MICROSOFT_SITE_ORIGINS: "https://app.agentrelay.test" }).microsoftSiteOrigins,
+    ["https://app.agentrelay.test"]);
+  assert.throws(() => loadIdentityConfig({ SELFHOST_MICROSOFT_SITE_ORIGINS: "https://app.agentrelay.test" }), /requires Microsoft sign-in/);
+  for (const site of ["http://app.agentrelay.test", "https://app.agentrelay.test/login", "https://user@app.agentrelay.test"]) {
+    assert.throws(() => loadIdentityConfig({ ...base, SELFHOST_MICROSOFT_SITE_ORIGINS: site }), /must list HTTPS origins/);
+  }
+  assert.throws(() => loadIdentityConfig({
+    ...base,
+    SELFHOST_MICROSOFT_SITE_ORIGINS: "https://app.agentrelay.test",
+    SELFHOST_MICROSOFT_REDIRECT_URL: "https://old.agentrelay.test/login/microsoft/callback",
+  }), /SELFHOST_MICROSOFT_REDIRECT_URL origin must be listed in SELFHOST_MICROSOFT_SITE_ORIGINS/);
+  assert.deepEqual(loadIdentityConfig({
+    ...base,
+    SELFHOST_MICROSOFT_SITE_ORIGINS: "https://app.agentrelay.test",
+    SELFHOST_MICROSOFT_REDIRECT_URL: "https://app.agentrelay.test/login/microsoft/callback",
+  }).microsoftSiteOrigins, ["https://app.agentrelay.test"]);
   assert.deepEqual(microsoft, {
     kind: "microsoft",
     issuer: "https://login.microsoftonline.com/common/v2.0",
@@ -920,7 +1196,8 @@ test("microsoft: an invite to a personal account redeems through Continue with M
   assert.match(page.text, /Ada Admin invited you to join as a member/);
   assert.match(page.text, /Sign in with your invited email to continue\./);
   const href = `/login/microsoft/start?next=%2Fsettings&amp;invite=${token}`;
-  assert(page.text.includes(`<a class="btn secondary" href="${href}">Continue with Microsoft</a>`), page.text);
+  assert(page.text.includes(`<a class="btn secondary" href="${href}">`), page.text);
+  assert.match(page.text, /Continue with Microsoft<\/a>/);
 
   // Wrong account first: refused, the way back keeps next + invite, no membership.
   const wrong = await microsoftSignIn(ctx, msAccount("other@outlook.com"), `?next=%2Fsettings&invite=${token}`);
@@ -1046,8 +1323,15 @@ test("microsoft: a single-tenant authority refuses tokens from another tenant", 
 test("microsoft beside generic OIDC: both buttons, both public configs, Desktop start", async (t) => {
   const ctx = await setup(t, { microsoft: {} });
   const login = await call(ctx.origin, "/login");
+  assert.match(login.text, /<body class="login-layout">/);
+  assert.match(login.text, /<aside class="login-showcase" aria-hidden="true"><\/aside>/);
+  assert.match(login.text, /<div class="login-providers">/);
+  assert.match(login.text, /Works with all your agents/);
+  assert.match(login.text, /href="https:\/\/agentrelay\.com\/terms" rel="noreferrer"/);
+  assert.match(login.text, /href="https:\/\/agentrelay\.com\/privacy" rel="noreferrer"/);
+  assert.match(login.text, /<meta name="robots" content="noindex,nofollow">/);
   const sso = login.text.indexOf(`<a class="btn" href="/login/oidc/start?next=%2F">Continue with Acme SSO</a>`);
-  const ms = login.text.indexOf(`<a class="btn secondary" href="/login/microsoft/start?next=%2F">Continue with Microsoft</a>`);
+  const ms = login.text.indexOf(`<a class="btn secondary" href="/login/microsoft/start?next=%2F">`);
   assert(sso >= 0 && ms > sso, login.text);
 
   // The generic flow is unchanged.
@@ -1329,6 +1613,47 @@ test("memberships: admins cannot grant, change or remove owners; changes are aud
   assert.equal(audit.rows.length, 2);
 });
 
+test("guest role: invited or assigned, ranked below member, never an admin", async (t) => {
+  assert.deepEqual((["owner", "admin", "member", "guest"] as const).map((role) =>
+    (["owner", "admin", "member", "guest"] as const).filter((minimum) => roleAtLeast(role, minimum)).length), [4, 3, 2, 1]);
+  const ctx = await setup(t);
+  const owner = (await oidcSignIn(ctx, { email: "admin@acme.test" })).cookie!;
+  const id = (await whoami(ctx.origin, owner)).body.currentOrganization.id;
+  const invitations = `/cloud/api/v1/organizations/${id}/invitations`;
+  const memberships = `/cloud/api/v1/organizations/${id}/memberships`;
+  const invite = (cookie: string, email: string, role: string) => call(ctx.origin, invitations, { method: "POST", cookie, json: { email, role } });
+  const put = (cookie: string, email: string, role: string) => call(ctx.origin, memberships, { method: "POST", cookie, json: { email, name: email, role } });
+
+  // An admin may invite a guest; the invitee lands as one.
+  assert.equal((await invite(owner, "ad@acme.test", "admin")).status, 201);
+  const admin = (await oidcSignIn(ctx, { email: "ad@acme.test" })).cookie!;
+  const invited = await invite(admin, "gus@acme.test", "guest");
+  assert.equal(invited.status, 201, JSON.stringify(invited.body));
+  assert.equal(invited.body.invitation.role, "guest");
+  const guest = (await oidcSignIn(ctx, { email: "gus@acme.test" })).cookie!;
+  assert.equal((await whoami(ctx.origin, guest)).body.currentOrganization.role, "guest");
+
+  // No admin surface, and no raising their own role.
+  assert.equal((await invite(guest, "x@acme.test", "guest")).status, 403);
+  assert.equal((await call(ctx.origin, invitations, { cookie: guest })).status, 403);
+  assert.equal((await put(guest, "gus@acme.test", "member")).status, 403);
+
+  // Assignable in both directions; unknown roles are refused.
+  assert.equal((await put(admin, "gus@acme.test", "member")).status, 200);
+  assert.equal((await whoami(ctx.origin, guest)).body.currentOrganization.role, "member");
+  const demoted = await put(admin, "gus@acme.test", "guest");
+  assert.equal(demoted.status, 200);
+  assert.equal(demoted.body.role, "guest");
+  // As on removal, that signs them out; they come back as a guest.
+  assert.notEqual((await whoami(ctx.origin, guest)).status, 200);
+  const again = (await oidcSignIn(ctx, { email: "gus@acme.test" })).cookie!;
+  assert.equal((await whoami(ctx.origin, again)).body.currentOrganization.role, "guest");
+  assert.equal((await put(owner, "gus@acme.test", "toString")).status, 400);
+  assert.equal((await invite(owner, "y@acme.test", "viewer")).status, 400);
+  // The last owner cannot become a guest.
+  assert.equal((await put(owner, "admin@acme.test", "guest")).status, 409);
+});
+
 test("login page without SSO or email shows the operator code openly", async (t) => {
   const ctx = await setup(t, { env: {} });
   // A module with no sign-in methods at all.
@@ -1388,6 +1713,7 @@ test("multi: personalOrgSignupEnabled kill switch overrides the env default; nul
   const personal = await call(ctx.origin, "/cloud/api/auth/session", { cookie: first.cookie });
   assert.equal(personal.body.currentOrganization.name, "First Person's Workspace");
   assert.equal(personal.body.currentOrganization.role, "owner");
+  assert.equal((await loadPolicy(ctx.database, personal.body.currentWorkspace.id)).delegation_enabled, true);
   assert.equal(ctx.relaycast.state.creates, creates + 1);
 
   // Only the bootstrap bearer may change the switches.
@@ -1430,6 +1756,7 @@ test("multi: selfServeOrganizationsEnabled kill switch overrides the env default
   assert.equal(created.status, 201, created.text);
   assert.equal(created.body.name, "Side Project");
   assert.equal(created.body.workspace.name, "Default");
+  assert.equal((await loadPolicy(ctx.database, created.body.workspace.id)).delegation_enabled, true);
   const owners = await ctx.database.query<{ role: string }>(
     "SELECT role FROM organization_memberships WHERE organization_id = $1", [created.body.id],
   );
@@ -1684,8 +2011,8 @@ test("multi: a Relaycast workspace is released without verification when the bod
   assert(person.cookie);
   const me = (await whoami(ctx.origin, person.cookie)).body;
 
-  // The body throws on the first query after INSERT INTO workspaces,
-  // before the callback returns: the transaction rolls back before COMMIT.
+  // Fail after both inserts so rollback must remove the workspace and policy.
+  const insertedPolicyWorkspaceIds: string[] = [];
   let verifications = 0;
   const VERIFY = /SELECT 1 FROM workspaces WHERE relaycast_workspace_id/;
   const failing: typeof ctx.database = Object.create(ctx.database);
@@ -1694,13 +2021,17 @@ test("multi: a Relaycast workspace is released without verification when the bod
     return ctx.database.query(sql, params);
   }) as never;
   failing.transaction = ((run: Parameters<typeof ctx.database.transaction>[0]) => ctx.database.transaction((tx) => {
-    let insertedWorkspace = false;
+    let insertedPolicy = false;
     const watched = Object.create(tx) as typeof tx;
-    watched.query = (sql: string, params?: unknown[]) => {
+    watched.query = async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
       if (VERIFY.test(sql)) verifications += 1;
-      if (insertedWorkspace) return Promise.reject(new Error("body failed after binding"));
-      if (/INSERT INTO workspaces/.test(sql)) insertedWorkspace = true;
-      return tx.query(sql, params);
+      if (insertedPolicy) throw new Error("body failed after binding");
+      const result = await tx.query<R>(sql, params);
+      if (/INSERT INTO delegation_policies/.test(sql)) {
+        insertedPolicy = true;
+        insertedPolicyWorkspaceIds.push(String(params?.[0]));
+      }
+      return result;
     };
     return run(watched);
   })) as never;
@@ -1740,6 +2071,11 @@ test("multi: a Relaycast workspace is released without verification when the bod
   assert.deepEqual(provisioned.created, ["rw_1", "rw_2"]);
   assert.deepEqual(provisioned.removed, ["rw_1", "rw_2"]);
   assert.equal(await bound("rw_2"), 0);
+  assert.equal(insertedPolicyWorkspaceIds.length, 2);
+  assert.deepEqual((await ctx.database.query(
+    "SELECT workspace_id FROM delegation_policies WHERE workspace_id = ANY($1::uuid[])",
+    [insertedPolicyWorkspaceIds],
+  )).rows, []);
   assert.equal(verifications, 0, "a pre-commit rollback releases without a verification read");
 });
 
@@ -2223,4 +2559,44 @@ test("signup source: an OIDC sign-in returning to MCP OAuth consent records mcp"
   assert.equal(plain.callback.status, 303, plain.callback.text);
   assert.equal((await ctx.database.query<{ signup_source: string | null }>(
     "SELECT signup_source FROM users WHERE email = 'plain@elsewhere.test'")).rows[0]!.signup_source, null);
+});
+
+test("multi: the self-serve and personal-organization paths pass the new-workspace option through", async (t) => {
+  const ctx = await setup(t, { multi: true });
+  for (const [options, want] of [[undefined, false], [{ teamSync: true }, true]] as const) {
+    let n = 0;
+    const provisioner: RelaycastProvisioner = {
+      async create() { n += 1; return { id: `rw_nw_${want}_${n}`, apiKey: `rk_nw_${want}_${n}` }; },
+      async remove() {},
+    };
+    const store = new IdentityStore(ctx.database, KEYRING, {
+      inviteTtlMs: ctx.identityConfig.inviteTtlMs,
+      autoJoinDomains: [],
+      tenancy: ctx.identityConfig.tenancy,
+      provisioner,
+      issueSession: (tx, session) => ctx.store.issueBrowserSession(tx, session),
+      ...(options ? { newWorkspace: options } : {}),
+    });
+    const teamSync = async (workspaceId: string) =>
+      (await ctx.database.query<{ team_sync: boolean }>(
+        "SELECT team_sync FROM workspace_session_audience WHERE workspace_id = $1",
+        [workspaceId],
+      )).rows[0]?.team_sync ?? false;
+    // Personal organization at first sign-in.
+    const email = `personal-${want}@elsewhere.test`;
+    const signedIn = await store.signIn({ email, name: "Personal", inviteTokenHash: null, method: "email" });
+    assert(signedIn);
+    const personal = await ctx.database.query<{ id: string; user_id: string }>(
+      `SELECT w.id, u.id AS user_id FROM workspaces w
+         JOIN organization_memberships m ON m.organization_id = w.organization_id
+         JOIN users u ON u.id = m.user_id
+        WHERE u.email = $1`,
+      [email],
+    );
+    assert.equal(personal.rows.length, 1);
+    assert.equal(await teamSync(personal.rows[0]!.id), want);
+    // Self-serve organization.
+    const created = await store.createOrganizationForUser({ userId: personal.rows[0]!.user_id, email, name: `Made ${want}` });
+    assert.equal(await teamSync(created.workspace.id), want);
+  }
 });

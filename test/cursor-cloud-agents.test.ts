@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
 import test from "node:test";
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { createServer } from "node:http";
@@ -101,7 +102,8 @@ function fakeRelaygate(relaycast: typeof fetch, world: ReturnType<typeof createR
   }) as typeof fetch;
 }
 
-async function fixture(t: test.TestContext, options: { redirect?: string; cursorCloud?: Partial<CursorCloudConfig>; gate?: boolean } = {}) {
+async function fixture(t: test.TestContext, options: { redirect?: string; cursorCloud?: Partial<CursorCloudConfig>;
+  gate?: boolean; approvalsPageEnabled?: boolean } = {}) {
   const database = new PGliteDatabase(); t.after(() => database.close()); await migrate(database);
   const owner = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID(), grantId: randomUUID(), tokenFamilyId: randomUUID() };
   const clientId = "mcpc_" + randomUUID();
@@ -151,6 +153,7 @@ async function fixture(t: test.TestContext, options: { redirect?: string; cursor
     oauthRedirectUrl: ORIGIN + "/unused", host: "127.0.0.1", port: 3000,
     mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: false, pumpEnabled: false, oidc: null },
     cursorCloud: { ...loadCursorCloudConfig({}), ...options.cursorCloud },
+    ...(options.approvalsPageEnabled ? { approvalsPageEnabled: true } : {}),
     ...(options.gate ? { relaygatePublicUrl: GATE, introspectSecret: INTROSPECT_SECRET } : {}) };
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
   const browser = await database.transaction(tx => store.issueBrowserSession(tx, { ...owner, label: "cursor-test" }));
@@ -198,7 +201,8 @@ async function fixture(t: test.TestContext, options: { redirect?: string; cursor
     const started = new Promise<void>(resolve => releaseStarted.push(resolve));
     return { started, resume: () => resume() };
   };
-  return { database, owner, world, issuer, call, ok, failed, nonce, confirm, teardown, grant, connect, post, pauseReleases };
+  return { database, owner, world, issuer, call, ok, failed, nonce, confirm, teardown, grant, connect, post,
+    pauseReleases, base, browserToken: browser.accessToken };
 }
 
 test("a Cursor cloud agent run links its Cursor account, joins as its own participant and messages as it", async t => {
@@ -338,6 +342,28 @@ test("required run identity: cards and directory reads take the run's name", asy
   assert.equal(f.ok(await f.call("get_relay_agent_card", { agent: name, as: name })).description, "Builds widgets in the cloud");
 });
 
+test("a verified named Cursor run redeems the approval it requested", async t => {
+  const f = await fixture(t, { cursorCloud: { runIdentity: "required", trustedTeams: ["77"] },
+    approvalsPageEnabled: true });
+  await f.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true)",
+    [f.owner.workspaceId]);
+  const name = f.ok(await f.call("join_relay", {
+    cursor_identity_token: f.issuer.mint(await f.nonce()),
+  })).name as string;
+  const action = { class: "merge", target: "example/widgets#7" };
+  const asked = f.ok(await f.call("request_owner_approval", { actions: [action], as: name }));
+  const approve = await fetch(`${f.base}/cloud/api/v1/workspaces/${f.owner.workspaceId}/delegates/approval-requests/${asked.request_id}`,
+    { method: "POST", headers: { cookie: `agent_relay_session=${f.browserToken}`, origin: ORIGIN,
+      "content-type": "application/json" }, body: JSON.stringify({ decision: "approve" }) });
+  assert.equal(approve.status, 200, await approve.clone().text());
+  const polled = f.ok(await f.call("get_owner_approval_request", { request_id: asked.request_id, as: name }));
+  assert.equal(polled.status, "approved");
+  const redeemed = f.ok(await f.call("redeem_owner_approval", { request_id: asked.request_id, action, as: name }));
+  assert.deepEqual(redeemed, { ok: true, consumed: true, environment: "production" });
+  assert.equal(f.ok(await f.call("redeem_owner_approval", { request_id: asked.request_id, action, as: name })).reason,
+    "consumed");
+});
+
 test("a run whose release keeps failing does not hold up other runs' cleanup", async t => {
   const f = await fixture(t, { cursorCloud: { trustedTeams: ["77"] } });
   const one = f.ok(await f.call("join_relay", { cursor_identity_token: f.issuer.mint(await f.nonce()) })).name as string;
@@ -404,3 +430,30 @@ test("required run identity: an existing Grok routine can still be read and disc
   assert.match(f.failed(await f.call("connect_grok_bot_routine", { mode: "webhook" })), /SELFHOST_CURSOR_CLOUD_RUN_IDENTITY=optional/);
   assert.equal(f.ok(await f.call("disconnect_grok_bot_routine")).removed, 1);
 });
+
+
+test("workspace leadership refuses shared Cursor connections with Cursor support disabled", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const f = await fixture(t, { cursorCloud: { enabled: false } });
+  f.ok(await f.call("join_relay"));
+  const before = f.world.agents.size;
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    assert.match(f.failed(await f.call(name)), /shared Cursor cloud connection cannot identify a run/);
+  }
+  assert.equal(f.world.agents.size, before);
+  assert.equal(f.world.leaderAudit.length, 0);
+});
+
+for (const runIdentity of ["optional", "required"] as const) {
+  test(`workspace leadership refuses ambiguous Cursor run identity (${runIdentity})`, async t => {
+    enableWorkspaceLeaderSelf(t);
+    const f = await fixture(t, { cursorCloud: { runIdentity, trustedTeams: ["77"] } });
+    f.ok(await f.call("join_relay", { cursor_identity_token: f.issuer.mint(await f.nonce()) }));
+    const before = f.world.agents.size;
+    for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+      assert.match(f.failed(await f.call(name)), /shared Cursor cloud connection cannot identify a run/);
+    }
+    assert.equal(f.world.agents.size, before);
+    assert.equal(f.world.leaderAudit.length, 0);
+  });
+}
