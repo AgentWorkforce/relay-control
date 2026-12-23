@@ -54,6 +54,8 @@ function cacheFor(config: SelfhostConfig): Map<string, CachedToken> {
   return cache;
 }
 
+export { cacheKey as historyReaderCacheKey };
+
 function cacheKey(identity: HistoryIdentity): string {
   // Keyed per token session too, so a History token minted for one access
   // token is never reused for another (revoked, rotated, or other session),
