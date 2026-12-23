@@ -563,9 +563,10 @@ test("per-session reads: an upstream 503 stays a retryable 503 and passes a nume
         upstreamStatus: 503,
         reason: "buffered_fenced",
       }, label);
-      // One upstream read: a 503 is never retried inside the request.
+      // The independent title lookup can race the summary. Neither read may retry.
+      const expectedPaths = resource === "summary" ? [upstream, "/v1/sessions/titles"] : [upstream];
       assert.deepEqual(env.history.requests.slice(before).filter((entry) => entry.path.startsWith("/v1/"))
-        .map((entry) => entry.path), [upstream], label);
+        .map((entry) => entry.path).sort(), expectedPaths.sort(), label);
     }
     env.history.overrides.delete(upstream);
   }
