@@ -1,5 +1,5 @@
 import { ingestWorkerReport } from "../../shepherd/reports.js";
-import { existingWakeToken, issueWake, wakeAudience, WAKE_RECOVERY_AFTER_MS } from "./shepherd-wake.js";
+import { existingWakeToken, issueWake, wakeAudiences, WAKE_RECOVERY_AFTER_MS } from "./shepherd-wake.js";
 import { EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorkspace, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { enqueueHistory } from "../../shepherd/history.js";
@@ -942,11 +942,11 @@ export class ChatEventsWorker {
       `SELECT s.id,s.destination_ciphertext,${CALLBACK_SCOPE} FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX}
        AND p.id=ANY(ARRAY(SELECT jsonb_object_keys($2::jsonb))::uuid[])
        AND ($2::jsonb -> p.id::text) ? s.id::text`, [now, JSON.stringify(pins)])).rows;
-    const audiences: Record<string, { audience: string; destination: string }> = {};
+    const audiences: Record<string, { audience: [string, string?]; destination: string }> = {};
     for (const scope of scopes) {
       const binding = bindings.find(b => b.participantId === scope.participant_id);
       if (binding && callbackAllowed(bindings, scope))
-        audiences[scope.id] = { audience: wakeAudience(binding, scope.relaycast_workspace_id, scope.destination_ciphertext),
+        audiences[scope.id] = { audience: wakeAudiences(binding, scope.relaycast_workspace_id, scope.destination_ciphertext),
           destination: scope.destination_ciphertext };
     }
     type Recovery = Claim & CallbackScope & { token_hash: string; audience_hash: string; cursor: string; renewal_id: string | null };
@@ -968,7 +968,7 @@ export class ChatEventsWorker {
         WHERE prior.event_id=c.event_id AND prior.replied_at IS NOT NULL)
       AND c.session_hash IS NULL AND c.replied_at IS NULL AND c.expires_at>$1
       AND e.wake_started_at <= $3 AND c.dispatch_cursor IS NOT NULL
-      AND c.audience_hash=($4::jsonb -> s.id::text ->> 'audience')
+      AND ($4::jsonb -> s.id::text -> 'audience') ? c.audience_hash
       AND s.destination_ciphertext=($4::jsonb -> s.id::text ->> 'destination')`;
     const due = (await database.query<Recovery>(`SELECT c.token_hash,c.audience_hash,
       d.event_id,d.subscription_id,d.attempts,positions.seq::text AS event_seq,
