@@ -649,6 +649,13 @@ test("an omitted single-use flag replays a legacy approval request with its orig
   assert.match(toolError(await f.call("request_owner_approval", { ...args, single_use: true })), /idempotency_conflict/);
   assert.match(toolError(await f.call("request_owner_approval", { ...args, environment: "staging" })),
     /idempotency_conflict/);
+  assert.match(toolError(await f.call("request_owner_approval", { ...args, why: "CI passed" })), /idempotency_conflict/);
+  // A row from before approval environments replays unchanged, but not with an added reason.
+  const beforeEnvironments = createHash("sha256").update(JSON.stringify([[MERGE], null, true, 60, "normal"])).digest("hex");
+  await f.env.database.query("UPDATE delegation_approval_requests SET single_use=true, environment=NULL, request_fingerprint=$2 WHERE id=$1",
+    [created.request_id, beforeEnvironments]);
+  assert.equal((await f.ask(args)).request_id, created.request_id);
+  assert.match(toolError(await f.call("request_owner_approval", { ...args, why: "CI passed" })), /idempotency_conflict/);
   assert.deepEqual(await f.events(), events);
   assert.deepEqual(await f.approvals(), []);
 });
