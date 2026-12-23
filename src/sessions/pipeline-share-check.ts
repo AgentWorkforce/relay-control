@@ -185,7 +185,7 @@ export class PipelineShareCheck implements SessionShareCheck {
           (result.nextCursor !== null && typeof result.nextCursor !== "string")) {
         throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
       }
-    } else if (!["not_found", "not_owner", "multiple_owners", "unverifiable_origin", "too_large", "workspace_not_verified"].includes(String(result.reason))) {
+    } else if (!["not_found", "not_owner", "multiple_owners", "unverifiable_origin", "too_large", "workspace_not_verified", "withdrawn"].includes(String(result.reason))) {
       throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
     }
     return result;
@@ -201,7 +201,7 @@ export class PipelineShareCheck implements SessionShareCheck {
       return { outcome: "unavailable" };
     }
     if (page.eligible !== true) return { outcome: "refused", reason: page.reason as
-      "not_found" | "not_owner" | "multiple_owners" | "unverifiable_origin" | "too_large" | "workspace_not_verified" };
+      "not_found" | "not_owner" | "multiple_owners" | "unverifiable_origin" | "too_large" | "workspace_not_verified" | "withdrawn" };
     return { outcome: "owned_live_readable", attested: identity };
   }
 
