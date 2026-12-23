@@ -285,14 +285,22 @@ refuses with `400 workspace_mismatch` when they differ.
   one, expecting the acknowledged generation (`expectedGeneration`). Then it forgets the retirement
   (`messaging_policy.sync.retired`). The change itself never waits on the engine: the route only asks the worker to
   push the retirement soon.
+  Before sending, the worker marks the exact retirement as `retirement_uncertain`. A crash, lost
+  response, invalid success response or server error leaves this hold in place because the engine
+  may have applied the change or refused a conflicting generation. Inspect the engine and matching
+  retirement after its lease expires. If the change was applied, reconcile the row without a resend.
   A lower or unknown generation on conflict can mean a restore or a different writer. The worker keeps
   the retirement with `last_error = 'generation_mismatch'` and `next_attempt_at = 'infinity'`, and logs
   `messaging_policy.sync.retirement_held`. Inspect ownership, the live generation and any new binding.
-  Only after confirming the original policy has been restored at the expected generation and remains
-  unbound, clear that row's `next_attempt_at` to retry the original conditional retirement.
-  An empty engine (generation zero, mode off), a newer generation, a missing engine workspace, or a new
-  binding drops the retirement (`messaging_policy.sync.retirement_dropped`, cause `empty`,
-  `newer_generation`, `not_found` or `bound`).
+  A rebind or deletion can clear the retry time and change the queued generation, but the
+  `generation_mismatch` and `retirement_uncertain` errors continue to block retirement. Only after verifying the current row,
+  confirming the original policy has been restored at the expected generation and checking that the
+  workspace remains unbound, clear both `last_error` and `next_attempt_at` on that exact row to retry.
+  An unheld retirement stays dormant while a workspace is bound there. If the workspace leaves again
+  before acknowledging a replacement policy, the worker resumes cleanup. An acknowledged replacement
+  at least as new as the retired policy can drop the unheld retirement, as can an empty engine
+  (generation zero, mode off), a newer generation or a missing engine workspace
+  (`messaging_policy.sync.retirement_dropped`, cause `bound`, `empty`, `newer_generation` or `not_found`).
   Other failures back off as below, and a retirement is given up after 50 attempts
   (`messaging_policy.sync.retirement_given_up`). A rebound workspace starts again from "never pushed" on its new
   Relaycast id, and is verified there first.
@@ -341,7 +349,9 @@ refuses with `400 workspace_mismatch` when they differ.
   write, never one it only recorded as sent:
   - **The engine holds the acknowledged generation, or less** (a reset or restore): expect exactly what it holds. A
     write that lands between the read and the PUT makes the PUT a mismatch, however its generation compares with the
-    push's.
+    push's. If a newer send is still unacknowledged and the engine is below the acknowledged generation,
+    Control cannot distinguish a reset from a lost conflict response. It records `foreign_policy:cas_race`
+    and requires a fresh operator adoption before replacing the lower generation.
   - **The engine holds more than acknowledged, up to "sent"**: perhaps this Control's push whose answer was lost,
     perhaps another writer that happened to land there. Only the engine can tell. The push expects the acknowledged
     generation, which the engine no longer holds. The engine answers an identical replay (same generation, same
@@ -349,7 +359,10 @@ refuses with `400 workspace_mismatch` when they differ.
     and a different body fails with `foreign_policy` if the engine still holds the generation read.
     Every retry rebuilds the current policy and owners. A restore to the acknowledged generation between
     the read and the PUT can turn the retry into a new write, so replaying a cached body could reinstate
-    obsolete grants. The same rule applies across restarts.
+    obsolete grants. The same rule applies across restarts. A local edit after a lost answer, including
+    a revocation, can therefore remain unapplied even with a single writer. Do not rely on automatic
+    retries for that case. Verify the live binding, policy and outstanding change, adopt only if replacement
+    is authorized, and confirm the new generation and mode before treating the change as effective.
   - **Adopted** (below): expect exactly what was read, a deliberate overwrite of that write and of nothing written
     since.
 
@@ -363,7 +376,9 @@ refuses with `400 workspace_mismatch` when they differ.
   Inspect the live policy and binding, then adopt again only if that policy may be replaced. Automatic
   retries for that Relaycast ID stay paused across restarts until a fresh adoption. A different
   binding must pass key verification and its own policy checks before a push. Adoption requires a
-  verified current binding (otherwise HTTP 409 `binding_unverified`). Verifying a different binding
+  verified current binding (otherwise HTTP 409 `binding_unverified`). An active sync lease blocks
+  adoption with HTTP 409 `sync_busy`. Wait for sync to finish and inspect the live policy again
+  before adopting. Recording a CAS hold clears any pending adoption. Verifying a different binding
   clears the prior adoption and write evidence. Returning to the old binding then requires fresh
   verification and explicit adoption of any foreign policy.
 
@@ -502,8 +517,8 @@ Migration 0166 is expand only. It holds no token or message content, and no exis
 
 - `workspace_messaging_policy_sync`: one row per workspace the sync worker picked up. It holds:
   - the Relaycast workspace, generation, mode and agent-owner digest last acknowledged, and when;
-  - the generation last sent and the Relaycast workspace it went to, written before each PUT (the compare-and-set
-    added no column: the push a replica got no answer for is kept in its memory only);
+  - the generation last sent and the Relaycast workspace it went to, written before each PUT (the in-memory memo
+    holds timestamps only, and retries rebuild the body from the current snapshot);
   - the Relaycast workspace the stored key was verified for, and the one whose engine policy was checked while off;
   - the operator's one-time adopt flag and the last push's owned and ambiguous agent counts;
   - the last attempt, the last error code, consecutive failures and the backoff;

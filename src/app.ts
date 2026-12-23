@@ -4492,7 +4492,8 @@ finally {button.disabled=false}
         throw new HttpError(403, "operator_only", "Only the installation operator can adopt the engine's messaging policy");
       }
       const adopted = await adoptEngineMessagingPolicy(store.database, { workspaceId: access.workspace.id, organizationId: access.workspace.organizationId });
-      if (!adopted) throw new HttpError(409, "binding_unverified", "Verify the current Relaycast binding before adopting its policy");
+      if (adopted === "sync_busy") throw new HttpError(409, adopted, "Wait for policy sync to finish and inspect the engine policy before adopting");
+      if (adopted === "binding_unverified") throw new HttpError(409, adopted, "Verify the current Relaycast binding before adopting its policy");
       messagingPolicySync?.kick(access.workspace.id);
       json(response, 200, {
         ...await messagingPolicy(store.database, access.workspace.id),

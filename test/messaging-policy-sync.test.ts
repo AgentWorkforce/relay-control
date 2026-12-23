@@ -11,7 +11,7 @@ import { messagingPolicy } from "../src/messaging/messaging-scope.js";
 import {
   attestedAgentOwners, createMessagingPolicySync, engineLimitBreach, ENGINE_POLICY_LIMITS, MESSAGING_POLICY_RETRY_MAX_MS,
   MESSAGING_POLICY_RETRY_MIN_MS, messagingPolicyPushBody, messagingPolicyRetryDelayMs, messagingPolicySyncCandidates,
-  relaycastMessagingPolicyEngine, syncWorkspaceMessagingPolicy, type MessagingPolicyPushBody, type MessagingPolicySyncDeps,
+  messagingPolicyRetirementCandidates, retireMessagingPolicy, relaycastMessagingPolicyEngine, syncWorkspaceMessagingPolicy, type MessagingPolicyPushBody, type MessagingPolicySyncDeps,
 } from "../src/messaging/messaging-policy-sync.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
@@ -908,6 +908,47 @@ test("a lost answer: the retry of the same body with the same expectedGeneration
   assert.equal(env.engine.puts().at(-1)!.body!.expectedGeneration, 5);
 });
 
+for (const outcome of ["mismatch", "applied", "truncated"] as const) {
+  test(`an uncertain ordinary push cannot treat a lower winner as a clean reset (${outcome})`, async t => {
+    const env = await setup(t, { sync: false });
+    const { workspaceId, relaycastId } = env.a;
+    await env.database.query(
+      "INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'audit', 10) ON CONFLICT (workspace_id) DO UPDATE SET mode = 'audit', generation = 10",
+      [workspaceId]);
+    assert.equal(await syncWorkspaceMessagingPolicy(env.deps, workspaceId), "pushed");
+    await env.database.query("UPDATE workspace_messaging_policy SET generation = 20 WHERE workspace_id = $1", [workspaceId]);
+    const winner = 5;
+    if (outcome === "mismatch") env.engine.state.raceGeneration = winner;
+    let observed: string | undefined;
+    const wrapped: MessagingPolicySyncDeps = {
+      ...env.deps,
+      engine: {
+        ...env.deps.engine,
+        async put(...args) {
+          if (outcome === "truncated") {
+            return relaycastMessagingPolicyEngine({
+              relaycastUrl: env.engine.origin, internalSecret: SECRET, fetchImpl: async () => new Response("{", {status: 409}),
+            }).put(...args);
+          }
+          observed = (await env.deps.engine.put(...args)).kind;
+          return { kind: "error", error: "timeout", status: null };
+        },
+      },
+    };
+    assert.equal(await syncWorkspaceMessagingPolicy(wrapped, workspaceId), "failed");
+    if (outcome !== "truncated") assert.equal(observed, outcome === "applied" ? "ok" : "mismatch");
+    assert.equal((await env.syncRow(workspaceId)).sent_generation, 20);
+    if (outcome !== "mismatch") env.engine.preset(relaycastId, winner, "enforce");
+    for (let n = 0; n < 2; n++) {
+      await env.due(workspaceId);
+      await syncWorkspaceMessagingPolicy(env.deps, workspaceId);
+      assert.equal(env.engine.puts().length, outcome === "truncated" ? 1 : 2);
+      assert.equal(env.engine.stored.get(relaycastId)!.mode, "enforce");
+      assert.equal((await env.syncRow(workspaceId)).last_error, "foreign_policy:cas_race");
+    }
+  });
+}
+
 test("a lost answer, then a change: a restore between GET and PUT cannot resurrect the old body", async (t) => {
   const env = await setup(t, { timeoutMs: 200 });
   const { a } = env;
@@ -965,6 +1006,19 @@ test("an engine without compare-and-set: one retry without the field, remembered
   assert.equal("expectedGeneration" in env.engine.puts()[2]!.body!, false);
   assert.equal(env.logs.filter((line) => line.event === "messaging_policy.sync.engine_without_compare_and_set").length, 1);
   assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.pushed" && line.fields.compare_and_set === false));
+});
+
+test("the engine client acknowledges only the requested workspace, generation and policy mode", async () => {
+  const body: MessagingPolicyPushBody = {
+    relaycastWorkspaceId: "rw_probe", generation: 4, mode: "audit", defaultScope: "everyone", people: [], guestGrants: [], agents: [],
+  };
+  for (const change of [{generation: null}, {generation: 3}, {generation: "4"}, {mode: "off"}, {workspace_id: "rw_other"}]) {
+    const engine = relaycastMessagingPolicyEngine({
+      relaycastUrl: "https://example.invalid", internalSecret: SECRET,
+      fetchImpl: async () => Response.json({ok: true, data: {workspace_id: "rw_probe", generation: 4, mode: "audit", replayed: false, ...change}}),
+    });
+    assert.equal((await engine.put("rw_probe", body, {expectedGeneration: 3})).kind, "error");
+  }
 });
 
 test("the engine client re-probes compare-and-set after its interval and picks up an upgrade", async (t) => {
@@ -1042,7 +1096,7 @@ test("a retirement after a restore survives deletion and waits for operator reco
   assert.equal(env.engine.putsTo(a.relaycastId).length, count);
   // An operator restored the known snapshot and explicitly released the hold.
   env.engine.stored.set(a.relaycastId, latest);
-  await env.database.query("UPDATE messaging_policy_retirements SET next_attempt_at = NULL WHERE relaycast_workspace_id = $1", [a.relaycastId]);
+  await env.database.query("UPDATE messaging_policy_retirements SET last_error = NULL, next_attempt_at = NULL WHERE relaycast_workspace_id = $1", [a.relaycastId]);
   await env.pass();
   assert.equal(env.engine.putsTo(a.relaycastId).at(-1)!.body!.expectedGeneration, latest.generation);
   assert.equal(env.engine.stored.get(a.relaycastId)!.mode, "off");
@@ -1459,7 +1513,132 @@ test("a retirement past which the engine moved on is dropped, not forced", async
   assert.ok(env.logs.some((line) => line.event === "messaging_policy.sync.retirement_dropped" && line.fields.cause === "newer_generation"));
 });
 
-test("a retirement is dropped while a Control workspace is bound to that Relaycast workspace again", async (t) => {
+for (const outcome of ["lost", "crash", "refused", "replaced", "truncated"] as const) {
+  test(`a retirement protects its exact intent across a ${outcome} response`, async t => {
+    const env = await setup(t);
+    const { a, database, engine } = env;
+    await env.setMode(a.workspaceId, "audit");
+    await env.sync!.idle();
+    const id = a.relaycastId;
+    const generation = (await env.syncRow(a.workspaceId)).acked_generation as number;
+    assert.ok(generation > 1);
+    await database.query("UPDATE workspaces SET relaycast_workspace_id = 'rw_unverified' WHERE id = $1", [a.workspaceId]);
+    engine.preset(id, generation - 1, "enforce");
+    let observed = "";
+    const wrapped: MessagingPolicySyncDeps = {
+      ...env.deps,
+      engine: {
+        ...env.deps.engine,
+        async put(...args) {
+          if (outcome === "truncated") {
+            return relaycastMessagingPolicyEngine({
+              relaycastUrl: engine.origin, internalSecret: SECRET, fetchImpl: async () => new Response("{", {status: 409}),
+            }).put(...args);
+          }
+          if (outcome === "replaced") {
+            await database.query("UPDATE messaging_policy_retirements SET generation = generation + 1, workspace_id = $2 WHERE relaycast_workspace_id = $1", [id, randomUUID()]);
+          }
+          if (outcome === "refused" || outcome === "replaced") return {kind: "error", status: 403, error: "key_rejected"};
+          observed = (await env.deps.engine.put(...args)).kind;
+          if (outcome === "crash") throw Error("no result");
+          return {kind: "error", status: null, error: "timeout"};
+        },
+      },
+    };
+    assert.equal(await retireMessagingPolicy(wrapped, id), "failed");
+    const row = (await database.query("SELECT attempts,last_error FROM messaging_policy_retirements WHERE relaycast_workspace_id = $1", [id])).rows[0]!;
+    if (outcome === "refused") {
+      assert.equal(row.attempts, 1);
+      assert.equal(row.last_error, "key_rejected");
+      return;
+    }
+    assert.equal(row.attempts, 0);
+    if (outcome === "lost" || outcome === "crash") assert.equal(observed, "mismatch");
+    engine.preset(id, generation, "enforce");
+    await database.query("UPDATE messaging_policy_retirements SET lease_until = now() - interval '1 minute', next_attempt_at = NULL WHERE relaycast_workspace_id = $1", [id]);
+    assert.equal(await retireMessagingPolicy(env.deps, id), "busy");
+    assert.equal(engine.stored.get(id)!.mode, "enforce");
+    assert.equal(row.last_error, "retirement_uncertain");
+  });
+}
+
+test("a retirement hold survives trigger upserts on both rebind and deletion", async (t) => {
+  const env = await setup(t);
+  const { a, database, engine } = env;
+  await env.setMode(a.workspaceId, "audit");
+  await env.sync!.idle();
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  const latest = engine.stored.get(a.relaycastId)!;
+  const rebind = (id: string) =>
+    database.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [a.workspaceId, id]);
+  await rebind("rw_unverified");
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  assert.equal((await env.syncRow(a.workspaceId)).last_error, "key_mismatch");
+  engine.preset(a.relaycastId, latest.generation - 1, "enforce");
+  assert.equal(await retireMessagingPolicy(env.deps, a.relaycastId), "failed");
+  // A different writer can reach the old expected generation.
+  engine.preset(a.relaycastId, latest.generation, "enforce");
+  const puts = engine.putsTo(a.relaycastId).length;
+  await rebind(a.relaycastId);
+  await rebind("rw_again");
+  const stillHeld = async () => {
+    assert.deepEqual(await messagingPolicyRetirementCandidates(database), []);
+    assert.equal(await retireMessagingPolicy(env.deps, a.relaycastId), "busy");
+    assert.equal(engine.putsTo(a.relaycastId).length, puts);
+    assert.equal(engine.stored.get(a.relaycastId)!.mode, "enforce");
+  };
+  await stillHeld();
+  await database.query("DELETE FROM workspace_messaging_policy_sync WHERE workspace_id = $1", [a.workspaceId]);
+  assert.equal((await env.retirements())[0]!.reason, "deleted");
+  await stillHeld();
+});
+
+test("an unacknowledged temporary return keeps cleanup for the next departure", async (t) => {
+  const env = await setup(t);
+  const { a, database, engine } = env;
+  await env.setMode(a.workspaceId, "enforce");
+  await env.sync!.idle();
+  const first = engine.stored.get(a.relaycastId)!;
+  const rebind = (id: string) =>
+    database.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [a.workspaceId, id]);
+  await rebind("rw_replacement");
+  engine.keys.set("rk_acme", "rw_replacement");
+  engine.preset("rw_replacement", first.generation + 10, "audit");
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "failed");
+  const row = await env.syncRow(a.workspaceId);
+  assert.equal(row.verified_relaycast_workspace_id, "rw_replacement");
+  assert.equal(row.acked_generation, null);
+  await rebind(a.relaycastId);
+  const queued = await env.retirements();
+  assert.equal(queued.length, 1);
+  assert.deepEqual(await messagingPolicyRetirementCandidates(database), []);
+  assert.equal(await retireMessagingPolicy(env.deps, a.relaycastId), "busy");
+  assert.deepEqual(await env.retirements(), queued);
+  assert.equal(engine.stored.get(a.relaycastId), first);
+  await rebind("rw_elsewhere");
+  assert.equal(await retireMessagingPolicy(env.deps, a.relaycastId), "retired");
+  assert.equal(engine.putsTo(a.relaycastId).at(-1)!.body!.expectedGeneration, first.generation);
+  assert.equal(engine.stored.get(a.relaycastId)!.mode, "off");
+  assert.deepEqual(await env.retirements(), []);
+});
+
+test("an acknowledgement preserves operator holds and newer retirement generations", async (t) => {
+  const env = await setup(t, { sync: false });
+  const { a, database } = env;
+  await database.query(
+    `INSERT INTO messaging_policy_retirements (relaycast_workspace_id, generation, workspace_id, reason, last_error)
+     VALUES ($1, 2, $2, 'rebound', 'generation_mismatch')`, [a.relaycastId, a.workspaceId]);
+  await env.setMode(a.workspaceId, "enforce");
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "pushed");
+  assert.equal((await env.retirements())[0]!.generation, 2);
+  await database.query("UPDATE messaging_policy_retirements SET last_error = NULL, generation = 1000");
+  await env.setMode(a.workspaceId, "audit");
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, a.workspaceId), "pushed");
+  assert.equal((await env.retirements())[0]!.generation, 1000);
+});
+
+test("a retirement is dropped after a bound workspace acknowledges a replacement policy", async (t) => {
   const env = await setup(t);
   const { a } = env;
   await env.setMode(a.workspaceId, "enforce");
@@ -1468,7 +1647,9 @@ test("a retirement is dropped while a Control workspace is bound to that Relayca
   assert.equal((await env.retirements()).length, 1);
   // Before the retirement runs, another workspace binds the old Relaycast workspace and pushes its own policy.
   const b = await env.organization("globex", { relaycastId: a.relaycastId, key: "rk_acme" });
-  env.engine.preset(a.relaycastId, 900, "enforce");
+  env.engine.stored.delete(a.relaycastId);
+  await env.database.query("INSERT INTO workspace_messaging_policy (workspace_id, mode, generation) VALUES ($1, 'enforce', 900)", [b.workspaceId]);
+  assert.equal(await syncWorkspaceMessagingPolicy(env.deps, b.workspaceId), "pushed");
   await env.pass();
   assert.equal(env.engine.putsTo(a.relaycastId).filter((call) => call.body!.mode === "off").length, 0);
   assert.equal(env.engine.stored.get(a.relaycastId)!.generation, 900);
@@ -1779,6 +1960,54 @@ test("a dirty push respects a different engine mode at the acknowledged generati
   assert.equal((await env.syncRow(workspaceId)).last_error, "foreign_policy");
   assert.equal(env.engine.stored.get(relaycastId)!.mode, "enforce");
 });
+
+for (const response of ["mismatch", "lost"] as const) {
+  test(`adoption during an in-flight PUT cannot outlive a CAS hold (${response})`, async t => {
+    const env = await setup(t);
+    const { workspaceId, relaycastId } = env.a;
+    await env.setMode(workspaceId, "audit");
+    await env.sync!.idle();
+    const acked = (await env.syncRow(workspaceId)).acked_generation as number;
+    await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 10 WHERE workspace_id = $1", [workspaceId]);
+    const adopt = env.ws(workspaceId, "/messaging-policy/sync/adopt");
+    const markPending = () => env.database.query("UPDATE workspace_messaging_policy_sync SET adopt_engine_policy = true WHERE workspace_id = $1", [workspaceId]);
+    await markPending();
+    env.engine.preset(relaycastId, acked + 2, "enforce");
+    env.engine.state.raceGeneration = acked + 5;
+    const engine = env.deps.engine;
+    let concurrent: Awaited<ReturnType<typeof env.call>> | undefined;
+    let conflict: string | undefined;
+    const wrapped: MessagingPolicySyncDeps = {
+      ...env.deps,
+      engine: {
+        ...engine,
+        async put(...args) {
+          concurrent = await env.call(BOOTSTRAP, "POST", adopt);
+          // A replica running older code could still accept this request.
+          await markPending();
+          const result = await engine.put(...args);
+          conflict = result.kind;
+          return response === "lost" ? { kind: "error", error: "timeout", status: null } : result;
+        },
+      },
+    };
+    const before = env.engine.puts().length;
+    assert.equal(await syncWorkspaceMessagingPolicy(wrapped, workspaceId), "failed");
+    assert.equal(conflict, "mismatch");
+    const row = await env.syncRow(workspaceId);
+    assert.equal(row.last_error, "foreign_policy:cas_race");
+    assert.equal(row.adopt_engine_policy, false);
+    assert.equal(concurrent?.status, 409);
+    assert.match(concurrent!.raw, /sync_busy/);
+    await env.due(workspaceId);
+    assert.equal(await syncWorkspaceMessagingPolicy(env.deps, workspaceId), "backing_off");
+    assert.equal(env.engine.puts().length, before + 1);
+    assert.equal(env.engine.stored.get(relaycastId)!.fingerprint, "racer");
+    assert.equal((await env.call(BOOTSTRAP, "POST", adopt)).status, 200);
+    await env.sync!.idle();
+    assert.equal(env.engine.stored.get(relaycastId)!.mode, "audit");
+  });
+}
 
 for (const scenario of ["reset", "adopt", "reset after read"] as const) {
   test(`a CAS lost during ${scenario} cannot overwrite the winner on retry or on the next pass`, async t => {
