@@ -170,6 +170,33 @@ export async function recordDedupeReplay(tx: InboxSql, owner: InboxOwner, input:
     input.fingerprint, input.now]);
 }
 
+/** A dedupe replay is kept 30 days, and longer while its request is still pending. */
+export const DEDUPE_REPLAY_RETENTION_MS = 30 * 86_400_000;
+
+/**
+ * Bounded dedupe replay retention, run by the inbox sweep as the service. A
+ * replay older than DEDUPE_REPLAY_RETENTION_MS whose request is no longer
+ * pending is deleted; a retry with its key after that files a new request.
+ */
+export async function pruneDedupeReplays(deps: TaskLedgerDeps, limit = 100): Promise<number> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new InboxError("invalid_request", 400);
+  return deps.database.transaction(async tx => {
+    await tx.query("SELECT set_config('lock_timeout', '250ms', true), set_config('statement_timeout', '1s', true)");
+    const now = await ledgerNow(deps, tx);
+    return (await tx.query(`DELETE FROM human_inbox_dedupe_replays d USING (
+        SELECT r.workspace_id, r.owner_user_id, r.requester_agent_id, r.item_kind, r.idempotency_ref FROM human_inbox_dedupe_replays r
+        WHERE r.created_at < $1
+          AND NOT EXISTS (SELECT 1 FROM delegation_approval_requests a WHERE a.id=r.request_id AND a.status='pending'
+            AND a.cancelled_at IS NULL AND a.expires_at > $2)
+          AND NOT EXISTS (SELECT 1 FROM human_inbox_questions q WHERE q.id=r.request_id AND q.answer IS NULL
+            AND q.cancelled_at IS NULL AND (q.expires_at IS NULL OR q.expires_at > $2))
+        ORDER BY r.created_at LIMIT $3) old
+      WHERE d.workspace_id=old.workspace_id AND d.owner_user_id=old.owner_user_id AND d.requester_agent_id=old.requester_agent_id
+        AND d.item_kind=old.item_kind AND d.idempotency_ref=old.idempotency_ref RETURNING 1`,
+    [new Date(now.getTime() - DEDUPE_REPLAY_RETENTION_MS), now, limit])).rows.length;
+  });
+}
+
 /** Records lineage for a request inserted in this same transaction. */
 export async function linkTaskRequest(tx: InboxSql, owner: InboxOwner, input: { requestId: string; task: TaskLineage;
   createdByAgentId: string; now: Date; escalation?: TaskEscalation; principals?: TaskPrincipals }): Promise<void> {
@@ -280,6 +307,18 @@ export class TaskAwareOwnerInbox extends OwnerInbox {
   }
   override async cancel(owner: InboxOwner, id: string, actor: InboxActor) {
     return withTaskView(this.deps.database, owner, await super.cancel(owner, id, actor));
+  }
+  /**
+   * The engine's bounded expiry maintenance, then dedupe replay retention (each engine's own sweep arguments).
+   * Expiry has already committed, so a retention failure (a lock or statement timeout) is logged and reported as
+   * null rather than failing the sweep and whatever its caller does next.
+   */
+  override async sweep(...args: Parameters<OwnerInbox["sweep"]>) {
+    const swept = await super.sweep(...args);
+    let pruned: number | null = null;
+    try { pruned = await pruneDedupeReplays(this.deps, args[0] ?? 100); }
+    catch { console.error("[owner-inbox] dedupe replay retention unavailable"); }
+    return { ...swept, dedupe_replays_pruned: pruned };
   }
 }
 
