@@ -21,7 +21,7 @@ const publicKey = z.strictObject({
 });
 const scope = z.string().refine(value => parseScopes(value)?.[0] === value);
 const registration = z.strictObject({
-  workspace_id: z.uuid(),
+  workspace_id: z.uuid().transform(id => id.toLowerCase()),
   signing_key_file: z.string().min(1),
   kid: keyId,
   previous_keys: z.array(publicKey).max(8).default([]),

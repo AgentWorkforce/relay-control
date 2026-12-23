@@ -56,8 +56,18 @@ from there rather than storing a copy:
   policy again. Control checks the credentials ask (`SELFHOST_CAPTURE_POLICY_UPLOADS`); the sessions pipeline ingest
   edge checks batch uploads (`RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS`). Both are `report` (log only) by default.
 - `sharing_mode_since`: served with the policy while `sharing_mode` is `new`, the time it became `new` (kept across
-  writes that keep it). In enforce mode the ingest edge refuses (422 `capture_policy_session_predates_policy`) a
-  batch carrying a session record whose first activity is earlier.
+  writes that keep it). In enforce mode the ingest edge judges each session by the start Desktop recorded for it
+  (`first_activity_ms`), never by when the upload arrives: a session that started earlier is acknowledged and never
+  stored, in that batch and every later one, and a session whose start is not known yet is held until it is. No
+  batch is refused, so no upload queue stalls (relayhistory-pipeline `docs/selfhost-composition.md`, "Sharing only
+  new sessions"). Earlier pipeline releases refused the whole batch 422 `capture_policy_session_predates_policy`.
+- Capture policy lookup: `POST /internal/v1/auth/capture-policy` with `{"members": [{"user": "<uuid>", "org": "<uuid>"}]}`,
+  1 to 100 entries, authenticated with `RELAYCONTROL_INTROSPECT_SECRET` like introspection (unset: 404), never served
+  under `/cloud`. It answers each person's current organization `role` and `capture_policy` exactly as introspection
+  serves it to that role (deployment default and override roles applied), or `role: null, capture_policy: null` for
+  someone who is not a member. The sessions pipeline asks it for a presigned direct-to-S3 upload, which reaches it
+  with no bearer to introspect. Nothing is cached here. Upgrade Control before turning the pipeline's check to
+  `enforce`: a pipeline that gets a 404 retries such an upload rather than store it unjudged.
 
 **Deployment default and override roles**: two optional environment variables set a sharing mode for the whole
 deployment and let organization owners and/or admins keep choosing their own. Both are unset by default; unset, every
@@ -82,7 +92,7 @@ response is exactly the stored policy.
   read (sign-in, token refresh or every 15 minutes). The upload revision check cannot see such a change, so until
   that read the computer keeps the mode it last read.
 - A deployment default `new` has no `sharing_mode_since` (it was never stored with a time), so the ingest edge
-  `capture_policy_session_predates_policy` check has no time to compare against and does not apply. The
+  "new sessions only" check has no time to compare against and does not apply. The
   organization saving `new` sets the time.
 - Agent Relay Desktop keeps the last policy it read per workspace and operating-system account. People with
   different roles who share one operating-system account share that copy until the next successful read.

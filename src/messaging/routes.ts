@@ -304,7 +304,7 @@ export function createMessagingHandler(input: MessagingDeps & {
            FROM person_identities i
            JOIN users u ON u.id = i.user_id
            JOIN organization_memberships m
-             ON m.organization_id = $2 AND m.user_id = i.user_id
+             ON m.organization_id = $2 AND m.user_id = i.user_id AND m.role <> 'guest'
           WHERE i.workspace_id = $1 AND i.relaycast_workspace_id = $3
           ORDER BY u.name`,
         [access.workspace.id, access.workspace.organizationId, access.workspace.relaycastWorkspaceId],

@@ -26,10 +26,34 @@ const chatAnswer = z.object({
   message: z.string().trim().min(1).max(24000),
   actions: z.array(z.object({ type: z.literal("send_message"), agentId: id, message: z.string().min(1).max(8000) })).max(20),
 });
+/** GPT-Live built-in voices (`session.audio.output.voice`). Omitted means the provider default. */
+export const voiceLiveVoices = [
+  "alloy", "ash", "ballad", "beacon", "bossa", "cedar", "cinder", "coral", "delta", "echo", "gleam",
+  "marin", "meridian", "quartz", "ripple", "sage", "shida", "shimmer", "stone", "tempo", "verse",
+  "vesper", "willow",
+] as const;
+/** Speaking styles whose text the server owns (provider.ts). Clients send only the id. */
+export const voicePersonas = ["standard", "pirate", "noir", "hype", "narrator"] as const;
+/** An optional choice from a fixed list. An unknown string of any length is dropped, not refused, so newer clients keep working. */
+const choice = <T extends string>(values: readonly T[]) =>
+  z.string().nullish().transform(v => (values as readonly string[]).includes(v ?? "") ? v as T : undefined);
+/** Same shape as a Relay agent name in messaging, as Cloud's voice broker accepts. */
+const agentName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+// Clients cap history turns at 2000 graphemes; keep the newest 2000 code points
+// rather than refusing a turn whose UTF-16 length is a little over.
+const historyText = z.string().max(16000).transform(s => {
+  const points = [...s];
+  return points.length > 2000 ? points.slice(-2000).join("") : s;
+});
+// Not strict: unknown fields are ignored so a newer client does not break voice.
 const startInput = z.object({
-  agent: z.literal("skip"), sdp: z.string().min(1).max(65536).refine(s => Boolean(s.trim())),
-  history: z.array(z.object({ role, text: z.string().max(2000) }).strict()).max(20).default([]),
-}).strict();
+  // The agent is a spoken label. The client owns delegation and routes the call.
+  agent: z.string().regex(agentName), sdp: z.string().min(1).max(65536).refine(s => Boolean(s.trim())),
+  voice: choice(voiceLiveVoices), persona: choice(voicePersonas),
+  history: z.array(z.object({ role, text: historyText })).max(20).nullish().transform(v => v ?? []),
+});
+export type VoiceStartInput = Omit<z.infer<typeof startInput>, "voice" | "persona"> &
+  Partial<Pick<z.infer<typeof startInput>, "voice" | "persona">>;
 const usageInput = z.object({ seconds: z.number().finite().nonnegative() }).strict();
 export const voiceSessionId = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$/;
 
@@ -37,7 +61,7 @@ export type ReadSkipHistory = (path: string, params: URLSearchParams) => Promise
 type HistoryTool = (name: string, args: unknown) => Promise<unknown>;
 export interface SkipProvider {
   chat?(input: z.infer<typeof chatInput>, tool: HistoryTool): Promise<unknown>;
-  start?(input: z.infer<typeof startInput>): Promise<{ sessionId: string; sdp: string }>;
+  start?(input: VoiceStartInput): Promise<{ sessionId: string; sdp: string }>;
   close?(sessionId: string): Promise<boolean>;
 }
 export class SkipError extends Error {
