@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { TaskGithub } from "../mcp/relay-task-github.js";
 import { redactShareText } from "../sessions/share-egress.js";
 import { scrubText } from "../telemetry/technical-foul-scrub.js";
-import { githubInput, readWatchPage, REVIEW_FOLLOWUPS } from "./github.js";
+import { graphRef, githubInput, readWatchPage, REVIEW_FOLLOWUPS } from "./github.js";
 
 type WatchScope = { workspaceId: string; repo: string; repoId: string; workflow: "pulls" | "branches" };
 export type WatchCursor = { after?: string };
@@ -29,12 +29,7 @@ export type WatchItem = {
 export type WatchScan = { items: WatchItem[]; next: WatchCursor; wrapped: boolean; errors: string[] };
 
 const sha = githubInput.shape.sha.unwrap();
-// Observed refs are returned as untrusted evidence, never used to build a
-// request URL. Keep caller-selectable request paths on their narrower schema.
-const ref = z.string().min(1).max(1024).refine(value =>
-  !/[\x00-\x20\x7f~^:?*\[\\]/u.test(value) && !value.includes("..") &&
-  !value.includes("@{") && !value.endsWith(".") &&
-  value.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock")));
+const ref = graphRef;
 export const watchRef = ref;
 const cursorValue = githubInput.shape.cursor.unwrap();
 const oid = z.object({ oid: sha });

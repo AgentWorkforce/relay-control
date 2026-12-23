@@ -312,3 +312,21 @@ test("review snapshot rejects a moved head, fork, unrelated run, shared or chang
     assert.deepEqual(await runShepherdGithub(f.context,appScope,review),{error:"github_unavailable"});
   }
 });
+
+test("snapshot discovery accepts watched Unicode and plus refs only as GraphQL variables", async () => {
+  const branch = "review/naïve+修正";
+  const { run, node, tip } = snapshotData();
+  node.source.name = branch;
+  const f = fixture([repo, run, { data: { node } }]);
+  const result = await runShepherdGithub(f.context, appScope, { ...review, branch });
+  assert.equal((result.evidence as {snapshot?:string})?.snapshot, tip);
+  const request = JSON.parse(String(f.calls[2]!.init!.body));
+  assert.equal(request.variables.branch, "refs/heads/" + branch);
+  assert.ok(!request.query.includes(branch));
+  const denied = fixture([]);
+  for (const action of ["branch", "commits", "runs"])
+    assert.deepEqual(await denied.run({action,branch}), {error:"invalid_github_request"});
+  for (const name of ["review/../bad", "review/.hide", "review/bad.lock", "review/a?b", "review//bad"])
+    assert.deepEqual(await runShepherdGithub(denied.context,appScope,{...review,branch:name}),{error:"invalid_github_request"});
+  assert.deepEqual(denied.lookups, []);
+});

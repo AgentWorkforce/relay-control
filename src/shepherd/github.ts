@@ -9,7 +9,13 @@ import { scrubText } from "../telemetry/technical-foul-scrub.js";
 
 const number = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const pageSize = 20;
-const branch = z.string().max(240).regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_./-]*$/)
+// GraphQL ref variables can represent all watched names. REST URL paths
+// and parameters retain their narrower validation before token lookup.
+export const graphRef = z.string().min(1).max(1024).refine(value =>
+  !/[\x00-\x20\x7f~^:?*\[\\]/u.test(value) && !value.includes("..") &&
+  !value.includes("@{") && !value.endsWith(".") &&
+  value.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock")));
+const restBranch = z.string().max(240).regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_./-]*$/)
   .refine(s => !s.includes("..") && !s.includes("//") && !s.includes("/./") && !s.endsWith("/.") && !s.endsWith("/"));
 export const githubInput = z.strictObject({
   action: z.enum([
@@ -21,7 +27,7 @@ export const githubInput = z.strictObject({
   numbers: pullNumbers.optional().describe("Only pull_evidence. One to four distinct PR numbers."),
   number: number.optional().describe("Issue or pull number. For review_snapshot/run/jobs use a workflow run ID. For annotations use a check run ID. For deployment_statuses use a deployment ID."),
   attempt: number.optional().describe("Only jobs. One-based workflow run attempt. Omit for the latest jobs."),
-  branch: branch.optional().describe("Required for branch and review_snapshot, optional for commits and runs."),
+  branch: z.string().min(1).max(1024).optional().describe("Required for branch and review_snapshot, optional for commits and runs."),
   sha: z.string().regex(/^[a-f0-9]{40}$/).optional().describe("Full SHA required for checks, statuses, commit and review_snapshot (source head). Optional for runs."),
   state: z.enum(["all", "open", "closed"]).optional().describe("Issue or pull listing state. Default open."),
   page: number.max(10000).optional().describe("One-based page for REST lists. Re-read head before relying on paginated evidence."),
@@ -44,15 +50,19 @@ function route(a: Args) {
   const lists = ["branches", "commits", "issues", "comments", "pulls", "files", "reviews", "review_comments",
     "checks", "statuses", "annotations", "runs", "jobs", "releases", "deployments", "deployment_statuses"];
   const list = lists.includes(action);
-  const numbered = ["review_snapshot", "issue", "comments", "pull", "files", "reviews", "review_comments", "threads", "annotations", "run", "jobs", "deployment_statuses"];
-  if ((action === "review_snapshot") !== Boolean(a.baseBranch) ||
-      (action === "review_snapshot" && !branch?.startsWith("review/"))) return null;
+  const numbered = ["issue", "comments", "pull", "files", "reviews", "review_comments", "threads", "annotations", "run", "jobs", "deployment_statuses"];
+  if (action === "review_snapshot") {
+    if (!branch?.startsWith("review/") || !graphRef.safeParse(branch).success || !a.baseBranch ||
+        !n || !sha || a.numbers || a.attempt || state || page || cursor) return null;
+    return { list: false, path: "" };
+  }
+  if (a.baseBranch || (branch && !restBranch.safeParse(branch).success)) return null;
   if ((action === "pull_evidence") !== Boolean(a.numbers) || (a.numbers && new Set(a.numbers).size !== a.numbers.length)) return null;
   if (numbered.includes(action) !== Boolean(n) || (page && !list) || (cursor && action !== "threads")
     || (a.attempt !== undefined && action !== "jobs")
     || (state && action !== "issues" && action !== "pulls")
-    || (branch && !["review_snapshot", "branch", "commits", "runs"].includes(action)) || (!branch && action === "branch")
-    || (action !== "runs" && ["review_snapshot", "checks", "statuses", "commit"].includes(action) !== Boolean(sha))) return null;
+    || (branch && !["branch", "commits", "runs"].includes(action)) || (!branch && action === "branch")
+    || (action !== "runs" && ["checks", "statuses", "commit"].includes(action) !== Boolean(sha))) return null;
   if (list) {
     params.set("per_page", String(pageSize));
     params.set("page", String(page ?? 1));
@@ -61,7 +71,7 @@ function route(a: Args) {
   if (state) params.set("state", state);
   if (action === "runs" && sha) params.set("head_sha", sha);
   const path = {
-    review_snapshot: "", pull_evidence: "", repo: "", branches: "branches", branch: "branches/" + encodeURIComponent(branch ?? ""),
+    pull_evidence: "", repo: "", branches: "branches", branch: "branches/" + encodeURIComponent(branch ?? ""),
     commits: "commits", commit: "commits/" + sha, issues: "issues", issue: "issues/" + n,
     comments: "issues/" + n + "/comments", pulls: "pulls", pull: "pulls/" + n,
     files: "pulls/" + n + "/files", reviews: "pulls/" + n + "/reviews",
