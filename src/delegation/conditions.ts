@@ -8,6 +8,19 @@ import { GITHUB_CONDITIONS, PR_TARGET, repoPart, type Action, type Condition } f
  * lib/delegation/conditions.ts. Never cached: the point is the state of the PR
  * at the moment the agent acts.
  */
+const pullAdvice = {
+  installation_unresolved: "Control could not obtain the workspace GitHub connection token. Check the connection and repository coverage.",
+  pull_not_found: "GitHub returned 404. Check the PR number and repository access. An issue number is not a pull request.",
+  unavailable: "Control could not read the pull request. Check GitHub access and availability before retrying.",
+};
+export type PullDiagnostic = { stage: "github_pull"; code: keyof typeof pullAdvice; message: string };
+
+function pullDiagnostic(error: GithubReadError | null): PullDiagnostic {
+  const code = error?.step === "connection_token" ? "installation_unresolved"
+    : error?.step === "pull" && error.status === 404 && error.reason === "github_no_access" ? "pull_not_found" : "unavailable";
+  return { stage: "github_pull", code, message: pullAdvice[code] };
+}
+
 export type ConditionVerdict =
   /** `headSha`: the PR head every GitHub condition was judged on, when one was. */
   | { kind: "met"; headSha?: string }
@@ -16,7 +29,7 @@ export type ConditionVerdict =
    * Not judged, so refused. `condition_unavailable`: this install has no
    * reader, the target names no PR, or the PR moved while it was read (retry).
    */
-  | { kind: "unavailable"; reason: "condition_unavailable" | "github_no_access" | "github_unavailable" };
+  | { kind: "unavailable"; reason: "condition_unavailable" | "github_no_access" | "github_unavailable"; diagnostic?: PullDiagnostic };
 
 const PASSING = new Set(["success", "neutral", "skipped"]);
 const passing = (run: CheckRunFact) => run.status === "completed" && PASSING.has(run.conclusion ?? "");
@@ -90,9 +103,11 @@ export async function evaluateConditions(action: Pick<Action, "class" | "target"
   const target = repoPart(action);
   if (!github || !PR_TARGET.test(target)) return { kind: "unavailable", reason: "condition_unavailable" };
   const [repo, id] = target.split("#") as [string, string];
+  let initialRead = true;
   try {
     const reader = github();
     const pull = await reader.pull(repo, Number(id));
+    initialRead = false;
     const unmet: Condition[] = [];
     for (const condition of conditions) {
       if (!await holds(condition, reader, repo, Number(id), pull)) unmet.push(condition);
@@ -110,7 +125,8 @@ export async function evaluateConditions(action: Pick<Action, "class" | "target"
     const failed = error instanceof GithubReadError ? error : null;
     logDependencyFailed("conditions", error, { action_class: action.class, reason: failed?.reason ?? "github_unavailable",
       step: failed?.step });
-    return { kind: "unavailable", reason: failed?.reason ?? "github_unavailable" };
+    return { kind: "unavailable", reason: failed?.reason ?? "github_unavailable",
+      ...(initialRead ? { diagnostic: pullDiagnostic(failed) } : {}) };
   }
 }
 

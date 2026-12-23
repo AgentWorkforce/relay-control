@@ -1336,3 +1336,11 @@ minted approval (`ON DELETE SET NULL`).
   - admin co-approval;
   - SIEM webhooks;
   - the dashboard's approve page for one-tap approval requests (relay-webapp).
+
+## Troubleshooting PR approvals
+
+1. **Which connection reads the PR?** Control uses the workspace GitHub connection for live PR conditions. Without one, only public reads are possible. A delegate does not need a separate GitHub login for this check. Control skips GitHub when no condition requires it. A comment approval does not post a comment or confer GitHub write access.
+2. **What access is needed?** Check repository coverage and read access to pull requests, reviews, branch protection and rules, check runs and commit statuses for the configured conditions. Use a PR number, not an issue number. A closed PR alone does not invalidate an unconditional comment approval.
+3. **What failed?** On the initial PR read, inspect the existing refusal reason and the additional `diagnostic` fields `stage` (`github_pull`), `code` and `message`. `installation_unresolved` means the configured connection could not supply a token. `pull_not_found` means GitHub returned 404, which can also mean missing access. `unavailable` covers other read failures. No action was consumed. Later checks can fail without this diagnostic.
+4. **When does authority end?** Explicit grants default to 30 days, limited by workspace policy and a 90-day maximum. Check `expires_at`. Rule-backed authority follows the live binding and its expiry. Owners or admins can revoke an explicit grant with `DELETE /delegates/{id}`. Change or remove the binding for rule-backed authority. Revocation invalidates linked unredeemed approvals and does not undo completed work.
+5. **Where is the evidence?** As the owner, query `GET /delegates/audit?grant_id=…&since=…&format=jsonl` and follow pagination. Identical approval, recipient, action and reason combinations record only the first refusal in ten minutes. Use the latest response or refusal log for the current cause.
