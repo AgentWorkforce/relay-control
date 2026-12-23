@@ -22,10 +22,11 @@ automation has been verified independently.
    In each wake, call get_event first with that value. Never log,
    quote or save it. The first session to redeem it can read that single
    delivered event for ten minutes from dispatch. The session can be unbound
-   or the exact primary chat pinned to that subscription. An observer can
-   also use one explicitly pinned secondary. Other named chats cannot
+   or the exact primary chat pinned to that subscription. An observer or a fenced
+   lead can also use one explicitly pinned secondary. Other named chats cannot
    redeem it. Only unbound sessions become permanently wake-only.
-   The primary retains interactive tools and manual messaging. Its automatic
+   Fenced leads have read-only wakes and no generic messaging.
+   In observe mode the primary retains manual messaging. Its automatic
    replies always require a redeemed wake. Only a verified DM with
    replyMode answer allows one threaded send_relay_message attempt. Use
    the returned eventId for automatic_event_id and keep both values private.
@@ -92,13 +93,14 @@ provider credential is included. Never infer full coverage from a working DM.
 Leave `wakeOnlyIdentityId` absent unless the host runs callbacks as a
 second existing named chat. Confirm its UUID independently against the
 same grant, participant and workspace as the primary. A matching name
-or a `read_named_session` diagnostic alone is insufficient. In observe mode
-with `wakeSubscriptionIds`, set this single UUID on the relevant binding.
+or a `read_named_session` diagnostic alone is insufficient. With `wakeSubscriptionIds`, set this single UUID only for an observer
+or a lead with an explicit `writerEpoch`. A lead's secondary can read
+its own callback only. It cannot reply, triage or act as a writer.
 It must be distinct from every primary, automation, participant and
 other secondary ID. Keep subscriptions pinned to the primary. Do not
 rename, remove or create identities to make a callback work.
 
-While configured, the secondary can redeem a fresh private callback
+In observe mode, the secondary can redeem a fresh private callback
 and attempt its permitted reply once. Each claim lasts at most ten
 minutes from dispatch and stays with the redeeming session. The pin
 grants no journal, history, ledger, manual messaging or subscription
@@ -111,9 +113,10 @@ Upgrade every API and worker with the field absent first. Older configuration
 parsers reject this field. Remove it before rolling back binaries.
 Drain in-flight requests and allow outstanding proofs to expire before
 adding, changing or removing this pin on all workers and API replicas.
-Changing the pin invalidates the previous proof audience. For rollback
-remove only the secondary pin and verify a fresh primary wake. A secondary
-claim cannot be used without its pin or transferred to the primary.
+Changing the pin invalidates the previous proof audience. For a writer, follow the
+[writer transfer](shepherd-effect-fence.md) procedure for every pin
+change including rollback. For an observer rollback, remove the pin
+and verify a fresh primary wake. A secondary claim cannot be used without its pin or transferred to the primary.
 While pinned, the secondary is excluded from idle and count pruning.
 A successful secondary read refreshes ordinary last-seen time. It never
 renames the chat or writes a permanent session restriction. Removing

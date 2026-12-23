@@ -223,7 +223,8 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       b.userId === principal.userId &&
       b.workspaceId === principal.workspaceId &&
       b.identityId === row.id &&
-      (!secondary || (b.mode === "observe" && b.wakeOnlyIdentityId === named.id)) &&
+      (!secondary || (b.wakeOnlyIdentityId === named.id &&
+        (b.mode === "observe" || (b.mode === "lead" && b.writerEpoch !== undefined)))) &&
       b.participantId === row.participant_id &&
       b.agentId === row.agent_remote_id &&
       b.agentName === row.agent_name &&
