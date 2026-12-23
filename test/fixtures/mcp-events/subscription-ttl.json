@@ -1,0 +1,44 @@
+{
+  "cases": [
+    {
+      "label": "default",
+      "params": {},
+      "ttlMs": 604800000
+    },
+    {
+      "label": "minimum",
+      "params": {
+        "ttlMs": 0
+      },
+      "ttlMs": 3600000
+    },
+    {
+      "label": "maximum",
+      "params": {
+        "ttlMs": 10000000000000
+      },
+      "ttlMs": 2592000000
+    },
+    {
+      "label": "no-expiry-request",
+      "params": {
+        "ttlMs": null
+      },
+      "ttlMs": 2592000000
+    },
+    {
+      "label": "requested",
+      "params": {
+        "ttlMs": 9000000
+      },
+      "ttlMs": 9000000
+    },
+    {
+      "label": "non-number-default",
+      "params": {
+        "ttlMs": "invalid"
+      },
+      "ttlMs": 604800000
+    }
+  ]
+}

@@ -34,8 +34,9 @@ import { PERSON_APPROVALS_PER_WINDOW } from "./web-session-limits.js";
  *
  * The grant is exactly what the approval page grants a device (DEVICE_SCOPES
  * at poll), in the OAuth connection's own workspace, while the person is a
- * member there. It is single use within the TTL and capped per session and
- * per person. Revoking the approving OAuth grant revokes the device session
+ * member there. Each person can approve once per web session during the
+ * refresh window, subject to a daily per-person cap. Revoking the approving
+ * OAuth grant revokes the device session
  * (src/mcp/oauth/revocations.ts).
  */
 
@@ -121,6 +122,9 @@ export async function approveDeviceForWebSession(database: Database, input: {
   oauthGrantId: string;
   /** Device session refresh lifetime: a session counts as signed in this long after approval. */
   signedInWindowMs: number;
+  /** A token-level OAuth consent proof; missing means not personal. */
+  approverPersonalSignIn?: boolean;
+  sharePersonalOriginAvailable?: (executor: Pick<SqlExecutor, "query">) => Promise<boolean>;
   /** Runs first inside the approval transaction; throws when the caller's credential is no longer live. */
   fence?: (tx: SqlExecutor) => Promise<void>;
   now?: () => Date;
@@ -152,8 +156,9 @@ export async function approveDeviceForWebSession(database: Database, input: {
   }
 
   const outcome = await database.transaction(async (tx) => {
+    const personalColumns = await input.sharePersonalOriginAvailable?.(tx) ?? false;
     // The OAuth grant must still be live (user and organization locks), then
-    // session, then person: serializes starts, approvals and both caps.
+    // session, then person: serializes starts, approvals and the person cap.
     // Tenancy locks first (user, then organization), as organization
     // departure and the OAuth fence take them, so a departure that deleted
     // the membership row and waits on this grant cannot deadlock with us.
@@ -171,7 +176,7 @@ export async function approveDeviceForWebSession(database: Database, input: {
     const signedIn = await tx.query<{ id: string }>(
       `SELECT id FROM device_authorizations
         WHERE web_session_id = $1 AND approved_by_user_id = $2 AND approved_at > $3
-          AND (status IN ('approved', 'consumed') OR (status = 'denied' AND approved_via IS NOT NULL))
+          AND (status IN ('approved', 'consumed') OR (status IN ('denied', 'expired') AND approved_via IS NOT NULL))
         LIMIT 1`,
       [webSessionId, input.userId, new Date(now.getTime() - input.signedInWindowMs)],
     );
@@ -184,7 +189,7 @@ export async function approveDeviceForWebSession(database: Database, input: {
     // Membership in the connection's workspace, in its organization, read under a share lock.
     const member = await tx.query<{ id: string }>(
       `SELECT w.id FROM workspaces w
-         JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2
+         JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2 AND m.role <> 'guest'
         WHERE w.id = $1 AND w.organization_id = $3
         FOR SHARE OF m`,
       [input.workspaceId, input.userId, input.organizationId],
@@ -194,12 +199,16 @@ export async function approveDeviceForWebSession(database: Database, input: {
       `UPDATE device_authorizations
           SET status = 'approved', approved_at = $2, approved_by_user_id = $3,
               organization_id = $4, workspace_id = $5, approved_via = $6, approved_by_oauth_grant_id = $7,
+              desktop_host_name = CASE WHEN desktop_proof_required THEN NULL ELSE desktop_host_name END,
+              desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
               updated_at = $2
+              ${personalColumns ? ", approved_by_personal_sign_in = $9" : ""}
         WHERE id = $1 AND status = 'pending' AND expires_at > $2
           AND web_session_id = $8 AND web_session_contested_at IS NULL
         RETURNING id`,
       [existing.id, now, input.userId, input.organizationId, input.workspaceId,
-        WEB_SESSION_APPROVAL_CHANNEL, input.oauthGrantId, webSessionId],
+        WEB_SESSION_APPROVAL_CHANNEL, input.oauthGrantId, webSessionId,
+        ...(personalColumns ? [input.approverPersonalSignIn === true] : [])],
     );
     if (!updated.rows[0]) return "lost" as const;
     // Durable audit, in the same transaction as the approval. Never a code or the raw session id.

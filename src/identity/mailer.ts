@@ -152,3 +152,15 @@ export function accountLockedEmail(input: { to: string; url: string; siteName: s
     html: layout("Too many failed sign-ins", intro, "Reset password", input.url, footer),
   };
 }
+
+/** A connected app asked the person's assistant something. Mail is not private enough to say which app or what. */
+export function assistantQuestionEmail(input: { to: string; url: string }): OutgoingEmail {
+  const intro = "An app you connected has asked your assistant a question. Nothing is shared unless you approve the answer.";
+  const footer = "You can turn these emails off on the same page.";
+  return {
+    to: input.to,
+    subject: "Your assistant has a question for you to review",
+    text: `${intro}\n\nReview it: ${input.url}\n\n${footer}\n`,
+    html: layout("A question is waiting", intro, "Review it", input.url, footer),
+  };
+}

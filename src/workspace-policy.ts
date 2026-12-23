@@ -20,7 +20,9 @@ import {
  *
  * Storage is the organization's capture_policies row (migration 0072): the
  * capture section is the existing `settings` (lock-only), the other sections
- * are `workspace_settings`. `revision` here is `workspace_revision`, which
+ * are `workspace_settings`. The v2-only capture keys (V2_CAPTURE_KEYS) are
+ * stored in `workspace_settings.capture.locked`, so they never reach the v1
+ * capture policy, its revision or the upload verdict. `revision` here is `workspace_revision`, which
  * advances on every write; the capture revision advances only when the
  * capture settings change, because Desktop uploads are checked against it.
  */
@@ -34,7 +36,7 @@ export type PolicySection = { locked: PolicyTier; defaults: PolicyTier };
  * the deployment override roles (workspacePolicyForCaller).
  */
 export type CaptureSection = {
-  locked: CaptureSettings;
+  locked: CaptureSettings & V2CaptureSettings;
   defaults: { sharing_mode?: CaptureSettings["sharing_mode"] };
 };
 
@@ -44,6 +46,18 @@ export type WorkspaceSections = {
   join: PolicySection;
   delivery: PolicySection;
   analytics: PolicySection;
+};
+
+/**
+ * Capture keys served only in the v2 document, never in the v1 capture
+ * policy. Locked only, like every other capture key.
+ */
+export type V2CaptureSettings = {
+  /**
+   * Seconds Agent Relay Desktop waits between collector passes once active
+   * sessions are caught up. Absent is the only "off"; 0 is refused on write.
+   */
+  periodic_publish_seconds?: number;
 };
 
 /** The non-capture sections, as stored in `workspace_settings`. */
@@ -95,6 +109,7 @@ export const PERSON_ONLY_KEYS: readonly string[] = Object.freeze([
 export const SPAWN_BILLING_VALUES = ["subscription", "api", "unspecified"] as const;
 export const INBOUND_DEFAULT_VALUES = ["deliver", "hold"] as const;
 export const SPAWN_MAX_AGENTS_MAX = 32;
+export const PERIODIC_PUBLISH_SECONDS_MAX = 3600;
 const MAX_LIST_ENTRIES = 200;
 const MAX_LIST_ENTRY_LENGTH = 200;
 const REPOSITORY = /^[A-Za-z0-9_.-]{1,100}\/(?:[A-Za-z0-9_.-]{1,100}|\*)$/;
@@ -186,6 +201,39 @@ const ALLOWLIST: Record<StoredSectionName, Record<string, Validator>> = {
   },
 };
 
+/** v2-only capture keys (V2CaptureSettings), validated here rather than by parseCaptureSettings. */
+const V2_CAPTURE_KEYS: Record<keyof V2CaptureSettings, Validator> = {
+  periodic_publish_seconds: integer(1, PERIODIC_PUBLISH_SECONDS_MAX),
+};
+
+const isV2CaptureKey = (key: string): key is keyof V2CaptureSettings => Object.hasOwn(V2_CAPTURE_KEYS, key);
+
+/**
+ * Whether a workspace is served the v2-only capture keys on access/me and the
+ * enrollment key exchange. Always false: they are for one internal fleet
+ * workspace, and Control has no trusted per-workspace binding (set only by
+ * bootstrap or an operator) that names it. Until that contract exists the keys
+ * are validated and stored for the operator organization but served to no
+ * workspace, the operator organization's included (docs/workspace-policy.md).
+ */
+export function workspaceServedV2Capture(_organizationId: string, _workspaceId: string): boolean {
+  return false;
+}
+
+/** PUT of a v2-only capture key outside the operator organization. */
+export function v2CaptureNotPermitted(key: string): CapturePolicyError {
+  return new CapturePolicyError(403, "operator_organization_only",
+    `${name64(key)} may be set only in the operator organization`);
+}
+
+/** Splits a capture `locked` tier into its v1 settings and its v2-only keys. */
+function splitCapture(locked: CaptureSettings & V2CaptureSettings): { v1: CaptureSettings; v2: V2CaptureSettings } {
+  const v1: Record<string, unknown> = Object.create(null);
+  const v2: Record<string, unknown> = Object.create(null);
+  for (const [key, value] of Object.entries(locked)) (isV2CaptureKey(key) ? v2 : v1)[key] = value;
+  return { v1: v1 as CaptureSettings, v2: v2 as V2CaptureSettings };
+}
+
 const emptySection = (): PolicySection => ({ locked: {}, defaults: {} });
 
 function emptyStoredSections(): StoredWorkspaceSections {
@@ -241,7 +289,7 @@ export function parseWorkspacePolicyInput(body: Record<string, unknown>): Worksp
     }
   }
 
-  let capture: CaptureSettings = {};
+  let capture: CaptureSettings & V2CaptureSettings = {};
   if (given.capture !== undefined) {
     const tiers = sectionTiers("capture", given.capture);
     if (tiers.defaults !== undefined) {
@@ -249,7 +297,19 @@ export function parseWorkspacePolicyInput(body: Record<string, unknown>): Worksp
       const key = Object.keys(tiers.defaults)[0];
       if (key !== undefined) throw invalid(`${name64(key)}: capture keys are always locked`);
     }
-    if (tiers.locked !== undefined) capture = parseCaptureSettings(tiers.locked);
+    if (tiers.locked !== undefined) {
+      // A non-object goes to parseCaptureSettings, which refuses it as before. Null-prototype
+      // accumulators: a `__proto__` key stays an own key, so parseCaptureSettings refuses it.
+      const v1: Record<string, unknown> = Object.create(null);
+      const v2: V2CaptureSettings = Object.create(null);
+      if (isObject(tiers.locked)) {
+        for (const [key, value] of Object.entries(tiers.locked)) {
+          if (isV2CaptureKey(key)) v2[key] = V2_CAPTURE_KEYS[key](key, value) as number;
+          else v1[key] = value;
+        }
+      }
+      capture = { ...parseCaptureSettings(isObject(tiers.locked) ? v1 : tiers.locked), ...v2 };
+    }
   }
 
   const sections = emptyStoredSections();
@@ -300,6 +360,23 @@ function storedCapture(value: unknown): CaptureSettings {
   return isObject(value) ? value as CaptureSettings : {};
 }
 
+/** The stored v2-only capture keys (`workspace_settings.capture.locked`); anything malformed is dropped. */
+function storedV2Capture(value: unknown): V2CaptureSettings {
+  const section = isObject(value) ? value.capture : undefined;
+  const locked = isObject(section) ? section.locked : undefined;
+  if (!isObject(locked)) return {};
+  const v2: V2CaptureSettings = {};
+  for (const [key, entry] of Object.entries(locked)) {
+    if (!isV2CaptureKey(key)) continue;
+    try {
+      v2[key] = V2_CAPTURE_KEYS[key](key, entry) as number;
+    } catch {
+      // Not served: a malformed stored value reads as absent.
+    }
+  }
+  return v2;
+}
+
 /** Whether delivery sets `inbound_default` in either tier: only then are admin senders served. */
 function deliveryNamesInbound(sections: StoredWorkspaceSections): boolean {
   return Object.hasOwn(sections.delivery.locked, "inbound_default")
@@ -312,11 +389,14 @@ function deliveryNamesInbound(sections: StoredWorkspaceSections): boolean {
  * `delivery.locked.admin_senders` while delivery sets `inbound_default`.
  * `managed` is per session, never stored: true only on access/me for a
  * session provisioned by an enrollment key with admin policy consent.
+ * `v2Capture` serves the stored v2-only capture keys (V2_CAPTURE_KEYS); off,
+ * they are never served, whatever is stored.
  */
 export function workspacePolicyFromRow(
   row: WorkspacePolicyRow | null | undefined,
   adminSenders?: string[],
   managed = false,
+  v2Capture = false,
 ): WorkspacePolicy {
   const sections = storedSections(row?.workspace_settings);
   if (adminSenders !== undefined && deliveryNamesInbound(sections)) {
@@ -330,7 +410,13 @@ export function workspacePolicyFromRow(
     managed,
     consent: Array.isArray(consent) ? [...consent].sort() : [],
     sections: {
-      capture: { locked: projectSettings(storedCapture(row?.settings)), defaults: {} },
+      capture: {
+        locked: {
+          ...projectSettings(storedCapture(row?.settings)),
+          ...(v2Capture ? storedV2Capture(row?.workspace_settings) : {}),
+        },
+        defaults: {},
+      },
       ...sections,
     },
   };
@@ -408,22 +494,30 @@ export async function sessionManagedByEnrollmentKey(executor: SqlExecutor, token
  * The served workspace policy. With `workspaceId` (access/me) admin senders
  * are resolved for that workspace; the organization route omits them.
  * `managed` (access/me only) is the presenting session's managed state.
+ * v2-only capture keys: with `workspaceId`, served only when
+ * workspaceServedV2Capture allows (today never); without it, only when
+ * `operatorOrganization` (the organization route, for the operator
+ * organization's own admins).
  */
 export async function readWorkspacePolicy(
   database: Database,
   organizationId: string,
-  options: { workspaceId?: string; managed?: boolean } = {},
+  options: { workspaceId?: string; managed?: boolean; operatorOrganization?: boolean } = {},
 ): Promise<WorkspacePolicy> {
   const row = (await database.query<WorkspacePolicyRow>(
     `SELECT ${ROW_COLUMNS} FROM capture_policies WHERE organization_id = $1`,
     [organizationId],
   )).rows[0];
-  if (options.workspaceId === undefined) return workspacePolicyFromRow(row);
+  if (options.workspaceId === undefined) {
+    return workspacePolicyFromRow(row, undefined, false, options.operatorOrganization === true);
+  }
   const stored = storedSections(row?.workspace_settings);
   const senders = deliveryNamesInbound(stored)
     ? await adminSendersFor(database, organizationId, options.workspaceId)
     : [];
-  return workspacePolicyFromRow(row, senders, options.managed === true);
+  return workspacePolicyFromRow(
+    row, senders, options.managed === true, workspaceServedV2Capture(organizationId, options.workspaceId),
+  );
 }
 
 /** Order-independent comparison of two capture settings objects. */
@@ -458,7 +552,12 @@ export async function writeWorkspacePolicy(database: Database, input: {
   expectedRevision?: number;
   actor: AuditActor;
   action: "workspace_policy.set" | "workspace_policy.cleared";
+  /** Whether the organization is the operator organization: only it may set v2-only capture keys. */
+  operatorOrganization: boolean;
 }): Promise<WorkspacePolicy> {
+  const { v2: requestedV2 } = splitCapture(input.sections.capture.locked);
+  const refused = Object.keys(requestedV2)[0];
+  if (refused !== undefined && !input.operatorOrganization) throw v2CaptureNotPermitted(refused);
   return database.transaction(async (tx) => {
     // Serializes writers per organization (both routes), including the first insert.
     await tx.query("SELECT id FROM organizations WHERE id = $1 FOR UPDATE", [input.organizationId]);
@@ -475,12 +574,17 @@ export async function writeWorkspacePolicy(database: Database, input: {
     const storedSettings = storedCapture(row?.settings);
     const storedRevision = row?.revision;
     const captureRevision = storedRevision === null || storedRevision === undefined ? 1 : Number(storedRevision);
-    const capture = input.sections.capture.locked;
+    // Only the v1 settings are the capture policy; v2-only keys never move its revision.
+    const { v1: capture, v2: v2Capture } = splitCapture(input.sections.capture.locked);
     const captureChanged = !sameCapture(storedSettings, capture);
     // Unchanged capture settings are written back exactly as stored, at the same revision.
     const settings = captureChanged ? capture : storedSettings;
     const { spawn, join, delivery, analytics } = input.sections;
-    const workspaceSettings: StoredWorkspaceSections = { spawn, join, delivery, analytics };
+    // `capture` is stored only when a v2-only key is set, so other rows keep their exact shape.
+    const workspaceSettings: StoredWorkspaceSections & { capture?: { locked: V2CaptureSettings } } = {
+      ...(Object.keys(v2Capture).length > 0 ? { capture: { locked: v2Capture } } : {}),
+      spawn, join, delivery, analytics,
+    };
     const revision = captureChanged ? captureRevision + 1 : captureRevision;
     const userId = input.actor.kind === "user" ? input.actor.userId : null;
     // sharing_mode_since follows writeCapturePolicy (src/capture-policy.ts);
@@ -529,6 +633,6 @@ export async function writeWorkspacePolicy(database: Database, input: {
       workspace_settings: workspaceSettings,
       workspace_revision: workspaceRevision,
       consent: input.consent,
-    });
+    }, undefined, false, input.operatorOrganization);
   });
 }

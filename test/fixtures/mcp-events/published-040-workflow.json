@@ -1,0 +1,16 @@
+{
+  "package": "@relayfile/mcp-events@0.4.0",
+  "sourceId": "github:published-output-1",
+  "arguments": { "repo": "acme/api" },
+  "recordRefId": "github:workflow-run:42:12345:1",
+  "match": {
+    "repo": "acme/api",
+    "headRepo": "contributor/api",
+    "headSha": "0123456789abcdef0123456789abcdef01234567",
+    "branch": "review/fix",
+    "workflowId": "17",
+    "runId": "12345",
+    "runAttempt": 1,
+    "conclusion": "failure"
+  }
+}

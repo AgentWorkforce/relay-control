@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { s256Challenge } from "../src/auth/desktop-login.js";
 import test from "node:test";
 import {
   approveDeviceForWebSession,
@@ -75,6 +76,22 @@ test("approves a pending code started from the same web session; the poll gets d
   assert.equal(audit.rows.length, 1);
   assert.ok(!audit.rows[0]!.target.includes(started.userCode), "the audit target never carries the code");
   assert.ok(!audit.rows[0]!.target.includes("cse_"), "nor the raw web session id");
+});
+
+test("MCP approval never grants Desktop consent; a bound ordinary session still requires its verifier", async (t) => {
+  const e = await setup(t);
+  const verifier = Buffer.alloc(32, 19).toString("base64url");
+  const started = await e.store.startDeviceAuthorization("Desktop", "fixture-host", {
+    webSessionId: WEB_SESSION, desktopProof: { challenge: s256Challenge(verifier), hostName: "fixture-host" } });
+  assert.equal((await e.approve(started.userCode)).kind, "approved");
+  const missing = await e.store.pollDeviceAuthorization(started.deviceCode);
+  assert.equal(missing.kind === "error" && missing.error, "invalid_grant");
+  const issued = await e.store.pollDeviceAuthorization(started.deviceCode, "device", verifier);
+  assert.equal(issued.kind, "issued");
+  if (issued.kind !== "issued") return;
+  const facts = (await e.database.query<{ host: string | null; verified: Date | null }>(
+    "SELECT desktop_host_name AS host,desktop_verified_at AS verified FROM token_sessions WHERE id=$1", [issued.tokens.sessionId])).rows[0];
+  assert.deepEqual(facts, { host: null, verified: null });
 });
 
 test("refuses without a valid web session on the call, leaving the code pending for the approval page", async (t) => {
@@ -180,6 +197,9 @@ test("approves once per web session per person; other people's approvals never u
   assert.equal((await e.approve(own.userCode)).kind, "approved");
   // The person's own second approval for the session is refused.
   await e.database.query("UPDATE device_authorizations SET expires_at = now() - interval '1 second' WHERE user_code = $1", [own.userCode]);
+  // Polling a lapsed approval marks it expired. The prior approval still counts.
+  const expired = await e.store.pollDeviceAuthorization(own.deviceCode);
+  assert.equal(expired.kind === "error" && expired.error, "expired_token");
   const again = await e.start(WEB_SESSION);
   assert.deepEqual(await e.approve(again.userCode), { kind: "refused", reason: "web_session_signed_in" });
   for (let i = 1; i < PERSON_APPROVALS_PER_WINDOW; i += 1) {
@@ -287,7 +307,7 @@ test("approve_relay_device approves as the OAuth person for this call's web sess
   assert.match(description, /only for the user_code printed by this session's own Agent Relay setup/);
   assert.match(description, /phishing attempt/);
   assert.deepEqual(calls.map(call => { const { fence, ...rest } = call as Record<string, unknown>; void fence; return rest; }),
-    [{ userCode: "ABCD-EFGH", webSessionId: WEB_SESSION, ...IDS, oauthGrantId: "grant-1" }]);
+    [{ userCode: "ABCD-EFGH", webSessionId: WEB_SESSION, ...IDS, oauthGrantId: "grant-1", approverPersonalSignIn: false }]);
   assert.equal(lines[0]!.outcome, "approved");
   assert.doesNotMatch(JSON.stringify(lines), /cse_|ABCD/);
 });

@@ -74,7 +74,8 @@ const sharedLimiter = new RateLimiter();
 
 function defaults(context: McpContext): DeviceApprovalDependencies {
   return {
-    approve: (input) => approveDeviceForWebSession(context.relay.database, { ...input, signedInWindowMs: REFRESH_TOKEN_TTL_MS }),
+    approve: (input) => approveDeviceForWebSession(context.relay.database, { ...input, signedInWindowMs: REFRESH_TOKEN_TTL_MS,
+      sharePersonalOriginAvailable: context.relay.sharePersonalOriginAvailable }),
     // One line per call. Never a code or the raw session id; filter on outcome.
     log: (line) => (line.outcome === "approved" ? console.info : console.warn)(JSON.stringify(line)),
     limiter: sharedLimiter,
@@ -125,6 +126,7 @@ export function registerDeviceApprovalTool(server: McpServer, context: McpContex
         userCode, webSessionId, userId: context.principal.userId,
         organizationId: context.workspace.organizationId, workspaceId: context.workspace.id,
         oauthGrantId: oauth.access.grantId,
+        approverPersonalSignIn: context.principal.personalSignIn === true && context.principal.nonPersonalSignIn === false,
         // The grant must still be live when the approval commits.
         fence: (tx) => oauth.lock(tx),
       });

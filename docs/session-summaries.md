@@ -38,11 +38,17 @@ Readers can expose nullable `shortSummary` and `shortSummaryGeneratedAt`
 fields on list rows. When either field is omitted, its output is null and
 `short_summary_status` is `unsupported`; session metadata remains usable.
 When both fields are present, the status is `empty` for a null summary and
-`available` for recorded text. The current reader omits the fields for
-compatibility with older clients; this tool requests the explicit
-`includeShortSummary=recorded` extension. Readers with that extension disabled
-answer 501, which remains unsupported: the tool never retries without the
-parameter or switches backends. Recorded text is bounded to 1000 Unicode
+`available` for recorded text. The tool normally requests the fields with
+`includeShortSummary=recorded`. On the pipeline AWS stack, set
+`transcriptStore.sessionReadApi.listShortSummary` to `true`. On the self-host
+Helm umbrella chart, set `sessions-pipeline.sessionReadApi.summaries.listShortSummary`
+to `true`. Both settings render `READ_API_LIST_SHORT_SUMMARY_ENABLED=true` on
+the serving reader. Control forwards the request to its configured History origin;
+setting the flag on Control itself has no effect. When the reader returns 501 with
+`param_includeShortSummary`, the tool retries the same reader once without
+the parameter and omits the opt-in for five minutes. Session metadata remains
+available, and omitted summary fields report `unsupported`. The tool does not
+switch backends. Recorded text is bounded to 1000 Unicode
 code points. Null stays null: task titles, the generic list
 `summary` field and transcript content are never substituted. The list tool
 makes no per-session detail calls.
@@ -107,3 +113,11 @@ Calls are recorded in `shared_session_read_audit`, including filters and
 returned session/owner IDs, never summary text or the raw person name/email
 lookup. No migration or new feature
 flag is required for these tools.
+
+## Dashboard workspace selection
+
+[Cloud #6649](https://github.com/AgentWorkforce/cloud/pull/6649) adds an exact-workspace selector to Cloud's dashboard recency loader. Control serves a dashboard list at `GET /cloud/api/v1/workspaces/{workspaceId}/sessions` in `src/sessions/routes.ts`. Its query contract excludes `includeShortSummary`. The self-host web client can request recorded summaries directly from its configured reader. Neither path implements Cloud's dashboard loader or reads `SESSIONS_READ_96BULLS_DASHBOARD_RECORDED_WORKSPACE`.
+
+Control MCP continues to request recorded lists and point summaries through its existing workspace-scoped readers. `SESSION_READ_API_MCP_READS` controls the per-user hop for eligible callers. Grant-backed reads retain the workspace reader. The dashboard selector does not change the reader origin, caller identity, workspace binding or cursor format for either MCP path.
+
+To roll back the Cloud dashboard selection, remove the selector and restart dashboard pagination. Cloud's selected `b96d1:` continuations expire with HTTP 410. Control needs no configuration change or cursor reset for this rollback. Reader support for recorded fields is a separate deployment setting.

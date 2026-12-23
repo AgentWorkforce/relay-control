@@ -692,6 +692,22 @@ test("cloud bridge fence: a sign-out here ends bridging for earlier Cloud sign-i
   assert.equal((await call(ctx.origin, "/cloud/api/v1/auth/whoami", { cookie: fresh.cookie! })).body.user.id, alice);
 });
 
+test("cloud bridge fence: a browser sign-out fences earlier Cloud sign-ins", async (t) => {
+  const ctx = await setup(t);
+  const alice = await person(ctx, "alice@acme.test");
+  await openWindow(ctx);
+  const authTime = nowSeconds() - 300;
+  const first = await bridge(ctx, { sub: alice, auth_time: authTime });
+  assert.equal(first.result.status, 303, first.result.text);
+  // The bridged session is a browser session, so the sign-out route ends it.
+  const signedOut = await call(ctx.origin, "/cloud/api/auth/logout", { method: "POST", cookie: first.cookie!, json: {} });
+  assert.equal(signedOut.status, 204, signedOut.text);
+  assert.equal((await call(ctx.origin, "/cloud/api/v1/auth/whoami", { cookie: first.cookie! })).status, 401);
+  // A kept copy of that Cloud sign-in cannot bridge again; a later one can.
+  assertRefused((await bridge(ctx, { sub: alice, auth_time: authTime })).result, "cloud_bridge_signed_out");
+  assert.equal((await bridge(ctx, { sub: alice, auth_time: nowSeconds() + 1 })).result.status, 303);
+});
+
 test("cloud bridge fence: a workspace switch is not a sign-out", async (t) => {
   const ctx = await setup(t);
   const bob = await person(ctx, "bob@acme.test");

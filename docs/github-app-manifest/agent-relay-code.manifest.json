@@ -1,0 +1,41 @@
+{
+  "name": "Agent Relay Code",
+  "url": "https://agentrelay.com",
+  "description": "Agent Relay turns your GitHub repos into a shared workspace your AI agents can read alongside the rest of your work. Connect once, and your code, pull requests, and issues show up in the same file system your agents use to coordinate in real time — so an agent reviewing a diff, drafting a release note, or picking up a handoff can ground its work in what's actually in your codebase.",
+  "public": true,
+  "callback_urls": [
+    "https://api.nango.dev/oauth/callback"
+  ],
+  "request_oauth_on_install": true,
+  "setup_on_update": true,
+  "hook_attributes": {
+    "url": "https://example.invalid/github/webhook",
+    "active": true
+  },
+  "default_permissions": {
+    "actions": "write",
+    "checks": "read",
+    "statuses": "read",
+    "contents": "write",
+    "deployments": "read",
+    "issues": "write",
+    "metadata": "read",
+    "packages": "read",
+    "pull_requests": "write",
+    "repository_hooks": "write",
+    "workflows": "write",
+    "members": "read"
+  },
+  "default_events": [
+    "installation_target",
+    "meta",
+    "deployment_status",
+    "issue_comment",
+    "issues",
+    "pull_request",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "pull_request_review_thread",
+    "push"
+  ]
+}
