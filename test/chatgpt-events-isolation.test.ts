@@ -817,9 +817,10 @@ test("writer assignment requires an enrolled owner, a primary session and a work
   f.binding.assignmentWorkers = [f.recipient];
   const other = (await f.dm(f.agent, "Unassigned worker")).message.id;
   const otherInbox = (await f.dm("sender", "Different DM", "test-peer")).message.id;
+  const leadRoot = (await f.dm("test-peer", "Lead-authored root", f.agent)).message.id;
   const nested = (await f.tool("send_relay_message", { to: f.agent, reply_to: f.parentId, text: "Reply" }, "peer")).message_id;
   const before = f.world.messages.size;
-  for (const parentId of [other, otherInbox, nested]) await deny({ parentId });
+  for (const parentId of [other, otherInbox, nested, leadRoot]) await deny({ parentId });
   await deny({ revision: f.send.revision + 1 });
   await deny({ action: "recover" });
   await freezeWriter(f.database, { binding: f.binding, epoch: "1" });
@@ -827,6 +828,31 @@ test("writer assignment requires an enrolled owner, a primary session and a work
   assert.equal(f.world.messages.size, before);
   assert.deepEqual(await f.effects(), []);
   assert.equal((await f.read()).revision, f.send.revision);
+});
+
+for (const afterSend of [false,true]) test("writer assignment rechecks the subscription " +
+  (afterSend ? "before settlement" : "before admission"), async t => {
+  const f = await assignmentFixture(t);
+  let expired = false;
+  f.messaging.onRequest = async () => {
+    if (expired || (afterSend && !f.responses().length)) return;
+    await f.database.query("UPDATE mcp_chat_event_subscriptions SET refresh_before=$2 WHERE id=$1",
+      [f.subscription.id,f.clock()]);
+    expired = true;
+  };
+  const result = await f.request(f.send);
+  assert.equal(expired,true);
+  if (afterSend) {
+    assert.equal(result.result.structuredContent.error,"assignment_uncertain");
+    assert.equal(f.posts().length,1);
+    assert.deepEqual(await f.effects(),[{kind:"assignment",state:"sending",evidence_id:null}]);
+    assert.equal((await f.read()).details.dispatch.state,"sending");
+  } else {
+    assert.equal(result.result.structuredContent.error,"assignment_unavailable");
+    assert.equal(f.posts().length,0);
+    assert.deepEqual(await f.effects(),[]);
+    assert.equal((await f.read()).revision,f.send.revision);
+  }
 });
 
 test("writer assignment refuses a worker whose Relay Events automation cannot answer threaded DMs", async t => {
@@ -974,6 +1000,12 @@ test("writer assignment reconciles a lost response even during freeze without re
   assert.equal((await f.request(recover)).result.structuredContent.error, "assignment_uncertain");
   assert.equal((await f.read()).details.dispatch.state, "sending");
   assignment.thread_id = f.parentId;
+  const duplicateId = String(BigInt(assignment.id)+100000n);
+  f.world.messages.set(duplicateId,{...assignment,id:duplicateId});
+  assert.equal((await f.request(recover)).result.structuredContent.error,"assignment_uncertain");
+  assert.equal((await f.read()).details.dispatch.state,"sending");
+  assert.equal(f.posts().length,1);
+  f.world.messages.delete(duplicateId);
   await f.subscribe("worker-after-send",{},"peer"); // Still allow lookup of a prior receipt.
   const receipt = await f.tool("shepherd_assign", recover, "work");
   assert.equal(receipt.state, "sent");
