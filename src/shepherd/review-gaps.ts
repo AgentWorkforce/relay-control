@@ -25,15 +25,16 @@ export async function unreadReviews(tx:SqlExecutor,b:ShepherdBinding,now:Date,pi
     ), gaps AS (
       SELECT DISTINCT e.payload#>>'{data,pullNumber}' AS pull,e.payload#>>'{data,event}' AS kind,
         CASE WHEN e.payload#>>'{data,event}'='pull_request_review' THEN e.payload#>>'{detail,review,id}'
-          ELSE e.payload#>>'{detail,comment,id}' END AS "objectId",e.created_at AS "receivedAt",
+          ELSE e.payload#>>'{detail,comment,id}' END AS "objectId",e.created_at AS "receivedAt",pos.seq,
+        c.expires_at<=$6 AND c.session_hash IS NULL AND e.wake_stalled_at IS NOT NULL AND e.wake_read_at IS NULL AS missed,
         encode(sha256(convert_to(e.id,'UTF8')),'hex') AS receipt
       FROM jsonb_to_recordset($1::jsonb) pin(id text,realm text,audiences text[])
       JOIN mcp_chat_event_deliveries d ON d.subscription_id=pin.id
       JOIN shepherd_wake_claims c ON c.subscription_id=d.subscription_id AND c.event_id=d.event_id
         AND c.attempt=d.attempts AND c.audience_hash=ANY(pin.audiences)
       JOIN mcp_chat_events e ON e.id=d.event_id AND e.grant_id=$2 AND e.participant_id=$3 AND e.agent_name=$4
-      WHERE d.status='delivered' AND d.disposition IS NULL AND c.expires_at<=$6 AND c.session_hash IS NULL
-        AND e.wake_stalled_at IS NOT NULL AND e.wake_read_at IS NULL AND NOT e.history_only
+      JOIN mcp_chat_event_positions pos ON pos.event_id=e.id
+      WHERE d.status='delivered' AND d.disposition IS NULL AND NOT e.history_only
         AND e.check_subscription_id IS NULL AND e.provider_relay_workspace_id=pin.realm
         AND e.payload->>'eventId'=e.id AND e.payload#>>'{data,agent}'=$4
         AND e.payload->>'name'='github.pull_request' AND lower(e.payload#>>'{data,repo}')=lower($7)
@@ -41,12 +42,12 @@ export async function unreadReviews(tx:SqlExecutor,b:ShepherdBinding,now:Date,pi
         AND ${READABLE_EVENT_WORKSPACE}
     )
     -- Collapse a succession of edits to the latest object before checking
-    -- receipts. Filtering first would resurrect earlier edits on restart.
+    -- read state or receipts. A later read supersedes an earlier miss. Filtering first would resurrect earlier edits on restart.
     , latest AS (
       SELECT DISTINCT ON (pull,kind,"objectId") * FROM gaps
-      ORDER BY pull,kind,"objectId","receivedAt" DESC,receipt DESC
+      ORDER BY pull,kind,"objectId",seq DESC,missed ASC
     )
-    SELECT latest.* FROM latest WHERE pull ~ '^[1-9][0-9]{0,8}$' AND "objectId" ~ '^[1-9][0-9]{0,19}$'
+    SELECT pull,kind,"objectId","receivedAt",receipt FROM latest WHERE missed AND pull ~ '^[1-9][0-9]{0,8}$' AND "objectId" ~ '^[1-9][0-9]{0,19}$'
       AND NOT EXISTS (SELECT 1 FROM told WHERE told.receipt=latest.receipt)
       AND NOT EXISTS (SELECT 1 FROM told WHERE created_at > $6::timestamptz - interval '10 minutes')
     ORDER BY "receivedAt",receipt LIMIT 40`,[JSON.stringify(routes),b.grantId,b.participantId,b.agentName,b.repoId,now,b.repo]);

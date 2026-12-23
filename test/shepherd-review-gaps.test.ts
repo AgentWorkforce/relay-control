@@ -115,3 +115,15 @@ test("a full page limits the whole interval without starving later review IDs",a
   assert.deepEqual(pages.map(a=>a.items.length).sort((a,b)=>a-b),[1,40]);
   assert.equal(new Set(pages.flatMap(a=>a.items.map(i=>i.objectId))).size,41);
 });
+
+test("a newer read suppresses an older unread version, including tied receive times",async t=>{
+  const {f,post,expire,gaps}=await setup(t);
+  await post();
+  await f.worker.deliver();
+  await post();
+  await f.worker.deliver();
+  await f.get(f.callbacks.at(-1)!.eventId,"pool");
+  await expire();
+  assert.equal((await f.reconciler.runOnce(f.clock()))[0]!.queued,0);
+  assert.deepEqual(await gaps(),[]);
+});
