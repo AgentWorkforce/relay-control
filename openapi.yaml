@@ -5309,7 +5309,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkspacePolicy" }
-        "403": { description: "Owner/admin role required, cross-origin cookie request, `operator_controls_not_entitled`, or `operator_organization_only` (periodic_publish_seconds outside the operator organization)" }
+        "403": { description: "Owner/admin role required, cross-origin cookie request, or `operator_controls_not_entitled`" }
         "404": { description: Organization not found }
         "409": { description: "`revision_mismatch`" }
   /api/v1/organizations/{organizationId}/sessions/{sessionId}:
