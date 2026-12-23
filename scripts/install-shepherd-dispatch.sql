@@ -95,12 +95,62 @@ BEGIN
         AND generation=g AND intent_hash=i AND kind='follow_up' AND state='sending';
     RETURN FOUND;
   END $fn$;
+  -- Only a persisted, server-reserved assignment to the recorded owner may
+  -- enter sending. This grant is independent of the reminder-only contract.
+  CREATE FUNCTION shepherd_dispatch.reserve_assignment(w uuid,r text,e bigint,h text,u uuid,a_id text,t uuid,k uuid,g integer,i text,worker text)
+  RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $fn$
+  BEGIN
+    IF t IS NULL OR NOT shepherd_dispatch.check_writer(w,r,e,h,u,a_id,t) THEN RETURN false; END IF;
+    IF NOT EXISTS (
+      SELECT FROM public.relay_tasks a JOIN public.shepherd_tasks s ON s.task_id=a.id
+      JOIN public.shepherd_history j ON j.task_id=a.id AND j.actor_id=a_id
+      WHERE a.id=t AND a.workspace_id=w AND s.repo_id=r AND a.owner_agent_id=worker AND worker<>a_id
+        AND j.action='reserve_dispatch' AND j.details @> jsonb_build_object('dispatchId',k,
+          'parentId',s.details->'dispatch'->>'assignmentThread','generation',g,'revision',a.revision)
+        AND s.details->'dispatch'->>'assignmentThread' ~ '^[1-9][0-9]{0,19}$'
+        AND NOT (s.details ? 'pendingFollowUp') AND s.details->'generation'=to_jsonb(g)
+        AND s.details->'dispatch' @> jsonb_build_object('kind','manual','state','sending','id',k,
+          'manualRoot',format('Task %s, generation %s, dispatch %s.',t,g,k))
+        AND NOT (s.details->'dispatch' ?| ARRAY['receipt','manualProof'])
+    ) THEN RETURN false; END IF;
+    INSERT INTO public.shepherd_effects(workspace_id,repo_id,epoch,task_id,effect_id,generation,kind,intent_hash,state)
+      VALUES(w,r,e,t,k,g,'assignment',i,'sending') ON CONFLICT DO NOTHING;
+    RETURN FOUND;
+  END $fn$;
+
+  CREATE FUNCTION shepherd_dispatch.record_assignment(w uuid,r text,e bigint,h text,u uuid,a_id text,t uuid,k uuid,g integer,i text,worker text,v text)
+  RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $fn$
+  BEGIN
+    -- A freeze permits only the original writer to record a verified send.
+    PERFORM 1 FROM shepherd_dispatch.lanes
+      WHERE workspace_id=w AND repo_id=r AND user_id=u AND agent_id=a_id FOR SHARE;
+    IF NOT FOUND THEN RETURN false; END IF;
+    UPDATE public.shepherd_writers SET updated_at=clock_timestamp()
+      WHERE workspace_id=w AND repo_id=r AND epoch=e AND writer_hash=h;
+    IF NOT FOUND OR v IS NULL OR v !~ '^relay-reply:[1-9][0-9]{0,19}$' THEN RETURN false; END IF;
+    IF NOT EXISTS (
+      SELECT FROM public.relay_tasks a JOIN public.shepherd_tasks s ON s.task_id=a.id
+      JOIN public.shepherd_history j ON j.task_id=a.id AND j.actor_id=a_id
+      WHERE a.id=t AND a.workspace_id=w AND s.repo_id=r AND a.created_by_user_id=u AND a.orchestrator_agent_id=a_id
+        AND a.owner_agent_id=worker AND worker<>a_id AND s.details->'generation'=to_jsonb(g)
+        AND s.details->'dispatch' @> jsonb_build_object('kind','manual','state','sent','id',k,'receipt',j.receipt_id,
+          'manualRoot',format('Task %s, generation %s, dispatch %s.',t,g,k))
+        AND s.details->'dispatch'->>'manualProof' ~ '^[a-f0-9]{64}$'
+        AND j.action='receipt' AND 'relay-reply:' || j.receipt_id=v
+        AND j.details @> jsonb_build_object('dispatchId',k,'delivery','sent','messageId',j.receipt_id,
+          'generation',g,'revision',a.revision)
+    ) THEN RETURN false; END IF;
+    UPDATE public.shepherd_effects SET state='sent',evidence_id=v,updated_at=clock_timestamp()
+      WHERE workspace_id=w AND repo_id=r AND epoch=e AND task_id=t AND effect_id=k
+        AND generation=g AND intent_hash=i AND kind='assignment' AND state='sending';
+    RETURN FOUND;
+  END $fn$;
   REVOKE ALL ON ALL FUNCTIONS IN SCHEMA shepherd_dispatch FROM PUBLIC;
 
   EXECUTE format('GRANT USAGE ON SCHEMA public TO %I',definer_name);
   EXECUTE format('GRANT USAGE,CREATE ON SCHEMA shepherd_dispatch TO %I',definer_name);
   EXECUTE format('GRANT SELECT, UPDATE(lock_guard) ON shepherd_dispatch.lanes TO %I',definer_name);
-  EXECUTE format('GRANT SELECT(id,workspace_id,created_by_user_id,orchestrator_agent_id)
+  EXECUTE format('GRANT SELECT(id,workspace_id,created_by_user_id,orchestrator_agent_id,owner_agent_id,revision)
     ON public.relay_tasks TO %I',definer_name);
   EXECUTE format('GRANT SELECT(task_id,repo_id,details) ON public.shepherd_tasks TO %I',definer_name);
   EXECUTE format('GRANT SELECT(task_id,actor_id,action,receipt_id,details)
@@ -114,6 +164,10 @@ BEGIN
   EXECUTE format('ALTER FUNCTION shepherd_dispatch.reserve_reminder(uuid,text,bigint,text,uuid,text,uuid,uuid,integer,text)
     OWNER TO %I',definer_name);
   EXECUTE format('ALTER FUNCTION shepherd_dispatch.record_verified(uuid,text,bigint,text,uuid,text,uuid,uuid,integer,text,text)
+    OWNER TO %I',definer_name);
+  EXECUTE format('ALTER FUNCTION shepherd_dispatch.reserve_assignment(uuid,text,bigint,text,uuid,text,uuid,uuid,integer,text,text)
+    OWNER TO %I',definer_name);
+  EXECUTE format('ALTER FUNCTION shepherd_dispatch.record_assignment(uuid,text,bigint,text,uuid,text,uuid,uuid,integer,text,text,text)
     OWNER TO %I',definer_name);
   EXECUTE format('REVOKE CREATE ON SCHEMA shepherd_dispatch FROM %I',definer_name);
 

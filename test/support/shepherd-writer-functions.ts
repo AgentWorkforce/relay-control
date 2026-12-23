@@ -24,7 +24,9 @@ export async function writerFunctions(tx: SqlExecutor, b: ShepherdBinding, owner
       DROP OWNED BY ${role}; DROP ROLE ${role};
       ALTER FUNCTION shepherd_dispatch.check_writer SECURITY INVOKER;
       ALTER FUNCTION shepherd_dispatch.reserve_reminder SECURITY INVOKER;
-      ALTER FUNCTION shepherd_dispatch.record_verified SECURITY INVOKER`);
+      ALTER FUNCTION shepherd_dispatch.record_verified SECURITY INVOKER;
+      ALTER FUNCTION shepherd_dispatch.reserve_assignment SECURITY INVOKER;
+      ALTER FUNCTION shepherd_dispatch.record_assignment SECURITY INVOKER`);
     await allowLane(tx,b);
   }
 }

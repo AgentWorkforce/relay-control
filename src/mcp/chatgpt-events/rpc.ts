@@ -31,7 +31,7 @@ const writerTools = new Set([
   "list_relay_agents", "get_relay_agent_card", "get_relay_message_status", "read_relay_conversation",
   "list_relay_channels", "read_relay_channel", "relay_status", "save_shepherd_history",
   "shepherd_status", "shepherd_github", "shepherd_changes", "shepherd_evidence", "shepherd_report",
-  "shepherd_ledger", "shepherd_memory",
+  "shepherd_ledger", "shepherd_memory", "shepherd_assign",
 ]);
 
 const SERVER = { name: "agent-relay-events", title: "Agent Relay", version: "1.0.0" };

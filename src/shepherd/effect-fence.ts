@@ -29,9 +29,13 @@ function lane(b: Lane) {
 }
 function pin(b: LedgerScope) {
   if (b.mode !== "lead" || b.workerPilot || b.wakeOnlyIdentityId) throw Error("writer_ineligible");
+  // Adding, removing or renaming an enrolled worker requires a new writer
+  // epoch. Keep the original digest for lanes without assignment authority.
+  const workers = b.assignmentWorkers?.map(({id,name}) => JSON.stringify([id,name])).sort();
   return hashSecret(JSON.stringify(["writer-v1", ...lane(b), b.repo, b.workflow, uuid.parse(b.userId),
     uuid.parse(b.grantId), uuid.parse(b.participantId), uuid.parse(b.identityId),
-    z.string().min(1).parse(b.agentId), z.string().min(1).parse(b.agentName)]));
+    z.string().min(1).parse(b.agentId), z.string().min(1).parse(b.agentName),
+    ...(workers?.length ? [workers] : [])]));
 }
 function params(w: { binding: LedgerScope; epoch: string }) {
   return [...lane(w.binding), z.string().regex(/^[1-9][0-9]{0,18}$/).parse(w.epoch), pin(w.binding)];
@@ -116,10 +120,11 @@ export async function advanceWriter(db: Database, writer: Writer, next: Shepherd
   });
 }
 
-function reminderParams(writer: Writer, e: Effect) {
+function deliveryParams(writer: Writer, e: Effect, expected: "follow_up" | "assignment") {
   if (writer.binding.writerEpoch !== writer.epoch) throw Error("effect_denied");
   const [id, task, generation, kind, digest] = intent(e);
-  if (kind !== "follow_up") throw Error("effect_denied");
+  if (kind !== expected || (expected === "assignment" && !writer.binding.assignmentWorkers?.some(w=>w.id===e.target)))
+    throw Error("effect_denied");
   return [...runtimeParams(writer), task, id, generation, digest];
 }
 
@@ -129,7 +134,7 @@ export async function admitFollowUp(tx: Transaction, writer: Writer, e: Effect) 
   const {rows} = await tx.query<{ allowed: unknown }>(
     `SELECT shepherd_dispatch.reserve_reminder(
       $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::uuid,$8::uuid,$9::integer,$10::text) AS allowed`,
-    reminderParams(writer,e));
+    deliveryParams(writer,e,"follow_up"));
   requireTrue(rows, "effect_denied");
 }
 
@@ -140,7 +145,27 @@ export async function recordVerifiedFollowUp(tx: Transaction, writer: Writer, e:
   const {rows} = await tx.query<{ allowed: unknown }>(
     `SELECT shepherd_dispatch.record_verified(
       $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::uuid,$8::uuid,$9::integer,$10::text,$11::text) AS allowed`,
-    [...reminderParams(writer,e), receipt]);
+    [...deliveryParams(writer,e,"follow_up"), receipt]);
+  requireTrue(rows, "effect_fenced");
+}
+
+// Assignment permission is separate from the existing reminder grant. Pass
+// the worker ID as well as the digest so PostgreSQL can match task ownership.
+export async function admitAssignment(tx: Transaction, writer: Writer, e: Effect) {
+  const {rows} = await tx.query<{ allowed: unknown }>(
+    `SELECT shepherd_dispatch.reserve_assignment(
+      $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::uuid,$8::uuid,$9::integer,$10::text,$11::text) AS allowed`,
+    [...deliveryParams(writer,e,"assignment"), e.target]);
+  requireTrue(rows, "effect_denied");
+}
+
+export async function recordVerifiedAssignment(tx: Transaction, writer: Writer, e: Effect, messageId: string) {
+  // One evidence namespace across both DM kinds. A message cannot prove two sends.
+  const receipt = "relay-reply:" + z.string().regex(/^[1-9][0-9]{0,19}$/).parse(messageId);
+  const {rows} = await tx.query<{ allowed: unknown }>(
+    `SELECT shepherd_dispatch.record_assignment(
+      $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::uuid,$8::uuid,$9::integer,$10::text,$11::text,$12::text) AS allowed`,
+    [...deliveryParams(writer,e,"assignment"), e.target, receipt]);
   requireTrue(rows, "effect_fenced");
 }
 

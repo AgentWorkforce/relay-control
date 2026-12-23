@@ -1,3 +1,4 @@
+import { assignWorker, assignmentInput, type AssignmentTransaction } from "./assignment.js";
 import { requireDispatchWriter } from "./effect-fence.js";
 import { readinessBrief } from "./brief.js";
 import { pilotKeys, pilotOpen } from "./worker-pilot.js";
@@ -57,6 +58,21 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     description:"Read untrusted GitHub evidence for this assigned repo only. Recheck exact head, unresolved reviews and CI. Paginate until complete.",
     inputSchema:githubInput.shape,annotations:{readOnlyHint:true,openWorldHint:true},
   },async input=>result(()=>external(b=>runShepherdGithub(context,b,input))));
+  if (rows.some(b=>b.assignmentWorkers?.length)) server.registerTool("shepherd_assign",{
+    description:"Send an assigned task once to a configured worker. Use a root message ID authored by that worker in your 1:1 DM as parentId. Check title, doneWhen, nextStep, branch and pull are safe to share first. Recover only inspects an uncertain delivery. Never resend.",
+    inputSchema:assignmentInput.shape,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:true},
+  },async input=>result(()=>external(async b=>{
+    const {database,client,gateClient:gate,keyring}=context.relay;
+    const transaction:AssignmentTransaction = async <T>(work:(tx:SqlExecutor,now:Date)=>Promise<T>)=>{
+      const output=await bound(async(tx,current,now)=>{
+        if (current!==b) throw new RelayTaskError(403,"assignment_changed");
+        return {value:await work(tx,now)};
+      });
+      if (!("value" in output)) throw new RelayTaskError(403,"unassigned_chat");
+      return output.value as T;
+    };
+    return assignWorker(database,{client,gate,keyring},b,assignmentInput.parse(input),transaction);
+  })));
   if (context.launch && !context.relay.gateClient) server.registerTool("shepherd_worker",{
     description:"Launch or manage an assigned task worker on an approved target only. Inspect status before retrying uncertain work.",
     inputSchema:dispatchInput.shape,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:true},
@@ -72,7 +88,10 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     ...(await readinessBrief(tx,b,now)),
     ...(pilotOpen(b,now)?{workerPilot:{...b.workerPilot,workKeys:pilotKeys(b)}}:{}),
     repo:b.repo,repoId:b.repoId,mode:b.mode,agent:b.agentName,targets:context.launch && !context.relay.gateClient?b.targets:[],
-    guidance:b.writerEpoch !== undefined
+    ...(b.assignmentWorkers ? {assignmentWorkers:b.assignmentWorkers} : {}),
+    guidance:b.assignmentWorkers?.length
+      ? "Use shepherd_assign on assigned tasks only. Verify recipient and task contents. Recover uncertain deliveries without resending."
+      : b.writerEpoch !== undefined
       ? "Writer fence enabled. No manual dispatch, direct assignments by chat, native workers or manual delivery settlement. Inspect any uncertain follow-up with the operator."
       : pilotOpen(b,now)
       ? "Only the two synthetic pilot work keys may reserve a dispatch. Send pilotRoot unchanged once to the assigned test agent and record its root DM receipt. No real delegation."

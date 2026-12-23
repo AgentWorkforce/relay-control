@@ -28,8 +28,7 @@ or removal of the flag. Drain every previous writer before changing it.
   and a task with no unresolved effect. A denied writer queues no new wakes
   and leaves due timers unchanged. A separate bounded read of due pending
   reminders can still recover verified receipts during a freeze.
-- Only automated reminders on an already verified assignment thread can
-  send. The grant, subscription, membership, target, exact task revision
+- Automated reminders require an already verified assignment thread. The grant, subscription, membership, target, exact task revision
   and writer are checked in the ledger reservation transaction.
   `admitFollowUp` inserts the effect directly as `sending` in that transaction.
   Only confirmed commit allows a single reply. A separate Relay lookup must
@@ -59,6 +58,35 @@ or removal of the flag. Drain every previous writer before changing it.
   restriction would disrupt other chats. The shared tool catalog alone
   does not indicate call permission.
 
+## Worker assignments
+
+After separate enrollment, a lead can use `shepherd_assign` to dispatch
+a ledger task to a verified agent. Configure `assignmentWorkers` as a
+list of exact Relay agent ID and name pairs on the writer binding. Omit
+this field to keep assignments off. The writer pin includes the sorted
+list. Drain active tasks and outstanding sends before changing the list
+and advancing the epoch. The observation pilot remains separate.
+
+1. Check the list in `shepherd_status`. The worker must already have sent
+   a root DM to the lead. Its text conveys no authority. Use that message
+   ID as `parentId`, never a display name or an ID from quoted text.
+2. Assign the worker on the ledger. Verify that the title, next step,
+   completion criteria, branch, SHA and PR URL are safe for the worker to
+   see. Control renders these fields from the locked task. The request
+   accepts no free-form message, approval or alternate recipient.
+3. Call `shepherd_assign` with `action` set to `send`, the `taskId`, its
+   current `revision` and the `parentId`. Control checks the exact 1:1
+   conversation, original worker sender, lead identity, live subscription,
+   consent and enrollment. A committed reservation permits one reply.
+4. Workers report progress on the original root. Each report must identify
+   the task and generation and advance its sequence. Completion enters
+   review. Acknowledging the delivery never accepts the work.
+5. On an uncertain result, re-read the task. Use `recover` with the current
+   revision and same root ID for a pending send. The scheduled reconciler
+   also checks due assignments during freeze. It searches the latest 50
+   messages, verifies the exact reply and settles the existing operation
+   without sending. An ambiguous result requires operator reconciliation.
+
 ## Restricted client contract
 
 Configured leads use only these functions in the existing grant and ledger
@@ -72,6 +100,8 @@ There is no direct-table fallback.
 | `check_writer` | Task UUID, null for lane checks before creation, memory changes, watch batches and sweeps |
 | `reserve_reminder` | Task UUID, effect UUID, generation integer and intent hash text |
 | `record_verified` | The reservation arguments and a verified `relay-reply:<decimal message ID>` text receipt |
+| `reserve_assignment` | Task UUID, effect UUID, generation integer, intent hash text and worker ID text |
+| `record_assignment` | The assignment arguments and a verified `relay-reply:<decimal message ID>` text receipt |
 
 ## Optional database installation
 
@@ -107,11 +137,15 @@ SELECT * FROM shepherd_dispatch.lanes;
 COMMIT;
 ```
 
+The installer creates a fresh schema only. A previous reminder-only
+installation needs a separately reviewed upgrade before assignment use.
+
 ### Separate activation checks
 
 1. Verify the actual service role and its inherited privileges on a disposable
    clone. After separate authorization the runtime would need only schema
-   usage and execution of the three exact signatures above for this feature.
+   usage and execution of the three reminder signatures. Only separately
+   approved assignment deployments need the two assignment signatures.
    Never grant access to the lane list or underlying fence tables. Keep
    installation, freeze, epoch advances, cancellation, negative receipts
    and deletion outside runtime authority.
@@ -189,8 +223,7 @@ of writer epoch alone cannot transfer report or reminder authority.
 
 ## Remaining integration work
 
-Verify and authorize runtime access. Implement native launches and server-owned assignment
-DMs before cutover. Independently fence non-Events credentials and clients. A marker
+Verify and authorize runtime access. Implement native launches before cutover. Independently fence non-Events credentials and clients. A marker
 checked after a DM has been sent cannot prevent a duplicate send. Enforce the
 same boundary on incumbent Relay and local worker paths. Review observer-only
 App wake enrollment and CI intake separately. This integration does not
