@@ -164,7 +164,8 @@
     {"name":"0165_messaging_scope_settings.sql","sha256":"08a56c81f4149f6d32ab2ac0db043cf58ca66fb5aa1642349d7c5ad8ce24afbf"},
     {"name":"0166_messaging_policy_sync.sql","sha256":"2fc498e9fd0642078c63d4cb0d8de5c5cc058b6a0314179737a525d0d3577317"},
     {"name":"0167_shepherd_effect_fence.sql","sha256":"7c5efd902cee381989ed20806151f464b5ae2d4d619dde94a8bb81acd49301f8"},
-    {"name":"0168_workload_authorization_grants.sql","sha256":"04e7b0f7f8f05eb7ebf8aeed898b9651986fdf0f924ce350a36ae9ba84ac191e"}
+    {"name":"0168_workload_authorization_grants.sql","sha256":"04e7b0f7f8f05eb7ebf8aeed898b9651986fdf0f924ce350a36ae9ba84ac191e"},
+    {"name":"0169_wag_spawn_enrollment.sql","sha256":"49a4ff609a1dfce5d92cc5dedfc36a5eed7cc127afe17ded28ffce0ce2bf6750"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1706,6 +1707,9 @@
     {"kind":"column","name":"public.relay_spawns.task_unconfirmed","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":17,"type":"boolean"}},
     {"kind":"column","name":"public.relay_spawns.updated_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":21,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_spawns.user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
+    {"kind":"column","name":"public.relay_spawns.wag_enrolled_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":26,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.relay_spawns.wag_enrollment_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":24,"type":"uuid"}},
+    {"kind":"column","name":"public.relay_spawns.wag_node_token_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":25,"type":"uuid"}},
     {"kind":"column","name":"public.relay_spawns.worker_address","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":15,"type":"text"}},
     {"kind":"column","name":"public.relay_spawns.worker_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":14,"type":"text"}},
     {"kind":"column","name":"public.relay_spawns.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
@@ -4312,5 +4316,5 @@
   "optional":{
 
   },
-  "sha256":"2f6bd89a84172a83dd637a51c750b70bab1856d96e971f96d29bee4aa4867565"
+  "sha256":"e07ea82a6adcd2519628d8269256c8cc41230b8e6b0f893307302f72a6b8827d"
 }

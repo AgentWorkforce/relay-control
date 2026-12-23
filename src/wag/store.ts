@@ -1,6 +1,17 @@
+import { LIVE_RELAY_NODE_TOKEN } from "../admin/api-tokens.js";
 import { randomUUID } from "node:crypto";
 import type { Database } from "../database.js";
 import type { WagStore, Workload, WorkloadAccess } from "./authority.js";
+
+// Node names and Relaycast IDs can be reused. Match the enrollment that
+// existed when Control reserved the spawn, including rotations in place.
+const LIVE_ENROLLMENT = `
+  JOIN relay_node_credentials n ON n.id = s.wag_enrollment_id AND n.api_token_id = s.wag_node_token_id
+    AND n.enrolled_at = s.wag_enrolled_at AND n.workspace_id = s.workspace_id
+    AND n.organization_id = w.organization_id AND n.relaycast_node_id = s.node_id
+  JOIN workspace_api_tokens t ON t.id = n.api_token_id AND t.workspace_id = s.workspace_id
+    AND t.agent_name = n.node_name AND ${LIVE_RELAY_NODE_TOKEN}
+`;
 
 const ACTIVE_WORKLOAD = `
   FROM relay_workloads a
@@ -8,6 +19,7 @@ const ACTIVE_WORKLOAD = `
     AND s.workspace_id = a.workspace_id AND s.user_id = a.owner_id
   JOIN workspaces w ON w.id = s.workspace_id AND w.relaycast_workspace_id = s.relaycast_workspace_id
   JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = s.user_id AND m.role <> 'guest'
+  ${LIVE_ENROLLMENT}
   WHERE a.issuer = $1 AND a.subject::text = $2 AND a.revoked_at IS NULL
 `;
 
@@ -36,14 +48,25 @@ type AccessRow = {
 export class PostgresWagStore implements WagStore {
   constructor(private readonly db: Database) {}
 
+  async readySpawnForInvocation(input: {
+    invocationId: string; workspaceId: string; nodeId: string; workerId: string;
+  }): Promise<string | null> {
+    const { rows } = await this.db.query<{ id: string }>(`
+      SELECT id FROM relay_spawns
+       WHERE workspace_id = $1 AND invocation_id = $2 AND node_id = $3 AND worker_id = $4 AND state = 'ready'
+       LIMIT 2
+    `, [input.workspaceId, input.invocationId, input.nodeId, input.workerId]);
+    return rows.length === 1 ? rows[0]!.id : null;
+  }
+
   /**
    * Only the trusted spawn supervisor calls this. Bind the authority to the
    * verified node and worker on a ready spawn. The tuple stays immutable
    * across retries, and a revoked or replaced worker cannot resurrect it.
    */
   async admitReadySpawn(input: {
-    issuer: string; spawnId: string; workspaceId: string; nodeId: string;
-    permissionTier: string; scopes: readonly string[];
+    issuer: string; spawnId: string; workspaceId: string; nodeId: string; workerId: string;
+    nodeTokenId: string; permissionTier: string; scopes: readonly string[];
   }): Promise<string | null> {
     return this.db.transaction(async tx => {
       const spawn = (await tx.query<{ worker_id: string; user_id: string }>(`
@@ -51,10 +74,11 @@ export class PostgresWagStore implements WagStore {
           FROM relay_spawns s
           JOIN workspaces w ON w.id = s.workspace_id AND w.relaycast_workspace_id = s.relaycast_workspace_id
           JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = s.user_id AND m.role <> 'guest'
+          ${LIVE_ENROLLMENT}
          WHERE s.id = $1 AND s.workspace_id = $2 AND s.node_id = $3 AND s.state = 'ready'
-           AND s.worker_id IS NOT NULL
-         FOR UPDATE OF s
-      `, [input.spawnId, input.workspaceId, input.nodeId])).rows[0];
+           AND s.worker_id = $4 AND n.api_token_id = $5
+         FOR UPDATE OF s FOR SHARE OF n, t
+      `, [input.spawnId, input.workspaceId, input.nodeId, input.workerId, input.nodeTokenId])).rows[0];
       if (!spawn) return null;
       const inserted = await tx.query<{ subject: string }>(`
         INSERT INTO relay_workloads (issuer, subject, spawn_id, worker_id, permission_tier, scopes, workspace_id, owner_id)
@@ -63,11 +87,12 @@ export class PostgresWagStore implements WagStore {
       `, [input.issuer, randomUUID(), input.spawnId, spawn.worker_id, input.permissionTier, [...input.scopes], input.workspaceId, spawn.user_id]);
       if (inserted.rows[0]) return inserted.rows[0].subject;
 
+      // Renewal uses the original ceiling intersected with current resource policy.
       return (await tx.query<{ subject: string }>(`
         SELECT subject FROM relay_workloads
          WHERE issuer = $1 AND spawn_id = $2 AND worker_id = $3 AND permission_tier = $4
-           AND scopes = $5::text[] AND workspace_id = $6 AND owner_id = $7 AND revoked_at IS NULL
-      `, [input.issuer, input.spawnId, spawn.worker_id, input.permissionTier, [...input.scopes], input.workspaceId, spawn.user_id])).rows[0]?.subject ?? null;
+           AND workspace_id = $5 AND owner_id = $6 AND revoked_at IS NULL
+      `, [input.issuer, input.spawnId, spawn.worker_id, input.permissionTier, input.workspaceId, spawn.user_id])).rows[0]?.subject ?? null;
     });
   }
 
@@ -116,6 +141,8 @@ export class PostgresWagStore implements WagStore {
   }
 
   async pruneExpired(): Promise<void> {
-    await this.db.query("DELETE FROM relay_workload_access WHERE expires_at <= statement_timestamp() - interval '5 seconds'");
+    // A tolerated future iat can make the grant expire five seconds after
+    // the access token. Keep the replay record through that plus five seconds.
+    await this.db.query("DELETE FROM relay_workload_access WHERE expires_at <= statement_timestamp() - interval '10 seconds'");
   }
 }

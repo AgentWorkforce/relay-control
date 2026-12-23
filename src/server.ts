@@ -72,6 +72,7 @@ import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-
 import { directoryRenewalWorkspaceIds, syncTeamDirectory } from "./teams/directory-sync.js";
 import { teamSyncBackfill } from "./teams/team-sync-backfill.js";
 import { createMessagingPolicySync, relaycastMessagingPolicyEngine } from "./messaging/messaging-policy-sync.js";
+import { loadWorkloadRuntime } from "./wag/runtime.js";
 
 const config = loadConfig();
 // An unknown SELFHOST_FEATURES name stops startup.
@@ -318,9 +319,16 @@ const messagingPolicySync = config.messagingPolicySync && identityConfig.relayca
     gateOnly: config.relaygatePublicUrl !== null && config.relaygatePublicUrl !== undefined,
   })
   : null;
+const workloadRuntime = await loadWorkloadRuntime(process.env.RELAY_WAG_CONFIG_FILE, config, database);
+const workloadPruning = workloadRuntime ? setInterval(() => {
+  void workloadRuntime.pruneExpired().catch(() => console.warn("[selfhost-api] workload ledger cleanup unavailable"));
+}, 60_000).unref() : undefined;
+
 const app = createApp({
   messagingPolicySync,
   sessionAudienceEngine: audienceEngine,
+  workloadOAuth: workloadRuntime?.workloadOAuth,
+  workloadSpawnBroker: workloadRuntime?.workloadSpawnBroker,
   skipProvider: skip,
   opAuthority: composeOpAuthority(process.env, config.publicBaseUrl, database),
   config,
@@ -558,6 +566,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
   if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);
+  if (workloadPruning) clearInterval(workloadPruning);
   await telemetry.stop();
   await amp.stop();
   await capyCleanup.stop();
