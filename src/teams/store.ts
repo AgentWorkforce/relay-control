@@ -351,6 +351,12 @@ export class OrganizationTeams {
     if (!UUID.test(input.teamId)) throw teamNotFound();
     if (!UUID.test(input.userId)) return false;
     return this.database.transaction(async (tx) => {
+      // The membership row first, as every team writer takes it: a new session's default-audience
+      // decision (audience-decision.ts) holds it FOR SHARE, so it waits for this removal to commit.
+      await tx.query(
+        "SELECT user_id FROM organization_memberships WHERE organization_id = $1 AND user_id = $2 FOR UPDATE",
+        [input.organizationId, input.userId],
+      );
       const removed = await tx.query(
         `DELETE FROM organization_team_access_members
           WHERE organization_id = $1 AND team_id = $2 AND user_id = $3 RETURNING user_id`,
