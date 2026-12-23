@@ -100,7 +100,13 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
   if (!session && aliasRead) wakeDiagnostic("read_no_session");
   if (!session && autoReply) wakeDiagnostic("reply_no_session");
   const relay = context.workspace.relaycastWorkspaceId;
-  const openDefault = () => relayService(context).chatInbox();
+  const writers = service.shepherds.filter(b => b.writerEpoch !== undefined &&
+    b.workspaceId === context.workspace.id && b.grantId === oauth.access.grantId);
+  const writerGrant = writers.length > 0;
+  const openDefault = async () => {
+    if (writerGrant) throw new ChatEventsError("Select the enrolled Relay identity.", MCP_EVENTS_ERRORS.forbidden);
+    return relayService(context).chatInbox();
+  };
   try {
     // A rotating session that has redeemed a callback must not fall back
     // to the grant default, even after a reply or when "as" is omitted.
@@ -237,9 +243,6 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     const current = service.shepherds.length && session && method === "tools/call"
       ? await service.resolveSession(oauth, session, relay) : null;
     const pinned = assigned(service.shepherds, oauth, current);
-    const writers = service.shepherds.filter(b => b.writerEpoch !== undefined &&
-      b.workspaceId === context.workspace.id && b.grantId === oauth.access.grantId);
-    const writerGrant = writers.length > 0;
     const writerActor = !current || writers.some(b => b.identityId === current.id ||
       b.participantId === current.participant_id || b.agentId === current.agent_remote_id ||
       b.agentName.toLowerCase() === current.agent_name.toLowerCase());

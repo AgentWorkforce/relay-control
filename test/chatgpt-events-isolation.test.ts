@@ -1068,6 +1068,8 @@ test("fenced lead blocks generic messaging and wake writes, preserving sibling a
   assert.equal(wake.replyMode,"notes-only");
   assert.equal((await f.get(canonical,"work")).replyMode,"notes-only");
   const status = await f.tool("relay_events_status",{},"work");
+  await f.deny("unnamed","relay_events_status",{});
+  await f.deny("unnamed","get_recent_events",{});
   assert.equal(status.replyMode,"notes-only");
   assert.equal(status.replyConsent,"yes");
   const send = {to:"test-peer",text:"must not escape"};
