@@ -185,6 +185,18 @@ test("SELFHOST_RELAY_NODE_SELF_MINT defaults on and is strictly boolean", () => 
   }
 });
 
+test("SELFHOST_TEAM_SYNC_BACKFILL defaults off and is strictly boolean", () => {
+  assert.equal(loadConfig(completeEnv).teamSyncBackfill, false);
+  for (const off of ["", "  ", "false"]) {
+    assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: off }).teamSyncBackfill, false, off);
+  }
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: "true" }).teamSyncBackfill, true);
+  assert.equal(loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: " true " }).teamSyncBackfill, true);
+  for (const bad of ["1", "on", "yes", "TRUE"]) {
+    assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_TEAM_SYNC_BACKFILL: bad }), /SELFHOST_TEAM_SYNC_BACKFILL/, bad);
+  }
+});
+
 test("SELFHOST_MESSAGING_POLICY_SYNC defaults off, is strictly boolean and needs the internal secret", () => {
   const { RELAYCAST_INTERNAL_SECRET: _secret, ...withoutSecret } = completeEnv as Record<string, string | undefined>;
   assert.equal(loadConfig(withoutSecret).messagingPolicySync, false);
