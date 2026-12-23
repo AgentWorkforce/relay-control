@@ -28,7 +28,7 @@ async function setup(t: TestContext) {
 
 test("GitHub watch preserves checkpoints, isolates repositories and rejects stale or repeated results",async t=>{
   const {db,b} = await setup(t);
-  const item={key:"pull:4",number:4,branch:"feature",head:"1".repeat(40),base:"2".repeat(40),ci:"passing" as const,
+  const item={key:"pull:4",number:4,mergeHold:false,branch:"feature",head:"1".repeat(40),base:"2".repeat(40),ci:"passing" as const,
     failedChecks:[],requested:[],unresolved:0,stale:false,ready:true,errors:[]};
   const scan={items:[item],next:{},wrapped:true,errors:[]};
   const now=Date.now();
@@ -98,7 +98,7 @@ test("fenced watch rolls back checkpoints and task changes until the writer and 
   const time = Date.now();
   const old = "a".repeat(40);
   const head = "b".repeat(40);
-  const item = {key:"pull:4",number:4,branch:"review/writer",head,base:"2".repeat(40),ci:"passing" as const,
+  const item = {key:"pull:4",number:4,mergeHold:false,branch:"review/writer",head,base:"2".repeat(40),ci:"passing" as const,
     failedChecks:[],requested:[],unresolved:0,stale:false,ready:true,errors:[]};
   const scan = {items:[item],next:{},wrapped:true,errors:[]};
   const created = await db.transaction(tx => runLedger(tx,b,{
@@ -288,7 +288,7 @@ test("readiness distinguishes incomplete scans, prior observations, empty scans 
   const now = Date.now();
   const read = async (scope = b) => (await readinessBrief(db, scope, new Date(now + 90_000))).github;
   const item = (number: number) => ({
-    key: "pull:" + number, number, branch: "private-branch", head: "1".repeat(40), base: "2".repeat(40),
+    key: "pull:" + number, number, mergeHold: false, branch: "private-branch", head: "1".repeat(40), base: "2".repeat(40),
     ci: "passing" as const, failedChecks: [], requested: [], unresolved: 0, stale: false, ready: true, errors: [],
   });
   const batch = (n: number, items: WatchScan["items"], wrapped = true, errors: string[] = []) =>
@@ -312,6 +312,10 @@ test("readiness distinguishes incomplete scans, prior observations, empty scans 
   assert.deepEqual(result.verified, { refs: 4, ci: { passing: 1, failing: 1, pending: 1, unknown: 1 },
     readyCandidates: 1, stalePRs: 0, unknownStaleness: 0, unresolvedPRs: 1, unknownResolution: 1 });
   assert.doesNotMatch(JSON.stringify(result), /private-branch/);
+  await db.query("UPDATE shepherd_observations SET evidence=evidence-'mergeHold' WHERE ref_key='pull:1'");
+  assert.equal((await read()).verified?.readyCandidates, 0);
+  const legacy = (await observations(db,b,{})).items?.find(r => r.ref_key === "pull:1");
+  assert.equal((legacy?.evidence as WatchItem).ready, false);
   for (const patch of [{ workspaceId: randomUUID() }, { userId: randomUUID() }, { repoId: "99" }, { workflow: "branches" as const }])
     assert.equal((await read({ ...b, ...patch })).coverage, "unknown");
   await batch(3, [item(6)], true, ["graphql_partial"]);
@@ -358,7 +362,7 @@ test("readiness rejects a clock rollback through catch-up and accepts real scan 
   const pull = {
     number: 4, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefOid: base,
     isDraft: false, mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", reviewDecision: null,
-    commits: { nodes: [{ commit }] }, reviewRequests: page([]), reviewThreads: page([]),
+    commits: { nodes: [{ commit }] }, labels: { ...page([]), totalCount: 0 }, reviewRequests: page([]), reviewThreads: page([]),
     latestOpinionatedReviews: page([{ state: "APPROVED", commit: { oid: head } }]),
   };
   const branch = { name: "review/one", prefix: "refs/heads/", target: commit,
@@ -403,7 +407,7 @@ async function readinessFixture(t: TestContext, workflow: "pulls" | "branches") 
   const now = () => new Date(++clock);
   const head = "a".repeat(40), branch = "review/Exact";
   const item: WatchScan["items"][number] = {
-    ...(workflow === "pulls" ? { key: "pull:4", number: 4 } : { key: "branch:" + branch, landed: false }),
+    ...(workflow === "pulls" ? { key: "pull:4", number: 4, mergeHold: false } : { key: "branch:" + branch, landed: false }),
     branch, head, base: "b".repeat(40), ci: "passing", failedChecks: [], requested: [], unresolved: 0,
     stale: false, ready: true, errors: [],
   };
@@ -440,6 +444,7 @@ test("same-head pull regressions fence completion until independent review witho
   for (const [patch, reason] of [
     [{ ci: "failing" }, "ci_failing"], [{ ci: "pending" }, "ci_pending"],
     [{ unresolved: 2 }, "unresolved_feedback"], [{ requested: ["reviewer"] }, "review_requested"],
+    [{ mergeHold: true }, "merge_hold"], [{ mergeHold: null }, "labels_unverified"],
     [{ reviewDecision: "CHANGES_REQUESTED" }, "changes_requested"],
     [{ verdicts: ["CHANGES_REQUESTED@" + proof.head] }, "changes_requested"],
   ] as const) {
@@ -462,7 +467,7 @@ test("same-head pull regressions fence completion until independent review witho
     await run({ ...refresh, revision: revision++, state: "review", approvalRef: "new" }, proof);
   }
   const history = (await run({ action: "history", taskId })).items as {action: string}[];
-  assert.equal(history.filter(h => h.action === "github_readiness_blocked").length, 6);
+  assert.equal(history.filter(h => h.action === "github_readiness_blocked").length, 8);
   await apply({ unresolved: 1 });
   const merged = { ...review, prState: "merged" };
   await assert.rejects(run({ ...refresh, revision: ++revision, review: merged }, proof), /head_mismatch/);
@@ -601,7 +606,7 @@ test("independent terminal observations fence prior reviews across edits and nev
   const earlier=now();
   await run({...refresh,revision:0,state:"review",approvalRef:"old"},proof);
   const final="c".repeat(40);
-  const receipt={key:"pull:4",number:4,branch:proof.branch,head:final,base:"d".repeat(40),
+  const receipt={key:"pull:4",number:4,mergeHold:false,branch:proof.branch,head:final,base:"d".repeat(40),
     terminal:{state:"merged" as const,closedAt:now().toISOString(),mergeCommit:"e".repeat(40)},
     ci:"unknown" as const,requested:[],failedChecks:[],unresolved:null,stale:null,ready:false,errors:[]};
   const record=(startedAt:Date,pending=false)=>db.transaction(async tx=>saveBatch(tx,b,now(),{
@@ -656,7 +661,7 @@ test("a close and reopen on the same tip cannot revive a pre-close review after 
 
 test("a same-sweep reopen changes the alert once even with an unchanged green head",async t=>{
   const {db,b}=await setup(t);
-  const item={key:"pull:4",number:4,branch:"feature",head:"a".repeat(40),base:"b".repeat(40),
+  const item={key:"pull:4",number:4,mergeHold:false,branch:"feature",head:"a".repeat(40),base:"b".repeat(40),
     ci:"passing" as const,failedChecks:[],requested:[],unresolved:0,stale:false,ready:true,errors:[]};
   const scan={items:[item],next:{},wrapped:true,errors:[]};
   const now=Date.now();

@@ -379,6 +379,8 @@ export function watchReasons(item: StoredWatchItem, workflow: "pulls" | "branche
     // main can be ahead precisely because it contains this exact tip.
     if (item.stale !== false && !(item.stale === true && item.landed === true)) reasons.push("stale_branch");
   } else {
+    if (item.mergeHold === true) reasons.push("merge_hold");
+    if (!item.terminal && typeof item.mergeHold !== "boolean") reasons.push("labels_unverified");
     if (item.unresolved) reasons.push("unresolved_feedback");
     if (item.requested.length || item.reviewDecision === "REVIEW_REQUIRED") reasons.push("review_requested");
     if (item.reviewDecision === "CHANGES_REQUESTED" || item.verdicts?.some(v => v.startsWith("CHANGES_REQUESTED@")))

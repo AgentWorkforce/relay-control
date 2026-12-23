@@ -16,7 +16,7 @@ const good = { oid: head, statusCheckRollup: { state: "SUCCESS", contexts: page(
 const pull = {
   number: 11, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefOid: base,
   isDraft: false, mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", reviewDecision: null,
-  commits: { nodes: [{ commit: good }] }, reviewRequests: page([]),
+  labels: { ...page([]), totalCount: 0 }, commits: { nodes: [{ commit: good }] }, reviewRequests: page([]),
   latestOpinionatedReviews: page([{ state: "APPROVED", commit: { oid: head } }]), reviewThreads: page([]),
 };
 const branch = {
@@ -61,7 +61,7 @@ test("two fixed requests per page, cursor fairness and stable PR signals", async
   assert.equal(first.items[0]?.ready, true);
   assert.deepEqual(first.items[1], { key: "pull:10", number: 10, branch: "feature", head, base,
     ci: "failing", failedChecks: ["build", "lint"], requested: ["a", "b", "team:infra"],
-    reviewDecision: null, verdicts: ["APPROVED@" + head], stale: true, unresolved: 1, ready: false, errors: [] });
+    mergeHold: false, reviewDecision: null, verdicts: ["APPROVED@" + head], stale: true, unresolved: 1, ready: false, errors: [] });
   const last = await scanGithub(f.github, scope, first.next);
   assert.deepEqual(f.queries[1]?.variables, { id: repo.node_id, after: "cursor1" });
   assert.match(f.queries[1]!.query, /pullRequests\(states:\[OPEN\],first:25/);
@@ -254,4 +254,18 @@ test("closed PR pagination freezes the window and restarts on reorder or partial
     assert.equal(invalid.checkpoint.since,first.checkpoint.since);
     assert.equal(invalid.checkpoint.pending,undefined);
   }
+});
+
+test("held and incomplete label evidence never produces a candidate or exposes arbitrary names", async () => {
+  const names = (values: string[], totalCount = values.length) => ({
+    ...page(values.map(name => ({name})), totalCount > values.length), totalCount,
+  });
+  const labels = [names(["MERGE-TRAIN:HOLD"], 99), names(["untrusted text"]), names(["other"], 100),
+    null, { ...names([]), totalCount: 1 }, { ...names([]), nodes: [null], totalCount: 1 }];
+  const f = fixture([repo, response(page(labels.map((labels, i) => ({ ...pull, number: 1+i, labels }))))]);
+  const result = await scanGithub(f.github, scope);
+  assert.match(f.queries[0]!.query, /labels\(first:50\)/);
+  assert.deepEqual(result.items.map(row => [row.mergeHold, row.ready]),
+    [[true,false],[false,true],[null,false],[null,false],[null,false],[null,false]]);
+  assert.doesNotMatch(JSON.stringify(result), /untrusted text/);
 });

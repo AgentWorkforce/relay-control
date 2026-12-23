@@ -37,7 +37,9 @@ export async function observations(tx:SqlExecutor,b:ShepherdBinding,input:unknow
   const generation=state?.generation??null;
   if (expectedGeneration !== undefined && expectedGeneration !== generation)
     return {error:"watch_generation_changed",guidance:"Discard earlier pages and restart from shepherd_status."};
-  const rows=(await tx.query(`SELECT ref_key,verified_at,changed_at,evidence
+  const rows=(await tx.query(`SELECT ref_key,verified_at,changed_at,
+      CASE WHEN $4='pulls' AND NOT (evidence ? 'terminal') AND (evidence->'mergeHold') IS DISTINCT FROM 'false'::jsonb
+        THEN evidence || '{"ready":false}'::jsonb ELSE evidence END AS evidence
     FROM shepherd_observations WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4
       AND ($5::timestamptz IS NULL OR changed_at >= $5)
     ORDER BY changed_at DESC,ref_key LIMIT 21 OFFSET $6`,[...scope(b),since??null,offset])).rows;
@@ -47,7 +49,7 @@ export async function observations(tx:SqlExecutor,b:ShepherdBinding,input:unknow
       checkedFrom:new Date(state.closures.from), checkedBefore:new Date(state.closures.since),
       partial:!!state.closures.pending || !!state.closures.lagging || !!state.fault,
     } : undefined,
-    guidance:"Historical observations only. An absent ref is not a closure. Recheck head and live evidence before acting. A candidate never grants approval." };
+    guidance:"Historical observations only. An absent ref is not a closure. Missing or null mergeHold means unknown. False excludes only the merge-train:hold label. Recheck all holds and live evidence. A candidate never grants approval." };
 }
 
 export type WatchBatch = { stagingCiIntake?:string; closures?:ClosureBatch;prior?:Checkpoint;scan:WatchScan;startedAt?:Date;cycleStartedAt?:Date };
