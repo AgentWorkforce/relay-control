@@ -748,10 +748,15 @@ test("staging CI intake deduplicates verified regressions without assigning work
     assert.equal(tasks[0]?.owner_agent_id,null);
     assert.doesNotMatch(JSON.stringify(tasks),/untrusted/);
     await submit({head:"4".repeat(40)});
-    assert.equal((await rows()).length,2);
+    assert.equal((await rows()).length,1);
     if(app)await submit({head:"5".repeat(40),landed:true});
-    assert.equal((await rows()).length,2);
+    assert.equal((await rows()).length,1);
     await submit(app?{key:"branch:review/new",branch:"review/new"}:{number:43,key:"pull:43"});
+    assert.equal((await rows()).length,2);
+    await db.transaction(tx=>runLedger(tx,pin,{action:"create",workKey:"incumbent",title:"Existing",
+      source:"watch",doneWhen:"verified",nextStep:"review",owner:{id:"existing",name:"incumbent"},
+      ...(app?{branch:"review/owned"}:{pullNumber:44})},new Date(++time)));
+    await submit(app?{key:"branch:review/owned",branch:"review/owned"}:{number:44,key:"pull:44"});
     assert.equal((await rows()).length,3);
   }
 });
@@ -795,7 +800,7 @@ test("failed CI intake preserves pending overflow and never advances a task afte
   assert.equal((await checkpoint(db,pin))?.fault,"incomplete_github_read");
   assert.equal(await count(),9);
   await page({items:[],errors:["shepherd_repo_denied"],next:{},wrapped:false});
-  await page({items:[{...items[0]!,head:"c".repeat(40)}],errors:[],next:{after:"more"},wrapped:false});
+  await page({items:[{...items[0]!,key:"pull:11",number:11,head:"c".repeat(40)}],errors:[],next:{after:"more"},wrapped:false});
   assert.equal(await count(),9);
   await page({items:[],errors:[],next:{},wrapped:true});
   await drain();

@@ -1,7 +1,7 @@
 import type { SqlExecutor } from "../database.js";
 import { hashSecret } from "../crypto.js";
 import type { ShepherdBinding } from "./bindings.js";
-import { runLedger } from "./ledger.js";
+import { lockLedger, runLedger } from "./ledger.js";
 import type { WatchItem } from "./watch.js";
 
 export function eligibleIntake(b:ShepherdBinding, workspace?:string) {
@@ -31,18 +31,20 @@ export async function drainCiFailures(tx:SqlExecutor,b:ShepherdBinding,now:Date,
         o.verified_at>=to_timestamp(coalesce(w.cursor->>'firstOpenVerifiedAt',w.cursor->>'firstVerifiedAt')::double precision/1000)))
       AND o.verified_at BETWEEN $5::timestamptz-interval '15 minutes' AND $5
     ORDER BY o.evidence->>'ciPending',o.ref_key LIMIT 8 FOR UPDATE OF o`,[...scope,now]);
+  if(rows.rows.length)await lockLedger(tx,b);
   for(const {ref_key,evidence:item} of rows.rows){
     if(item.key!==ref_key || !actionable(item,b))continue;
     const ref=hashSecret(item.key);
     const label=b.workflow==="pulls"?"PR #"+item.number:"review branch "+ref.slice(0,12);
-    const prefix="ci-failure:"+b.repoId+":"+ref+":"+item.head+":";
+    const prefix="ci-failure:"+b.repoId+":"+ref+":";
+    const resource=b.workflow==="pulls"?"pr:"+item.number:item.key;
     // Never steal a claim from an earlier owner or create a second active
-    // task for a re-failed SHA. Closed incidents get a new occurrence key.
+    // task for another failing head on this ref. Closed incidents get a new occurrence key.
     const held=await tx.query(`SELECT 1 FROM shepherd_claims WHERE workspace_id=$1 AND repo_id=$2
-      AND starts_with(resource,$3) LIMIT 1`,[b.workspaceId,b.repoId,"work:"+prefix]);
+      AND (resource=$4 OR starts_with(resource,$3)) LIMIT 1`,[b.workspaceId,b.repoId,"work:"+prefix,resource]);
     if(!held.rows.length)await runLedger(tx,b,{
-      action:"create",workKey:prefix+item.ciPending,
-      title:"Investigate failed CI on "+label+" at "+item.head.slice(0,12),
+      action:"create",workKey:prefix+item.head+":"+item.ciPending,
+      title:"Investigate failed CI on "+label,
       source:"GitHub watch "+b.repo+" "+label+" "+item.head+" "+item.ciPending,
       doneWhen:"Verify the current head, the failing checks and their resolution independently.",
       nextStep:"Recheck the live ref and exact GitHub run before assigning work. Preserve incumbent ownership.",
