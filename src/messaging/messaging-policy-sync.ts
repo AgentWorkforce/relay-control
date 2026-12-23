@@ -893,10 +893,11 @@ export async function syncWorkspaceMessagingPolicy(
     const sentHere = state.sent_relaycast_workspace_id === relaycastWorkspaceId && state.sent_generation != null
       ? Number(state.sent_generation) : 0;
     const ours = Math.max(confirmed, sentHere);
-    const restoreSent = () => guarded(
-      `UPDATE workspace_messaging_policy_sync SET sent_generation = $3, sent_relaycast_workspace_id = $4, updated_at = now()
+    const restoreSent = (hold = false) => guarded(
+      `UPDATE workspace_messaging_policy_sync SET sent_generation = $3, sent_relaycast_workspace_id = $4,
+              last_error = CASE WHEN $5 THEN $6 ELSE last_error END, updated_at = now()
         WHERE workspace_id = $1 AND lease_id = $2`,
-      [sentHere > 0 ? sentHere : null, sentHere > 0 ? relaycastWorkspaceId : null]);
+      [sentHere > 0 ? sentHere : null, sentHere > 0 ? relaycastWorkspaceId : null, hold, CAS_RACE]);
     const forgetPending = () => memo.set(workspaceId, { ...memo.get(workspaceId), pending: undefined });
     const takeSnapshot = () => messagingPolicySnapshot(database, workspaceId,
       { queryTimeoutMs: MESSAGING_POLICY_QUERY_TIMEOUT_MS, signal: AbortSignal.timeout(MESSAGING_POLICY_HUNG_MS) });
@@ -1043,8 +1044,11 @@ export async function syncWorkspaceMessagingPolicy(
         return await errorOf(result);
       }
       // A 409: the engine refused this push, so it does not hold it. Put the record back.
-      await restoreSent();
-      if (oneShot) {
+      // A reset can also happen between an ordinary GET and PUT. Persist
+      // the hold together with the restored record before releasing the lease.
+      const regressed = result.kind === "mismatch" && (result.generation === null || result.generation < held);
+      await restoreSent(oneShot || regressed);
+      if (oneShot || regressed) {
         // The winner may still be below the old acknowledgement. A fresh
         // read must not treat it as a reset or extend a spent adoption.
         forgetPending();

@@ -1634,7 +1634,7 @@ test("a dirty push respects a different engine mode at the acknowledged generati
   assert.equal(env.engine.stored.get(relaycastId)!.mode, "enforce");
 });
 
-for (const scenario of ["reset", "adopt"] as const) {
+for (const scenario of ["reset", "adopt", "reset after read"] as const) {
   test(`a CAS lost during ${scenario} cannot overwrite the winner on retry or on the next pass`, async t => {
     const env = await setup(t);
     const { workspaceId, relaycastId } = env.a;
@@ -1644,11 +1644,11 @@ for (const scenario of ["reset", "adopt"] as const) {
     await env.database.query("UPDATE workspace_messaging_policy SET generation = generation + 10 WHERE workspace_id = $1", [workspaceId]);
     if (scenario === "reset") {
       env.engine.stored.delete(relaycastId);
-    } else {
+    } else if (scenario === "adopt") {
       env.engine.preset(relaycastId, acked + 2, "enforce");
       await env.database.query("UPDATE workspace_messaging_policy_sync SET adopt_engine_policy = true WHERE workspace_id = $1", [workspaceId]);
     }
-    const winner = scenario === "reset" ? acked - 1 : acked + 5;
+    const winner = scenario === "adopt" ? acked + 5 : acked - 1;
     assert.ok(winner > 0);
     env.engine.state.raceGeneration = winner;
     const before = env.engine.puts().length;

@@ -357,6 +357,7 @@ refuses with `400 workspace_mismatch` when they differ.
   An adoption is spent when the worker records its one PUT under the lease. During adoption or recovery
   from an engine reset, a conflict, uncertain response or crash after that record leaves
   `foreign_policy:cas_race` in the sync status. The winner may still be below the last acknowledgement.
+  A generation mismatch reporting a lower or missing generation after an ordinary read also pauses retries.
   Inspect the live policy and binding, then adopt again only if that policy may be replaced. Automatic
   retries stay paused across restarts until a fresh adoption.
 
