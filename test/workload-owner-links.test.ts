@@ -62,7 +62,18 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
     dashboardUrl: origin, port: 0, host: "127.0.0.1",
   };
   await assert.rejects(loadWorkloadRuntime("fixture.json", config, db, readRuntime(hashSecret(lookupToken))), /credentials must be separate/);
-  const runtime = await loadWorkloadRuntime("fixture.json", config, db, readRuntime(hashSecret(linkToken)));
+  const readLink = readRuntime(hashSecret(linkToken));
+  await assert.rejects(loadWorkloadRuntime("fixture.json", { ...config, introspectSecret: linkToken }, db, readLink),
+    /link credentials must be separate from introspection/);
+  const scoped = (credential: string) => async (file: string) => file === "fixture-key" ? key : JSON.stringify({
+    issuers: JSON.parse(await readLink(file)),
+    introspection_credentials: { [resource]: [hashSecret(credential)] },
+  });
+  await assert.rejects(loadWorkloadRuntime("fixture.json", config, db, scoped(linkToken)),
+    /link credentials must be separate from introspection/);
+  const introspection = opaqueToken("relay_wic_");
+  const runtime = await loadWorkloadRuntime("fixture.json", config, db, scoped(introspection));
+  assert.equal(runtime?.workloadIntrospectionCredentials.audienceFor(introspection), resource);
   assert(runtime?.workloadOwnerLinks);
   const server = createServer(createApp({ config, store: new ControlPlaneStore(db, keyring),
     workloadOwnerLinks: runtime.workloadOwnerLinks, workloadOwnerLookup: runtime.workloadOwnerLookup }));

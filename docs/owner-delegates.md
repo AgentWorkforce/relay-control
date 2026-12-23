@@ -236,6 +236,16 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   owner with `_` or `.`, a `.` or `..` repository name) is never on the
   approver repository list, so it is `400 approver_repo_not_allowed` before
   the code-owner check (see the write-time limits below).
+- **The Approvers section.** Cloud lists eligible agents and connected
+  repositories for release grants. On a self-hosted install, relay-web
+  asks Control for candidates before it can submit a grant. For a verified
+  workspace member, `GET /delegates/approver-candidates` returns
+  `404 approver_grants_unavailable`. The dashboard reports that this
+  install cannot grant approvers. The lookup creates no agent binding.
+  A direct `POST /delegates` with `kind: "approver"` that passes the
+  address, class and repository checks still gets `403 not_code_owner`.
+  Existing grants can still be listed and revoked subject to the usual
+  permissions.
 - Every refused approver grant is logged as `delegation.refused` with op
   `approver_grant` and only ids and a reason: `identity_unpinnable` (a
   claimed agent, no address), `identity_mismatch`,

@@ -3,6 +3,7 @@ import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosN
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
 import { WORKLOAD_OWNER_LINK_REDEEM_PATH, type WagOwnerLinks } from "./wag/owner-links.js";
 import { WORKLOAD_OWNER_LOOKUP_PATH, type WagOwnerLookup } from "./wag/owner-lookup.js";
+import type { WagIntrospectionCredentials } from "./wag/introspection-credentials.js";
 import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
 import type { WorkloadRevocation } from "./wag/store.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
@@ -514,6 +515,7 @@ export function createApp(input: {
   workloadOAuth?: WagOAuth;
   workloadOwnerLookup?: WagOwnerLookup;
   workloadOwnerLinks?: WagOwnerLinks;
+  workloadIntrospectionCredentials?: WagIntrospectionCredentials;
   workloadSpawnBroker?: WagSpawnBroker;
   revokeWorkloadSpawn?: (input: WorkloadRevocation) => Promise<boolean>;
   config: SelfhostConfig;
@@ -2636,7 +2638,7 @@ export function createApp(input: {
     if (method === "POST" && publicPath === INTROSPECT_PATH) {
       const outcome = await handleIntrospection(
         config, store, request, undefined, admin?.apiTokens, flowRelayfileCredentials, relayLaunchCredentialStore, introspectionHold,
-        relayHostedCredentialStore, input.workloadOAuth?.authority,
+        relayHostedCredentialStore, input.workloadOAuth?.authority, input.workloadIntrospectionCredentials,
       );
       if (outcome.status === 200) json(response, 200, outcome.body, true);
       else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);
@@ -2735,7 +2737,7 @@ export function createApp(input: {
       if (principal.role !== "owner" && principal.role !== "admin") {
         throw new HttpError(403, "forbidden", "Workspace admin role required");
       }
-      if (!principal.scopes.includes(ACCOUNT_SCOPE) || principal.pendingHandoff || principal.handoff || principal.provisionedByTokenId) {
+      if (!principal.scopes.includes(ACCOUNT_SCOPE) || principal.pendingHandoff || principal.handoff || principal.provisionedByTokenId || principal.nonPersonalSignIn) {
         throw new HttpError(403, "insufficient_scope", "A human account session is required to revoke workload authorization");
       }
       rateLimit(response, `workload-revoke:${principal.workspaceId}:${principal.userId}`, WORKLOAD_REVOKE_RATE, "rate_limited", "Workload revocation rate limited");

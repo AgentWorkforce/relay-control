@@ -320,6 +320,10 @@ const messagingPolicySync = config.messagingPolicySync && identityConfig.relayca
   })
   : null;
 const workloadRuntime = await loadWorkloadRuntime(process.env.RELAY_WAG_CONFIG_FILE, config, database);
+const workloadIntrospectionResourceCounts = workloadRuntime?.workloadIntrospectionCredentials.resourceCounts;
+if (workloadIntrospectionResourceCounts?.length) {
+  console.log("[selfhost-api] scoped workload introspection configured", { resources: workloadIntrospectionResourceCounts });
+}
 const workloadPruning = workloadRuntime ? setInterval(() => {
   void workloadRuntime.pruneExpired().catch(() => console.warn("[selfhost-api] workload ledger cleanup unavailable"));
 }, 60_000).unref() : undefined;
@@ -330,6 +334,7 @@ const app = createApp({
   workloadOAuth: workloadRuntime?.workloadOAuth,
   workloadOwnerLookup: workloadRuntime?.workloadOwnerLookup,
   workloadOwnerLinks: workloadRuntime?.workloadOwnerLinks,
+  workloadIntrospectionCredentials: workloadRuntime?.workloadIntrospectionCredentials,
   workloadSpawnBroker: workloadRuntime?.workloadSpawnBroker,
   revokeWorkloadSpawn: workloadRuntime?.revokeWorkloadSpawn,
   skipProvider: skip,

@@ -20,13 +20,21 @@ export async function applyWorkerReport(
     throw new RelayTaskError(403, "unverified_report");
   const report = workerProgress.parse(JSON.parse(data.text));
   const sender = data.senderAgentId;
+  // A fenced lead may retry a journaled report after a hold clears, but
+  // interactive replay cannot substitute for a verified assignment thread.
+  const verifiedDispatchRequired = automatic || b.writerEpoch !== undefined;
   return recordLedgerReport(tx, b, { ...report, senderId: sender, messageId: data.messageId }, now, async task => {
     const dispatch = task.details.dispatch;
     if (task.details.pilotStamp) {
       return !!dispatch?.receipt && data.threadId===dispatch.receipt && data.from===task.owner_agent_name &&
         await verifiedMember(tx,b.workspaceId,relay,sender);
     }
-    if (automatic) {
+    // A worker-authored thread may predate this assignment. Its older
+    // messages cannot acknowledge it, including on explicit journal replay.
+    if (dispatch?.assignmentThread && (!b.writerEpoch || !dispatch.receipt ||
+        typeof data.messageId !== "string" || !/^[1-9]\d{0,19}$/.test(data.messageId) ||
+        !/^[1-9]\d{0,19}$/.test(dispatch.receipt) || BigInt(data.messageId) <= BigInt(dispatch.receipt))) return false;
+    if (verifiedDispatchRequired) {
       if (b.mode !== "lead" || dispatch?.state !== "sent" || !dispatch.receipt || task.state === "review" ||
           task.details.ownerRequestId || task.details.hold || task.details.blocker) return false;
       if (dispatch.kind !== "spawn" && dispatch.kind !== "manual") return false;
@@ -34,7 +42,7 @@ export async function applyWorkerReport(
           !matchesManualThread(b, task, relay, data.conversationId, data.threadId))) return false;
       if (dispatch.kind === "spawn" && dispatch.receipt !== task.spawn_id) return false;
     }
-    if ((!automatic || dispatch?.kind === "manual") && await verifiedMember(tx, b.workspaceId, relay, sender)) return true;
+    if ((!verifiedDispatchRequired || dispatch?.kind === "manual") && await verifiedMember(tx, b.workspaceId, relay, sender)) return true;
     if (dispatch?.kind !== "spawn" || !task.spawn_id) return false;
     // A launch's ready journal authorizes this task only. Even an otherwise
     // verified sender cannot use a released or replaced launch for automation.
@@ -43,7 +51,7 @@ export async function applyWorkerReport(
       WHERE t.id=$1 AND sp.relaycast_workspace_id=$2 AND sp.worker_id=$3
         AND t.owner_agent_id=sp.worker_id AND t.owner_spawn_id=sp.id AND sp.state='ready'
         AND (NOT $4::boolean OR NOT sp.task_unconfirmed) FOR SHARE OF sp`,
-    [task.id, relay, sender, automatic]);
+    [task.id, relay, sender, verifiedDispatchRequired]);
     return ready.rows.length === 1;
   });
 }

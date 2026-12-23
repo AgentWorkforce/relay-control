@@ -480,6 +480,12 @@ export class ChatEvents {
       }
       if (!oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) throw new ChatEventsError("Messaging permission is required.");
       if (reply === undefined) return replyPreference(tx, grant, inbox.id);
+      // Revocation must work even while frozen. Recheck the exact named
+      // primary under the grant lock. A writer can never grant new consent.
+      const writer = this.shepherds.find(b => b.writerEpoch !== undefined && b.grantId === grant &&
+        b.participantId === inbox.id);
+      if (writer && (!writer.stagingWriterReplies || identity?.id !== writer.identityId || reply !== false))
+        throw new ChatEventsError("Only the enrolled primary may disable automatic replies.");
       await tx.query(`INSERT INTO mcp_chat_reply_preferences (grant_id, participant_id, reply, workspace_senders) VALUES ($1,$2,$3,$4)
         ON CONFLICT (grant_id, participant_id) DO UPDATE SET reply = EXCLUDED.reply, workspace_senders = EXCLUDED.workspace_senders`,
       [grant, inbox.id, Boolean(reply), reply === "workspace"]);
@@ -753,7 +759,8 @@ export class ChatEvents {
           }
           const steps = await messageSteps(tx, grant, event.participant_id, {
             userId: oauth.access.principal.userId, workspaceId: oauth.access.principal.workspaceId, relaycastWorkspaceId: relay,
-          }, event.payload.data, oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE), protectedInbox?.mode === "lead" ||
+          }, event.payload.data, protectedInbox?.writerEpoch === undefined && oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE),
+              protectedInbox?.mode === "lead" ||
               !!protectedInbox?.workerPilot?.workers.some(w=>w.id===event.payload.data.senderAgentId));
           if (protectedInbox?.wakeSubscriptionIds?.length && steps.replyMode === "answer") {
             return { ...event.payload, ...steps, replyMode: "never" as const,

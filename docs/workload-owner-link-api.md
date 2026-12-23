@@ -4,7 +4,7 @@ Cloud starts a link from a signed-in browser, creates a 32-byte random challenge
 
 ## Pair configuration
 
-The WAG workspace registration’s `owner_lookup.owner_link` option enables these endpoints for that pair. Set `cloud_origin` to the exact registered HTTPS origin. Set `credential_sha256` to the lowercase SHA-256 digest of a dedicated `relay_wlc_` bearer with a 32-byte random base64url suffix. Use a separate bearer from the one for owner lookup. Changing either workspace binding requires a new registration revision and new challenges. The pair’s administrator confirmations and the Cloud initiating client are prerequisites for activation. [Owner lookup](workload-owner-lookup.md)
+The WAG workspace registration’s `owner_lookup.owner_link` option enables these endpoints for that pair. Set `cloud_origin` to the exact registered HTTPS origin. Set `credential_sha256` to the lowercase SHA-256 digest of a dedicated `relay_wlc_` bearer with a 32-byte random base64url suffix. Use a bearer distinct from all owner lookup and introspection credentials. Changing either workspace binding requires a new registration revision and new challenges. The pair’s administrator confirmations and the Cloud initiating client are prerequisites for activation. [Owner lookup](workload-owner-lookup.md)
 
 ## Confirm the Control account
 

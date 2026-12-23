@@ -22,10 +22,12 @@ automation has been verified independently.
    In each wake, call get_event first with that value. Never log,
    quote or save it. The first session to redeem it can read that single
    delivered event for ten minutes from dispatch. The session can be unbound
-   or the exact primary chat pinned to that subscription. An observer can
-   also use one explicitly pinned secondary. Other named chats cannot
+   or the exact primary chat pinned to that subscription. An observer or a fenced
+   lead can also use one explicitly pinned secondary. Other named chats cannot
    redeem it. Only unbound sessions become permanently wake-only.
-   The primary retains interactive tools and manual messaging. Its automatic
+   Fenced leads have no generic messaging. Wakes default to read-only
+   except for [scoped staging replies](shepherd-effect-fence.md#optional-staging-dm-replies).
+   In observe mode the primary retains manual messaging. Its automatic
    replies always require a redeemed wake. Only a verified DM with
    replyMode answer allows one threaded send_relay_message attempt. Use
    the returned eventId for automatic_event_id and keep both values private.
@@ -92,13 +94,15 @@ provider credential is included. Never infer full coverage from a working DM.
 Leave `wakeOnlyIdentityId` absent unless the host runs callbacks as a
 second existing named chat. Confirm its UUID independently against the
 same grant, participant and workspace as the primary. A matching name
-or a `read_named_session` diagnostic alone is insufficient. In observe mode
-with `wakeSubscriptionIds`, set this single UUID on the relevant binding.
+or a `read_named_session` diagnostic alone is insufficient. With `wakeSubscriptionIds`, set this single UUID only for an observer
+or a lead with an explicit `writerEpoch`. A lead's secondary can read
+its own callback. Only the optional staging reply path permits one verified
+response. It cannot triage or act as a writer.
 It must be distinct from every primary, automation, participant and
 other secondary ID. Keep subscriptions pinned to the primary. Do not
 rename, remove or create identities to make a callback work.
 
-While configured, the secondary can redeem a fresh private callback
+In observe mode, the secondary can redeem a fresh private callback
 and attempt its permitted reply once. Each claim lasts at most ten
 minutes from dispatch and stays with the redeeming session. The pin
 grants no journal, history, ledger, manual messaging or subscription
@@ -111,9 +115,10 @@ Upgrade every API and worker with the field absent first. Older configuration
 parsers reject this field. Remove it before rolling back binaries.
 Drain in-flight requests and allow outstanding proofs to expire before
 adding, changing or removing this pin on all workers and API replicas.
-Changing the pin invalidates the previous proof audience. For rollback
-remove only the secondary pin and verify a fresh primary wake. A secondary
-claim cannot be used without its pin or transferred to the primary.
+Changing the pin invalidates the previous proof audience. For a writer, follow the
+[writer transfer](shepherd-effect-fence.md) procedure for every pin
+change including rollback. For an observer rollback, remove the pin
+and verify a fresh primary wake. A secondary claim cannot be used without its pin or transferred to the primary.
 While pinned, the secondary is excluded from idle and count pruning.
 A successful secondary read refreshes ordinary last-seen time. It never
 renames the chat or writes a permanent session restriction. Removing
@@ -131,6 +136,24 @@ not poll GitHub, contact agents or update tasks.
   due now. `withoutVisibleAssignee` includes hidden assignments, so verify
   ownership before assigning work. A due checkpoint says nothing about
   whether a worker has replied.
+- `wakeHealth.subscriptions` follows the configured pin order, starting at 1.
+  No pins returns `wakeHealth: null`. A missing pin is absent or outside
+  this chat's current scope. An inactive pin is visible but ineligible.
+  Active pins show callbacks whose first send started in the last hour
+  (exclusive `from`, inclusive `through`, UTC). `accepted` counts delivered
+  callbacks once across retries. `firstReads` counts callbacks claimed via
+  the wake proof. `stalledUnread` counts accepted callbacks still unread
+  at proof expiry. `lastStartedAt` and `lastReadAt` cover that cohort only.
+  When several subscriptions read one event, its single read timestamp
+  cannot be attributed to one subscription. Each gets a read count and
+  a `sharedReadTimes` count, and that timestamp is excluded from `lastReadAt`.
+  Relay message totals cover DMs. A sender-filtered pin remains active
+  for matching DMs. General reconciliation requires an unfiltered pin.
+  Channel messages and reconciliation reminders appear separately under
+  `channel` and `reconciliation` when present.
+  If a PR pin has stalled callbacks while workflow reads continue, check
+  the PR automation and reconcile open PRs against GitHub. An accepted
+  callback alone gives no evidence of triage or a reply.
 - `github.lastAttempt` and `lastComplete` distinguish a recent attempt
   from a completed rotation. `ageSeconds` measures time since completion.
   Only `coverage=complete` supplies `verified` counts. Disabled, denied,
@@ -158,6 +181,14 @@ transaction, then reads at most 48 pages of 25 entries per cycle with a
 90-second scheduling budget per repository. An unfinished scan resumes at
 the saved cursor. It rechecks the grant and subscription before committing
 a page batch and its alert together. A version check rejects stale results.
+For open wake-triage and failed-CI tasks, `shepherd_ledger` list and get
+include `lastGitHubObservation` when the current repository watch has
+matching stored evidence. Compare its observation time and SHA with the
+latest work. A PR merge, PR closure or landed branch is a prompt to verify
+the outcome, including remaining checks and obligations. The lookup leaves
+the task open and never grants dispatch, acceptance or approval. An absent
+observation supplies no evidence of closure.
+
 One watch alert lists up to 20 changed keys. Use shepherd_changes with
 since and offset to inspect the rest. A changed base alone does not wake
 the model through the discovery alert if head and review signals stayed
