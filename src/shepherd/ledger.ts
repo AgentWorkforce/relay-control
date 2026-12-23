@@ -350,6 +350,7 @@ async function resetHead(tx: SqlExecutor, r: Row, head: string) {
 // a missing item, and a later green scan never accept work on their own.
 type StoredWatchItem = WatchItem & { lastBlockedAt?: number; requiresPassingCi?: boolean };
 export function watchReasons(item: StoredWatchItem, workflow: "pulls" | "branches") {
+  if (workflow==="pulls" && item.terminal) return ["pull_"+item.terminal.state];
   const reasons: string[] = [];
   if (item.ci === "failing" || item.ci === "pending" || (item.ci === "unknown" && item.requiresPassingCi))
     reasons.push("ci_" + item.ci);
@@ -377,7 +378,10 @@ async function observed(tx: SqlExecutor, s: LedgerScope, r: Row, workflow: "pull
   const item = row.evidence;
   if (!item || row.fault === "shepherd_repo_denied" || item.key !== key || item.errors.length ||
       !sha.safeParse(item.head).success || !sha.safeParse(item.base).success) fail("verification_blocked");
-  if (r.details.branch !== undefined && item.branch !== r.details.branch) return;
+  if (r.details.branch !== undefined && item.branch !== r.details.branch) {
+    if (item.terminal) fail("verification_blocked");
+    return;
+  }
   return { ...item, verifiedAt: row.verified_at };
 }
 
@@ -385,7 +389,8 @@ async function observed(tx: SqlExecutor, s: LedgerScope, r: Row, workflow: "pull
 // the start of that read (never the write time) both at settlement and close.
 function stalePull(item: StoredWatchItem & { verifiedAt: Date },
     state: string | null, head: string | undefined, checkedAt: Date | null) {
-  const conflicts = state === "merged" || state === "closed" || item.head !== head;
+  const conflicts = item.head !== head || (item.terminal
+    ? state !== item.terminal.state : state === "merged" || state === "closed");
   return !checkedAt || (conflicts && +item.verifiedAt >= +checkedAt) ||
     (item.lastBlockedAt !== undefined && item.lastBlockedAt >= +checkedAt);
 }
@@ -452,6 +457,7 @@ export async function invalidateWatchedHeads(
     // Never overwrite a PR snapshot from an independent branch ref, even
     // on a legacy task or after an operator changes the workflow.
     if (workflow === "branches" && (r.pr_url || d.branch !== item.branch)) continue;
+    if (item.terminal && r.pr_state===item.terminal.state && d.head===item.head) continue;
     const previous = d.head ?? null;
     const changedHead = previous !== item.head;
     const reasons = watchReasons(item, workflow);

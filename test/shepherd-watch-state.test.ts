@@ -549,3 +549,60 @@ test("a skipped CI failure needs passing evidence and retires approvals before r
     assert.equal((await get()).state, "done");
   }
 });
+
+test("independent terminal observations fence prior reviews across edits and never complete work",async t=>{
+  const {db,b,now,run,get,proof,review,refresh,close}=await readinessFixture(t,"pulls");
+  const earlier=now();
+  await run({...refresh,revision:0,state:"review",approvalRef:"old"},proof);
+  const final="c".repeat(40);
+  const receipt={key:"pull:4",number:4,branch:proof.branch,head:final,base:"d".repeat(40),
+    terminal:{state:"merged" as const,closedAt:now().toISOString(),mergeCommit:"e".repeat(40)},
+    ci:"unknown" as const,requested:[],failedChecks:[],unresolved:null,stale:null,ready:false,errors:[]};
+  const record=(startedAt:Date,pending=false)=>db.transaction(async tx=>saveBatch(tx,b,now(),{
+    startedAt,prior:await checkpoint(tx,b),scan:{items:[],wrapped:true,errors:[],next:{}},
+    closures:{items:[receipt],checkpoint:{since:1,from:0,pending:pending?{after:"a",first:"b",until:2,tail:1,ties:[4],drift:false}:undefined}},
+  }));
+  await record(earlier,true);
+  assert.equal((await get()).revision,1);
+  assert.equal((await readinessBrief(db,b,now())).github.coverage,"partial");
+  await assert.rejects(run({...close,revision:1}),/verification_blocked/);
+  await assert.rejects(run({...refresh,revision:1},proof,earlier),/verification_blocked/);
+  assert.equal(await record(now()),undefined);
+  const brief=(await readinessBrief(db,b,now())).github;
+  assert.equal(brief.coverage,"complete");
+  assert.equal(brief.verified?.refs,0);
+  assert.equal(brief.historicalRefs,1);
+  const mergedProof={...proof,head:final,prState:"merged" as const};
+  const fresh={...refresh,head:final,review:{...review,head:final,prState:"merged"},revision:1};
+  await run(fresh,mergedProof);
+  assert.equal((await get()).details.approvalRef,undefined);
+  assert.equal(await record(now()),undefined);
+  await run({...close,head:final,revision:2});
+  assert.equal((await get()).state,"done");
+});
+
+test("terminal discovery drops stale approval and schedules verification on a matching active claim",async t=>{
+  const {apply,run,get,proof,refresh,close}=await readinessFixture(t,"pulls");
+  await run({...refresh,revision:0,state:"review",approvalRef:"old"},proof);
+  await apply({terminal:{state:"closed",closedAt:new Date().toISOString(),mergeCommit:null},
+    ci:"unknown",ready:false,stale:null,unresolved:null});
+  const changed=await get();
+  assert.equal(changed.revision,2);
+  assert.equal(changed.details.approvalRef,undefined);
+  assert.equal(changed.details.reviewRequired,true);
+  assert.deepEqual(changed.details.watchBlock?.reasons,["pull_closed"]);
+  await assert.rejects(run({...close,revision:2}),/verification_blocked/);
+});
+
+test("a close and reopen on the same tip cannot revive a pre-close review after an edit race",async t=>{
+  const {apply,run,get,proof,refresh,close,now}=await readinessFixture(t,"pulls");
+  const started=now();
+  await run({...refresh,revision:0,state:"review",approvalRef:"old"},proof);
+  await apply({terminal:{state:"closed",closedAt:now().toISOString(),mergeCommit:null},
+    ci:"unknown",ready:false,stale:null,unresolved:null},started);
+  await apply();
+  assert.equal((await get()).revision,1);
+  await assert.rejects(run({...close,revision:1}),/verification_blocked/);
+  await run({...refresh,revision:1},proof);
+  assert.equal((await get()).details.approvalRef,undefined);
+});

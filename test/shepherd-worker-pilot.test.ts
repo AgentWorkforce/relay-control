@@ -150,7 +150,7 @@ for (const app of [false,true]) test("pilot verifies exact DM roots, fences real
         return Response.json({id:Number(b.repoId),node_id:"node",full_name:b.repo});
       scanned=true;
       t.mock.timers.setTime(+at(15)+5000);
-      return Response.json({data:{node:{id:"node",nameWithOwner:b.repo,main:{target:{oid:"a".repeat(40)}},
+      return Response.json({data:{node:{id:"node",nameWithOwner:b.repo,newest:{nodes:[]},main:{target:{oid:"a".repeat(40)}},
         changes:{nodes:[],pageInfo:{hasNextPage:false,endCursor:null}}}}});
     },
   }),transport as never);

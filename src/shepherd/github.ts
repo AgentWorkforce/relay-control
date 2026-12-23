@@ -279,6 +279,19 @@ export async function readLedgerPull(context: McpContext, scope: Repo, pullNumbe
   }
 }
 
+const closuresQuery = `query($id:ID!,$after:String) {
+  node(id:$id) { ... on Repository {
+    id nameWithOwner
+    newest:pullRequests(states:[CLOSED,MERGED],first:1,orderBy:{field:UPDATED_AT,direction:DESC}) {
+      nodes { number updatedAt }
+    }
+    changes:pullRequests(states:[CLOSED,MERGED],first:20,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number state headRefName headRefOid baseRefOid updatedAt closedAt mergedAt mergeCommit { oid } }
+    }
+  } }
+}`;
+
 const pullsQuery = `query($id:ID!,$after:String) {
   node(id:$id) { ... on Repository {
     id nameWithOwner
@@ -408,7 +421,7 @@ const branchesQuery = `query($id:ID!,$after:String) {
 }`;
 
 /** Internal scanner only. Project fields before persistence or delivery. */
-export async function readWatchPage(github: TaskGithub, scope: Repo & { workflow: "pulls" | "branches" }, after?: string) {
+export async function readWatchPage(github: TaskGithub, scope: Repo & { workflow: "pulls" | "branches" | "closures" }, after?: string) {
   try {
     const pinned = await pinnedReader(github, scope);
     if (!pinned) return { error: "github_repo_mismatch" };
@@ -416,7 +429,7 @@ export async function readWatchPage(github: TaskGithub, scope: Repo & { workflow
     if (!token) return { error: "github_connection_required" };
     if (typeof repo.node_id !== "string" || !repo.node_id) return { error: "github_node_missing" };
     const result = object(await read("", {
-      query: scope.workflow === "pulls" ? pullsQuery : branchesQuery,
+      query: scope.workflow === "pulls" ? pullsQuery : scope.workflow === "closures" ? closuresQuery : branchesQuery,
       variables: { id: repo.node_id, after },
     }));
     // GraphQL can return data with per-field errors. Never return provider

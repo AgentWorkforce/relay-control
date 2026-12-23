@@ -1,3 +1,4 @@
+import { scanClosures, type ClosureBatch } from "./closures.js";
 import { pilotOpen } from "./worker-pilot.js";
 import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "../mcp/chatgpt-events/workspace.js";
 import { replyPreference } from "../mcp/chatgpt-events/replies.js";
@@ -132,6 +133,26 @@ export class ShepherdReconciler {
     const start=Date.now();
     let token:Promise<string|null>|undefined;
     const client={fetchImpl:github.fetchImpl,token:(workspaceId:string)=>token??=github.token(workspaceId)};
+    let closures:ClosureBatch|undefined;
+    if (b.workflow==="pulls") {
+      for (let page=0;page<4 && Date.now()-start<30000;page++) {
+        if (this.controller.signal.aborted) return;
+        const part=await scanClosures(client,b,at,closures?.checkpoint ?? prior?.closures,prior?.checked_at);
+        if (part.error) {
+          scan.errors.push(part.error);
+          closures=part;
+          break;
+        }
+        const items:WatchScan["items"]=[...(closures?.items??[]),...part.items];
+        if (new Set(items.map(i=>i.key)).size!==items.length) {
+          scan.errors.push("duplicate_closure");
+          closures={checkpoint:{from:part.checkpoint.from,since:closures!.checkpoint.since},items:[]};
+          break;
+        }
+        closures={checkpoint:part.checkpoint,items};
+        if (!part.checkpoint.pending) break;
+      }
+    }
     try {
       // Bound cost and time. Compare-and-swap rejects stale replica results.
       for(let page=0;page<48 && Date.now()-start<90000;page++) {
@@ -149,7 +170,7 @@ export class ShepherdReconciler {
     // A reminder may become due while scanning GitHub. Both passes must
     // collect and deliver due targets before advancing to another cycle.
     const checkedAt=new Date(Math.max(+at,Date.now()));
-    return this.sweep(b,checkedAt,undefined,{prior,scan,startedAt:at,cycleStartedAt});
+    return this.sweep(b,checkedAt,undefined,{prior,scan,closures,startedAt:at,cycleStartedAt});
   }
 
   private async sweep(binding:ShepherdBinding, at:Date, now?:Date, batch?:WatchBatch):Promise<Result> {

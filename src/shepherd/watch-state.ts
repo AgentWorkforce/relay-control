@@ -1,3 +1,4 @@
+import { closureStart, type ClosureBatch, type ClosureCheckpoint } from "./closures.js";
 import { z } from "zod";
 import { hashSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
@@ -10,11 +11,11 @@ export const watchInput = z.strictObject({
   since: z.string().datetime({offset:true}).optional(),
 });
 const scope = (b:ShepherdBinding) => [b.workspaceId,b.userId,b.repoId,b.workflow];
-export type Checkpoint = { generation:string;cycleStartedAt?:number|null;firstVerifiedAt?:number|null;cursor:WatchCursor & {partial?:boolean};fault:string|null;checked_at:Date|null;completed_at:Date|null };
+export type Checkpoint = { closures?:ClosureCheckpoint|null;generation:string;cycleStartedAt?:number|null;firstVerifiedAt?:number|null;cursor:WatchCursor & {partial?:boolean};fault:string|null;checked_at:Date|null;completed_at:Date|null };
 
 export async function checkpoint(tx:SqlExecutor,b:ShepherdBinding) {
   // Keep local scheduling metadata out of pagination and the GitHub cursor.
-  return (await tx.query<Checkpoint>(`SELECT generation::text,cursor - 'cycleStartedAt' - 'firstVerifiedAt' AS cursor,
+  return (await tx.query<Checkpoint>(`SELECT generation::text,cursor - 'cycleStartedAt' - 'firstVerifiedAt' - 'closures' AS cursor, cursor->'closures' AS closures,
     cursor->'firstVerifiedAt' AS "firstVerifiedAt",
     cursor->'cycleStartedAt' AS "cycleStartedAt",checked_at,completed_at,fault
     FROM shepherd_watch WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4`,scope(b))).rows[0];
@@ -30,13 +31,17 @@ export async function observations(tx:SqlExecutor,b:ShepherdBinding,input:unknow
     ORDER BY changed_at DESC,ref_key LIMIT 21 OFFSET $6`,[...scope(b),since??null,offset])).rows;
   return { workflow:b.workflow,lastAttempt:state?.checked_at??null,lastComplete:state?.completed_at??null,
     fault:state?.fault??null,items:rows.slice(0,20),nextOffset:rows.length>20?offset+20:null,
+    closures:b.workflow==="pulls" && state?.closures ? {
+      checkedFrom:new Date(state.closures.from), checkedBefore:new Date(state.closures.since),
+      partial:!!state.closures.pending || !!state.closures.lagging || !!state.fault,
+    } : undefined,
     guidance:"Historical observations only. An absent ref is not a closure. Recheck head and live evidence before acting. A candidate never grants approval." };
 }
 
-export type WatchBatch = { prior?:Checkpoint;scan:WatchScan;startedAt?:Date;cycleStartedAt?:Date };
+export type WatchBatch = { closures?:ClosureBatch;prior?:Checkpoint;scan:WatchScan;startedAt?:Date;cycleStartedAt?:Date };
 // Must be called under the current grant and subscription lock. Compare the
 // persisted generation to discard late results from competing replicas.
-export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior,scan,startedAt=now,cycleStartedAt=startedAt}:WatchBatch) {
+export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior,scan,closures,startedAt=now,cycleStartedAt=startedAt}:WatchBatch) {
   const keys=scope(b);
   await tx.query(`INSERT INTO shepherd_watch(workspace_id,user_id,repo_id,workflow)
     VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,keys);
@@ -57,6 +62,9 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   // A rolled-back checkpoint can precede retained observations. Invalidate
   // the entire new rotation before its first upsert if timestamps overlap,
   // even if the clock catches up by the time its last page arrives.
+  const boundary=prior?.closures ?? closureStart(startedAt,prior?.checked_at);
+  const closureState=b.workflow!=="pulls" ? undefined : fault==="shepherd_repo_denied"
+    ? {from:boundary.from,since:boundary.since} : closures?.checkpoint ?? prior?.closures;
   const advance=await tx.query(`UPDATE shepherd_watch SET generation=generation+1, checked_at=$5,
     cursor=CASE WHEN $10::boolean AND EXISTS (
       SELECT 1 FROM shepherd_observations WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3
@@ -64,16 +72,24 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
     ) THEN $6::jsonb - 'firstVerifiedAt' ELSE $6::jsonb END,
     fault=$7, completed_at=CASE WHEN $8 THEN $5 ELSE completed_at END
     WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4 AND generation=$9 RETURNING generation`,
-    [...keys,now,JSON.stringify({...cursor,cycleStartedAt:+cycleStartedAt,firstVerifiedAt}),fault,!incomplete&&scan.wrapped,prior?.generation??"0",!prior?.cursor.after]);
+    [...keys,now,JSON.stringify({...cursor,closures:closureState,cycleStartedAt:+cycleStartedAt,firstVerifiedAt}),fault,!incomplete&&scan.wrapped,prior?.generation??"0",!prior?.cursor.after]);
   if(!advance.rows.length) return;
   const changed:string[]=[];
+  const reopened=new Set<string>();
   const valid=denied?[]:scan.items.filter(i=>!i.errors.length);
+  // A confirmed reopen supersedes the closure but still invalidates prior
+  // verification. A partial open read cannot cancel a verified closure.
+  if (closures && fault!=="shepherd_repo_denied" && b.workflow==="pulls") {
+    const open=new Set(valid.map(item=>item.key));
+    for (const item of closures.items) if (open.has(item.key)) reopened.add(item.key);
+    valid.push(...closures.items.filter(item=>!open.has(item.key)));
+  }
   if(valid.length){
     // A scan racing a task edit may only update the observation. Keep the
     // latest regression across green scans, outside the change fingerprint.
     const records=valid.map(item=>{
       const {base,...facts}=item;
-      const blocked=b.workflow && watchReasons(item,b.workflow).length;
+      const blocked=reopened.has(item.key) || (!item.terminal && b.workflow && watchReasons(item,b.workflow).length);
       return {ref_key:facts.key, fingerprint:hashSecret(JSON.stringify(facts)),
         evidence:blocked ? {...item,lastBlockedAt:+now} : item};
     });
@@ -86,6 +102,7 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
         THEN EXCLUDED.verified_at ELSE o.changed_at END, fingerprint=EXCLUDED.fingerprint,
         evidence=EXCLUDED.evidence || CASE
           WHEN EXCLUDED.evidence ? 'lastBlockedAt'
+            OR (o.evidence ? 'terminal' AND o.evidence->'terminal' IS DISTINCT FROM EXCLUDED.evidence->'terminal')
             OR o.evidence->>'head' IS DISTINCT FROM EXCLUDED.evidence->>'head'
             OR ($4='branches' AND o.evidence->>'base' IS DISTINCT FROM EXCLUDED.evidence->>'base')
             THEN jsonb_build_object('lastBlockedAt', GREATEST($7::bigint,(o.evidence->>'lastBlockedAt')::bigint))
@@ -95,11 +112,15 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
             AND (o.evidence->>'ci' IN ('pending','failing') OR o.evidence ? 'requiresPassingCi')
             THEN '{"requiresPassingCi":true}'::jsonb
           ELSE '{}'::jsonb END
+      WHERE NOT (EXCLUDED.evidence ? 'terminal') OR o.fingerprint<>EXCLUDED.fingerprint
       RETURNING ref_key,changed_at=$5 AS changed`,[...keys,now,JSON.stringify(records),+now]);
     for(const row of rows.rows) if(row.changed) changed.push(row.ref_key);
     if (b.workflow && fault !== "shepherd_repo_denied")
-      await invalidateWatchedHeads(tx,b,b.workflow,valid,startedAt,now);
+      await invalidateWatchedHeads(tx,b,b.workflow,valid.filter(i=>!i.terminal || changed.includes(i.key)),startedAt,now);
   }
+  const closed=valid.filter(item=>item.terminal && changed.includes(item.key))
+    .map(({number,head,terminal})=>({number,head,...terminal}));
+  if (closed.length) return {fault,changed:changed.slice(0,20),closed:closed.slice(0,20),count:changed.length,wrapped:scan.wrapped};
   // Do not page the user for each old review branch during initial inventory.
   if(!prior?.completed_at && !fault && !scan.wrapped) return;
   if((prior?.fault??null)===fault && (!changed.length || (!prior?.completed_at && fault))) return;
