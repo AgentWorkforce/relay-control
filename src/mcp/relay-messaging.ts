@@ -7,6 +7,7 @@ import type { McpContext } from "./context.js";
 import { setCardInputSchema } from "./relay-agent-cards.js";
 import { CHANNEL_REPLIES_PER_POST, ownerHash, relayFailure, relayService, type RelayToolOperation } from "./relay-participants.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
+import { approvalDelegateeAddress } from "../delegation/approval-requests.js";
 import { actionClass, approvalEnvironmentSchema } from "../delegation/scope.js";
 
 /**
@@ -287,7 +288,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
     server.registerTool("request_owner_approval", {
       description: [
         "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",
-        "Poll the request by its request_id. Scoped spawned Codex and Claude workers can request, poll and cancel only. They cannot forward or redeem approvals. Other eligible requesters can redeem one exact action with redeem_owner_approval as the same joined Relay identity. A Desktop-verified client may use the Desktop redeem route. Pass target_environment for the action's environment; if omitted, this control plane's environment applies. A different recipient sends the same actions in owner_approval with approval_ref and attests before redeeming.",
+        "Poll the request by its request_id. Scoped spawned Codex and Claude workers can request, poll and cancel only. They cannot forward or redeem approvals. An eligible requester can redeem directly unless for_agent names another acting agent. Only that agent can then redeem. A Desktop-verified client may use the Desktop redeem route. Pass target_environment for the action's environment; if omitted, this control plane's environment applies. A different recipient sends the same actions in owner_approval with approval_ref and attests before redeeming.",
         "actions use the owner_approval action shapes: {class, target, conditions?}, one per class and target. The request is made as your own Agent Relay identity, to your own owner.",
         "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
         "On a relaygate-only install, requester redemption is unavailable, so this tool also refuses with approvals_unavailable before filing a request.",
@@ -301,6 +302,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
         expires_in_minutes: z.number().int().optional().describe("How long your owner has to decide: 1 to 1440 minutes, default 60. An issued approval lasts at most one hour and never beyond this original deadline."),
         environment: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/u).optional()
           .describe("Target environment for this approval. Defaults to this control plane's SELFHOST_ENVIRONMENT."),
+        for_agent: approvalDelegateeAddress.optional().describe("Exact acting agent address belonging to the same owner in this workspace."),
         task: taskLineage,
         as: as.describe("Request as your own hosted participant by name (e.g. a Cursor cloud agent run); omitted, your session's own identity."),
       },

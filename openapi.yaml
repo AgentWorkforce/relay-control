@@ -14463,6 +14463,7 @@ components:
         status: { type: string, enum: [pending, approved, denied, answered, expired, cancelled] }
         severity: { type: string, enum: [blocking, urgent, normal] }
         requester: { type: object, required: [agent_id, name], properties: { agent_id: {type: string}, name: {type: string} } }
+        delegatee: { $ref: "#/components/schemas/DelegationApprovalDelegatee" }
         action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
         approve_url: { type: string, format: uri }
         created_at: { type: string, format: date-time }
@@ -14902,12 +14903,20 @@ components:
           properties:
             agent_id: { type: string }
             name: { type: string }
-        approval_id: { type: [string, "null"], description: "The minted tier O approval once approved; send it as `owner_approval.approval_ref`." }
+        delegatee: { $ref: "#/components/schemas/DelegationApprovalDelegatee" }
+        approval_id: { type: [string, "null"], description: "The minted Tier O approval once approved. The acting agent redeems this ID separately for each action." }
         expires_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
         decided_at: { type: [string, "null"], format: date-time }
         task: { $ref: "#/components/schemas/OwnerInboxTask" }
         deduplicated: { type: boolean, description: "Present and true when creation returned the open item holding task.dedupe_key instead of creating one. Another identity's holder is returned without its text, actions or requester." }
+    DelegationApprovalDelegatee:
+      type: object
+      description: "Present for requests filed on behalf of an exact acting agent. Only that identity can redeem."
+      required: [agent_id, address]
+      properties:
+        agent_id: { type: string }
+        address: { type: string }
     DelegateGrant:
       type: object
       required: [grant_id, owner_id, delegate_agent_id, scopes, require_tier_o, expires_at, status, created_at,

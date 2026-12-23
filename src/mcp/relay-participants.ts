@@ -29,6 +29,7 @@ import { admissionConnectorKind, connectorKind, usedRedirectUrisSql } from "./oa
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import { RECEIPT_GUIDANCE, receiptSummary } from "../messaging/delivery-status.js";
 import * as approvalRequests from "../delegation/approval-requests.js";
+import { resolveBinding } from "../delegation/service.js";
 import type { z } from "zod";
 import { ownerApprovalSchema } from "../delegation/scope.js";
 import { MCP_OAUTH_RETIRING_MESSAGE, McpOAuthAgentRetiring, retiringIdentity } from "./oauth/retirement.js";
@@ -153,6 +154,8 @@ export const DESKTOP_REPLY_GUIDANCE = "Desktop is linked. Check Desktop for a cu
  * The single not-found answer of get_owner_approval_request. It carries the
  * recovery step for a hosted agent that reconnected to a new MCP session.
  */
+const DELEGATEE_NEEDS_OWN_SESSION = "This approval names an acting agent, so only that agent's own MCP session can redeem it. "
+  + "Redeem it from the session that joined as that agent; `as` cannot select it. Nothing was redeemed.";
 export const APPROVAL_REQUEST_NOT_FOUND = "No approval request with that id was made by you to your owner in this workspace. If you reconnected to a new session, poll again with as set to the hosted name you made the request as.";
 export const DEDUPE_KIND_CONFLICT = "dedupe_kind_conflict: An open request of a different kind (approval, question or escalation kind) already holds this dedupe_key. Nothing was requested.";
 export const RESERVED_DEDUPE_KEY = "reserved_dedupe_key: dedupe_key values starting stalled_task: or unconfirmed_delivery: are reserved for task escalations of that kind (file_task_escalation). Use another key. Nothing was requested.";
@@ -2462,9 +2465,22 @@ function createRelayService(context: McpContext) {
       if (task && !task.success) throw new RelayToolError(`invalid_request: task: ${task.error.issues[0]?.message ?? "invalid lineage"}. Nothing was requested.`);
       const identity = await requesterIdentity(as, true);
       try {
+        let delegatee: { agentId: string; address: string } | undefined;
+        if (parsed.data.for_agent) {
+          const target = await explicitAgent(parsed.data.for_agent,
+            identity.gated && gate ? { via: gate, credential: identity.gated.token } : directory());
+          const binding = target && target.status !== "released" && isListedRelayAgent(target) && target.id !== identity.agentId
+            ? await resolveBinding(database, workspaceId, relayWorkspaceId, target.id, false) : null;
+          // A scoped spawned worker (docs/scoped-spawned-owner-requests.md) can neither poll nor redeem for this.
+          if (!binding || binding.source === "spawn" || binding.userId !== owner || binding.name !== target?.name ||
+              (binding.address && binding.address !== parsed.data.for_agent)) {
+            throw new requests.ApprovalRequestRefused("invalid_delegatee", "Use the exact address of another agent belonging to your owner in this workspace");
+          }
+          delegatee = { agentId: binding.agentId, address: parsed.data.for_agent };
+        }
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
           requester: { agentId: identity.agentId, name: identity.name },
-          verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined,
+          delegatee, verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined,
           request: parsed.data, origin: context.origin, task: task?.data });
       } catch (error) {
         if (error instanceof InboxError && error.code === "dedupe_kind_conflict") throw new RelayToolError(DEDUPE_KIND_CONFLICT);
@@ -2477,10 +2493,8 @@ function createRelayService(context: McpContext) {
     },
 
     /**
-     * Reads one approval request this identity made to the caller's own
-     * owner: its status, and the approval_id once approved. A request another
-     * of the owner's agents made is not visible (an OAuth grant acts only as
-     * its approved agent). A read: it joins, renews or pins nothing.
+     * Reads a request this identity filed or is named to act on. An OAuth
+     * grant acts only as its approved agent. This joins, renews or pins nothing.
      */
     async ownerApprovalRequest(requestId: string, as?: string) {
       const ownerUserId = approvalRequestOwner();
@@ -2507,6 +2521,11 @@ function createRelayService(context: McpContext) {
       const request = await approvalRequests.readApprovalRequest(database, { workspaceId, ownerUserId,
         requestId: input.request_id, requesterAgentId: agentId });
       if (!request) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
+      // `as` picks any of this person's hosted participants, so the filer could name the acting agent. An approval
+      // bound to that agent needs its own session; an OAuth grant acts only as its approved agent or verified run.
+      if (request.delegatee?.agent_id === agentId && hosted && !oauth && (!sessionHash || hosted.row.sessionHash !== sessionHash)) {
+        throw new RelayToolError(DELEGATEE_NEEDS_OWN_SESSION);
+      }
       if (request.status !== "approved" || !request.approval_id) return { ok: false as const, reason: "no_approval" as const };
       if (!context.redeemOwnerApproval) return { ok: false as const, reason: "unavailable" as const };
       return context.redeemOwnerApproval({ recipientAgentId: agentId, recipientToken: token,
