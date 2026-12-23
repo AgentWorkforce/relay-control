@@ -93,6 +93,32 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
     assert.equal(rejection.status, 403);
     assert.deepEqual(rejection.body, { error: "recent_authentication_required" });
   }
+  // Simulate crossing the five-minute deadline while the browser identity
+  // query waits for its session lock. Age this test session in the same
+  // transaction after the initial check, without relying on a wall timer.
+  const delayed = await session(["account"]);
+  const transaction = db.transaction.bind(db);
+  let delayedOnce = false;
+  db.transaction = run => transaction(tx => run({
+    exec: tx.exec,
+    async query(sql, params) {
+      if (!delayedOnce && sql.includes("INSERT INTO relay_workload_owner_link_codes")) {
+        await tx.query(`UPDATE token_sessions SET browser_authenticated_at=clock_timestamp()-interval '301 seconds'
+          WHERE access_token_hash=$1`, [hashSecret(delayed)]);
+        delayedOnce = true;
+      }
+      return tx.query(sql, params);
+    },
+  }));
+  try {
+    const late = await confirm(proof, { ...browser, cookie: "agent_relay_session=" + delayed });
+    assert.equal(delayedOnce, true);
+    assert.equal(late.status, 403);
+    assert.deepEqual(late.body, { error: "recent_authentication_required" });
+    assert.equal((await db.query("SELECT 1 FROM relay_workload_owner_link_codes")).rows.length, 0);
+  } finally {
+    db.transaction = transaction;
+  }
   const delegated = await session(["account"]);
   await db.query("UPDATE token_sessions SET non_personal_sign_in = true WHERE access_token_hash = $1", [hashSecret(delegated)]);
   assert.equal((await confirm(proof, { ...browser, cookie: "agent_relay_session=" + delegated })).status, 403);

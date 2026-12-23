@@ -108,18 +108,24 @@ export function createWagOwnerLinks(db: Database, pairs: readonly LinkRegistrati
         if (!identity.recent) return "recent_authentication_required" as const;
 
         const id = randomUUID();
+        // The session lock may have waited past the authentication deadline.
+        // Check token and authentication age at the same instant as issuance.
         const proof = await tx.query(`
           INSERT INTO relay_workload_owner_link_codes
             (id, code_hash, registration_id, registration_revision, issuer, workspace_id, relaycast_workspace_id,
              cloud_origin, owner_id, challenge_hash, expires_at)
-          SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, clock_timestamp() + make_interval(secs => $11)
-            FROM token_sessions WHERE id = $12 AND access_token_expires_at > clock_timestamp()
+          SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, proof_clock.at_time + make_interval(secs => $11)
+            FROM token_sessions CROSS JOIN (SELECT clock_timestamp() AS at_time) AS proof_clock
+            WHERE id = $12 AND access_token_expires_at > proof_clock.at_time
+              AND browser_authenticated_at BETWEEN proof_clock.at_time - make_interval(secs => $13) AND proof_clock.at_time
           ON CONFLICT (registration_id, registration_revision, challenge_hash) DO NOTHING RETURNING id`,
         [id, hashSecret(code), pair.registration_id, pair.registration_revision, pair.issuer, pair.workspaceId,
-          pair.relaycast_workspace, pair.owner_link.cloud_origin, account.userId, hashSecret(request.challenge), CODE_LIFETIME_SECONDS, account.sessionId]);
+          pair.relaycast_workspace, pair.owner_link.cloud_origin, account.userId, hashSecret(request.challenge), CODE_LIFETIME_SECONDS,
+          account.sessionId, MAX_BROWSER_AUTH_AGE_SECONDS]);
         if (!proof.rows.length) {
-          const live = await tx.query("SELECT 1 FROM token_sessions WHERE id = $1 AND access_token_expires_at > clock_timestamp()", [account.sessionId]);
-          if (!live.rows.length) return "expired" as const;
+          const live = await browserIdentity(tx, account, orgId);
+          if (!live) return "expired" as const;
+          if (!live.recent) return "recent_authentication_required" as const;
           return "challenge_unavailable" as const;
         }
         await recordAudit(tx, { organizationId: orgId, workspaceId: pair.workspaceId,
