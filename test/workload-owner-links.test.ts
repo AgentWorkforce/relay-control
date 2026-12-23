@@ -26,14 +26,14 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   await db.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
     VALUES ($1, $2, 'Example workspace', $3, 'fixture-binding')`, [workspace, org, relayWorkspace]);
 
-  async function session(scopes: string[]) {
+  async function session(scopes: string[], nonPersonalSignIn: boolean) {
     const id = randomUUID();
     const token = opaqueToken("sh_at_");
     await db.query(`INSERT INTO token_sessions (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
-      access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at)
-      VALUES ($1, $1, $2, $3, $4, 'Example session', $5, $6, $7, now() + interval '1 hour', now() + interval '1 day')`,
-    [id, owner, org, workspace, scopes, hashSecret(token), hashSecret(opaqueToken("sh_rt_"))]);
-    return token;
+      access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at, non_personal_sign_in)
+      VALUES ($1, $1, $2, $3, $4, 'Example session', $5, $6, $7, now() + interval '1 hour', now() + interval '1 day', $8)`,
+    [id, owner, org, workspace, scopes, hashSecret(token), hashSecret(opaqueToken("sh_rt_")), nonPersonalSignIn]);
+    return { id, token };
   }
 
   const origin = "https://control.example.test";
@@ -80,7 +80,7 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   const local = await listen(server);
   t.after(() => close(server));
 
-  const account = await session(["account"]);
+  const { token: account } = await session(["account"], false);
   const browser = { cookie: `agent_relay_session=${account}`, headers: { origin } };
   const confirmPath = `/cloud/api/v1/workspaces/${workspace}/workload-owner-links/confirm`;
   const fresh = () => ({ registration_id: registrationId, registration_revision: revision, challenge: randomBytes(32).toString("base64url") });
@@ -91,7 +91,15 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
 
   assert.equal((await request(local, confirmPath, { method: "POST", body: proof, token: account })).status, 401);
   assert.equal((await confirm(proof, { ...browser, headers: { origin: cloud } })).status, 403);
-  const readOnly = await session(["rth:read"]);
+  const { token: readOnly } = await session(["rth:read"], false);
+  const issuedSession = await session(["account"], true);
+  assert.equal((await confirm(proof, { ...browser, cookie: `agent_relay_session=${issuedSession.token}` })).status, 401);
+  // Recheck the stored origin under lock even if the earlier browser check passed.
+  const locked = await runtime.workloadOwnerLinks.confirm({
+    sessionId: issuedSession.id, userId: owner, workspaceId: workspace, organizationId: org,
+    accessHash: hashSecret(issuedSession.token),
+  }, proof);
+  assert.equal(locked.status, 403);
   assert.equal((await confirm(proof, { ...browser, cookie: `agent_relay_session=${readOnly}` })).status, 403);
   assert.equal((await confirm(proof, browser, confirmPath.replace(workspace, randomUUID()))).status, 404);
   assert.equal((await confirm({ ...proof, registration_revision: revision - 1 })).status, 404);

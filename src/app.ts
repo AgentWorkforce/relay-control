@@ -2609,7 +2609,7 @@ export function createApp(input: {
     if (ownerLinkConfirm && method === "POST" && workloadOwnerLinks) {
       const principal = await accountSession(request, publicPath);
       const token = controlSessionToken(request.headers.cookie);
-      if (!principal || !token || principal.provisionedByTokenId) {
+      if (!principal || !token || principal.provisionedByTokenId || principal.nonPersonalSignIn !== false) {
         request.resume();
         return json(response, 401, { error: "unauthorized" }, true);
       }

@@ -74,7 +74,7 @@ export function createWagOwnerLinks(db: Database, pairs: readonly LinkRegistrati
         const session = await tx.query(`SELECT 1 FROM token_sessions
           WHERE id = $1 AND access_token_hash = $2 AND revoked_at IS NULL AND workspace_id = $3
             AND user_id = $4 AND organization_id = $5 AND $6 = ANY(scopes) AND NOT ('mcp:desktop' = ANY(scopes))
-            AND desktop_exchange_challenge IS NULL AND provisioned_by_token_id IS NULL FOR SHARE`,
+            AND desktop_exchange_challenge IS NULL AND provisioned_by_token_id IS NULL AND non_personal_sign_in IS FALSE FOR SHARE`,
         [account.sessionId, account.accessHash, account.workspaceId, account.userId, orgId, ACCOUNT_SCOPE]);
         if (!session.rows.length) return "unauthorized" as const;
 

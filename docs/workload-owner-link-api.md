@@ -8,7 +8,7 @@ The WAG workspace registration’s `owner_lookup.owner_link` option enables thes
 
 ## Confirm the Control account
 
-`POST /cloud/api/v1/workspaces/{workspaceId}/workload-owner-links/confirm` accepts a signed-in Control account cookie and a same-origin JSON request. The browser asks the person to confirm linking their current Control account to the registered Cloud origin. It sends `registration_id`, `registration_revision` and `challenge`. The route derives the Control workspace and owner from the session and verifies current membership and the live workspace binding. HTTP 201 returns the pair binding and `code`, valid for at most 120 seconds. A duplicate challenge returns 409. The browser submits the code to the registered Cloud origin and keeps it out of URLs, logs and agent messages.
+`POST /cloud/api/v1/workspaces/{workspaceId}/workload-owner-links/confirm` accepts a personal Control sign-in cookie and a same-origin JSON request. The browser asks the person to confirm linking their current Control account to the registered Cloud origin. It sends `registration_id`, `registration_revision` and `challenge`. The route derives the Control workspace and owner from the session and verifies current membership and the live workspace binding. HTTP 201 returns the pair binding and `code`, valid for at most 120 seconds. A duplicate challenge returns 409. The browser submits the code to the registered Cloud origin and keeps it out of URLs, logs and agent messages.
 
 ## Redeem the proof
 
