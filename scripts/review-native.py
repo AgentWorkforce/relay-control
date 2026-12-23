@@ -45,6 +45,24 @@ def cluster(folder, pg, env):
                     proc.wait(timeout=10)
 
 
+def verify_dependencies(deps, lock):
+    if not (deps / "node_modules/.bin/tsx").is_file() or lock != (deps / "package-lock.json").read_bytes():
+        raise ValueError("provide a trusted checkout with the same package lock and installed dependencies")
+    # A matching checkout can still point node_modules at a stale installation.
+    # Check installed metadata before executing the tests. This does not attest package contents.
+    for name, entry in json.loads(lock)["packages"].items():
+        if not name:
+            continue
+        if not name.startswith("node_modules/") or ".." in Path(name).parts:
+            raise ValueError("unexpected package path")
+        package = deps / name
+        if entry.get("optional") and not package.exists():
+            continue
+        manifest = package / "package.json"
+        if not manifest.is_file() or json.loads(manifest.read_bytes())["version"] != entry["version"]:
+            raise ValueError(f"installed package missing or stale: {name}")
+
+
 def run(args, folder):
     tree = review["commit"](ROOT, args.trusted_head)
     src = folder / "source"
@@ -55,8 +73,7 @@ def run(args, folder):
         subprocess.run(["tar", "-xf", "-"], stdin=archive, cwd=src, env=env, check=True, timeout=60)
     deps = args.dependencies.resolve(strict=True)
     lock = (src / "package-lock.json").read_bytes()
-    if not (deps / "node_modules/.bin/tsx").is_file() or lock != (deps / "package-lock.json").read_bytes():
-        raise ValueError("provide a trusted checkout with the same package lock and installed dependencies")
+    verify_dependencies(deps, lock)
     (src / "node_modules").symlink_to(deps / "node_modules", target_is_directory=True)
     fixture = src / ".review-api-smoke.mjs"
     with fixture.open("xb") as out:

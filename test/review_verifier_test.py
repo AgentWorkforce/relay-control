@@ -101,6 +101,25 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual([line for line in control.splitlines() if "npm " in line],
                          ["npm ci --offline --ignore-scripts --no-audit --no-fund"])
 
+    def test_native_refuses_stale_installed_packages_despite_matching_checkout(self):
+        verify = runpy.run_path(str(ROOT / "scripts/review-native.py"))["verify_dependencies"]
+        modules = self.folder / "external"
+        (modules / ".bin").mkdir(parents=True)
+        (modules / ".bin/tsx").touch()
+        (self.repo / "node_modules").symlink_to(modules, target_is_directory=True)
+        lock = json.dumps({"packages": {"": {}, "node_modules/mailer": {"version": "2.0.0"},
+                                       "node_modules/optional": {"version": "1.0.0", "optional": True}}}).encode()
+        (self.repo / "package-lock.json").write_bytes(lock)
+        (modules / "mailer").mkdir()
+        manifest = modules / "mailer/package.json"
+        with self.assertRaisesRegex(ValueError, "missing or stale"):
+            verify(self.repo, lock)
+        manifest.write_text('{"version":"1.0.0"}')
+        with self.assertRaisesRegex(ValueError, "missing or stale"):
+            verify(self.repo, lock)
+        manifest.write_text('{"version":"2.0.0"}')
+        verify(self.repo, lock)
+
     def test_native_cluster_stops_on_api_failure(self):
         native = runpy.run_path(str(ROOT / "scripts/review-native.py"))
         with patch.object(subprocess, "run") as run, patch.object(subprocess, "Popen") as start:

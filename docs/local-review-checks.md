@@ -95,7 +95,9 @@ python3 -I -B scripts/review-native.py \
 
 Treat the source, tools and dependency installation as trusted. This path
 executes code directly as the current user with access to local files and
-network. The lockfile comparison cannot verify installed package contents.
+network. The runner compares the checkout lock and installed package versions.
+Missing optional packages are allowed. These checks cannot verify package
+contents or detect extra packages.
 Keep untrusted proposals on isolated workers. Never treat smoke output as
 full parity, CI evidence for a required check, or permission to land.
 
