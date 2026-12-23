@@ -22,7 +22,7 @@ const publicKey = z.strictObject({
 });
 const scope = z.string().refine(value => parseScopes(value)?.[0] === value);
 const registration = z.strictObject({
-  workspace_id: z.uuid(),
+  workspace_id: z.uuid().transform(id => id.toLowerCase()),
   signing_key_file: z.string().min(1),
   kid: keyId,
   previous_keys: z.array(publicKey).max(8).default([]),
@@ -46,7 +46,6 @@ export async function loadWorkloadRuntime(
   if (control.protocol !== "https:") throw new Error("WAG needs an HTTPS Control origin");
   const audience = control.origin + "/oauth/workload";
   const configured = registrations.parse(JSON.parse(await readText(path)) as unknown);
-  const relaycastOrigins = new Set([new URL(config.relaygatePublicUrl).origin, new URL(config.relaycastPublicUrl).origin]);
   const ownerLookupRegistrations: OwnerLookupRegistration[] = [];
   const policies = new Map<string, {
     issuer: WagIssuer; permissionTier: string; scopes: string[]; resources: Record<string, string[]>;
@@ -67,6 +66,7 @@ export async function loadWorkloadRuntime(
     }
     const ownerLookup = entry.owner_lookup;
     if (ownerLookup) {
+      const relaycastOrigins = new Set([new URL(config.relaygatePublicUrl).origin, new URL(config.relaycastPublicUrl).origin]);
       if (!relaycastOrigins.has(new URL(ownerLookup.resource).origin) ||
           !entry.resources[ownerLookup.resource]?.includes(WORKLOAD_MESSAGE_SEND_SCOPE)) {
         throw new Error("Workload owner lookup requires a registered RelayCast message-send resource");

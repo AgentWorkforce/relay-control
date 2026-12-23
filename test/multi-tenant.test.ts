@@ -20,9 +20,10 @@ const VERIFIER = "desktop-verifier-0123456789abcdefghijklmnopqrstuvwxyz012345678
 const CHALLENGE = createHash("sha256").update(VERIFIER).digest("base64url");
 const FOREIGN_WORKSPACE = "00000000-0000-4000-8000-000000000000";
 
-async function setup(t: test.TestContext) {
-  const database = new PGliteDatabase();
-  await migrate(database);
+async function setup(t: test.TestContext, options: { wrap?: (database: PGliteDatabase) => PGliteDatabase } = {}) {
+  const raw = new PGliteDatabase();
+  await migrate(raw);
+  const database = options.wrap ? options.wrap(raw) : raw;
   const control = createServer();
   const origin = await listen(control);
   const config: SelfhostConfig = {
@@ -45,7 +46,7 @@ async function setup(t: test.TestContext) {
   control.on("request", createApp({ config, store }));
   t.after(async () => {
     await close(control);
-    await database.close();
+    await raw.close();
   });
 
   const organization = async (name: string, ownerEmail: string, ownerName: string) => {
@@ -309,6 +310,177 @@ test("DG-001: switching workspaces mints a new session, revokes the old access a
   });
   assert.equal(removed.status, 204);
   assert.equal((await request(env.origin, "/cloud/api/auth/session", { cookie: next })).status, 401);
+});
+
+test("browser sign-out revokes only this browser session, clears the cookie and is idempotent", async (t) => {
+  const env = await setup(t);
+  // Alice is also signed in on the CLI and Desktop, and in a second browser.
+  const cli = await deviceTokens(env, env.alice, env.a1);
+  const otherBrowser = await browserSession(env, env.alice, env.a1);
+  const desktop = await desktopTokens(env, otherBrowser, env.a1);
+  // This browser, with a known refresh token (the cookie never carries it).
+  const issued = await env.database.transaction((tx) =>
+    env.store.issueBrowserSession(tx, { userId: env.alice, organizationId: env.a.id, workspaceId: env.a1, label: "Browser sign-in (SSO)" }));
+  const cookie = `agent_relay_session=${issued.accessToken}`;
+  assert.equal((await request(env.origin, "/cloud/api/auth/session", { cookie })).status, 200);
+
+  // CSRF: cross-origin, origin-less cross-site, and non-JSON posts are refused
+  // and the session survives; a bearer is refused.
+  assert.equal((await post(env, "/cloud/api/auth/logout", { cookie, origin: "https://evil.example", body: {} })).body.error,
+    "csrf_rejected");
+  assert.equal((await post(env, "/cloud/api/auth/logout", { cookie, origin: null, secFetchSite: "cross-site", body: {} })).status, 403);
+  const form = await fetch(`${env.origin}/cloud/api/auth/logout`, {
+    method: "POST",
+    headers: { cookie, origin: env.origin, "content-type": "application/x-www-form-urlencoded" },
+    body: "",
+  });
+  assert.equal(form.status, 403);
+  assert.equal((await post(env, "/cloud/api/auth/logout", { token: issued.accessToken, body: {} })).status, 401);
+  assert.equal((await request(env.origin, "/cloud/api/auth/session", { cookie })).status, 200);
+
+  const signedOut = await post(env, "/cloud/api/auth/logout", { cookie, body: {} });
+  assert.equal(signedOut.status, 204);
+  const cleared = signedOut.headers.get("set-cookie")!;
+  assert.match(cleared, /^agent_relay_session=; Path=\/cloud; Max-Age=0; Secure; HttpOnly; SameSite=Lax$/);
+  assert.equal(signedOut.headers.get("cache-control"), "no-store");
+
+  // The old cookie is dead when replayed, as cookie or bearer, and so is the refresh token.
+  assert.equal((await request(env.origin, "/cloud/api/auth/session", { cookie })).status, 401);
+  assert.equal((await request(env.origin, "/cloud/api/v1/auth/whoami", { cookie })).status, 401);
+  assert.equal((await whoami(env, issued.accessToken)).status, 401);
+  assert.equal(await env.store.refresh(issued.refreshToken), null);
+  const row = await env.database.query<{ revoked_reason: string }>(
+    "SELECT revoked_reason FROM token_sessions WHERE id = $1", [issued.sessionId]);
+  assert.equal(row.rows[0]!.revoked_reason, "signed_out");
+  const audit = await env.database.query<{ actor_id: string; organization_id: string; workspace_id: string; target: string }>(
+    "SELECT actor_id, organization_id, workspace_id, target FROM admin_audit_events WHERE action = 'session.signed_out'");
+  assert.deepEqual(audit.rows, [{ actor_id: env.alice, organization_id: env.a.id, workspace_id: env.a1, target: `session=${issued.sessionId}` }]);
+
+  // Every other sign-in of the same person still works.
+  assert.equal((await whoami(env, cli.accessToken)).status, 200);
+  assert.equal((await whoami(env, desktop.accessToken)).status, 200);
+  assert.equal((await request(env.origin, "/cloud/api/auth/session", { cookie: otherBrowser })).status, 200);
+  // Refresh rotates the pair; keep the new access tokens for the checks below.
+  const cliNext = await env.store.refresh(cli.refreshToken);
+  const desktopNext = await env.store.refresh(desktop.refreshToken);
+  assert(cliNext && desktopNext);
+
+  // Idempotent: the replayed cookie and no cookie at all both answer 204 and
+  // clear the cookie, without another audit row.
+  for (const again of [{ cookie, body: {} }, { body: {} }]) {
+    const response = await post(env, "/cloud/api/auth/logout", again);
+    assert.equal(response.status, 204);
+    assert.match(response.headers.get("set-cookie")!, /^agent_relay_session=; Path=\/cloud; Max-Age=0/);
+  }
+  assert.equal((await env.database.query(
+    "SELECT 1 FROM admin_audit_events WHERE action = 'session.signed_out'")).rows.length, 1);
+
+  // Signing out the browser that started the Desktop sign-in leaves Desktop signed in.
+  assert.equal((await post(env, "/cloud/api/auth/logout", { cookie: otherBrowser, body: {} })).status, 204);
+  assert.equal((await request(env.origin, "/cloud/api/auth/session", { cookie: otherBrowser })).status, 401);
+  assert.equal((await whoami(env, desktopNext.accessToken)).status, 200);
+  assert.equal((await whoami(env, cliNext.accessToken)).status, 200);
+});
+
+test("browser sign-out leaves CLI and Desktop tokens and Desktop handoffs presented as the cookie alone", async (t) => {
+  const env = await setup(t);
+  const browser = await browserSession(env, env.alice, env.a1);
+  const cli = await deviceTokens(env, env.alice, env.a1);
+  const desktop = await desktopTokens(env, browser, env.a1);
+  // A CLI that named itself like a browser sign-in is still a CLI token.
+  const started = await request(env.origin, "/api/v1/auth/device/start", {
+    method: "POST", body: { client_name: "Browser sign-in (SSO)" },
+  });
+  assert.equal(started.status, 201);
+  assert.equal((await request(env.origin, "/api/v1/auth/device/approve", {
+    method: "POST", token: BOOTSTRAP,
+    body: { action: "approve", user_code: started.body.user_code, user_id: env.alice, workspace_id: env.a1 },
+  })).status, 200);
+  const lookalike = (await request(env.origin, "/api/v1/auth/device/token", {
+    method: "POST", body: { device_code: started.body.device_code },
+  })).body.access_token as string;
+  // A Desktop handoff (unexchanged) and an enrollment-key session.
+  const handoff = await fetch(`${env.origin}${loginPath({ workspace: env.a1 })}`, { redirect: "manual", headers: { cookie: browser } });
+  const handoffToken = new URL(handoff.headers.get("location")!).searchParams.get("access_token")!;
+
+  for (const [name, token] of [["cli", cli.accessToken], ["desktop", desktop.accessToken], ["lookalike", lookalike], ["handoff", handoffToken]] as const) {
+    const response = await post(env, "/cloud/api/auth/logout", { cookie: `agent_relay_session=${token}`, body: {} });
+    assert.equal(response.status, 204, name);
+    assert.match(response.headers.get("set-cookie")!, /^agent_relay_session=; Path=\/cloud; Max-Age=0/, name);
+    const live = await env.database.query<{ revoked_at: unknown }>(
+      "SELECT revoked_at FROM token_sessions WHERE access_token_hash = $1", [hashSecret(token)]);
+    assert.equal(live.rows[0]!.revoked_at, null, `${name} stays live`);
+  }
+  assert.equal((await whoami(env, cli.accessToken)).status, 200);
+  assert.equal((await whoami(env, desktop.accessToken)).status, 200);
+  assert.equal((await whoami(env, lookalike)).status, 200);
+  assert.equal((await env.database.query("SELECT 1 FROM admin_audit_events WHERE action = 'session.signed_out'")).rows.length, 0);
+  // The browser itself still signs out, and so does a pre-account (legacy) browser session.
+  assert.equal((await post(env, "/cloud/api/auth/logout", { cookie: browser, body: {} })).status, 204);
+  assert.equal((await request(env.origin, "/cloud/api/auth/session", { cookie: browser })).status, 401);
+  const legacy = await browserSession(env, env.alice, env.a1);
+  await setScopes(env, legacy.split("=")[1]!, ["cli:auth", "rth:read", "rth:sync"]);
+  assert.equal((await request(env.origin, "/cloud/api/v1/auth/whoami", { cookie: legacy })).status, 200);
+  assert.equal((await post(env, "/cloud/api/auth/logout", { cookie: legacy, body: {} })).status, 204);
+  assert.equal((await request(env.origin, "/cloud/api/v1/auth/whoami", { cookie: legacy })).status, 401);
+  assert.equal((await whoami(env, cli.accessToken)).status, 200);
+});
+
+test("browser sign-out answers without waiting on a stalled revocation sweep", async (t) => {
+  let stalled = 0;
+  const env = await setup(t, {
+    wrap: (database) => {
+      const wrapped = Object.create(database) as PGliteDatabase;
+      wrapped.query = (async (sql: string, params?: unknown[]) => {
+        if (sql.includes("FROM person_device_credentials device")) {
+          stalled += 1;
+          return new Promise(() => undefined);
+        }
+        return database.query(sql, params);
+      }) as PGliteDatabase["query"];
+      return wrapped;
+    },
+  });
+  const cookie = await browserSession(env, env.alice, env.a1);
+  const started = Date.now();
+  const response = await fetch(`${env.origin}/cloud/api/auth/logout`, {
+    method: "POST",
+    headers: { cookie, origin: env.origin, "content-type": "application/json" },
+    body: "{}",
+    signal: AbortSignal.timeout(3_000),
+  });
+  assert.equal(response.status, 204);
+  assert(Date.now() - started < 3_000);
+  assert.match(response.headers.get("set-cookie")!, /^agent_relay_session=; Path=\/cloud; Max-Age=0/);
+  assert.equal((await request(env.origin, "/cloud/api/auth/session", { cookie })).status, 401);
+  // The sweep did start (and is stalled) after the answer.
+  for (let i = 0; i < 50 && stalled === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(stalled, 1);
+});
+
+test("browser sign-out takes the person's user lock before it revokes (the Cloud bridge fence order)", async (t) => {
+  const log: string[] = [];
+  const env = await setup(t, {
+    wrap: (database) => {
+      const wrapped = Object.create(database) as PGliteDatabase;
+      wrapped.transaction = (async (run: Parameters<PGliteDatabase["transaction"]>[0]) =>
+        database.transaction((tx) => run({
+          ...tx,
+          query: (sql: string, params?: unknown[]) => {
+            log.push(`${sql.replace(/\s+/g, " ").trim()} ${JSON.stringify(params ?? [])}`);
+            return tx.query(sql, params);
+          },
+        } as typeof tx))) as PGliteDatabase["transaction"];
+      return wrapped;
+    },
+  });
+  const cookie = await browserSession(env, env.alice, env.a1);
+  log.length = 0;
+  assert.equal((await post(env, "/cloud/api/auth/logout", { cookie, body: {} })).status, 204);
+  const lock = log.findIndex((line) => line.includes("pg_advisory_xact_lock(hashtext('user:'") && line.includes(env.alice));
+  const revoke = log.findIndex((line) => line.startsWith("UPDATE token_sessions SET revoked_at"));
+  assert(lock >= 0, "user lock taken");
+  assert(revoke > lock, "revoke after the user lock");
 });
 
 test("DG-001: legacy credentials get reauthentication_required on capability routes and keep their resource routes", async (t) => {
