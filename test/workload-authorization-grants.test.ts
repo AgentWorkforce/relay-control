@@ -1,4 +1,3 @@
-import { hashSecret, opaqueToken } from "../src/crypto.js";
 import { spawnStore } from "../src/mcp/relay-spawn.js";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
@@ -7,6 +6,7 @@ import test from "node:test";
 import { createApp } from "../src/app.js";
 import { INTROSPECT_PATH } from "../src/auth/introspect.js";
 import type { SelfhostConfig } from "../src/config.js";
+import { hashSecret, opaqueToken } from "../src/crypto.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import {
@@ -124,7 +124,7 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
     apiTokenId: node.id, token: "fixture-node-credential",
   });
   const spawns = spawnStore(db);
-  const reserve = async (id: string, nodeId = "fixture-node") => {
+  const reserve = async (id: string, nodeId = "fixture-node", workerId = "verified-agent", invocationId = id === spawnId ? "invocation-fixture" : id) => {
     const reservation = await spawns.reserve({
       id, workspaceId: workspace, userId: owner, authorityHash: "fixture-authority",
       relaycastWorkspaceId: "relay-workspace", actorId: "fixture-actor", idempotencyHash: id,
@@ -133,13 +133,29 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
       releaseInvocationId: null, taskUnconfirmed: false, revision: 0, audit: [],
     });
     return spawns.update(reservation.row, {
-      state: "ready", workerId: "verified-agent", workerAddress: "fixture-address",
-      invocationId: id === spawnId ? "invocation-fixture" : id,
+      state: "ready", workerId, workerAddress: "fixture-address",
+      invocationId,
     });
+  };
+  const permittedSpawns = new Set<string>([spawnId]);
+  const createReadySpawn = async (id: string, workerId: string, invocationId: string) => {
+    await reserve(id, "fixture-node", workerId, invocationId);
+    permittedSpawns.add(id);
   };
   const noEnrollment = randomUUID();
   await reserve(noEnrollment, "not-yet-enrolled");
   await reserve(spawnId);
+  const member = randomUUID();
+  await db.query("INSERT INTO users (id, email, name) VALUES ($1, 'member@example.test', 'Fixture member')", [member]);
+  await db.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'member')", [organization, member]);
+  const session = async (userId: string, scopes: string[], nonPersonalSignIn = false) => {
+    const token = opaqueToken("sh_at_");
+    await db.query(`INSERT INTO token_sessions (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
+      access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at, non_personal_sign_in)
+      VALUES ($1, $1, $2, $3, $4, 'Fixture session', $5, $6, $7, now() + interval '1 hour', now() + interval '1 day', $8)`,
+    [randomUUID(), userId, organization, workspace, scopes, hashSecret(token), hashSecret(opaqueToken("sh_rt_")), nonPersonalSignIn]);
+    return token;
+  };
   const store = new PostgresWagStore(db);
   const admit = { nodeTokenId: node.id, issuer: issuerUrl, spawnId, workspaceId: workspace, nodeId: "fixture-node", workerId: "verified-agent", permissionTier: "message",
     scopes: ["relay:message:send", "relay:agent:read"] };
@@ -165,7 +181,6 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
     },
   });
   const workloadOAuth = createWagOAuth({ authorizationServer: audience, authority, issuers: [issuer] });
-  const permittedSpawns = new Set<string>([spawnId]);
   let ceiling = admit.scopes;
   const broker = createWagSpawnBroker({
     store, authority, audience,
@@ -203,6 +218,9 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   };
   const server = createServer(createApp({
     config, store: new ControlPlaneStore(db, keyring), workloadOAuth, workloadSpawnBroker: broker,
+    revokeWorkloadSpawn: input => store.revokeSpawn({
+      ...input, issuer: issuerUrl, permissionTier: admit.permissionTier, scopes: admit.scopes,
+    }),
     workloadIntrospectionCredentials,
   }));
   const local = await listen(server);
@@ -332,12 +350,69 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   await db.query("UPDATE relay_spawns SET worker_id = 'replacement' WHERE id = $1", [other]);
   assert.equal(await store.loadActive(issuerUrl, attempt), null);
   assert.equal(await store.admitReadySpawn({ ...admit, spawnId: other, workerId: "replacement" }), null);
-  await store.revoke(issuerUrl, subject);
+  const ownerToken = await session(owner, ["account"]);
+  const revokePath = `/api/v1/workspaces/${workspace}/workloads/by-spawn/${spawnId}`;
+  assert.equal((await request(local, revokePath, { method: "DELETE" })).status, 401);
+  assert.equal((await request(local, "/cloud" + revokePath, { method: "DELETE" })).status, 401);
+  assert.equal((await request(local, "/cloud" + revokePath, {
+    method: "DELETE", cookie: "agent_relay_session=" + ownerToken, headers: { origin: "https://other.example.test" },
+  })).status, 403);
+  const revokeSpawn = (id: string, token: string, workspaceId = workspace) =>
+    request(local, `/api/v1/workspaces/${workspaceId}/workloads/by-spawn/${id}`, { method: "DELETE", token });
+  assert.equal((await revokeSpawn(spawnId, success.body.access_token)).status, 401);
+  assert.equal((await revokeSpawn(spawnId, await session(member, ["account"]))).status, 403);
+  assert.equal((await revokeSpawn(spawnId, await session(owner, ["rth:read"]))).status, 403);
+  // Enrollment-derived sign-ins have no provisioning-token ID, but still
+  // cannot perform a human account action with an owner's account scope.
+  const derivedToken = await session(owner, ["account"], true);
+  const derivedBearer = await revokeSpawn(spawnId, derivedToken);
+  assert.equal(derivedBearer.status, 403);
+  assert.equal(derivedBearer.body.error, "insufficient_scope");
+  const derivedCookie = await request(local, "/cloud" + revokePath, {
+    method: "DELETE", cookie: "agent_relay_session=" + derivedToken, headers: { origin },
+  });
+  assert.equal(derivedCookie.status, 403);
+  assert.equal(derivedCookie.body.error, "insufficient_scope");
+  assert(await store.loadActive(issuerUrl, subject));
+  assert.equal((await db.query("SELECT 1 FROM admin_audit_events WHERE action = 'workload.revoke'")).rows.length, 0);
+  assert.equal((await revokeSpawn(spawnId, ownerToken, randomUUID())).status, 404);
+  assert.equal((await revokeSpawn(randomUUID(), ownerToken)).status, 404);
+
+  const untouchedSpawn = randomUUID();
+  await createReadySpawn(untouchedSpawn, "other-verified-agent", "invocation-other");
+  const untouchedSubject = await store.admitReadySpawn({ ...admit, spawnId: untouchedSpawn, workerId: "other-verified-agent" });
+  assert(untouchedSubject);
+  const untouchedGrant = await authority.issueForWorkload(issuer, untouchedSubject, audience, resource);
+  assert(untouchedGrant);
+  const untouchedAccess = await exchange(changed({ assertion: untouchedGrant }));
+  assert.equal(untouchedAccess.status, 200);
+  const revocations = await Promise.all([revokeSpawn(spawnId, ownerToken), revokeSpawn(spawnId, ownerToken)]);
+  assert.deepEqual(revocations.map(result => result.status), [204, 204]);
+  const audit = await db.query<{ actor_id: string }>(
+    "SELECT actor_id FROM admin_audit_events WHERE action = 'workload.revoke' AND target = $1", [`${issuerUrl}#${subject}`],
+  );
+  assert.deepEqual(audit.rows, [{ actor_id: owner }]);
   assert.equal(await store.loadActive(secondaryIssuer, subject).then(record => record?.issuer), secondaryIssuer);
   assert.equal((await introspect()).body.active, false);
+  assert.equal((await introspect({ token: untouchedAccess.body.access_token })).body.active, true);
+  assert.equal((await exchange(changed({ assertion: fromInvocation.body.assertion }))).body.error, "invalid_grant");
   assert.equal(await issue(), null);
   assert.equal(await store.admitReadySpawn(admit), null);
   assert.equal((await obtainGrant(mint)).status, 403);
+
+  const changedIssuer = "https://new-control.example.test/workload-issuers/" + workspace;
+  assert.equal(await store.admitReadySpawn({ ...admit, issuer: changedIssuer }), null,
+    "a revoked workload cannot be admitted under a new issuer");
+
+  const neverMinted = randomUUID();
+  await createReadySpawn(neverMinted, "unminted-agent", "invocation-unminted");
+  assert.equal((await revokeSpawn(neverMinted, ownerToken)).status, 204);
+  assert.equal((await obtainGrant({ ...mint, spawn_id: neverMinted, worker_id: "unminted-agent" })).status, 403);
+  assert.equal(await store.admitReadySpawn({ ...admit, issuer: changedIssuer, spawnId: neverMinted, workerId: "unminted-agent" }), null,
+    "a pre-issuance tombstone survives an issuer change");
+  assert.equal((await db.query("SELECT 1 FROM relay_workloads WHERE issuer = $1", [changedIssuer])).rows.length, 0);
+  assert(await store.admitReadySpawn({ ...admit, issuer: changedIssuer, spawnId: untouchedSpawn, workerId: "other-verified-agent" }),
+    "another live spawn can be admitted under the new issuer");
 
   // Even when the node name and Relaycast ID survive, the next enrollment
   // must neither inherit a workload nor admit an old spawn for the first time.

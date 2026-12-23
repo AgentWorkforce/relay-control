@@ -8,7 +8,7 @@ import { WagAuthority } from "./authority.js";
 import { createWagIntrospectionCredentials } from "./introspection-credentials.js";
 import { createWagOAuth } from "./oauth.js";
 import { createWagSpawnBroker } from "./spawn-broker.js";
-import { PostgresWagStore } from "./store.js";
+import { PostgresWagStore, type WorkloadRevocation } from "./store.js";
 
 const keyId = z.string().min(1).max(200).regex(/^[\x21-\x7e]+$/);
 const publicKey = z.strictObject({
@@ -110,6 +110,12 @@ export async function loadWorkloadRuntime(
         return policy?.resources[resource]?.length ? policy : null;
       },
     }),
+    revokeWorkloadSpawn(input: WorkloadRevocation) {
+      const policy = policies.get(input.workspaceId);
+      return policy ? store.revokeSpawn({
+        ...input, issuer: policy.issuer.issuer, permissionTier: policy.permissionTier, scopes: policy.scopes,
+      }) : Promise.resolve(false);
+    },
     pruneExpired: () => store.pruneExpired(),
   };
 }

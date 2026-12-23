@@ -334,6 +334,7 @@ const app = createApp({
   workloadOAuth: workloadRuntime?.workloadOAuth,
   workloadIntrospectionCredentials: workloadRuntime?.workloadIntrospectionCredentials,
   workloadSpawnBroker: workloadRuntime?.workloadSpawnBroker,
+  revokeWorkloadSpawn: workloadRuntime?.revokeWorkloadSpawn,
   skipProvider: skip,
   opAuthority: composeOpAuthority(process.env, config.publicBaseUrl, database),
   config,
