@@ -50,7 +50,10 @@ export function shardArgs(shard: string, files: string[]): string[] {
     lane.files.push(file);
     lane.load += weight(file);
   }
-  return ["--import", "tsx", "--test", "--test-concurrency=2", ...lanes[Number(match[1]) - 1]!.files];
+  // Test-only PGlite uses WebAssembly. Both Node 24.23 and 24.24
+  // hit V8 jit_page.has_value crashes across unrelated test processes.
+  // Use baseline Wasm compilation in shards, leaving JS optimization intact.
+  return ["--liftoff-only", "--import", "tsx", "--test", "--test-concurrency=2", ...lanes[Number(match[1]) - 1]!.files];
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
