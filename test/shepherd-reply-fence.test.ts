@@ -104,9 +104,17 @@ async function restricted(db: Database) {
     await denied(() => tx.exec("DELETE FROM shepherd_dispatch.wake_replies"));
     await denied(() => tx.exec("UPDATE shepherd_dispatch.wake_replies SET receipt_id=NULL"));
     assert.equal(await call(tx, scope, id), true);
+    const refused = event();
+    const evidence = "operator-refused:" + "b".repeat(64);
+    assert.equal(await call(tx, scope, refused), true);
+    assert.equal(await call(tx, scope, refused, intent, evidence), false);
+    await denied(() => tx.query("UPDATE shepherd_dispatch.wake_replies SET receipt_id=$1",[evidence]));
     await tx.exec("RESET ROLE; UPDATE shepherd_writers SET frozen=true");
+    await tx.query("UPDATE shepherd_dispatch.wake_replies SET receipt_id=$1 WHERE event_id=$2 AND receipt_id IS NULL",
+      [evidence,refused]);
     await denied(() => tx.exec("UPDATE shepherd_writers SET epoch=epoch+1"), "P0001");
     await tx.exec(`SET LOCAL ROLE ${api}`);
+    assert.equal(await call(tx, scope, refused, intent, "relay-reply:81"), false);
     assert.equal(await call(tx, scope, id, intent, receipt), true);
     await tx.exec("RESET ROLE; UPDATE shepherd_writers SET epoch=epoch+1");
     throw rollback;

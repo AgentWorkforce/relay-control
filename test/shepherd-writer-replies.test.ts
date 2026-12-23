@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { loadMcpOAuthConfig } from "../src/mcp/oauth/config.js";
 import { chatSessionHash } from "../src/mcp/chatgpt-events/protocol.js";
-import { freezeWriter, advanceWriter } from "../src/shepherd/effect-fence.js";
+import { freezeWriter, advanceWriter, requireDispatchWriter } from "../src/shepherd/effect-fence.js";
 import { installTestWriter } from "./support/shepherd-writer-functions.js";
 import { rotatingWakeFixture } from "./chatgpt-events.fixture.js";
 
@@ -62,6 +62,9 @@ test("freeze after a read prevents both the reservation and the external send",a
   const f=await setup(t);
   const {alias,reply}=await f.deliver("status?");
   const event=await f.get(alias,"work");
+  await f.database.transaction(tx=>requireDispatchWriter(tx,f.binding));
+  await assert.rejects(f.database.transaction(tx=>requireDispatchWriter(tx,{...f.binding,stagingWriterReplies:undefined})),
+    /writer_fenced/);
   await freezeWriter(f.database,f.writer);
   const before=f.world.messages.size;
   await f.deny("work","send_relay_message",{...reply,automatic_event_id:event.eventId});
@@ -126,6 +129,15 @@ test("wrong parent sender stops before reserve and altered reply text leaves the
   await f.deny("work","send_relay_message",input);
   assert.deepEqual(await f.receipts(),[]);
   root.agent_id=sender;
+  root.thread_id="123";
+  await f.deny("work","send_relay_message",input);
+  root.thread_id=null;
+  await f.database.query("UPDATE mcp_chat_events SET payload=jsonb_set(payload,'{data,conversationId}',to_jsonb($2::text)) WHERE id=$1",
+    [canonical,"different-conversation"]);
+  await f.deny("work","send_relay_message",input);
+  await f.database.query("UPDATE mcp_chat_events SET payload=jsonb_set(payload,'{data,conversationId}',to_jsonb($2::text)) WHERE id=$1",
+    [canonical,event.data.conversationId]);
+  assert.deepEqual(await f.receipts(),[]);
   let sends=0;
   f.messaging.onRequest=async path=>{
     if(path.endsWith("/replies")) sends++;
@@ -136,4 +148,21 @@ test("wrong parent sender stops before reserve and altered reply text leaves the
   await f.deny("work","send_relay_message",input);
   assert.equal(sends,1);
   assert.deepEqual(await f.receipts(),[{event_id:canonical,receipt_id:null}]);
+});
+
+test("the primary can revoke consent after redemption, but no writer session can enable it",async t=>{
+  const f=await setup(t,true);
+  const {alias,reply}=await f.deliver("verify");
+  const event=await f.get(alias,"secondary");
+  assert.equal(event.replyMode,"answer");
+  const revoke={inboxId:f.binding.participantId,reply:false};
+  await f.deny("secondary","answer_reply_question",revoke);
+  await f.deny("work","answer_reply_question",{...revoke,inboxId:randomUUID()});
+  const result=await f.tool("answer_reply_question",revoke,"work");
+  assert.equal(result.replyMode,"notes-only");
+  await f.deny("work","answer_reply_question",{...revoke,reply:true,audience:"workspace"});
+  await f.deny("work","answer_reply_question",{...revoke,reply:true});
+  await f.deny("secondary","send_relay_message",{...reply,automatic_event_id:event.eventId});
+  assert.deepEqual(await f.receipts(),[]);
+  assert.equal((await f.get((await f.deliver("again")).alias,"work")).replyMode,"notes-only");
 });

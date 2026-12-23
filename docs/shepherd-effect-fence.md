@@ -139,7 +139,9 @@ Drain all claims and transfer to a fresh epoch before changing it in either
 direction. Verify a pre-change proof fails and a fresh test DM succeeds.
 
 The redeeming session alone may answer one verified original DM with
-existing consent. Do not answer worker reports, threaded DMs, private
+existing consent. The primary chat can disable replies for its own inbox
+with `answer_reply_question` and `reply=false`, even during a freeze.
+Re-enabling or expanding consent is unavailable in writer mode. Do not answer worker reports, threaded DMs, private
 draft requests, approvals or sensitive questions. An active writer and
 the original proof are checked under lock before the single send. Confirm
 the DM pair, parent and immutable sender before sending. Afterward Control
@@ -150,9 +152,27 @@ The optional installer creates a private `shepherd_dispatch.wake_replies`
 journal and a guard on writer changes. A null receipt blocks transfer,
 even after callback expiry. Freeze the writer and reconcile using independent
 Relay evidence. Do not resend or delete the reservation. Only an exact
-verified receipt for that event, intent and writer may settle during freeze.
+verified positive receipt for that event, intent and writer may settle during freeze.
 If independent evidence is unavailable, keep the hold. There is no automatic
-negative settlement. Grant the two wake functions separately from worker
+negative settlement. A pending reply prevents rotation even to disable
+the setting. Revoke consent immediately if needed. For definitive refusals
+only, obtain separate operator approval, stop senders, freeze and lock the
+exact writer row in a transaction, then require independently recorded
+transport evidence proving this intent was never sent. Match workspace,
+repo, epoch, user, agent, event, intent hash and a null receipt under lock.
+The table owner may set that single receipt to `operator-refused:` followed
+by the 64 lowercase hex SHA-256 digest of the retained evidence. Require
+one affected row, recheck before commit and audit separately. Expiry,
+absence from a page, connection failure and timeouts are insufficient.
+Never use this to retry the event. Runtime functions cannot do this.
+
+The installer adds a public writer-table trigger. Run Cloud import
+verification on the clean migration schema **before** installation. The
+strict migration manifest intentionally rejects the extra trigger after
+installation. Never disable the guard to pass a check. Keep imports on
+a separate clean target unless the manifest policy is reviewed separately.
+
+Grant the two wake functions separately from worker
 assignment functions. Never grant runtime table access or trigger ownership.
 Older installations need a reviewed upgrade before using this path.
 

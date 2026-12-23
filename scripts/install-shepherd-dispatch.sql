@@ -67,7 +67,10 @@ BEGIN
     agent_id text NOT NULL,
     intent_hash text NOT NULL CHECK (intent_hash ~ '^[a-f0-9]{64}$'),
     reserved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    receipt_id text CHECK (receipt_id ~ '^relay-reply:[1-9][0-9]{0,19}$'),
+    -- Only the table owner can record evidence of definitive refusal.
+    -- The runtime settlement function accepts positive Relay IDs only.
+    receipt_id text CHECK (receipt_id ~ '^relay-reply:[1-9][0-9]{0,19}$'
+      OR receipt_id ~ '^operator-refused:[a-f0-9]{64}$'),
     PRIMARY KEY (workspace_id,event_id)
   );
   CREATE UNIQUE INDEX wake_replies_receipt ON shepherd_dispatch.wake_replies(workspace_id,receipt_id)

@@ -248,9 +248,13 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       b.agentName.toLowerCase() === current.agent_name.toLowerCase());
     // A missing/stale primary session cannot fall back to the shared grant
     // sender. Other named chats on the grant keep their existing rights.
-    if (method === "tools/call" && writerGrant && writerActor &&
-        !writerTools.has(tool) && !(pinned?.stagingWriterReplies && pinned.wakeSubscriptionIds?.length &&
-          session && tool === "send_relay_message" && Object.hasOwn(args, "automatic_event_id"))) return error(-32003, "Writer transport requires a fenced operation.");
+    const replyPrimary = pinned?.stagingWriterReplies && session && current?.id === pinned.identityId &&
+      current.session_hash === session && pinned.wakeSubscriptionIds?.length;
+    const revoke = replyPrimary && tool === "answer_reply_question" &&
+      args.inboxId === pinned.participantId && args.reply === false;
+    const wakeSend = replyPrimary && tool === "send_relay_message" && Object.hasOwn(args, "automatic_event_id");
+    if (method === "tools/call" && writerGrant && writerActor && !writerTools.has(tool) && !wakeSend && !revoke)
+      return error(-32003, "Writer transport requires a fenced operation.");
     // A rotating primary retains normal interactive access, but automatic
     // replies always require a delivery proof, even with missing or wrong as.
     if (method === "tools/call" && session && tool === "send_relay_message" &&
