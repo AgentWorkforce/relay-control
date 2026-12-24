@@ -1,9 +1,9 @@
 # Claude Chat delivery receipts
 
-This branch prepares person-selected delivery associations and durable dispatch
-receipts for a future Desktop consumer. The private HTTP API is wired locally;
-no Desktop poller, destination picker or native sender authority is added.
-Cloud API/schema parity and the paired macOS/GTK consumer remain unfinished.
+This API provides person-selected delivery associations and durable dispatch
+receipts for the Desktop consumer. The paired macOS/GTK destination picker
+and poller are developed in relay-app; Cloud parity is tracked in cloud#7343.
+This server change alone does not provide installed end-to-end delivery.
 
 Each receipt binds one message to the exact user, workspace, OAuth grant,
 grant-owned participant, Relay realm and immutable agent ID, native Claude
@@ -53,8 +53,9 @@ membership, grant, immutable actor, realm and routing generation. Association, m
 reads and acknowledgements are delivery-only. They must not alter native
 attestation, `linkedDesktop`, `assertActor`, delegation or owner approval.
 Desktop must check consent again immediately before native injection and use
-the receipt fence across all installations. Cloud schema/API parity and the
-paired macOS/GTK consumer are still required before end-to-end delivery exists.
+the receipt fence across all installations. Shipping Cloud parity and the
+paired macOS/GTK consumer, followed by installed end-to-end verification, is
+still required before delivery is complete.
 
 
 The API lives under `/api/v1/workspaces/:workspace/messaging/claude-chat-routes`:
@@ -64,10 +65,25 @@ The API lives under `/api/v1/workspaces/:workspace/messaging/claude-chat-routes`
 | GET collection | Eligible owned Claude identities and active routes; no credentials |
 | PUT collection | Explicit `confirmed: true`, identity ID, native organization ID and CSE create a route; conflicts refuse |
 | DELETE `/:route` | Idempotent unlink; durable dispatch receipts survive |
-| GET `/:route/deliveries` | Up to 100 pending deliveries for that exact hosted participant |
+| GET `/:route/deliveries?after_seq=N` | Up to 100 pending deliveries for that exact hosted participant; returns `next_after_seq` |
 | POST `/:route/deliveries/:message/claim` | One source holds an undispatched lease; an earlier durable success can recover acknowledgement |
 | POST `/:route/deliveries/:message/begin` | Current source and attempt begin dispatch once, after checking the message is still pending |
 | POST `/:route/deliveries/:message/settle` | Record delivered/uncertain/refused; acknowledge upstream only after durable delivered state |
+
+Inbox paging starts at `after_seq=0` (the default). A nonempty response returns
+`next_after_seq`, the last delivery sequence in that page; use it for the next
+read. An empty page returns null, after which the consumer rotates back to zero.
+Paging never acknowledges messages. This lets a consumer reach newer messages
+while older uncertain or refused messages remain pending. Cursors are bound
+locally to the signed-in account generation and route, and reset on changes.
+
+Include the page's `after_seq` in claim, begin and settle bodies, alongside
+`source_id` and the applicable `attempt_id`/`outcome`. This lets the server
+verify or acknowledge the same pending delivery on pages after the first 100.
+The field remains optional for older clients. If a successful settle omits or
+loses its page cursor, the delivered receipt is still durable; a later claim
+on the correct page recovers the acknowledgement without another injection.
+Invalid, negative, unsafe or duplicate GET cursors are refused.
 
 A new association cannot reuse an old claim, including when relinked to the same
 CSE. An old possibly-dispatched receipt blocks another automatic injection.
