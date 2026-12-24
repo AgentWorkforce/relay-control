@@ -1,0 +1,50 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import type test from "node:test";
+import { ClaudeChatDeliveryAttempts, type ClaudeDeliveryScope } from "../src/messaging/claude-chat-delivery-attempts.js";
+import { fixture } from "./chatgpt-events.fixture.js";
+
+export async function deliveryFixture(t: test.TestContext, postgresUrl?: string) {
+  const f = await fixture(t, undefined, undefined, undefined, true, postgresUrl);
+  await f.name("chat", "claude-delivery-test");
+  const participant = (await f.database.query<{ id: string; agent_remote_id: string; relaycast_workspace_id: string }>(
+    "SELECT id,agent_remote_id,relaycast_workspace_id FROM hosted_relay_participants WHERE chat_grant_id=$1", [f.owner.grantId])).rows[0]!;
+  const scope: ClaudeDeliveryScope = { userId: f.owner.userId, workspaceId: f.owner.workspaceId, grantId: f.owner.grantId,
+    participantId: participant.id, relayWorkspaceId: participant.relaycast_workspace_id, relayAgentId: participant.agent_remote_id,
+    messageId: "123456789", nativeOrganizationId: randomUUID(), nativeSessionId: "cse_01NativeDeliveryTest" };
+  let allowed = true, authorizations = 0;
+  const options = { database: f.database, now: f.clock, authorize: async (_tx: unknown, target: ClaudeDeliveryScope) => {
+    authorizations++;
+    if (!allowed || target.userId !== f.owner.userId || target.workspaceId !== f.owner.workspaceId) throw new Error("Personal routing association refused");
+  } };
+  const store = new ClaudeChatDeliveryAttempts(options);
+  return { ...f, scope, store, options, revokeAssociation: () => { allowed = false; }, authorizations: () => authorizations };
+}
+
+export async function verifyDeliveryAttempts(t: test.TestContext, postgresUrl?: string) {
+  const f = await deliveryFixture(t, postgresUrl);
+  const second = new ClaudeChatDeliveryAttempts(f.options);
+  const claims = await Promise.all([f.store.claim(f.scope, "desktop-a"), second.claim(f.scope, "desktop-b")]);
+  assert.equal(claims.filter(Boolean).length, 1, "only one Desktop can hold the durable claim");
+  const source = claims[0] ? "desktop-a" : "desktop-b", other = source === "desktop-a" ? "desktop-b" : "desktop-a";
+  const initial = claims.find(Boolean)!;
+  assert.equal(await second.begin(f.scope, other, initial.attemptId), false);
+  assert.equal(await f.store.begin(f.scope, source, randomUUID()), false);
+  f.advance(30_000);
+  const reclaimed = await second.claim(f.scope, other);
+  assert.ok(reclaimed);
+  assert.notEqual(reclaimed.attemptId, initial.attemptId);
+  assert.equal(await f.store.begin(f.scope, source, initial.attemptId), false, "expired claimant cannot dispatch after takeover");
+  assert.equal(await second.begin(f.scope, other, reclaimed.attemptId), true);
+  assert.equal(await second.begin(f.scope, other, reclaimed.attemptId), false, "lost begin response never authorizes a second injection");
+  f.advance(120_001);
+  const restarted = new ClaudeChatDeliveryAttempts(f.options);
+  assert.equal((await restarted.status(f.scope))?.state, "uncertain");
+  assert.equal(await restarted.claim(f.scope, source), null, "unknown native outcome must not be retried on another Desktop");
+  assert.equal(await restarted.settle(f.scope, source, initial.attemptId, "delivered"), false);
+  assert.equal(await restarted.settle(f.scope, other, reclaimed.attemptId, "delivered"), true, "a late success can settle the same attempt");
+  assert.equal(await restarted.settle(f.scope, other, reclaimed.attemptId, "delivered"), true, "acknowledgement retries are idempotent");
+  assert.equal(await restarted.settle(f.scope, other, reclaimed.attemptId, "uncertain"), false, "success cannot regress");
+  assert.equal(await restarted.claim(f.scope, source), null);
+  assert.equal((await restarted.status(f.scope))?.state, "delivered");
+}

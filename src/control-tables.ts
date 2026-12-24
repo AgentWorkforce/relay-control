@@ -25,6 +25,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "capy_bindings",
   "capy_grant_permits",
   "cli_credential_refs",
+  "claude_chat_delivery_attempts",
   "cloud_bridge_assertions",
   "cloud_bridge_organizations",
   "coding_agent_credential_blobs",

@@ -1,0 +1,117 @@
+import { randomUUID } from "node:crypto";
+import type { Database, SqlExecutor } from "../database.js";
+
+/** A routing target, never a credential or permission to act as this agent. */
+export type ClaudeDeliveryScope = {
+  userId: string;
+  workspaceId: string;
+  grantId: string;
+  participantId: string;
+  relayWorkspaceId: string;
+  relayAgentId: string;
+  messageId: string;
+  nativeOrganizationId: string;
+  nativeSessionId: string;
+};
+export type ClaudeDeliveryState = "claimed" | "dispatching" | "delivered" | "uncertain" | "refused";
+type AttemptRow = Record<string, unknown> & {
+  attempt_id: string;
+  desktop_source_id: string;
+  state: ClaudeDeliveryState;
+  lease_expires_at: Date | string;
+};
+export type ClaudeDeliveryAttempt = { attemptId: string; state: ClaudeDeliveryState; expiresAt: Date };
+
+const KEY = `user_id=$1 AND workspace_id=$2 AND grant_id=$3 AND participant_id=$4
+  AND relay_workspace_id=$5 AND relay_agent_id=$6 AND message_id=$7
+  AND native_organization_id=$8 AND native_session_id=$9`;
+const fields = (scope: ClaudeDeliveryScope): unknown[] => [scope.userId, scope.workspaceId, scope.grantId,
+  scope.participantId, scope.relayWorkspaceId, scope.relayAgentId, scope.messageId,
+  scope.nativeOrganizationId, scope.nativeSessionId];
+const publicAttempt = (row: AttemptRow): ClaudeDeliveryAttempt => ({
+  attemptId: row.attempt_id, state: row.state, expiresAt: new Date(row.lease_expires_at),
+});
+
+/**
+ * Durable, at-most-once dispatch fence shared by Desktop installations.
+ * No routes use this store until a reviewed routing association exists.
+ * `authorize` must revalidate the personal caller, workspace membership and
+ * current delivery-only association inside the supplied transaction. Local
+ * consent must also be checked again by Desktop immediately before injection.
+ */
+export class ClaudeChatDeliveryAttempts {
+  constructor(readonly options: {
+    database: Database;
+    authorize(tx: SqlExecutor, scope: ClaudeDeliveryScope): Promise<void>;
+    now?: () => Date;
+  }) {}
+
+  private async withScope<T>(scope: ClaudeDeliveryScope, work: (tx: SqlExecutor, now: Date) => Promise<T>): Promise<T> {
+    if (!/^cse_[A-Za-z0-9]{10,128}$/.test(scope.nativeSessionId) || !/^[1-9][0-9]{0,29}$/.test(scope.messageId)) {
+      throw new Error("Invalid Claude delivery target");
+    }
+    return this.options.database.transaction(async tx => {
+      await this.options.authorize(tx, scope);
+      // Recheck and lock the exact live grant and its own named participant.
+      // The shared grant actor and all Desktop/native actors are excluded.
+      const allowed = await tx.query(`SELECT 1 FROM mcp_oauth_grants g
+        JOIN hosted_relay_participants p ON p.chat_grant_id=g.id
+        JOIN workspaces w ON w.id=g.workspace_id AND w.relaycast_workspace_id=p.relaycast_workspace_id
+        WHERE g.user_id=$1 AND g.workspace_id=$2 AND g.id=$3 AND p.id=$4
+          AND p.user_id=g.user_id AND p.workspace_id=g.workspace_id
+          AND p.relaycast_workspace_id=$5 AND p.agent_remote_id=$6
+          AND g.revoked_at IS NULL AND 'relay:mcp'=ANY(g.scopes)
+        FOR SHARE OF g, p, w`, fields(scope).slice(0, 6));
+      if (!allowed.rows.length) throw new Error("Claude chat delivery is no longer authorized");
+      return work(tx, (this.options.now ?? (() => new Date()))());
+    });
+  }
+
+  async claim(scope: ClaudeDeliveryScope, source: string): Promise<ClaudeDeliveryAttempt | null> {
+    if (!source || source.length > 200) throw new Error("Invalid Desktop source");
+    return this.withScope(scope, async (tx, now) => {
+      const attempt = randomUUID(), expires = new Date(now.getTime() + 30_000);
+      const row = (await tx.query<AttemptRow>(`INSERT INTO claude_chat_delivery_attempts
+        (user_id,workspace_id,grant_id,participant_id,relay_workspace_id,relay_agent_id,message_id,
+         native_organization_id,native_session_id,desktop_source_id,attempt_id,state,lease_expires_at,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'claimed',$12,$13,$13)
+        ON CONFLICT (participant_id,relay_workspace_id,relay_agent_id,message_id) DO NOTHING RETURNING *`,
+      [...fields(scope), source, attempt, expires, now])).rows[0];
+      if (row) return publicAttempt(row);
+      // Only an undispatched claim can be taken over. A dead Desktop after
+      // begin() leaves an uncertain outcome, never a retryable lease.
+      const reclaimed = (await tx.query<AttemptRow>(`UPDATE claude_chat_delivery_attempts
+        SET desktop_source_id=$10,attempt_id=$11,lease_expires_at=$12,updated_at=$13
+        WHERE ${KEY} AND state='claimed' AND lease_expires_at <= $13 RETURNING *`,
+      [...fields(scope), source, attempt, expires, now])).rows[0];
+      return reclaimed ? publicAttempt(reclaimed) : null;
+    });
+  }
+
+  async begin(scope: ClaudeDeliveryScope, source: string, attemptId: string): Promise<boolean> {
+    return this.withScope(scope, async (tx, now) => (await tx.query(`UPDATE claude_chat_delivery_attempts
+      SET state='dispatching',lease_expires_at=$13,updated_at=$12
+      WHERE ${KEY} AND desktop_source_id=$10 AND attempt_id=$11
+        AND state='claimed' AND lease_expires_at > $12 RETURNING attempt_id`,
+    [...fields(scope), source, attemptId, now, new Date(now.getTime() + 120_000)])).rows.length > 0);
+  }
+
+  async settle(scope: ClaudeDeliveryScope, source: string, attemptId: string,
+    outcome: "delivered" | "uncertain" | "refused"): Promise<boolean> {
+    if (!["delivered", "uncertain", "refused"].includes(outcome)) throw new Error("Invalid Claude delivery outcome");
+    return this.withScope(scope, async (tx, now) => (await tx.query(`UPDATE claude_chat_delivery_attempts
+      SET state=$12,updated_at=$13
+      WHERE ${KEY} AND desktop_source_id=$10 AND attempt_id=$11
+        AND (state='dispatching' OR state='uncertain' OR state=$12) RETURNING attempt_id`,
+    [...fields(scope), source, attemptId, outcome, now])).rows.length > 0);
+  }
+
+  async status(scope: ClaudeDeliveryScope): Promise<ClaudeDeliveryAttempt | null> {
+    return this.withScope(scope, async (tx, now) => {
+      await tx.query(`UPDATE claude_chat_delivery_attempts SET state='uncertain',updated_at=$10
+        WHERE ${KEY} AND state='dispatching' AND lease_expires_at <= $10`, [...fields(scope), now]);
+      const row = (await tx.query<AttemptRow>(`SELECT * FROM claude_chat_delivery_attempts WHERE ${KEY}`, fields(scope))).rows[0];
+      return row ? publicAttempt(row) : null;
+    });
+  }
+}
