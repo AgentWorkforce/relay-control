@@ -93,7 +93,7 @@ CREATE TABLE claude_chat_push_credentials (
   agent_credential_hash text NOT NULL,
   node_id text NOT NULL,
   node_name text NOT NULL,
-  credential_ciphertext text NOT NULL,
+  credential_ciphertext text,
   updated_at timestamptz NOT NULL,
   stream_id uuid,
   stream_until timestamptz

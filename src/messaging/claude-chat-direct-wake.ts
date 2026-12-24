@@ -65,19 +65,23 @@ const encoder=new TextEncoder();
 const frame=(event:string,routeId:string)=>encoder.encode(`event: ${event}\ndata: ${JSON.stringify({route_id:routeId})}\n\n`);
 /** Subscribe first, then emit ready for one catch-up. Idle heartbeats never read an inbox. */
 export function claudeChatWakeResponse(input:{routeId:string;source:DirectWake;signal:AbortSignal;
-  authorize():Promise<boolean>;onClose():Promise<void>;heartbeatMs?:number;maxStreamMs?:number}):Response{
+  authorize():Promise<boolean>;onClose():Promise<void>;heartbeatMs?:number;maxStreamMs?:number;stallMs?:number}):Response{
   let closed=false,cleanup:Promise<void>|null=null;
+  let lifetime:ReturnType<typeof setTimeout>|undefined,stalled:ReturnType<typeof setTimeout>|undefined;
   const started=Date.now(), iterator=input.source.events[Symbol.asyncIterator]();
   let pending:Promise<IteratorResult<void>>|null=null;
   let stop!:()=>void;const stopped=new Promise<void>(resolve=>{stop=resolve;});
   const abort=()=>{void close();};
-  const close=()=>{if(!closed){closed=true;input.signal.removeEventListener("abort",abort);try{input.source.close();}catch{/* Transport already closed. */}stop();}return cleanup??=input.onClose().catch(()=>{});};
+  const close=()=>{if(!closed){closed=true;if(lifetime)clearTimeout(lifetime);if(stalled)clearTimeout(stalled);input.signal.removeEventListener("abort",abort);try{input.source.close();}catch{/* Transport already closed. */}stop();}return cleanup??=Promise.resolve().then(()=>input.onClose()).catch(()=>{});};
   input.signal.addEventListener("abort",abort,{once:true});
   if(input.signal.aborted)void close();
+  const progress=()=>{if(stalled)clearTimeout(stalled);stalled=setTimeout(()=>{void close();},input.stallMs??35_000);};
+  if(!closed){lifetime=setTimeout(()=>{void close();},input.maxStreamMs??10*60_000);progress();}
   const body=new ReadableStream<Uint8Array>({
     start(controller){if(!closed)controller.enqueue(frame("ready",input.routeId));},
     async pull(controller){
       if(closed){controller.close();return;}
+      progress();
       pending??=iterator.next();
       let timer:ReturnType<typeof setTimeout>|undefined;
       try{
