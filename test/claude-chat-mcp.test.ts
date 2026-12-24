@@ -66,6 +66,12 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
     const denied = await rpc("tools/call", "spawn_relay_agent", { name: "member-worker", cli: "codex", target_node: "broker", task: "Must not provision" }, "member-never-joined");
     assert.ok(denied.payload.error || denied.result?.isError);
     assert.equal(Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count), beforeDeniedLaunch);
+    const deniedTask = await rpc("tools/call", "spawn_relay_task_agent", {
+      task_id: "00000000-0000-4000-8000-000000000001", cli: "codex", target_node: "broker",
+    }, "member-task-never-joined");
+    assert.ok(deniedTask.payload.error || deniedTask.result?.isError);
+    assert.match(JSON.stringify(deniedTask.payload), /forbidden/);
+    assert.equal(Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count), beforeDeniedLaunch);
   } finally { await f.database.query("UPDATE organization_memberships SET role='admin' WHERE user_id=$1", [f.owner.userId]); }
   const launched = await call("spawn_relay_agent", { name: "claude-continuity-worker", cli: "codex", target_node: "broker", task: "Continuity fixture" }, "chat-launch-first");
   assert.equal(launched.isError, undefined, JSON.stringify(launched));
