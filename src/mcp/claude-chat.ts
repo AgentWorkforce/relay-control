@@ -6,7 +6,7 @@ import { ChatEvents } from "./chatgpt-events/service.js";
 import { ChatEventsError, chatSessionHash, record } from "./chatgpt-events/protocol.js";
 import { relayService, RelayToolError } from "./relay-participants.js";
 
-import { CLAUDE_CHAT_ACTOR_TOOLS, CLAUDE_CHAT_IDENTITY_TOOLS } from "./claude-chat-protocol.js";
+import { CLAUDE_CHAT_ACTOR_TOOLS, CLAUDE_CHAT_CONNECT_TOOLS, CLAUDE_CHAT_IDENTITY_TOOLS } from "./claude-chat-protocol.js";
 export type ClaudeChatContext = { sessionHash: string | null; service: ChatEvents; chooseActor: boolean };
 
 /** Only composition with a verified Claude OAuth callback may call this. */
@@ -20,6 +20,7 @@ export async function prepareClaudeChat(context: McpContext, body: unknown, head
   // Identity managers act under the grant's original actor. The next ordinary
   // tool request re-resolves the selected row under the live grant lock.
   if (!sessionHash || message.method !== "tools/call" || params.name === "join_relay"
+      || CLAUDE_CHAT_CONNECT_TOOLS.includes(String(params.name))
       || CLAUDE_CHAT_IDENTITY_TOOLS.includes(params.name as typeof CLAUDE_CHAT_IDENTITY_TOOLS[number])) return;
   const identity = await service.resolveSession(oauth, sessionHash, context.workspace.relaycastWorkspaceId);
   if (identity) {

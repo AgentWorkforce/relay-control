@@ -1051,6 +1051,7 @@ const RELEASE_HINT = "Agent launch operation failed. Keep the same idempotency_k
 export function registerRelaySpawnTools(server: McpServer, context: McpContext, deps: RelaySpawnDeps = relaySpawnDeps(context)): void {
   const run = async (fn: (service: ReturnType<typeof relaySpawnService>) => Promise<unknown>) => {
     try {
+      if (context.claudeChat && !["owner", "admin"].includes(context.principal.role)) throw new RelayToolError(LAUNCH_ROLE_REFUSAL);
       const { ensureClaudeChatActor } = await import("./claude-chat.js");
       await ensureClaudeChatActor(context);
       const data = await fn(relaySpawnService(context, deps));

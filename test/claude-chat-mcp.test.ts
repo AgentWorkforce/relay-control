@@ -39,8 +39,24 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   const b = (await call("join_relay", {}, "chat-two")).structuredContent;
   assert.notEqual(a.name, b.name);
   assert.equal((await call("join_relay", {}, "chat-one")).structuredContent.name, a.name);
+  const sharedBeforeLeave = f.world.agents.get(DEFAULT_AGENT)?.id;
+  assert.equal((await call("leave_relay", {}, "never-joined-leave")).structuredContent.connector_agent_unchanged, true);
+  assert.equal(f.world.agents.get(DEFAULT_AGENT)?.id, sharedBeforeLeave);
+  assert.equal((await call("leave_relay", {}, "chat-one")).isError, true);
+  assert.equal((await call("join_relay", {}, "chat-one")).structuredContent.name, a.name);
   f.world.nodes.set("rk_fake", [{ id: "broker", name: "broker", live: true, handlers_live: true, max_agents: 0, active_agents: 0,
     reserved_agents: 0, capabilities: [{ name: "spawn:codex", metadata: { configured: { node_kind: "broker" } } }] }]);
+  const legacyLaunch = await call("spawn_relay_agent", { name: "legacy-shared-worker", cli: "codex", target_node: "broker", task: "Legacy original actor fixture" });
+  assert.equal(legacyLaunch.isError, undefined, JSON.stringify(legacyLaunch));
+  assert.equal((await call("join_relay", {}, "new-chat-during-original-launch")).isError, undefined);
+  assert.equal((await call("release_relay_agent", { spawn_id: legacyLaunch.structuredContent.spawn_id })).structuredContent.status, "released");
+  const beforeDeniedLaunch = Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count);
+  await f.database.query("UPDATE organization_memberships SET role='member' WHERE user_id=$1", [f.owner.userId]);
+  try {
+    const denied = await rpc("tools/call", "spawn_relay_agent", { name: "member-worker", cli: "codex", target_node: "broker", task: "Must not provision" }, "member-never-joined");
+    assert.ok(denied.payload.error || denied.result?.isError);
+    assert.equal(Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count), beforeDeniedLaunch);
+  } finally { await f.database.query("UPDATE organization_memberships SET role='admin' WHERE user_id=$1", [f.owner.userId]); }
   const launched = await call("spawn_relay_agent", { name: "claude-continuity-worker", cli: "codex", target_node: "broker", task: "Continuity fixture" }, "chat-launch-first");
   assert.equal(launched.isError, undefined, JSON.stringify(launched));
   const launchSender = (await call("relay_status", {}, "chat-launch-first")).structuredContent.name;

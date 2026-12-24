@@ -2340,9 +2340,9 @@ function createRelayService(context: McpContext) {
         const previous = (await tx.query<{ id: string; agent_name: string; agent_remote_id: string }>(`SELECT i.id, p.agent_name, p.agent_remote_id FROM mcp_chat_identities i
           JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1 AND i.session_hash = $2`,
           [grant, sessionHash])).rows[0];
-        const priorName = previous?.agent_name ?? oauth.access.agentName;
-        const priorId = previous?.agent_remote_id ?? oauth.access.agentRemoteId;
-        if (context.claudeChat && priorName !== name && priorId
+        const priorName = previous?.agent_name;
+        const priorId = previous?.agent_remote_id;
+        if (context.claudeChat && previous && priorName !== name && priorId
           && await hasActiveLaunches(tx, workspaceId, priorId)) {
           throw new RelayToolError(`Relay identity ${JSON.stringify(priorName)} still owns active launches. Keep or select that identity and use get_relay_spawn_status and release_relay_agent before changing it.`);
         }
@@ -2734,6 +2734,12 @@ function createRelayService(context: McpContext) {
     },
 
     async leave(as?: string) {
+      if (context.claudeChat) {
+        if (oauth?.chatIdentity || (as && as !== oauth?.access.agentName)) {
+          throw new RelayToolError("For a Claude Chat identity, select original_agent with use_relay_identity or explicitly remove the name with release_relay_identity. The connector's shared inbox is kept.");
+        }
+        return { joined: false, already_left: true, connector_agent_unchanged: true };
+      }
       if (oauth?.chatIdentity) throw new RelayToolError("Use use_relay_identity with the connection's name to release this chat's identity.");
       if (managed) {
         await managedActorOnly(as);
