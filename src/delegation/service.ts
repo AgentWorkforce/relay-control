@@ -1612,6 +1612,23 @@ async function currentSystemGrant(deps: DelegationDeps, workspace: DelegationWor
   return await ruleBackedGrant(deps, workspace, prove, grant.owner_user_id, grant.delegate_agent_id) ?? "revoked";
 }
 
+/**
+ * The requester's own grant as redeemRequesterSelf would judge one action,
+ * read before an approval request is opened (the credential lease broker's
+ * fail-fast check, docs/credential-leases.md): an agent whose live or
+ * rule-backed grant does not cover the action could never redeem an owner's
+ * approval of it, so the owner is not asked. Null when no grant stands in the
+ * way. The redeem re-checks all of it under locks.
+ */
+export async function requesterGrantRefusal(deps: DelegationDeps, workspace: DelegationWorkspace, ownerUserId: string,
+  agentId: string, action: Pick<Action, "class" | "target">): Promise<ReasonCode | null> {
+  const policy = await loadPolicy(deps.database, workspace.id);
+  const found = liveGrant(await grantsFor(deps.database, workspace.id, ownerUserId, agentId), deps.now());
+  const grant = typeof found === "string"
+    ? await ruleBackedGrant(deps, workspace, trustProver(deps, workspace, true), ownerUserId, agentId) : found;
+  return grant ? scopeRefusal([action], grant, policy, agentId) : null;
+}
+
 /** The one active, unexpired grant for (owner, delegate), or why there is none (Cloud's liveGrant). */
 function liveGrant(grants: GrantRow[], now: Date): GrantRow | ReasonCode {
   const active = grants.find(grant => grant.status === "active");

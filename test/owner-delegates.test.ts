@@ -1373,6 +1373,13 @@ test("every delegation route is documented in openapi.yaml", () => {
     "/api/v1/orgs/{organizationId}/delegation-policy": ["get", "put"],
     "/api/v1/workspaces/{workspaceId}/delegates/approvals/{approvalId}": ["delete"],
     "/api/v1/workspaces/{workspaceId}/messaging/delegation/withdraw": ["post"],
+    "/api/v1/workspaces/{workspaceId}/messaging/credential-leases": ["post"],
+    "/api/v1/workspaces/{workspaceId}/messaging/credential-leases/list": ["post"],
+    "/api/v1/workspaces/{workspaceId}/messaging/credential-leases/revoke": ["post"],
+    "/api/v1/workspaces/{workspaceId}/delegates/credential-lease-policies": ["get", "post"],
+    "/api/v1/workspaces/{workspaceId}/delegates/credential-lease-policies/{policyId}": ["delete"],
+    "/api/v1/workspaces/{workspaceId}/delegates/credential-leases": ["get"],
+    "/api/v1/workspaces/{workspaceId}/delegates/credential-leases/{leaseId}/revoke": ["post"],
   };
   for (const [path, methods] of Object.entries(expected)) {
     for (const method of methods) assert.ok(spec.paths[path]?.[method], `${method.toUpperCase()} ${path}`);

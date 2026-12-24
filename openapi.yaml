@@ -6371,6 +6371,233 @@ paths:
         "410": { description: question_cancelled (read only), content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
         "429": { description: Pending-question, creation-rate or request rate limit }
         "503": { description: "unavailable: agent verification or the owner inbox is unavailable", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+  /api/v1/workspaces/{workspaceId}/messaging/credential-leases:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      operationId: requestCredentialLease
+      tags: [Owner delegates]
+      description: |
+        The credential lease broker (docs/credential-leases.md; Cloud serves
+        the same path and shape). Credentials as the owner-question socket:
+        the Desktop-verified bearer, and `agent_id`/`agent_token` naming the
+        caller's own agent. A live policy rule pre-approves a read target;
+        anything else answers 202 with an owner approval request, and the
+        lease is issued once `approval_ref` names the approved request or
+        approval, which is redeemed (single use) before minting. The
+        credential is only in this answer; it is never stored or logged.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [agent_id, agent_token, target]
+              properties:
+                agent_id: { type: string, minLength: 1, maxLength: 200 }
+                agent_token: { type: string, minLength: 1, maxLength: 4096 }
+                target: { type: string, pattern: "^(gcp|cloudflare|azure|posthog):[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$" }
+                ttl_seconds: { type: integer, minimum: 60, maximum: 43200, default: 3600 }
+                machine_id: { type: string, minLength: 1, maxLength: 200, description: "Optional; must equal the machine the caller's credential was issued to." }
+                approval_ref: { type: string, pattern: "^(apq|apv)_[A-Za-z0-9]{8,64}$" }
+                reason: { type: string, minLength: 1, maxLength: 280 }
+                idempotency_key: { type: string, pattern: "^[A-Za-z0-9._:-]{8,128}$" }
+      responses:
+        "200":
+          description: Issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [status, lease, credential]
+                    properties:
+                      status: { type: string, enum: [issued] }
+                      lease: { $ref: "#/components/schemas/CredentialLease" }
+                      credential:
+                        type: object
+                        required: [kind, token, expires_at, env]
+                        properties:
+                          kind: { type: string, enum: [oauth_access_token, api_token] }
+                          token: { type: string }
+                          expires_at: { type: string, format: date-time }
+                          env: { type: object, additionalProperties: { type: string } }
+        "202":
+          description: An owner approval is needed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [status, target, request_id, approve_url, expires_at]
+                    properties:
+                      status: { type: string, enum: [approval_required] }
+                      target: { type: string }
+                      request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
+                      approve_url: { type: string, nullable: true }
+                      expires_at: { type: string, format: date-time }
+        "400": { description: "invalid_request", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "401": { description: "unauthorized", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "403": { description: "forbidden, invalid_agent, not_enabled, machine_mismatch, approvals_unavailable, approval_denied, tier_o_required, or a redeem reason (consumed, out_of_scope, revoked, ...)", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "404": { description: "not_enabled (broker not configured), unknown_scope, not_found", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "409": { description: "idempotency_conflict", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "410": { description: "approval_expired", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "429": { description: Rate limited }
+        "502": { description: "provider_unavailable", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "503": { description: "provider_unconfigured, unavailable, or the redeem reasons unavailable and condition_unavailable", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+  /api/v1/workspaces/{workspaceId}/messaging/credential-leases/list:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      operationId: listCredentialLeases
+      tags: [Owner delegates]
+      description: The calling agent's own leases, newest first; live ones only unless include_inactive. Never a secret.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [agent_id, agent_token]
+              properties:
+                agent_id: { type: string, minLength: 1, maxLength: 200 }
+                agent_token: { type: string, minLength: 1, maxLength: 4096 }
+                include_inactive: { type: boolean }
+      responses:
+        "200":
+          description: Leases
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [leases]
+                    properties:
+                      leases: { type: array, items: { $ref: "#/components/schemas/CredentialLease" } }
+        "403": { description: "forbidden or invalid_agent", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+  /api/v1/workspaces/{workspaceId}/messaging/credential-leases/revoke:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      operationId: revokeCredentialLease
+      tags: [Owner delegates]
+      description: Revokes one of the calling agent's leases (idempotent); a revocable credential is revoked at the provider.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [agent_id, agent_token, lease_id]
+              properties:
+                agent_id: { type: string, minLength: 1, maxLength: 200 }
+                agent_token: { type: string, minLength: 1, maxLength: 4096 }
+                lease_id: { type: string, pattern: "^cls_[A-Za-z0-9]{8,64}$" }
+      responses:
+        "200":
+          description: The lease
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [lease]
+                    properties:
+                      lease: { $ref: "#/components/schemas/CredentialLease" }
+        "404": { description: "not_found", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+  /api/v1/workspaces/{workspaceId}/delegates/credential-lease-policies:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listCredentialLeasePolicies
+      tags: [Owner delegates]
+      description: Live credential lease rules (docs/credential-leases.md). Any member; browser session or Desktop-verified bearer. 404 not_enabled when the broker is not configured.
+      responses:
+        "200": { description: "`{policies: [rule]}`" }
+        "404": { description: "`not_enabled`" }
+    post:
+      operationId: createCredentialLeasePolicy
+      tags: [Owner delegates]
+      description: |
+        Creates a rule that pre-approves leases of read targets matching
+        `target_pattern`, for `agent` (`*` or an agent id) on `machine` (`*` or
+        a Desktop host name, only together with an agent id), up to
+        `max_ttl_seconds`. Owners and admins only; at most 200 live rules.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target_pattern]
+              properties:
+                target_pattern: { type: string, minLength: 5, maxLength: 200 }
+                agent: { type: string, default: "*" }
+                machine: { type: string, default: "*" }
+                max_ttl_seconds: { type: integer, minimum: 60, maximum: 43200, default: 3600 }
+                note: { type: string, maxLength: 280 }
+      responses:
+        "201": { description: The rule }
+        "400": { description: "`invalid_request`" }
+        "403": { description: "`forbidden`: not an owner or admin" }
+        "409": { description: "`too_many_policies`" }
+  /api/v1/workspaces/{workspaceId}/delegates/credential-lease-policies/{policyId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: policyId, in: path, required: true, schema: { type: string, pattern: "^clp_[A-Za-z0-9]{8,64}$" } }
+    delete:
+      operationId: revokeCredentialLeasePolicy
+      tags: [Owner delegates]
+      description: Revokes a rule (owners and admins). Idempotent.
+      responses:
+        "200": { description: The rule }
+        "404": { description: "`not_found`" }
+  /api/v1/workspaces/{workspaceId}/delegates/credential-leases:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listWorkspaceCredentialLeases
+      tags: [Owner delegates]
+      description: A member's own agents' leases; `all=1` (owners and admins) every lease with owner_id and upstream_ref. Live only unless `include_inactive=1`.
+      parameters:
+        - { name: all, in: query, schema: { type: string, enum: ["1"] } }
+        - { name: include_inactive, in: query, schema: { type: string, enum: ["1"] } }
+      responses:
+        "200": { description: "`{leases: [CredentialLease]}`" }
+        "403": { description: "`forbidden`: all=1 for a member" }
+  /api/v1/workspaces/{workspaceId}/delegates/credential-leases/{leaseId}/revoke:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: leaseId, in: path, required: true, schema: { type: string, pattern: "^cls_[A-Za-z0-9]{8,64}$" } }
+    post:
+      operationId: revokeWorkspaceCredentialLease
+      tags: [Owner delegates]
+      description: A member revokes their own agents' leases, an admin any. Idempotent; a revocable credential is revoked at the provider.
+      responses:
+        "200": { description: "`{lease}`" }
+        "404": { description: "`not_found`" }
   /api/v1/workspaces/{workspaceId}/messaging/delegation/prompt-delegates:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -14690,9 +14917,30 @@ components:
         choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: "The first of choice_ids, when any." }
         other: { type: string, description: Free text the owner typed on an allow_other question. }
         request: { $ref: "#/components/schemas/OwnerInboxItem" }
+    CredentialLease:
+      type: object
+      required: [lease_id, target, provider, env, scope, agent_id, machine_id, ttl_seconds, issued_at, expires_at, decision, policy_id, approval_id, revoked_at, revoke_reason]
+      properties:
+        lease_id: { type: string, pattern: "^cls_[A-Za-z0-9]{8,64}$" }
+        target: { type: string }
+        provider: { type: string, enum: [gcp, cloudflare, azure, posthog] }
+        env: { type: string }
+        scope: { type: string }
+        agent_id: { type: string }
+        machine_id: { type: string }
+        ttl_seconds: { type: integer }
+        issued_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        decision: { type: string, enum: [policy, owner_approval] }
+        policy_id: { type: string, nullable: true }
+        approval_id: { type: string, nullable: true }
+        revoked_at: { type: string, format: date-time, nullable: true }
+        revoke_reason: { type: string, enum: [agent, owner, admin, expired], nullable: true }
+        owner_id: { type: string, nullable: true, description: Admin view only. }
+        upstream_ref: { type: string, nullable: true, description: "Admin view only: the provider's non-secret id." }
     DelegationActionClass:
       type: string
-      enum: [merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, prompt_approval, config_change, push]
+      enum: [merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, prompt_approval, config_change, push, credential_lease]
     DelegationReason:
       type: string
       enum: [not_enabled, not_delegate, no_approval, out_of_scope, wrong_environment, expired, revoked, recipient_policy, tier_o_required,

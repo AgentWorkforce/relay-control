@@ -56,7 +56,7 @@ const githubDown = (async () => Response.json({ message: "unavailable" }, { stat
 export type DesktopGate = { url: string; fetch: (relaycast: typeof fetch, world: RelaycastWorld) => typeof fetch };
 
 export async function copilotDesktopSetup(t: TestContext,
-  modules: Pick<Parameters<typeof createApp>[0], "capy" | "features" | "now" | "relaycastInternalSecret" | "delegationOidcFetch" | "delegationGithubFetch" | "assistantEmail"> & { /** Mount the admin module (integration connections). */ withAdmin?: boolean } = {}, gate?: DesktopGate,
+  modules: Pick<Parameters<typeof createApp>[0], "capy" | "features" | "now" | "relaycastInternalSecret" | "delegationOidcFetch" | "delegationGithubFetch" | "assistantEmail" | "credentialLeases"> & { /** Mount the admin module (integration connections). */ withAdmin?: boolean } = {}, gate?: DesktopGate,
   overrides: Partial<SelfhostConfig> = {}, database: Database = new PGliteDatabase(),
   tenancy: "single" | "multi" = "single") {
   const { withAdmin, ...appModules } = modules;

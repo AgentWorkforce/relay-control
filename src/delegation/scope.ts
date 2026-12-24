@@ -11,12 +11,13 @@ import { parsePushTarget } from "./push-target.js";
 /** §16.1: the closed, protocol-versioned action classes. */
 export const ACTION_CLASSES = [
   "merge", "pr_ops", "deploy", "release", "secret_change", "destructive", "spend", "external_comms", "prompt_approval",
-  "config_change", "push",
+  "config_change", "push", "credential_lease",
 ] as const;
 export type ActionClass = typeof ACTION_CLASSES[number];
 /**
  * What a legacy rule (no role) covers: the classes from before `push`. A class
- * added later is never granted to a rule its owner set before it existed.
+ * added later is never granted to a rule its owner set before it existed, so
+ * `push` and `credential_lease` are left out on purpose.
  */
 export const LEGACY_RULE_CLASSES: readonly ActionClass[] = [
   "merge", "pr_ops", "deploy", "release", "secret_change", "destructive", "spend", "external_comms", "prompt_approval",
@@ -36,6 +37,7 @@ export const CLASS_DESCRIPTIONS: Record<ActionClass, string> = {
   prompt_approval: "Answer permission prompts in your own sessions.",
   config_change: "Change one setting of your own agent session.",
   push: "Push one commit to a feature branch, or open a pull request from one. Never a main or protected branch.",
+  credential_lease: "Lease a short-lived, scoped credential for an external provider, such as GCP or Cloudflare.",
 };
 
 /**
@@ -212,6 +214,7 @@ export function actionIsValid(action: Pick<Action, "class" | "target" | "conditi
   if (action.class === "config_change" && !configTarget(action.target)) return false;
   if (action.class === "pr_ops" && !prOpsTarget(action.target)) return false;
   if (action.class === "release" && !validReleaseTarget(action.target)) return false;
+  if (action.class === "credential_lease" && !credentialLeaseTarget(action.target)) return false;
   // A merge names exactly one PR (`owner/repo#N`), as Cloud: a bare repo or a
   // branch target would be ambiguous and unpinned to any head. Grants may
   // still name `owner/repo` or `owner/*`, which cover that repo's `#N`.
@@ -222,6 +225,8 @@ export function actionIsValid(action: Pick<Action, "class" | "target" | "conditi
   // prompt_approval takes no conditions (the node applies it without a redeem);
   // config_change and push take `not_before` only.
   if (action.class === "prompt_approval" && conditions.length) return false;
+  // A credential_lease names no repository: `not_before` is the only condition it can take.
+  if (action.class === "credential_lease") return conditions.every(condition => condition.type === "not_before");
   const prTarget = action.class !== "config_change" && action.class !== "push" && PR_TARGET.test(repoPart(action));
   return conditions.every(condition => condition.type === "not_before" || prTarget);
 }
@@ -387,6 +392,11 @@ export function classTargetCovered(cls: ActionClass, pattern: string, target: st
     const parsed = parsePushTarget(target);
     return parsed !== null && targetCovered(pattern, parsed.repo);
   }
+  if (cls === "credential_lease") {
+    if (!validCredentialLeasePattern(pattern)) return false;
+    if (subsumes) return validCredentialLeasePattern(target) && targetCovered(pattern, target, true);
+    return credentialLeaseTarget(target) !== null && targetCovered(pattern, target);
+  }
   if (cls !== "prompt_approval") return targetCovered(pattern, target, subsumes);
   if (!validPromptPattern(pattern)) return false;
   if (pattern === "*") return subsumes ? validPromptPattern(target) : promptTarget(target) !== null;
@@ -403,7 +413,9 @@ export function actionsCovered(scopes: readonly Scope[], actions: readonly Pick<
 
 /** §16.1: high-risk actions are always single-use. */
 /** §16.1: classes that are always single use, per action; `deploy` in every environment. */
-export const HIGH_RISK_CLASSES: readonly string[] = ["release", "deploy", "secret_change", "destructive", "spend", "config_change"];
+export const HIGH_RISK_CLASSES: readonly string[] = ["release", "deploy", "secret_change", "destructive", "spend", "config_change",
+  // One approval mints exactly one lease.
+  "credential_lease"];
 
 export function highRisk(action: Pick<Action, "class" | "target">): boolean {
   return HIGH_RISK_CLASSES.includes(action.class);
@@ -547,4 +559,32 @@ export function validReleasePattern(pattern: string): boolean {
     const target = [fill(head!, "x"), ...fields.map((field, index) => fill(field, samples[index]!))].join(":");
     return target.length <= MAX_TARGET_CHARS && validReleaseTarget(target);
   })());
+}
+
+// Credential leases (relay-control#676, cloud#7285, relay#2536) -------------
+
+/** The providers a credential_lease may name (v1). A new provider is a contract change in all three repositories. */
+export const CREDENTIAL_LEASE_PROVIDERS = ["gcp", "cloudflare", "azure", "posthog"] as const;
+export type CredentialLeaseProvider = typeof CREDENTIAL_LEASE_PROVIDERS[number];
+const LEASE_SEGMENT = "[a-z0-9][a-z0-9_-]{0,63}";
+const LEASE_TARGET = new RegExp(`^(${CREDENTIAL_LEASE_PROVIDERS.join("|")}):(${LEASE_SEGMENT}):(${LEASE_SEGMENT})$`, "u");
+const LEASE_PATTERN = new RegExp(`^(\\*|${CREDENTIAL_LEASE_PROVIDERS.join("|")}):(\\*|${LEASE_SEGMENT}):(\\*|${LEASE_SEGMENT})$`, "u");
+
+export type CredentialLeaseTarget = { provider: CredentialLeaseProvider; env: string; scope: string };
+
+/**
+ * A credential_lease action target, `<provider>:<env>:<scope>` (e.g.
+ * `gcp:prod:readonly`): exactly three lowercase segments, a known provider,
+ * no wildcard. Null for anything else. The machine and the lifetime are not
+ * part of the target: the broker derives the machine from the caller's
+ * credential and bounds the lifetime by policy and provider configuration.
+ */
+export function credentialLeaseTarget(target: string): CredentialLeaseTarget | null {
+  const match = LEASE_TARGET.exec(target);
+  return match ? { provider: match[1] as CredentialLeaseProvider, env: match[2]!, scope: match[3]! } : null;
+}
+
+/** A credential_lease grant or policy pattern: the target's three segments, each a literal or a whole-segment `*`. */
+export function validCredentialLeasePattern(pattern: string): boolean {
+  return LEASE_PATTERN.test(pattern);
 }
