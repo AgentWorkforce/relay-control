@@ -4,7 +4,7 @@ import { checkpoint } from "./watch-state.js";
 
 // Same scope and open predicate as runLedger(list). Count a hidden assignment
 // exactly like projectTasks' null owner. Never aggregate by individual worker.
-async function ledgerCounts(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
+export async function ledgerCounts(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
   const [counts] = (await tx.query(`
     SELECT count(*)::int AS open,
       count(*) FILTER (WHERE s.state='blocked')::int AS blocked,

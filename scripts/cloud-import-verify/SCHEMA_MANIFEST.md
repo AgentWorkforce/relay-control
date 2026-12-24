@@ -406,3 +406,8 @@ table. The disposable PostgreSQL 15 candidate adds 13 catalogue entries (one
 table, six columns, three constraints and three indexes). It preserves all
 4,144 prior catalogue entries and 164 migration hashes. The migration is
 additive; the new table starts empty.
+
+0175 adds shepherd_reply_watch for read diagnostics. The disposable
+PostgreSQL 15 harness adds nine objects (one table, four columns, two
+constraints and two indexes). All 4,157 previous objects and 165 migration
+hashes are unchanged.

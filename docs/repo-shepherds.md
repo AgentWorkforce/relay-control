@@ -485,3 +485,40 @@ prevents a retry from addressing the old event to a new participant.
 A previous delivery alone does not prove a model read.
 Check read progress separately and compare callback counts with retained
 journal entries before attributing any reduction to the filter.
+
+## Diagnosing slow or missing observer answers
+
+A delivery ACK confirms inbox consumption. Use the one-hour `shepherd_status`
+wake health for the active pin to separate dispatch, authenticated read and
+automatic reply reservation. Verify the actual reply by message ID. A reservation
+can have an unknown outcome. Never retry one as a manual send.
+
+After migration 0175, the first eligible read of a trusted root DM in answer
+mode starts a 90-second timer. A nonzero `readWithoutReply` counts such reads
+with neither a reservation nor a recorded automatic reply. It disappears on
+reservation or receipt and ages out with the one-hour window from dispatch.
+The worker can emit a count-only `[shepherd-wake] read_without_reply` warning at most once
+per overdue read under the active route if scanned within one hour of the
+deadline. Older warnings expire silently after a long outage or backlog.
+Check for intentional silence and
+manual replies. No message is automatically resent. Thread replies, private
+drafts, channel posts, synthetic reconciliation, checks, untrusted senders
+and notes-only reads do not start timers. The existing unread recovery and
+uncertain-send paths remain separate. Older queued jobs age past the bounded
+15-second scheduling preference for new pinned DMs.
+
+### Optional observer setting
+
+Apply the additive migration and upgrade all replicas first. This setting is
+off when absent. It changes wake permissions and invalidates outstanding
+proofs, so drain before enabling or removing it. Keep the operator's verified
+pins, destinations, scope and observer roles. No role transfer is required.
+
+- `wakeLedgerCounts: true` on a pinned observer supplies `ledgerSummary`
+  on first eligible DM read only. The observation contains open, blocked
+  and due checkpoint counts and an observation time for that observer.
+  No titles, messages, worker identities or authority are included. Keep it
+  private unless disclosure is independently authorized.
+
+Verify that direct messages are dispatched under PR load and that each PR
+keeps its own delivery. On rollback keep the additive table and queued rows.

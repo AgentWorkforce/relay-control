@@ -37,7 +37,7 @@ test("shepherd_status separates accepted PR callbacks from successful DMs and wo
   const success = { state: "active", accepted: 1, firstReads: 1, stalledUnread: 0, sharedReadTimes: 0,
     lastStartedAt: start.toISOString(), lastReadAt: read };
   assert.deepEqual(health.subscriptions, [
-    { ...success, pin: 1, event: "relay.message", lastStartedAt: read, timingMs: initial },
+    { ...success, pin: 1, event: "relay.message", readWithoutReply: 1, lastStartedAt: read, timingMs: initial },
     { ...success, pin: 2, event: "github.pull_request", firstReads: 0, stalledUnread: 1, lastReadAt: null, timingMs: { ...initial, sendToRead: none } },
     { ...success, pin: 3, event: "github.workflow_run", timingMs: { ...initial, sendToRead: one(1000) } },
   ]);

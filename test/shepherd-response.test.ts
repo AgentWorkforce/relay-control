@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { rotatingWakeFixture, eventEnvelope } from "./chatgpt-events.fixture.js";
+import { parseShepherds } from "../src/shepherd/bindings.js";
+
+test("read without reply is visible at 90s, alerts once and never resends", async t => {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  const {alias, reply, canonical} = await f.deliver("status?");
+  const read = await f.get(alias, "pool");
+  assert.equal(read.ledgerSummary, undefined);
+  assert.match(read.nextSteps, /say what is unknown/);
+  const pin = async () => (await f.tool("shepherd_status", {}, "work")).wakeHealth.subscriptions[0];
+  const watched = async () => (await f.database.query("SELECT warned_at FROM shepherd_reply_watch WHERE event_id=$1", [canonical])).rows[0];
+  f.advance(89999);
+  await f.worker.recoverUnreadWakes();
+  assert.equal((await pin()).readWithoutReply, undefined);
+  assert.equal((await watched())?.warned_at, null);
+  f.advance(1);
+  await f.worker.recoverUnreadWakes();
+  const first = await watched();
+  assert.ok(first?.warned_at);
+  assert.equal((await pin()).readWithoutReply, 1);
+  f.advance();
+  await f.worker.recoverUnreadWakes();
+  assert.deepEqual(await watched(), first);
+  assert.equal(f.callbacks.length, 1);
+  await f.tool("send_relay_message", {...reply, automatic_event_id: read.eventId}, "pool");
+  assert.equal((await pin()).readWithoutReply, undefined);
+});
+
+test("ledger summary requires an opted-in observer and a fresh authorized root DM", async t => {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  f.binding.wakeLedgerCounts = true;
+  assert.throws(() => parseShepherds(JSON.stringify([{ ...f.binding, mode: "lead" }])));
+  const {alias} = await f.deliver("ledger status");
+  const event = await f.get(alias,"pool");
+  assert.deepEqual(event.ledgerSummary, {open:0,blocked:0,checkpointsDue:0,observedAt:f.clock().toISOString()});
+  assert.equal((await f.get(alias,"pool")).ledgerSummary,undefined);
+  const foreign = await f.deliver("unknown sender", false);
+  assert.equal((await f.get(foreign.alias,"pool")).ledgerSummary,undefined);
+  assert.equal((await f.database.query("SELECT 1 FROM shepherd_reply_watch")).rows.length,1);
+});
+
+async function prFixture(t: test.TestContext) {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  const b = f.binding;
+  const sub = await f.sub("github.pull_request",{repo:b.repo},"activity","work");
+  b.wakeSubscriptionIds!.push(sub.id);
+  b.workflow = "pulls";
+  let seq = 0;
+  const post = async (pullNumber=7, action="edited", event="issue_comment", body="content") => {
+    const id = "pr-"+ ++seq;
+    assert.deepEqual(await f.post(eventEnvelope(b.workspaceId, {
+      sourceId:id, summary:"Activity", occurredAt:f.clock().toISOString(),
+      fields:{repo:b.repo,pullNumber,event,action,actor:"developer"},
+      detail:{deliveryId:id,text:body,comment:{id:seq,body}},
+    })), [202,{queued:1}]);
+  };
+  const activity = () => f.callbacks.filter(c=>c.path==="/activity");
+  return {...f,b,postPr:post,activity};
+}
+
+test("a missed DM with an outstanding reservation is never classified as no attempt",async t=>{
+  const f=await rotatingWakeFixture(t,process.env.TEST_DATABASE_URL);
+  const {alias,canonical}=await f.deliver("status?");
+  await f.get(alias,"pool");
+  await f.database.query("UPDATE mcp_chat_events SET wake_reply_reserved_at=$2 WHERE id=$1",[canonical,f.clock()]);
+  f.advance(91000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal((await f.tool("shepherd_status",{},"work")).wakeHealth.subscriptions[0].readWithoutReply,undefined);
+  assert.equal((await f.database.query("SELECT 1 FROM shepherd_reply_watch WHERE warned_at IS NOT NULL")).rows.length,0);
+});
+
+test("a fresh pinned direct message makes the first page ahead of a full PR queue",async t=>{
+  const f=await prFixture(t);
+  // Journal a DM, then simulate the other 30 jobs already due when claiming.
+  const {canonical}=await f.deliver("question");
+  const now = f.clock();
+  for(let pr=1;pr<=30;pr++) await f.postPr(pr);
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET next_attempt_at=$1 WHERE status='pending'",[new Date(+now-5000)]);
+  // A second DM gets journaled by the ingestion phase of this run, after
+  // the first 30 have left the queue. Leave 30 more for the second page.
+  for(let pr=31;pr<=60;pr++) await f.postPr(pr);
+  const second=await f.deliver("follow up");
+  assert.notEqual(second.canonical,canonical);
+  assert.equal(f.activity().length,59);
+});
+
+test("revoked reply consent prevents both ledger disclosure and reply alarms", async t=>{
+  const f=await rotatingWakeFixture(t,process.env.TEST_DATABASE_URL);
+  f.binding.wakeLedgerCounts=true;
+  const {alias}=await f.deliver("status?");
+  await f.consent(false);
+  const event=await f.get(alias,"pool");
+  assert.equal(event.ledgerSummary,undefined);
+  assert.equal(event.replyMode,"notes-only");
+  assert.equal((await f.database.query("SELECT 1 FROM shepherd_reply_watch")).rows.length,0);
+});
+
+test("thread replies from a verified member do not start a root reply timer", async t => {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  const root = await f.deliver("initial");
+  const follow = await f.deliver("thread reply", true, root.reply.reply_to!);
+  const read = await f.get(follow.alias, "pool");
+  assert.equal(read.replyMode, "notes-only");
+  assert.ok(read.data.threadId);
+  f.advance(91_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal((await f.database.query("SELECT 1 FROM shepherd_reply_watch")).rows.length, 0);
+  assert.equal((await f.tool("shepherd_status", {}, "work")).wakeHealth.subscriptions[0].readWithoutReply, undefined);
+});
+
+test("an unavailable reply diagnostic does not prevent unread recovery", async t => {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  await f.deliver("unread");
+  await f.database.query("ALTER TABLE shepherd_reply_watch RENAME TO unavailable_reply_watch");
+  f.advance(301_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, 2);
+  f.advance(301_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal((await f.database.query("SELECT 1 FROM mcp_chat_events WHERE wake_stalled_at IS NOT NULL")).rows.length, 1);
+});
+
+test("a long outage does not emit stale reply warnings", async t => {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  const { alias } = await f.deliver("status?");
+  await f.get(alias, "pool");
+  f.advance(3_690_001);
+  await f.worker.recoverUnreadWakes();
+  assert.equal((await f.database.query("SELECT 1 FROM shepherd_reply_watch WHERE warned_at IS NOT NULL")).rows.length, 0);
+});
