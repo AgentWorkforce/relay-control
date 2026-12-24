@@ -34,6 +34,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "cursor_cloud_runs",
   "delegation_action_consumptions",
   "delegation_agent_bindings",
+  "delegation_approval_decision_notices",
   "delegation_approval_requests",
   "delegation_approvals",
   "delegation_attestations",

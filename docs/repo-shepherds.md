@@ -493,7 +493,7 @@ wake health for the active pin to separate dispatch, authenticated read and
 automatic reply reservation. Verify the actual reply by message ID. A reservation
 can have an unknown outcome. Never retry one as a manual send.
 
-After migration 0170, the first eligible read of a trusted root DM in answer
+After migration 0175, the first eligible read of a trusted root DM in answer
 mode starts a 90-second timer. A nonzero `readWithoutReply` counts such reads
 with neither a reservation nor a recorded automatic reply. It disappears on
 reservation or receipt and ages out with the one-hour window from dispatch.

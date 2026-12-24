@@ -399,7 +399,15 @@ present at reservation. The disposable PostgreSQL 15 candidate adds three
 columns and preserves all 4,141 prior catalogue entries and 163 migration
 hashes. No old rows are backfilled or made eligible for a grant.
 
-0170 adds shepherd_reply_watch for read diagnostics. The disposable
+0174 adds approval request subscribers and decision notices (cloud#7111's
+twin): a defaulted `notify_agents` jsonb column and two partial indexes on
+`delegation_approval_requests`, and the `delegation_approval_decision_notices`
+table. The disposable PostgreSQL 15 candidate adds 13 catalogue entries (one
+table, six columns, three constraints and three indexes). It preserves all
+4,144 prior catalogue entries and 164 migration hashes. The migration is
+additive; the new table starts empty.
+
+0175 adds shepherd_reply_watch for read diagnostics. The disposable
 PostgreSQL 15 harness adds nine objects (one table, four columns, two
-constraints and two indexes). All 4,144 previous objects and prior migration
+constraints and two indexes). All 4,157 previous objects and 165 migration
 hashes are unchanged.
