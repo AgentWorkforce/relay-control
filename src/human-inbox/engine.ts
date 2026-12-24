@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { approvalEnvironment } from "../delegation/scope.js";
 import { questionDigestShape, questionShapeView, resolveSelection, selectionDigest, selectionView, type ChoiceSelection } from "./choices.js";
+import { ownerRequestOriginView } from "./origin.js";
 
 /** Portable HTTP contract implementation. Each service supplies its own DB and authority adapters. */
 export interface InboxSql {
@@ -19,6 +20,7 @@ export type InboxActor = {
   authorize: (tx: InboxSql) => Promise<boolean>;
 };
 export type InboxRow = Record<string, unknown> & {
+  origin_session_id?: string | null; origin_session_kind?: string | null; origin_run_id?: string | null; origin_thread_id?: string | null;
   id: string; workspace_id: string; owner_user_id: string; requester_agent_id: string; requester_agent_name: string;
   severity: "normal" | "urgent" | "blocking"; created_at: Date | string; expires_at: Date | string | null;
   cancelled_at: Date | string | null; inbox_version: number;
@@ -86,6 +88,7 @@ export function inboxDetailUrl(origin: string, basePath: string, owner: InboxOwn
 export function inboxView(row: InboxRow, owner: InboxOwner, actor: InboxActor, now: Date, origin: string, basePath = "") {
   const kind = row.id.startsWith("apq_") ? "approval" : "question";
   return {
+    ...ownerRequestOriginView(row),
     kind, request_id: row.id, status: inboxRequestStatus(row, now), severity: row.severity,
     requester: { agent_id: row.requester_agent_id, name: row.requester_agent_name },
     created_at: iso(row.created_at), expires_at: iso(row.expires_at), cancelled_at: iso(row.cancelled_at),

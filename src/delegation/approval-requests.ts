@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { ownerRequestOriginView, type OwnerRequestOrigin } from "../human-inbox/origin.js";
 import { enforceInboxCreationRate, lockInboxQuota, enqueueInboxAlerts } from "../human-inbox/engine.js";
 import { inboxKeySchema, severitySchema, type Severity } from "../human-inbox/questions.js";
 import { z } from "zod";
@@ -77,6 +78,10 @@ export function approveUrl(origin: string, workspaceId: string, requestId: strin
 
 export type ApprovalRequestStatus = "pending" | "approved" | "denied" | "expired" | "cancelled";
 type ApprovalRequestRow = {
+  origin_session_id: string | null;
+  origin_session_kind: string | null;
+  origin_run_id: string | null;
+  origin_thread_id: string | null;
   id: string;
   workspace_id: string;
   owner_user_id: string;
@@ -96,6 +101,10 @@ type ApprovalRequestRow = {
   decided_at: Date | string | null;
 };
 export type ApprovalRequestRecord = {
+  originSessionId?: string | null;
+  originSessionKind?: string | null;
+  originRunId?: string | null;
+  originThreadId?: string | null;
   id: string;
   workspaceId: string;
   ownerUserId: string;
@@ -113,20 +122,21 @@ export type ApprovalRequestRecord = {
   decidedAt: Date | null;
 };
 
-const COLUMNS = `id, workspace_id, owner_user_id::text AS owner_user_id, requester_agent_id, requester_agent_name, actions, environment, note, cancelled_at,
+const COLUMNS = `origin_session_id, origin_session_kind, origin_run_id, origin_thread_id, id, workspace_id, owner_user_id::text AS owner_user_id, requester_agent_id, requester_agent_name, actions, environment, note, cancelled_at,
   single_use, severity, request_fingerprint, status, approval_id, expires_at, created_at, decided_at`;
 
 function recordFrom(row: ApprovalRequestRow): ApprovalRequestRecord {
-  return { id: row.id, workspaceId: row.workspace_id, ownerUserId: row.owner_user_id, requesterAgentId: row.requester_agent_id,
-    requesterAgentName: row.requester_agent_name, actions: row.actions, environment: approvalEnvironment(row.environment),
-    note: row.note, singleUse: row.single_use, severity: row.severity,
+  return { originSessionId: row.origin_session_id, originSessionKind: row.origin_session_kind,
+    originRunId: row.origin_run_id, originThreadId: row.origin_thread_id, id: row.id, workspaceId: row.workspace_id, ownerUserId: row.owner_user_id, requesterAgentId: row.requester_agent_id,
+    requesterAgentName: row.requester_agent_name, actions: row.actions, environment: approvalEnvironment(row.environment), note: row.note, singleUse: row.single_use, severity: row.severity,
     status: row.cancelled_at ? "cancelled" : row.status, approvalId: row.approval_id, expiresAt: new Date(row.expires_at), createdAt: new Date(row.created_at),
     decidedAt: row.decided_at === null ? null : new Date(row.decided_at) };
 }
 
 /** A request as its owner and its requester read it. Carries no secret: an approval id grants nothing alone. */
 export function approvalRequestView(request: ApprovalRequestRecord) {
-  return { request_id: request.id, status: request.status, actions: request.actions, environment: request.environment, note: request.note,
+  return { ...ownerRequestOriginView({ origin_session_id: request.originSessionId, origin_session_kind: request.originSessionKind,
+    origin_run_id: request.originRunId, origin_thread_id: request.originThreadId }), request_id: request.id, status: request.status, actions: request.actions, environment: request.environment, note: request.note,
     single_use: request.singleUse, severity: request.severity, requester: { agent_id: request.requesterAgentId, name: request.requesterAgentName },
     approval_id: request.approvalId, expires_at: request.expiresAt.toISOString(), created_at: request.createdAt.toISOString(),
     decided_at: request.decidedAt?.toISOString() ?? null };
@@ -173,7 +183,7 @@ export async function insertOwnerApproval(tx: SqlExecutor, input: { workspaceId:
  * lock, and grants nothing.
  */
 export async function openApprovalRequest(database: Database, input: { workspaceId: string; ownerUserId: string; authMethod: string;
-  requester: { agentId: string; name: string }; verifyCustody?: VerifyRequesterCustody; request: ApprovalRequestInput; origin: string;
+  requester: { agentId: string; name: string; origin?: OwnerRequestOrigin }; verifyCustody?: VerifyRequesterCustody; request: ApprovalRequestInput; origin: string;
   task?: TaskLineage }, at?: Date) {
   const actions = input.request.actions.map(action => canonicalAction(action));
   const refused = approvalRequestRefusal(actions, await loadPolicy(database, input.workspaceId));
@@ -210,12 +220,13 @@ export async function openApprovalRequest(database: Database, input: { workspace
     }
     const row = (await tx.query<ApprovalRequestRow>(
       `INSERT INTO delegation_approval_requests
-         (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, actions, note, single_use, expires_at, severity, request_fingerprint, created_at, environment)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13)
+         (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, actions, note, single_use, expires_at, severity, request_fingerprint, created_at, environment, origin_session_id, origin_session_kind, origin_run_id, origin_thread_id)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
        ON CONFLICT (id) DO NOTHING
        RETURNING ${COLUMNS}`,
       [id, input.workspaceId, input.ownerUserId, input.requester.agentId, input.requester.name,
-        JSON.stringify(actions), note, singleUse, expiresAt, severity, fingerprint, now, environment],
+        JSON.stringify(actions), note, singleUse, expiresAt, severity, fingerprint, now, environment, input.requester.origin?.sessionId ?? null, input.requester.origin?.sessionKind ?? null,
+        input.requester.origin?.runId ?? null, input.requester.origin?.threadId ?? null],
     )).rows[0];
     if (!row) {
       const existing = (await tx.query<ApprovalRequestRow>(

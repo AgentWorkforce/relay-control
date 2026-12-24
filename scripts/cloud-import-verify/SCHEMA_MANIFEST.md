@@ -398,3 +398,5 @@ catalogue entries and 162 migration hashes. Neither table stores raw tokens.
 present at reservation. The disposable PostgreSQL 15 candidate adds three
 columns and preserves all 4,141 prior catalogue entries and 163 migration
 hashes. No old rows are backfilled or made eligible for a grant.
+
+0170 adds four nullable origin fields to each of delegation_approval_requests and human_inbox_questions. The disposable PostgreSQL 15 candidate retains all 164 earlier migration hashes and 4,144 catalog entries and adds eight columns.

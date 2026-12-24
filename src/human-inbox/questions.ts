@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ownerRequestOriginView, type OwnerRequestOrigin } from "./origin.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
 import { enforceInboxCreationRate, enqueueInboxAlerts, InboxError, lockInboxQuota } from "./engine.js";
@@ -31,8 +32,12 @@ export const answerInputSchema = z.object({
 type Owner = { workspaceId: string; ownerUserId: string };
 type WorkspaceQuestionAgent = { workspaceId: string; organizationId: string; agentIdentityId: string };
 type QuestionCaller = (Owner & { verifyCustody?: (tx: SqlExecutor) => Promise<boolean> }) | WorkspaceQuestionAgent;
-type Requester = { agentId: string; name: string };
+type Requester = { agentId: string; name: string; origin?: OwnerRequestOrigin };
 type QuestionRow = {
+  origin_session_id: string | null;
+  origin_session_kind: string | null;
+  origin_run_id: string | null;
+  origin_thread_id: string | null;
   id: string;
   owner_user_id: string;
   requester_agent_id: string;
@@ -51,7 +56,7 @@ type QuestionRow = {
   expires_at: Date | string | null;
   cancelled_at: Date | string | null;
 };
-const COLUMNS = "id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, answer, choices, multi_select, allow_other, source, choice_ids, answer_other, created_at, answered_at, expires_at, cancelled_at";
+const COLUMNS = "origin_session_id, origin_session_kind, origin_run_id, origin_thread_id, id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, answer, choices, multi_select, allow_other, source, choice_ids, answer_other, created_at, answered_at, expires_at, cancelled_at";
 
 async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<Date> {
   if (clock) return clock();
@@ -63,6 +68,7 @@ function view(row: QuestionRow, now: Date) {
   const expiresAt = row.expires_at === null ? null : new Date(row.expires_at);
   const status = row.cancelled_at ? "cancelled" : row.answer !== null ? "answered" : expiresAt && expiresAt <= now ? "expired" : "pending";
   return {
+    ...ownerRequestOriginView(row),
     kind: "question" as const,
     request_id: row.id,
     requester: { agent_id: row.requester_agent_id, name: row.requester_agent_name },
@@ -185,13 +191,14 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
     const inserted = (await tx.query<QuestionRow>(
       `INSERT INTO human_inbox_questions
         (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, idempotency_key, created_at, expires_at,
-         choices, multi_select, allow_other, source)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14::jsonb)
+         choices, multi_select, allow_other, source, origin_session_id, origin_session_kind, origin_run_id, origin_thread_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17, $18)
        ON CONFLICT (workspace_id, owner_user_id, requester_agent_id, idempotency_key) DO NOTHING
        RETURNING ${COLUMNS}`,
       [mintId("huq"), owner.workspaceId, owner.ownerUserId, requester.agentId, requester.name,
         input.question, input.severity, input.idempotency_key, now, expiresAt,
-        shape.choices && JSON.stringify(shape.choices), shape.multi_select, shape.allow_other, shape.source && JSON.stringify(shape.source)],
+        shape.choices && JSON.stringify(shape.choices), shape.multi_select, shape.allow_other, shape.source && JSON.stringify(shape.source), requester.origin?.sessionId ?? null, requester.origin?.sessionKind ?? null,
+        requester.origin?.runId ?? null, requester.origin?.threadId ?? null],
     )).rows[0];
     if (inserted) {
       await tx.query("UPDATE human_inbox_questions SET inbox_version=$2 WHERE id=$1", [inserted.id, input.inbox_version ?? 0]);
