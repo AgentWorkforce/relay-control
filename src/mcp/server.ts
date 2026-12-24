@@ -49,7 +49,7 @@ const OAUTH_MCP_INSTRUCTIONS_SUFFIX =
 /** Transcript reads follow the admitted opt-in relay:history scope, never relay:mcp alone. */
 function oauthMcpInstructions(scopes: readonly string[], claudeChat = false): string {
   const identity = claudeChat
-    ? "This Claude Chat uses one grant-owned identity for its inbox, subscriptions and sends; its first identity-bound tool selects it automatically. Call join_relay to join explicitly. Replies arrive in check_relay_inbox. Existing conversations from before per-chat identities remain in the connector's original inbox: use_relay_identity with the exact original connector name selects it persistently for this chat. Releasing a named identity also keeps affected chats on that original inbox until explicitly renamed. "
+    ? "This Claude Chat uses one grant-owned identity for its inbox, subscriptions and sends. Call join_relay first; a first send or other write also joins. Reads from a chat that has not joined return join guidance and do not create an identity. Replies arrive in check_relay_inbox. Existing conversations from before per-chat identities remain in the connector's original inbox: use_relay_identity with the exact original connector name selects it persistently for this chat. Releasing a named identity also keeps affected chats on that original inbox until explicitly renamed. "
     : OAUTH_MCP_INSTRUCTIONS_PREFIX;
   return identity + (scopes.includes(MCP_HISTORY_SCOPE)
     ? "Transcript history is readable on the person's behalf through this connection (relay:history). "
