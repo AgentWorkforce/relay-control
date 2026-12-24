@@ -130,3 +130,90 @@ test("a long outage does not emit stale reply warnings", async t => {
   await f.worker.recoverUnreadWakes();
   assert.equal((await f.database.query("SELECT 1 FROM shepherd_reply_watch WHERE warned_at IS NOT NULL")).rows.length, 0);
 });
+
+test("pinned root DM previews direct the first read without exposing sender text", async t => {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  const { alias } = await f.deliver("private latency fixture");
+  const first = f.callbacks.at(-1)!;
+  assert.match(JSON.stringify(first.data), /Call get_event now/);
+  assert.doesNotMatch(JSON.stringify(first.data), /private latency fixture/);
+  f.advance(90_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, 2);
+  assert.deepEqual(f.callbacks.at(-1)!.data, first.data);
+  const read = await f.get(alias, "pool");
+  assert.equal(read.data.text, "private latency fixture");
+  assert.equal(read.data.summary, "private latency fixture");
+  f.advance(300_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, 2);
+});
+
+test("a thread keeps the original preview and five-minute recovery", async t => {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  const root = await f.deliver("question");
+  await f.get(root.alias, "pool");
+  const thread = await f.deliver("follow-up", true, root.reply.reply_to!);
+  assert.match(JSON.stringify(f.callbacks.at(-1)!.data), /follow-up/);
+  f.advance(299_999);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, 2);
+  f.advance(1);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.at(-1)!.eventId, thread.alias);
+  assert.equal(f.callbacks.length, 3);
+});
+
+test("a PR burst cannot consume the DM retry slot or create new proofs", async t => {
+  const f = await prFixture(t);
+  for (let pr = 1; pr <= 9; pr++) await f.postPr(pr);
+  await f.worker.deliver();
+  const originals = f.activity().map(c => c.eventId);
+  assert.equal(originals.length, 9);
+  f.advance(29_000); // deliver advances another second
+  const dm = await f.deliver("urgent");
+  const sent = f.callbacks.length;
+  f.advance(89_999);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, sent);
+  f.advance(1);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, sent + 6);
+  assert.ok(f.callbacks.slice(sent).some(c => c.eventId === dm.alias));
+  assert.equal(f.activity().length, 14);
+  f.advance(15_000);
+  await f.worker.recoverUnreadWakes();
+  assert.deepEqual(f.activity().slice(9).map(c => c.eventId).sort(), originals.sort());
+  f.advance(300_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, 2 * sent);
+});
+
+test("the running pump recovers a missed first DM before the next minute sweep", async t => {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  const { alias } = await f.deliver("missed");
+  f.advance(75_000);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1);
+  f.advance(15_000);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 2);
+  assert.equal(f.callbacks.at(-1)!.eventId, alias);
+});
+
+test("an earlier journal timestamp and retried transport cannot accelerate a fresh pin", async t => {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  f.callback.status = 503;
+  const { canonical } = await f.deliver("retry");
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET next_attempt_at=$2 WHERE event_id=$1", [canonical, f.clock()]);
+  f.callback.status = 202;
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 2);
+  await f.database.query("UPDATE mcp_chat_events SET wake_started_at=$2 WHERE id=$1", [canonical, new Date(+f.clock() - 240_000)]);
+  f.advance(90_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, 2);
+  f.advance(210_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, 3);
+});

@@ -107,7 +107,16 @@ function callbackAllowed(bindings: readonly ShepherdBinding[], sub: CallbackScop
     (!wake || event.detail?.repoId === binding.repoId);
 }
 
+// Keep sender-controlled DM text out of the pre-read decision. The
+// authenticated event still carries the original summary and text.
+function pinnedWakeData(name: string, data: Record<string, unknown>) {
+  if (name !== "relay.message" || data.threadId != null || data.shepherdWake || data.identityCheck) return data;
+  return { ...data, summary: "Direct message. Call get_event now with this eventId before any other tool. Follow its nextSteps." };
+}
+
 const PAGE = 30;
+const RECOVERY_SCAN_MS = 15_000;
+const EARLY_PR_LIMIT = 5;
 const REQUEST_TIMEOUT_MS = 5_000;
 const SOURCE_CLOCK_SKEW_MS = 60_000;
 
@@ -288,6 +297,7 @@ export class ChatEventsWorker {
   private afterRelease: string | null = null;
   private cleanupAfter = 0;
   private wakeRecoveryAfter = 0;
+  private wakeDiagnosticsAfter = 0;
   private readonly events: ChatEvents;
 
   constructor(readonly options: { database: Database; keyring: EncryptionKeyring; client: RelaycastClient;
@@ -873,7 +883,7 @@ export class ChatEventsWorker {
             await clearUnsentReceipt();
             return;
           }
-          body = JSON.stringify({ ...event, eventId:alias.token, cursor:alias.cursor ?? event.cursor, data });
+          body = JSON.stringify({ ...event, eventId:alias.token, cursor:alias.cursor ?? event.cursor, data: pinnedWakeData(event.name, data) });
           if (Buffer.byteLength(body,"utf8") > MAX_EVENT_BODY_BYTES) {
             status = "failed";
             await clearUnsentReceipt();
@@ -955,17 +965,17 @@ export class ChatEventsWorker {
       }
     });
     if (+this.now() >= this.wakeRecoveryAfter) {
-      // Check due work once a minute so a wake arriving just after a scan
-      // gets its five-minute recovery well before its ten-minute expiry.
-      this.wakeRecoveryAfter = +this.now() + 60_000;
-      await this.recoverUnreadWakes();
+      this.wakeRecoveryAfter = +this.now() + RECOVERY_SCAN_MS;
+      const diagnosticsDue = +this.now() >= this.wakeDiagnosticsAfter;
+      await this.recoverUnreadWakes(diagnosticsDue);
+      if (diagnosticsDue) this.wakeDiagnosticsAfter = +this.now() + 60_000;
     }
   }
 
   /** A callback receipt is not a read receipt. Retry its original live proof
-   * once after five minutes, without changing the delivery or extending TTL.
+   * once if still unread, without changing the delivery or extending TTL.
    * The durable reservation precedes I/O: crashes fail closed, then alert. */
-  async recoverUnreadWakes() {
+  async recoverUnreadWakes(includeDiagnostics = true) {
     const bindings = this.events.shepherds.filter(b => b.wakeSubscriptionIds?.length);
     if (!bindings.length) return;
     const { database, keyring } = this.options;
@@ -984,7 +994,17 @@ export class ChatEventsWorker {
         audiences[scope.id] = { audience: wakeAudiences(binding, scope.relaycast_workspace_id, scope.destination_ciphertext),
           destination: scope.destination_ciphertext };
     }
-    type Recovery = Claim & CallbackScope & { token_hash: string; audience_hash: string; cursor: string; renewal_id: string | null };
+    // The five-minute fallback stays in force for transport retries and
+    // background activity. Never use another pin's earlier send for an
+    // accelerated retry. Recheck the same cutoff at atomic reservation.
+    const rootDM = `e.payload->>'name'='relay.message'
+      AND e.payload#>>'{data,threadId}' IS NULL
+      AND e.payload#>>'{data,shepherdWake}' IS DISTINCT FROM 'true'
+      AND e.payload#>>'{data,identityCheck}' IS DISTINCT FROM 'true'`;
+    const early = `d.attempts=1 AND (
+      ((${rootDM}) AND d.send_started_at <= $1::timestamptz - interval '90 seconds')
+      OR (e.payload->>'name'='github.pull_request' AND d.send_started_at <= $1::timestamptz - interval '120 seconds'))`;
+    type Recovery = Claim & CallbackScope & { early_pr: boolean; token_hash: string; audience_hash: string; cursor: string; renewal_id: string | null };
     const eligible = `FROM shepherd_wake_claims c
       JOIN mcp_chat_event_deliveries d USING(event_id,subscription_id)
       JOIN mcp_chat_events e ON e.id=c.event_id
@@ -1002,19 +1022,25 @@ export class ChatEventsWorker {
       AND NOT EXISTS (SELECT 1 FROM shepherd_wake_claims prior
         WHERE prior.event_id=c.event_id AND prior.replied_at IS NOT NULL)
       AND c.session_hash IS NULL AND c.replied_at IS NULL AND c.expires_at>$1
-      AND e.wake_started_at <= $3 AND c.dispatch_cursor IS NOT NULL
+      AND e.wake_started_at IS NOT NULL AND c.dispatch_cursor IS NOT NULL
+      AND (d.send_started_at <= $3 OR (${early}))
       AND ($4::jsonb -> s.id::text -> 'audience') ? c.audience_hash
       AND s.destination_ciphertext=($4::jsonb -> s.id::text ->> 'destination')`;
     const due = (await database.query<Recovery>(`SELECT c.token_hash,c.audience_hash,
+      (d.send_started_at > $3 AND e.payload->>'name'='github.pull_request') AS early_pr,
       d.event_id,d.subscription_id,d.attempts,positions.seq::text AS event_seq,
       s.destination_ciphertext,s.renewal_id,e.payload,e.check_subscription_id,${CALLBACK_SCOPE},
       least(c.dispatch_cursor,coalesce((SELECT min(owed_position.seq)-1 FROM mcp_chat_event_deliveries owed
         JOIN mcp_chat_event_positions owed_position ON owed_position.event_id=owed.event_id
         WHERE owed.subscription_id=s.id AND owed.status IN ('pending','sending')),c.dispatch_cursor))::text AS cursor
       ${eligible} AND c.recovery_attempted_at IS NULL
-      ORDER BY e.wake_started_at,e.id LIMIT $5`,
+      ORDER BY early_pr, e.wake_started_at, e.id, d.subscription_id LIMIT $5`,
     [now, JSON.stringify(pins), new Date(+now - WAKE_RECOVERY_AFTER_MS), JSON.stringify(audiences), PAGE])).rows;
-    await this.inBatches(due, async row => {
+    // Keep accelerated PR recovery to one concurrent batch per sweep.
+    // Older recoveries and DMs sort first and retain the full page.
+    let earlyPRs = 0;
+    const selected = due.filter(row => !row.early_pr || ++earlyPRs <= EARLY_PR_LIMIT);
+    await this.inBatches(selected, async row => {
       const binding = bindings.find(b => b.participantId === row.participant_id);
       if (!binding || !callbackAllowed(bindings, row, row.payload)) return;
       // Re-evaluate all live gates while atomically reserving this attempt.
@@ -1034,7 +1060,7 @@ export class ChatEventsWorker {
       }
       const { text: _text, ...data } = row.payload.data;
       const { detail: _detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
-      const body = JSON.stringify({ ...event, eventId: token, cursor: row.cursor, data });
+      const body = JSON.stringify({ ...event, eventId: token, cursor: row.cursor, data: pinnedWakeData(event.name, data) });
       if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BODY_BYTES) return;
       try {
         const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as CallbackDestination;
@@ -1053,6 +1079,8 @@ export class ChatEventsWorker {
         console.warn("[shepherd-wake] recovery outcome unknown");
       }
     });
+    // Leave the larger historical sweeps at their original cadence.
+    if (!includeDiagnostics) return;
     // Event-level evidence survives subscription/claim cleanup. A later read
     // resolves the unread state, but never turns a send reservation into success.
     for (const binding of bindings) {
