@@ -2,7 +2,7 @@
 // URIs. A leaf (no imports) so the request-auth path can classify a grant
 // without loading the connectors dashboard module.
 
-export type ConnectorKind = "chatgpt" | "grok-bot" | "cursor-cloud" | "muse" | "slashy" | "mcp";
+export type ConnectorKind = "claude-chat" | "chatgpt" | "grok-bot" | "cursor-cloud" | "muse" | "slashy" | "mcp";
 
 /**
  * Kinds that may use Grok Bot routines (relay-events wake-ups). Grok Bot runs
@@ -27,6 +27,14 @@ export function hostOf(uri: string): { scheme: string; host: string; displayHost
   }
 }
 
+/** Only callbacks on Claude's own HTTPS origin identify an ordinary Claude Chat client. */
+export function isClaudeChatCallback(uri: string): boolean {
+  try {
+    const url = new URL(uri);
+    return url.protocol === "https:" && url.hostname === "claude.ai" && !url.port && !url.username && !url.password;
+  } catch { return false; }
+}
+
 const under = (host: string, domain: string) => host === domain || host.endsWith(`.${domain}`);
 
 /**
@@ -48,6 +56,9 @@ export function connectorKind(client: { clientName: string | null; redirectUris:
   // Mixed registrations retain the established Cursor, Grok, then ChatGPT, then Muse
   // precedence. This is provider presentation, never additional OAuth authority.
   const hosts = client.redirectUris.map(hostOf).filter((value) => value !== null);
+  // Conservative for display and grants without a consumed-code record: one
+  // provider callback beside an arbitrary callback does not verify the client.
+  if (client.redirectUris.length > 0 && client.redirectUris.every(isClaudeChatCallback)) return "claude-chat";
   if (hosts.some(({ host, path }) => under(host, "cursor.com") && path.startsWith("/agents/"))) return "cursor-cloud";
   if (hosts.some(({ host }) => under(host, "x.ai"))) return "grok-bot";
   if (hosts.some(({ host }) => under(host, "chatgpt.com") || under(host, "openai.com"))) return "chatgpt";

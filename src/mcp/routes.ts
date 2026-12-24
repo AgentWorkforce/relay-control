@@ -1,3 +1,4 @@
+import { prepareClaudeChat } from "./claude-chat.js";
 import { shepherdGithub } from "../shepherd/read-app.js";
 import { ChatEvents } from "./chatgpt-events/service.js";
 import { iosNativeSession } from "../auth/ios-native-proof.js";
@@ -11,7 +12,7 @@ import { logMcpRequestContextKeys, mcpDiagnosticKeysEnabled } from "./request-co
 import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
 import type { ConnectStore } from "../connect/store.js";
-import { connectorKind, isGrokRoutineKind } from "./oauth/connector-kind.js";
+import { admissionConnectorKind, connectorKind, isGrokRoutineKind, usedRedirectUrisSql } from "./oauth/connector-kind.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { JSONRPCRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { AGENT_IDENTITY_SCOPE, ApiTokenStore } from "../admin/api-tokens.js";
@@ -749,9 +750,12 @@ export function createMcpHandler(input: {
       return true;
     }
     if (oauth) {
-      const client = (await store.database.query<{ client_name: string | null; redirect_uris: string[] }>(
-        "SELECT client_name,redirect_uris FROM mcp_oauth_clients WHERE client_id=$1", [oauth.access.clientId])).rows[0];
+      const client = (await store.database.query<{ client_name: string | null; redirect_uris: string[]; used: string[] }>(
+        `SELECT c.client_name, c.redirect_uris, ${usedRedirectUrisSql("$2::uuid", "c.client_id")} AS used
+          FROM mcp_oauth_clients c WHERE c.client_id=$1`, [oauth.access.clientId, oauth.access.grantId])).rows[0];
       const kind = client ? connectorKind({ clientName: client.client_name, redirectUris: client.redirect_uris }) : "mcp";
+      const admittedKind = client ? admissionConnectorKind({ clientName: client.client_name, redirectUris: client.redirect_uris }, client.used) : "mcp";
+      if (admittedKind === "claude-chat" && principal.scopes.includes("relay:mcp")) await prepareClaudeChat(context, body, headers);
       if (input.grokRoutines && isGrokRoutineKind(kind)) context.grokRoutines = input.grokRoutines;
       // Slashy's reminder setup and owner-verified inbox senders (docs/slashy.md).
       if (kind === "slashy") context.slashy = true;

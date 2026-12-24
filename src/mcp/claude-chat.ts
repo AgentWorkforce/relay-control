@@ -1,0 +1,88 @@
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { hashSecret } from "../crypto.js";
+import type { McpContext } from "./context.js";
+import { ChatEvents } from "./chatgpt-events/service.js";
+import { ChatEventsWorker } from "./chatgpt-events/worker.js";
+import { ChatEventsError, chatSessionHash, record } from "./chatgpt-events/protocol.js";
+import { relayService, RelayToolError } from "./relay-participants.js";
+
+export const CLAUDE_CHAT_IDENTITY_TOOLS = ["use_relay_identity", "list_relay_identities", "release_relay_identity"] as const;
+export type ClaudeChatContext = { sessionHash: string | null; service: ChatEvents };
+
+/** Only composition with a verified Claude OAuth callback may call this. */
+export async function prepareClaudeChat(context: McpContext, body: unknown, headers: Headers): Promise<void> {
+  const oauth = context.oauth!;
+  const message = record(body), params = record(message.params);
+  const sessionHash = chatSessionHash(params, headers, "claude-chat");
+  const service = new ChatEvents(context.relay.database, context.relay.keyring, context.now);
+  context.claudeChat = { sessionHash, service };
+  console.info("[claude-chat]", JSON.stringify({ chat_context_verified: Boolean(sessionHash), native_authority: false }));
+  // Identity managers act under the grant's original actor. The next ordinary
+  // tool request re-resolves the selected row under the live grant lock.
+  if (!sessionHash || message.method !== "tools/call" || params.name === "join_relay"
+      || CLAUDE_CHAT_IDENTITY_TOOLS.includes(params.name as typeof CLAUDE_CHAT_IDENTITY_TOOLS[number])) return;
+  const identity = await service.resolveSession(oauth, sessionHash, context.workspace.relaycastWorkspaceId);
+  if (identity) {
+    oauth.chatIdentity = identity;
+    oauth.access.agentName = identity.agent_name;
+    oauth.access.agentRemoteId = identity.agent_remote_id;
+  }
+}
+
+export function automaticClaudeChatName(grant: string, sessionHash: string): string {
+  return `claude-chat-${hashSecret(`claude-chat-name:v1:${grant}:${sessionHash}`).slice(0, 16)}`;
+}
+
+/** Naming creates only a grant-owned hosted participant, never a Desktop link. */
+export async function selectClaudeChatIdentity(context: McpContext, requestedName?: string): Promise<void> {
+  const chat = context.claudeChat, oauth = context.oauth;
+  if (!chat?.sessionHash || !oauth) throw new RelayToolError("This request has no verified Claude Chat context. Reconnect the Claude connector and retry from the chat.");
+  let identity = await chat.service.resolveSession(oauth, chat.sessionHash, context.workspace.relaycastWorkspaceId);
+  if (requestedName !== undefined || !identity) {
+    await relayService(context).nameChat(chat.sessionHash,
+      requestedName ?? automaticClaudeChatName(oauth.access.grantId, chat.sessionHash), chat.service.clock(),
+      (...args) => chat.service.moveNamedChat(...args));
+    identity = await chat.service.resolveSession(oauth, chat.sessionHash, context.workspace.relaycastWorkspaceId);
+  }
+  oauth.chatIdentity = identity ?? undefined;
+  if (identity) {
+    oauth.access.agentName = identity.agent_name;
+    oauth.access.agentRemoteId = identity.agent_remote_id;
+  }
+}
+
+export function registerClaudeChatTools(server: McpServer, context: McpContext): void {
+  const chat = context.claudeChat, oauth = context.oauth;
+  if (!chat || !oauth) return;
+  const result = (value: Record<string, unknown>) => ({ structuredContent: value,
+    content: [{ type: "text" as const, text: JSON.stringify(value) }] });
+  const run = async (work: () => Promise<Record<string, unknown>>) => {
+    try { return result(await work()); }
+    catch (error) {
+      if (!(error instanceof RelayToolError || error instanceof ChatEventsError)) throw error;
+      return { isError: true, content: [{ type: "text" as const, text: error.message }] };
+    }
+  };
+  const name = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
+  server.registerTool("use_relay_identity", {
+    description: "Give this Claude Chat a Relay agent name when the person asks for it. Pass this connector's original agent name to return just this chat to it. This never adopts a Desktop sender.",
+    inputSchema: { name }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  }, ({ name }) => run(async () => {
+    await selectClaudeChatIdentity(context, name);
+    return { agent: oauth.access.agentName, own_identity: Boolean(oauth.chatIdentity), chat_context_verified: true };
+  }));
+  server.registerTool("list_relay_identities", {
+    description: "List this Claude connector's grant-owned chat identities and its active-name limit.", inputSchema: {},
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  }, () => run(() => chat.service.listIdentities(oauth, context.workspace.relaycastWorkspaceId)));
+  server.registerTool("release_relay_identity", {
+    description: "Remove this connector's named chat identity only when the person explicitly requests it. All chats sharing that name return to the connector's original agent.",
+    inputSchema: { name }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  }, ({ name }) => run(async () => {
+    const worker = new ChatEventsWorker({ database: context.relay.database, keyring: context.relay.keyring,
+      client: context.relay.client, gate: context.relay.gateClient });
+    return chat.service.releaseIdentity(oauth, context.workspace.relaycastWorkspaceId, name,
+      participantId => worker.releaseUnused({ grantId: oauth.access.grantId, participantId }));
+  }));
+}

@@ -831,8 +831,8 @@ function createRelayService(context: McpContext) {
         `SELECT c.client_name, c.redirect_uris, ${usedRedirectUrisSql("$2::uuid", "c.client_id")} AS used
            FROM mcp_oauth_clients c WHERE c.client_id = $1`, [oauth.access.clientId, oauth.access.grantId])).rows[0];
       const kind = row ? admissionConnectorKind({ clientName: row.client_name, redirectUris: row.redirect_uris ?? [] }, row.used ?? []) : "mcp" as const;
-      // relaygate's policy has no Slashy client: it enrols as the generic MCP client it was before.
-      return kind === "slashy" ? "mcp" as const : kind;
+      // These presentation kinds have no separate relaygate policy: retain the generic MCP ceiling.
+      return kind === "slashy" || kind === "claude-chat" ? "mcp" as const : kind;
     })();
     return clientKind;
   }
@@ -2321,7 +2321,7 @@ function createRelayService(context: McpContext) {
     wakeOnlyIds: readonly string[] = []) {
     if (!oauth || oauth.chatIdentity) throw new RelayToolError("This connection cannot name a chat.");
     const grant = oauth.access.grantId;
-    const objective = "Hosted ChatGPT inbox";
+    const objective = context.claudeChat ? "Hosted Claude Chat inbox" : "Hosted ChatGPT inbox";
     let enrolled: GateEnrolment | undefined;
     const needsDefaultInbox = Symbol();
     let defaultInbox: Awaited<ReturnType<typeof chatInbox>> | undefined;

@@ -1,3 +1,4 @@
+import { registerClaudeChatTools } from "./claude-chat.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerAmpTools } from "../amp/mcp-tools.js";
 import { registerReplicasTools } from "../replicas/mcp-tools.js";
@@ -46,8 +47,11 @@ const OAUTH_MCP_INSTRUCTIONS_SUFFIX =
   + OWNER_INBOX_GUIDANCE
   + RELAY_COORDINATION_GUIDANCE;
 /** Transcript reads follow the admitted opt-in relay:history scope, never relay:mcp alone. */
-function oauthMcpInstructions(scopes: readonly string[]): string {
-  return OAUTH_MCP_INSTRUCTIONS_PREFIX + (scopes.includes(MCP_HISTORY_SCOPE)
+function oauthMcpInstructions(scopes: readonly string[], claudeChat = false): string {
+  const identity = claudeChat
+    ? "This Claude Chat messages as its connector's grant-owned chat identity. Call join_relay to join this chat. Replies arrive in check_relay_inbox. "
+    : OAUTH_MCP_INSTRUCTIONS_PREFIX;
+  return identity + (scopes.includes(MCP_HISTORY_SCOPE)
     ? "Transcript history is readable on the person's behalf through this connection (relay:history). "
     : "Transcript history is unavailable through this connection; use an authorized native Agent Relay session for transcript reads. ")
     + OAUTH_MCP_INSTRUCTIONS_SUFFIX;
@@ -76,7 +80,7 @@ export function buildMcpServer(context: McpContext): McpServer {
   const server = new McpServer(
     { name: "agent-relay-selfhost", title: MCP_FACADE.name, version: SELFHOST_API_VERSION },
     { instructions: context.authMode === "staff_read_grant" ? STAFF_READ_GRANT_INSTRUCTIONS
-      : context.authMode === "agent_identity" ? AGENT_IDENTITY_INSTRUCTIONS : context.oauth ? oauthMcpInstructions(context.principal.scopes) + (context.grokRoutines
+      : context.authMode === "agent_identity" ? AGENT_IDENTITY_INSTRUCTIONS : context.oauth ? oauthMcpInstructions(context.principal.scopes, Boolean(context.claudeChat)) + (context.grokRoutines
       ? " This self-hosted server supports Grok Bot webhook wake-ups: after the person chooses them, call connect_grok_bot_routine for a secure setup link and routine prompt. Check grok_bot_routine_status; confirm a real message appeared in Grok before reporting success." : "") + capyInstructions
       + (context.slashy ? ` ${SLASHY_SERVER_INSTRUCTIONS}` : "") : SELFHOST_MCP_INSTRUCTIONS,
       capabilities: context.oauth || context.authMode === "staff_read_grant" || context.authMode === "agent_identity" ? {} : { experimental: {
@@ -102,14 +106,17 @@ export function buildMcpServer(context: McpContext): McpServer {
   const sessionAccess = context.sessionAccess;
   registerToolPlan(planToolGroups({ providerManagement: context.providerManagement, amp: Boolean(amp), factory: Boolean(factory), replicas: Boolean(replicas), webhookInbox: Boolean(webhookInbox), launch, connect: Boolean(context.connect), capyPermits, grokRoutines: Boolean(context.grokRoutines), grokEvents: Boolean(context.grokRoutines?.cloudCopy), agentRules: Boolean(context.agentRules),
     sessionAccess: Boolean(sessionAccess), sessionShares: Boolean(context.sessionShares), staffReadGrant: context.authMode === "staff_read_grant", agentIdentity: context.authMode === "agent_identity",
-    slashy: Boolean(context.oauth && context.slashy),
+    slashy: Boolean(context.oauth && context.slashy), claudeChat: Boolean(context.oauth && context.claudeChat),
     deviceApproval: Boolean(context.oauth && context.webSessionId),
     ownerInboxReview: Boolean(context.oauth?.access.ownerInboxRead) }), {
     shared_session_reads: () => registerSharedSessionReads(server, context),
     ...(context.sessionShares ? { session_shares: () => registerSessionShareTools(server, context) } : {}),
     team_activity: () => registerTeamActivity(server, context),
     relayfacts: () => registerRelayfactsTools(server, context),
-    relay_messaging: () => registerRelayMessaging(server, context),
+    relay_messaging: () => {
+      registerRelayMessaging(server, context);
+      if (context.principal.scopes.includes("relay:mcp")) registerClaudeChatTools(server, context);
+    },
     customer_support: () => registerCustomerSupportTool(server, context),
     connect: () => registerConnectTools(server, context),
     capability_discovery: () => registerCapabilityDiscovery(server, context),
