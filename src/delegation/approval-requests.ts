@@ -41,6 +41,7 @@ export const approvalRequestInputSchema = z.object({
   idempotency_key: inboxKeySchema.optional(),
   expires_in_minutes: z.number().int().min(1).max(APPROVAL_REQUEST_MAX_MINUTES).optional(),
   environment: approvalEnvironmentSchema.optional(),
+  notify: z.array(z.string().trim().min(1).max(128)).max(10, "at most 10 participants").optional(),
 }).strict();
 export type ApprovalRequestInput = z.infer<typeof approvalRequestInputSchema>;
 
@@ -94,7 +95,10 @@ type ApprovalRequestRow = {
   expires_at: Date | string;
   created_at: Date | string;
   decided_at: Date | string | null;
+  notify_agents?: unknown;
 };
+/** A participant told of the decision besides the requester (approval-subscribers.ts). */
+export type ApprovalSubscriber = { agentId: string; name: string };
 export type ApprovalRequestRecord = {
   id: string;
   workspaceId: string;
@@ -111,25 +115,56 @@ export type ApprovalRequestRecord = {
   expiresAt: Date;
   createdAt: Date;
   decidedAt: Date | null;
+  /** Participants notified with the requester. The requester is not listed again. */
+  subscribers: ApprovalSubscriber[];
 };
 
 const COLUMNS = `id, workspace_id, owner_user_id::text AS owner_user_id, requester_agent_id, requester_agent_name, actions, environment, note, cancelled_at,
-  single_use, severity, request_fingerprint, status, approval_id, expires_at, created_at, decided_at`;
+  single_use, severity, request_fingerprint, status, approval_id, expires_at, created_at, decided_at, notify_agents`;
+
+function subscribersFrom(value: unknown): ApprovalSubscriber[] {
+  if (!Array.isArray(value)) return [];
+  const subscribers: ApprovalSubscriber[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as { agent_id?: unknown; name?: unknown };
+    if (typeof row.agent_id !== "string" || typeof row.name !== "string" || !row.agent_id || !row.name) continue;
+    subscribers.push({ agentId: row.agent_id, name: row.name });
+  }
+  return subscribers;
+}
 
 function recordFrom(row: ApprovalRequestRow): ApprovalRequestRecord {
   return { id: row.id, workspaceId: row.workspace_id, ownerUserId: row.owner_user_id, requesterAgentId: row.requester_agent_id,
     requesterAgentName: row.requester_agent_name, actions: row.actions, environment: approvalEnvironment(row.environment),
     note: row.note, singleUse: row.single_use, severity: row.severity,
     status: row.cancelled_at ? "cancelled" : row.status, approvalId: row.approval_id, expiresAt: new Date(row.expires_at), createdAt: new Date(row.created_at),
-    decidedAt: row.decided_at === null ? null : new Date(row.decided_at) };
+    decidedAt: row.decided_at === null ? null : new Date(row.decided_at), subscribers: subscribersFrom(row.notify_agents) };
+}
+
+/** When an approved request's minted approval stops being redeemable: at most 1 hour, never past the request deadline. */
+export function mintedApprovalExpiry(request: ApprovalRequestRecord): string | null {
+  if (request.status !== "approved" || !request.approvalId || !request.decidedAt) return null;
+  // decideApprovalRequest and the inbox confirm mint min(decided_at + the default window, the request's expires_at).
+  return new Date(Math.min(request.decidedAt.getTime() + APPROVAL_DEFAULT_MS, request.expiresAt.getTime())).toISOString();
 }
 
 /** A request as its owner and its requester read it. Carries no secret: an approval id grants nothing alone. */
 export function approvalRequestView(request: ApprovalRequestRecord) {
   return { request_id: request.id, status: request.status, actions: request.actions, environment: request.environment, note: request.note,
     single_use: request.singleUse, severity: request.severity, requester: { agent_id: request.requesterAgentId, name: request.requesterAgentName },
-    approval_id: request.approvalId, expires_at: request.expiresAt.toISOString(), created_at: request.createdAt.toISOString(),
+    approval_id: request.approvalId, approval_expires_at: mintedApprovalExpiry(request),
+    expires_at: request.expiresAt.toISOString(), created_at: request.createdAt.toISOString(),
     decided_at: request.decidedAt?.toISOString() ?? null };
+}
+
+/**
+ * What a subscriber who did not file the request may read: no note, no
+ * actions, no approval id. The same shape is not returned to anyone else.
+ */
+function approvalSubscriberView(request: ApprovalRequestRecord) {
+  return { request_id: request.id, status: request.status, decided_at: request.decidedAt?.toISOString() ?? null,
+    expires_at: request.expiresAt.toISOString() };
 }
 
 export class ApprovalRequestRefused extends Error {
@@ -174,7 +209,7 @@ export async function insertOwnerApproval(tx: SqlExecutor, input: { workspaceId:
  */
 export async function openApprovalRequest(database: Database, input: { workspaceId: string; ownerUserId: string; authMethod: string;
   requester: { agentId: string; name: string }; verifyCustody?: VerifyRequesterCustody; request: ApprovalRequestInput; origin: string;
-  task?: TaskLineage }, at?: Date) {
+  task?: TaskLineage; subscribers?: ApprovalSubscriber[] }, at?: Date) {
   const actions = input.request.actions.map(action => canonicalAction(action));
   const refused = approvalRequestRefusal(actions, await loadPolicy(database, input.workspaceId));
   if (refused) throw new ApprovalRequestRefused(refused.code, refused.error);
@@ -191,7 +226,11 @@ export async function openApprovalRequest(database: Database, input: { workspace
   const reserved = dedupeKeyRefusal(task);
   if (reserved) throw reserved;
   const lineage = task ? [taskLineageFingerprint(task)] : [];
-  const fingerprint = key ? digest([actions, note, singleUse, minutes, severity, environment, ...lineage]) : null;
+  const subscribers = [...(input.subscribers ?? [])].sort((left, right) => left.agentId < right.agentId ? -1 : left.agentId > right.agentId ? 1 : 0);
+  // Subscribers join the fingerprint only when named, so a retry filed before notify existed replays unchanged,
+  // and a retry naming different subscribers is an idempotency conflict.
+  const named = subscribers.length ? [subscribers.map(subscriber => subscriber.agentId)] : [];
+  const fingerprint = key ? digest([actions, note, singleUse, minutes, severity, environment, ...lineage, ...named]) : null;
   const owner = { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId };
   let created = false;
   const opened = await database.transaction(async (tx): Promise<{ request: ApprovalRequestRecord; deduplicatedFrom?: string }> => {
@@ -210,12 +249,13 @@ export async function openApprovalRequest(database: Database, input: { workspace
     }
     const row = (await tx.query<ApprovalRequestRow>(
       `INSERT INTO delegation_approval_requests
-         (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, actions, note, single_use, expires_at, severity, request_fingerprint, created_at, environment)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13)
+         (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, actions, note, single_use, expires_at, severity, request_fingerprint, created_at, environment, notify_agents)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)
        ON CONFLICT (id) DO NOTHING
        RETURNING ${COLUMNS}`,
       [id, input.workspaceId, input.ownerUserId, input.requester.agentId, input.requester.name,
-        JSON.stringify(actions), note, singleUse, expiresAt, severity, fingerprint, now, environment],
+        JSON.stringify(actions), note, singleUse, expiresAt, severity, fingerprint, now, environment,
+        JSON.stringify(subscribers.map(subscriber => ({ agent_id: subscriber.agentId, name: subscriber.name })))],
     )).rows[0];
     if (!row) {
       const existing = (await tx.query<ApprovalRequestRow>(
@@ -225,10 +265,10 @@ export async function openApprovalRequest(database: Database, input: { workspace
       )).rows[0];
       // Before single-use became mandatory, an omitted flag was fingerprinted
       // as false. Return that row with its original terms on the same input.
-      const legacyMatch = existing?.single_use === false && input.request.single_use === undefined &&
+      const legacyMatch = !named.length && existing?.single_use === false && input.request.single_use === undefined &&
         input.request.environment === undefined &&
         existing.request_fingerprint === digest([actions, note, false, minutes, severity, ...lineage]);
-      const previousMatch = existing?.environment === null && input.request.environment === undefined &&
+      const previousMatch = !named.length && existing?.environment === null && input.request.environment === undefined &&
         existing.request_fingerprint === digest([actions, note, singleUse, minutes, severity, ...lineage]);
       if (!key || !existing || (existing.request_fingerprint !== fingerprint && !legacyMatch && !previousMatch)) {
         throw new ApprovalRequestRefused("idempotency_conflict", "This request key was used for a different approval request");
@@ -300,9 +340,14 @@ export async function getApprovalRequest(database: Database, workspaceId: string
   return getApprovalRequest(database, workspaceId, requestId, now);
 }
 
-/** The requester's read: only its own requests, addressed to the caller's own user. */
-export async function readApprovalRequest(database: Database, input: { workspaceId: string; ownerUserId: string; requestId: string;
-  requesterAgentId: string; verifyCustody?: VerifyRequesterCustody }) {
+type ApprovalReadInput = { workspaceId: string; ownerUserId: string; requestId: string; requesterAgentId: string;
+  verifyCustody?: VerifyRequesterCustody };
+
+/**
+ * The requester's read: only its own requests, addressed to the caller's own
+ * user. Redeeming reads through this, so a subscriber can never redeem.
+ */
+export async function readApprovalRequest(database: Database, input: ApprovalReadInput) {
   const request = await getApprovalRequest(database, input.workspaceId, input.requestId, undefined,
     input.verifyCustody ? { ownerUserId: input.ownerUserId, requesterAgentId: input.requesterAgentId, verifyCustody: input.verifyCustody } : undefined);
   if (!request) return null;
@@ -314,6 +359,26 @@ export async function readApprovalRequest(database: Database, input: { workspace
     return null;
   }
   return approvalRequestView(request);
+}
+
+/**
+ * readApprovalRequest, or else a subscriber's decision-only read of a request
+ * made to the caller's own user that names the caller in notify: request_id,
+ * status, decided_at and expires_at, never the note, the actions or the
+ * approval id. Anyone else reads nothing (and cannot tell the request exists).
+ */
+export async function readApprovalRequestOrDecision(database: Database, input: ApprovalReadInput) {
+  if (input.verifyCustody) return readApprovalRequest(database, input);
+  const request = await getApprovalRequest(database, input.workspaceId, input.requestId);
+  if (!request) return null;
+  if (request.ownerUserId === input.ownerUserId && request.requesterAgentId === input.requesterAgentId) return approvalRequestView(request);
+  if (request.ownerUserId === input.ownerUserId && request.subscribers.some(subscriber => subscriber.agentId === input.requesterAgentId)) {
+    return approvalSubscriberView(request);
+  }
+  logRefused("approval_request", { workspaceId: input.workspaceId, reason: "approval_request_read_denied",
+    request_id: request.id, requester_agent_id: request.requesterAgentId, caller_agent_id: input.requesterAgentId,
+    same_owner: request.ownerUserId === input.ownerUserId });
+  return null;
 }
 
 export async function pendingApprovalRequests(executor: SqlExecutor, owner: { workspaceId: string; ownerUserId: string },
@@ -379,4 +444,47 @@ export async function decideApprovalRequest(database: Database, input: { workspa
     });
     return { ok: true, request: recordFrom(decided) };
   });
+}
+
+/**
+ * Expires up to `limit` pending requests past their deadline, once each, with
+ * the same audit event as a read that expires one. A cancelled request is
+ * left alone. Returns how many it expired.
+ */
+export async function expireDueApprovalRequests(database: Database, now: Date, limit: number): Promise<number> {
+  return database.transaction(async tx => {
+    const rows = (await tx.query<ApprovalRequestRow>(
+      `SELECT ${COLUMNS} FROM delegation_approval_requests
+         WHERE status = 'pending' AND cancelled_at IS NULL AND expires_at <= $1
+         ORDER BY expires_at, id LIMIT $2 FOR UPDATE SKIP LOCKED`, [now, limit])).rows;
+    let expired = 0;
+    for (const row of rows) if (await expireRequestRow(tx, row, now)) expired += 1;
+    return expired;
+  });
+}
+
+/**
+ * Decided or expired requests, decided at or after `since`, that still owe a
+ * recipient (the requester or a subscriber) a sent notice for their status.
+ * Never-tried requests come first, then the least recently tried, so one
+ * recipient that keeps failing cannot hold the head of the queue.
+ */
+export async function owedApprovalDecisions(executor: SqlExecutor, since: Date, limit: number): Promise<ApprovalRequestRecord[]> {
+  return (await executor.query<ApprovalRequestRow>(
+    `SELECT ${COLUMNS} FROM delegation_approval_requests r
+       WHERE r.status IN ('approved', 'denied', 'expired') AND r.cancelled_at IS NULL
+         AND r.decided_at IS NOT NULL AND r.decided_at >= $1
+         AND EXISTS (
+           SELECT 1 FROM (
+             SELECT r.requester_agent_id AS recipient
+             UNION ALL
+             SELECT agent->>'agent_id' FROM jsonb_array_elements(r.notify_agents) agent
+           ) recipients
+           WHERE NOT EXISTS (
+             SELECT 1 FROM delegation_approval_decision_notices n
+              WHERE n.request_id = r.id AND n.status = r.status AND n.recipient_agent_id = recipients.recipient
+                AND n.sent_at IS NOT NULL))
+       ORDER BY (SELECT max(n.claimed_at) FROM delegation_approval_decision_notices n WHERE n.request_id = r.id) ASC NULLS FIRST,
+         r.decided_at, r.id
+       LIMIT $2`, [since, limit])).rows.map(recordFrom);
 }

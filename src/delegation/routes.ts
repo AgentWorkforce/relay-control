@@ -1,3 +1,4 @@
+import { signalApprovalDecision } from "./approval-decision-wake.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE } from "../auth/ios-native-proof.js";
 import { choiceIdSchema } from "../human-inbox/choices.js";
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
@@ -2242,6 +2243,8 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
           return true;
         }
       }
+      // The requester and its subscribers are told now (approval-decision-notice.ts); the notifier retries a lost send.
+      signalApprovalDecision();
       json(200, approvalRequestView((decided as { request: ApprovalRequestRecord }).request));
       return true;
     }

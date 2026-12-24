@@ -2461,12 +2461,17 @@ function createRelayService(context: McpContext) {
       const task = rawTask === undefined ? undefined : taskLineageSchema.safeParse(rawTask);
       if (task && !task.success) throw new RelayToolError(`invalid_request: task: ${task.error.issues[0]?.message ?? "invalid lineage"}. Nothing was requested.`);
       const identity = await requesterIdentity(as, true);
+      const { ApprovalNotifyRefused, findStoredApprovalParticipants, resolveApprovalSubscribers } = await import("../delegation/approval-subscribers.js");
       try {
+        // The requester is always told of the decision. notify adds up to 10 of this owner's own participants.
+        const subscribers = parsed.data.notify?.length ? await resolveApprovalSubscribers(parsed.data.notify,
+          ref => findStoredApprovalParticipants(database, { workspaceId, ownerUserId: owner, ref }), identity.agentId) : [];
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
           requester: { agentId: identity.agentId, name: identity.name },
           verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined,
-          request: parsed.data, origin: context.origin, task: task?.data });
+          request: parsed.data, origin: context.origin, task: task?.data, subscribers });
       } catch (error) {
+        if (error instanceof ApprovalNotifyRefused) throw new RelayToolError(`invalid_request: ${error.message}. Nothing was requested.`);
         if (error instanceof InboxError && error.code === "dedupe_kind_conflict") throw new RelayToolError(DEDUPE_KIND_CONFLICT);
         if (error instanceof InboxError && error.code === "reserved_dedupe_key") throw new RelayToolError(RESERVED_DEDUPE_KEY);
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: Too many new requests; retry after one minute. Nothing was requested.`);
@@ -2486,11 +2491,12 @@ function createRelayService(context: McpContext) {
       const ownerUserId = approvalRequestOwner();
       const identity = await existingRequesterIdentity(as, executor, true);
       // One answer for a missing id, another identity's request, or no identity yet (no existence oracle).
-      const found = identity ? await approvalRequests.readApprovalRequest(database, { workspaceId, ownerUserId, requestId,
+      // The requester reads the full request; a subscriber named with notify reads the decision only.
+      const found = identity ? await approvalRequests.readApprovalRequestOrDecision(database, { workspaceId, ownerUserId, requestId,
         requesterAgentId: identity.agentId,
         verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined }) : null;
       if (!found) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
-      return withTaskView(database, { workspaceId, ownerUserId }, found);
+      return "actions" in found ? withTaskView(database, { workspaceId, ownerUserId }, found) : found;
     },
 
     /** The same caller-owned Relay identity and server-held token used for an approval request. */
