@@ -230,17 +230,3 @@ test("a clean multi-cycle watch covers fresh earlier pages but not historical, s
   await send(1);
   await send(1);
 });
-
-test("a coalesced edit leaves the preceding PR batch open", async t => {
-  const { f, b, send } = await setup(t);
-  b.coalescePrEdits = true;
-  b.batchPrActivity = true;
-  await send(1);
-  await send(0);
-  await send(1, "Changed");
-  await f.worker.deliver();
-  const callbacks = f.callbacks.filter(row => row.path === "/all");
-  assert.equal(callbacks.length, 1);
-  const read = await f.get(callbacks[0]!.eventId, "pool");
-  assert.deepEqual(read.relatedPrActivity.map((entry: {detail:{text:string}}) => entry.detail.text), ["Changed"]);
-});

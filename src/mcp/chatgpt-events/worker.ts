@@ -1,4 +1,3 @@
-import { prParent } from "../../shepherd/pr-batch.js";
 import { redundantPrEdit } from "../../shepherd/pr-edits.js";
 import { ingestWorkerReport } from "../../shepherd/reports.js";
 import { existingWakeToken, issueWake, wakeAudiences, WAKE_RECOVERY_AFTER_MS } from "./shepherd-wake.js";
@@ -272,19 +271,8 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
           continue;
         }
       }
-      const observer = name === "github.pull_request" && shepherds.find(b =>
-        b.batchPrActivity && b.mode === "observe" && b.workflow === "pulls" &&
-        b.participantId === sub.participant_id && b.grantId === sub.grant_id &&
-        b.identityId === sub.chat_identity_id && b.wakeSubscriptionIds?.includes(sub.id));
-      const parent = observer && Object.keys(sub.arguments).every(k => k === "repo")
-        ? await prParent(tx,observer,sub.id,id,copy.data,sub.relaycast_workspace_id,now) : undefined;
       const added = await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at)
-        VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING event_id`,
-        [id, sub.id, parent ? new Date(+now+90_000) : now]);
-      if (parent && added.rows.length) {
-        await tx.query(`INSERT INTO shepherd_pr_followers(event_id,subscription_id,parent_id)
-          VALUES ($1,$2,$3)`,[id,sub.id,parent]);
-      }
+        VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING event_id`, [id, sub.id, now]);
       queued += added.rows.length;
     }
     return queued;
@@ -996,25 +984,6 @@ export class ChatEventsWorker {
         audiences[scope.id] = { audience: wakeAudiences(binding, scope.relaycast_workspace_id, scope.destination_ciphertext),
           destination: scope.destination_ciphertext };
     }
-    // This is an observation, never a resend. A manual response may exist.
-    // Keep the log free of message IDs, private text and routing details.
-    const overdue = await database.query(`WITH due AS (
-      SELECT r.event_id FROM shepherd_reply_watch r
-      JOIN mcp_chat_events e ON e.id=r.event_id
-      JOIN shepherd_wake_claims c ON c.event_id=r.event_id AND c.subscription_id=r.subscription_id
-      JOIN mcp_chat_event_deliveries d ON d.event_id=r.event_id AND d.subscription_id=r.subscription_id
-      JOIN mcp_chat_event_subscriptions s ON s.id=r.subscription_id AND s.grant_id=e.grant_id
-      WHERE r.warned_at IS NULL AND r.due_at<=$1 AND r.due_at>$4 AND e.wake_read_at IS NOT NULL
-        AND e.wake_reply_reserved_at IS NULL AND e.wake_reply_message_id IS NULL
-        AND c.replied_at IS NULL AND d.status='delivered' AND d.attempts=c.attempt
-        AND s.participant_id=e.participant_id AND s.agent_name=e.agent_name
-        AND ($2::jsonb -> s.id::text -> 'audience') ? c.audience_hash
-        AND s.destination_ciphertext=($2::jsonb -> s.id::text ->> 'destination')
-        AND ${READABLE_EVENT_WORKSPACE} AND ${RELAY_WAKE_ALLOWED}
-      ORDER BY r.due_at,r.event_id LIMIT $3 FOR UPDATE OF r SKIP LOCKED)
-      UPDATE shepherd_reply_watch r SET warned_at=$1 FROM due WHERE r.event_id=due.event_id
-      AND r.warned_at IS NULL RETURNING 1`, [now,JSON.stringify(audiences),PAGE,new Date(+now-3_600_000)]);
-    if (overdue.rows.length) console.warn("[shepherd-wake] read_without_reply", { count: overdue.rows.length });
     type Recovery = Claim & CallbackScope & { token_hash: string; audience_hash: string; cursor: string; renewal_id: string | null };
     const eligible = `FROM shepherd_wake_claims c
       JOIN mcp_chat_event_deliveries d USING(event_id,subscription_id)
@@ -1095,6 +1064,30 @@ export class ChatEventsWorker {
         UPDATE mcp_chat_events e SET wake_stalled_at=$4 FROM due WHERE e.id=due.id
         RETURNING e.id`, [binding.grantId, binding.participantId, binding.agentName, now, new Date(+now - 2 * WAKE_RECOVERY_AFTER_MS), PAGE]);
       if (stalled.rows.length) console.warn("[shepherd-wake] stalled", { count: stalled.rows.length });
+    }
+    // A diagnostic outage must never prevent recovery or stalled reporting.
+    try {
+      // This is an observation, never a resend. A manual response may exist.
+      // Keep the log free of message IDs, private text and routing details.
+      const overdue = await database.query(`WITH due AS (
+        SELECT r.event_id FROM shepherd_reply_watch r
+        JOIN mcp_chat_events e ON e.id=r.event_id
+        JOIN shepherd_wake_claims c ON c.event_id=r.event_id AND c.subscription_id=r.subscription_id
+        JOIN mcp_chat_event_deliveries d ON d.event_id=r.event_id AND d.subscription_id=r.subscription_id
+        JOIN mcp_chat_event_subscriptions s ON s.id=r.subscription_id AND s.grant_id=e.grant_id
+        WHERE r.warned_at IS NULL AND r.due_at<=$1 AND r.due_at>$4 AND e.wake_read_at IS NOT NULL
+          AND e.wake_reply_reserved_at IS NULL AND e.wake_reply_message_id IS NULL
+          AND c.replied_at IS NULL AND d.status='delivered' AND d.attempts=c.attempt
+          AND s.participant_id=e.participant_id AND s.agent_name=e.agent_name
+          AND ($2::jsonb -> s.id::text -> 'audience') ? c.audience_hash
+          AND s.destination_ciphertext=($2::jsonb -> s.id::text ->> 'destination')
+          AND ${READABLE_EVENT_WORKSPACE} AND ${RELAY_WAKE_ALLOWED}
+        ORDER BY r.due_at,r.event_id LIMIT $3 FOR UPDATE OF r SKIP LOCKED)
+        UPDATE shepherd_reply_watch r SET warned_at=$1 FROM due WHERE r.event_id=due.event_id
+        AND r.warned_at IS NULL RETURNING 1`, [now,JSON.stringify(audiences),PAGE,new Date(+now-3_600_000)]);
+      if (overdue.rows.length) console.warn("[shepherd-wake] read_without_reply", { count: overdue.rows.length });
+    } catch {
+      console.warn("[shepherd-wake] reply_watch_unavailable");
     }
   }
 }
