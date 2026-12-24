@@ -6,8 +6,8 @@ import { ChatEvents } from "./chatgpt-events/service.js";
 import { ChatEventsError, chatSessionHash, record } from "./chatgpt-events/protocol.js";
 import { relayService, RelayToolError } from "./relay-participants.js";
 
-import { CLAUDE_CHAT_IDENTITY_TOOLS } from "./claude-chat-protocol.js";
-export type ClaudeChatContext = { sessionHash: string | null; service: ChatEvents };
+import { CLAUDE_CHAT_ACTOR_TOOLS, CLAUDE_CHAT_IDENTITY_TOOLS } from "./claude-chat-protocol.js";
+export type ClaudeChatContext = { sessionHash: string | null; service: ChatEvents; chooseActor: boolean };
 
 /** Only composition with a verified Claude OAuth callback may call this. */
 export async function prepareClaudeChat(context: McpContext, body: unknown, headers: Headers): Promise<void> {
@@ -15,7 +15,7 @@ export async function prepareClaudeChat(context: McpContext, body: unknown, head
   const message = record(body), params = record(message.params);
   const sessionHash = chatSessionHash(params, headers, "claude-chat");
   const service = new ChatEvents(context.relay.database, context.relay.keyring, context.now);
-  context.claudeChat = { sessionHash, service };
+  context.claudeChat = { sessionHash, service, chooseActor: message.method === "tools/call" && CLAUDE_CHAT_ACTOR_TOOLS.includes(String(params.name)) };
   console.info("[claude-chat]", JSON.stringify({ chat_context_verified: Boolean(sessionHash), native_authority: false }));
   // Identity managers act under the grant's original actor. The next ordinary
   // tool request re-resolves the selected row under the live grant lock.
@@ -76,9 +76,9 @@ export function registerClaudeChatTools(server: McpServer, context: McpContext):
     return { agent: oauth.access.agentName, own_identity: Boolean(oauth.chatIdentity), chat_context_verified: true };
   }));
   server.registerTool("list_relay_identities", {
-    description: "List this Claude connector's grant-owned chat identities and its active-name limit.", inputSchema: {},
+    description: "List this Claude connector's grant-owned chat identities, active-name limit and original_agent. Selecting original_agent with use_relay_identity restores access to the connector's existing shared inbox.", inputSchema: {},
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-  }, () => run(() => chat.service.listIdentities(oauth, context.workspace.relaycastWorkspaceId)));
+  }, () => run(async () => ({ ...await chat.service.listIdentities(oauth, context.workspace.relaycastWorkspaceId), original_agent: oauth.access.agentName })));
   server.registerTool("release_relay_identity", {
     description: "Remove this connector's named chat identity only when the person explicitly requests it. All chats sharing that name return to the connector's original agent.",
     inputSchema: { name }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -87,6 +87,6 @@ export function registerClaudeChatTools(server: McpServer, context: McpContext):
     const worker = new ChatEventsWorker({ database: context.relay.database, keyring: context.relay.keyring,
       client: context.relay.client, gate: context.relay.gateClient });
     return chat.service.releaseIdentity(oauth, context.workspace.relaycastWorkspaceId, name,
-      participantId => worker.releaseUnused({ grantId: oauth.access.grantId, participantId }));
+      participantId => worker.releaseUnused({ grantId: oauth.access.grantId, participantId }), await relayService(context).chatInbox());
   }));
 }

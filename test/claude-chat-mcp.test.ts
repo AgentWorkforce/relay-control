@@ -3,7 +3,7 @@ import { McpOAuthAccessRefused } from "../src/mcp/oauth/admission.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MAX_CHAT_NAMES } from "../src/mcp/chatgpt-events/identities.js";
-import { fixture, DEFAULT_AGENT, ORIGIN } from "./chatgpt-events.fixture.js";
+import { fixture, DEFAULT_AGENT, KEYRING, ORIGIN } from "./chatgpt-events.fixture.js";
 
 test("ordinary Claude MCP separates chats, preserves reconnect identity, and never adopts a native sender", async t => {
   const f = await fixture(t);
@@ -50,6 +50,24 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   assert.match(firstSender, /^claude-chat-[a-f0-9]{16}$/);
   assert.notEqual(firstSender, DEFAULT_AGENT);
   assert.ok([...f.world.messages.values()].some(message => message.text === "first send before joining" && message.agent_name === firstSender));
+  const inboxFirst = await call("check_relay_inbox", {}, "chat-inbox-first");
+  assert.equal(inboxFirst.isError, undefined, JSON.stringify(inboxFirst));
+  const inboxName = (await call("relay_status", {}, "chat-inbox-first")).structuredContent.name;
+  assert.match(inboxName, /^claude-chat-[a-f0-9]{16}$/);
+  f.world.addAgent("reply-peer");
+  const incoming = f.world.sendAs("reply-peer", inboxName, "reply to this exact inbox");
+  const inboxRead = await call("check_relay_inbox", {}, "chat-inbox-first");
+  assert.ok(JSON.stringify(inboxRead).includes("reply to this exact inbox"), JSON.stringify(inboxRead));
+  const reply = await call("send_relay_message", { to: "reply-peer", text: "same inbox reply", reply_to: incoming.message.id }, "chat-inbox-first");
+  assert.equal(reply.isError, undefined, JSON.stringify(reply));
+  assert.ok([...f.world.messages.values()].some(message => message.text === "same inbox reply" && message.agent_name === inboxName));
+  f.world.channels.set("ops", { id: "ch_ops", name: "ops", topic: null, members: new Set(), archived: false });
+  const subscribed = await call("subscribe_relay_channel", { channel: "ops", hosted: true }, "chat-channel-first");
+  assert.equal(subscribed.isError, undefined, JSON.stringify(subscribed));
+  const channelName = (await call("relay_status", {}, "chat-channel-first")).structuredContent.name;
+  const posted = await call("post_relay_channel", { channel: "ops", text: "same channel actor", hosted: true }, "chat-channel-first");
+  assert.equal(posted.isError, undefined, JSON.stringify(posted));
+  assert.ok([...f.world.messages.values()].some(message => message.text === "same channel actor" && message.agent_name === channelName));
   const remote = f.world.agents.get(firstSender)!;
   f.world.agents.delete(firstSender);
   const missing = await call("join_relay", {}, "chat-first-send");
@@ -74,10 +92,25 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   assert.equal(renamed.isError, undefined, JSON.stringify(renamed));
   assert.equal((await call("relay_status", {}, "chat-one")).structuredContent.name, "claude-chat-proof");
   assert.equal((await call("join_relay", {})).structuredContent.name, DEFAULT_AGENT);
+  const legacy = f.world.sendAs("reply-peer", DEFAULT_AGENT, "existing connector conversation");
+  const legacyFirstRead = await call("check_relay_inbox", {}, "legacy-chat");
+  assert.equal(legacyFirstRead.isError, undefined, JSON.stringify(legacyFirstRead));
+  assert.ok(!JSON.stringify(legacyFirstRead).includes("existing connector conversation"));
+  assert.equal((await call("list_relay_identities", {}, "legacy-chat")).structuredContent.original_agent, DEFAULT_AGENT);
+  assert.equal((await call("use_relay_identity", { name: DEFAULT_AGENT }, "legacy-chat")).isError, undefined);
+  assert.ok(JSON.stringify(await call("check_relay_inbox", {}, "legacy-chat")).includes("existing connector conversation"));
+  const legacyReply = await call("send_relay_message", { to: "reply-peer", text: "old inbox reply", reply_to: legacy.message.id }, "legacy-chat");
+  assert.equal(legacyReply.isError, undefined, JSON.stringify(legacyReply));
+  assert.equal((await call("use_relay_identity", { name: "claude-chat-proof" }, "shared-release-chat")).isError, undefined);
   const released = await call("release_relay_identity", { name: "claude-chat-proof" }, "chat-one");
   assert.equal(released.isError, undefined, JSON.stringify(released));
   assert.equal((await call("relay_status", {}, "chat-one")).structuredContent.name, DEFAULT_AGENT);
-  const countNames = async () => Number((await f.database.query<{ count: string }>("SELECT count(DISTINCT p.agent_name) FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id=i.participant_id WHERE i.grant_id=$1", [connector.grantId])).rows[0]!.count);
+  assert.equal((await call("relay_status", {}, "shared-release-chat")).structuredContent.name, DEFAULT_AGENT);
+  const afterReleaseSend = await call("send_relay_message", { to: firstSender, text: "release keeps original inbox" }, "chat-one");
+  assert.equal(afterReleaseSend.isError, undefined, JSON.stringify(afterReleaseSend));
+  assert.equal((await call("join_relay", {}, "chat-one")).structuredContent.name, DEFAULT_AGENT);
+  assert.ok([...f.world.messages.values()].some(message => message.text === "release keeps original inbox" && message.agent_name === DEFAULT_AGENT));
+  const countNames = async () => Number((await f.database.query<{ count: string }>("SELECT count(DISTINCT p.agent_name) FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id=i.participant_id AND p.chat_grant_id=i.grant_id WHERE i.grant_id=$1", [connector.grantId])).rows[0]!.count);
   let freeName = "";
   for (let i = await countNames(); i < MAX_CHAT_NAMES; i++) {
     const joined = await call("join_relay", {}, `cap-${i}`);
@@ -125,4 +158,17 @@ test("a grant refused during Claude context resolution is a refusal, not an outa
   assert.equal(response.status, 403);
   assert.equal((await response.json()).error.code, -32003);
   assert.equal(Number((await f.database.query<{ count: string }>("SELECT count(*) FROM hosted_relay_participants WHERE chat_grant_id=$1", [connector.grantId])).rows[0]!.count), 0);
+});
+
+test("Claude release reports detachment when another chat rebinds the same participant before cleanup", async t => {
+  const f = await fixture(t);
+  await f.name("old-chat", "claude-release-race");
+  await f.tool("relay_events_status", {}, "original-inbox");
+  const original = (await f.database.query<{ id: string; name: string; relaycast_workspace_id: string }>(
+    "SELECT id,agent_name AS name,relaycast_workspace_id FROM hosted_relay_participants WHERE workspace_id=$1 AND chat_grant_id IS NULL AND agent_name=$2", [f.owner.workspaceId, DEFAULT_AGENT])).rows[0]!;
+  assert.ok(original);
+  const service = new ChatEvents(f.database, KEYRING, f.clock);
+  const released = await service.releaseIdentity(await f.connection(), original.relaycast_workspace_id, "claude-release-race",
+    async () => { await f.name("new-chat", "claude-release-race"); }, original);
+  assert.equal(released.status, "detached");
 });

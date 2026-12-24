@@ -2370,7 +2370,7 @@ function createRelayService(context: McpContext) {
           WHERE i.grant_id = $1 AND i.session_hash <> $2 AND p.relaycast_workspace_id = $3`,
         [grant, sessionHash, relayWorkspaceId])).rows.map(row => row.agent_name).sort();
         if (!names.includes(name) && names.length >= MAX_CHAT_NAMES) {
-          throw new RelayToolError(`This connection already has ${MAX_CHAT_NAMES} chat identities. Reuse one of them or free a name with release_relay_identity: ${names.join(", ")}.`);
+          throw new RelayToolError(`This connection already has ${MAX_CHAT_NAMES} chat identities. Reuse one of them or free a name with release_relay_identity: ${names.join(", ")}.${context.claudeChat ? ` To use the original inbox without another slot, select ${JSON.stringify(oauth.access.agentName)} with use_relay_identity.` : ""}`);
         }
         let participantId = holder?.id;
         if (!participantId) {

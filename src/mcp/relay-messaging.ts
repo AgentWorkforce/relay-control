@@ -1,4 +1,5 @@
 import { selectClaudeChatIdentity } from "./claude-chat.js";
+import { CLAUDE_CHAT_ACTOR_TOOLS } from "./claude-chat-protocol.js";
 import { inboxKeySchema, questionIdSchema, questionInputSchema, severitySchema } from "../human-inbox/questions.js";
 import { escalationInputSchema, RESOLUTION_REASONS, taskLineageSchema } from "../human-inbox/task-ledger.js";
 import { randomUUID } from "node:crypto";
@@ -60,6 +61,12 @@ const managedAs = z.string().trim().min(1).max(512).optional();
  * the chat's own name or address and refuses any other.
  */
 function managedChatServer(server: McpServer, context: McpContext): McpServer {
+  if (context.claudeChat) {
+    const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+    return { registerTool: (name: string, config: { annotations?: Record<string, unknown> }, ...rest: unknown[]) =>
+      register(name, CLAUDE_CHAT_ACTOR_TOOLS.includes(name)
+        ? { ...config, annotations: { ...config.annotations, readOnlyHint: false } } : config, ...rest) } as unknown as McpServer;
+  }
   if (context.oauth || !(context.desktopCall.required || context.desktopCall.provider !== undefined)) return server;
   const registerTool = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
   return { registerTool: (name: string, config: { inputSchema?: Record<string, unknown> }, ...rest: unknown[]) => {
@@ -77,7 +84,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
   const sessionId = context.relay.sessionId;
   const run = async (fn: (service: ReturnType<typeof relayService>) => Promise<unknown>, operation?: RelayToolOperation, autoJoinClaude = true) => {
     try {
-      if (autoJoinClaude && operation === "send" && context.claudeChat?.sessionHash && !context.oauth?.chatIdentity) {
+      if (autoJoinClaude && context.claudeChat?.chooseActor && context.claudeChat.sessionHash && !context.oauth?.chatIdentity) {
         await selectClaudeChatIdentity(context);
       }
       const data = await fn(relayService(context));
