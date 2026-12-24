@@ -8,6 +8,8 @@ import type { SqlExecutor } from "../database.js";
 import {
   RELAY_HARNESS_ID_PATTERN, RELAY_EFFORTS, RELAY_APPROVAL_PROFILES, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelayApprovalProfile, type RelaycastClient, type RelaySpawnApplied, type RelaySpawnInvocation, type RelaySpawnPromptsTo, type RelaySpawnTarget, spawnOrchestratorFrom, type SpawnOrchestrator,
 } from "../messaging/relaycast.js";
+import { lockAgentBinding } from "../delegation/binding-lock.js";
+import { memberRole } from "../delegation/service.js";
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import type { McpContext } from "./context.js";
 import type { RelayLaunchCheck } from "./relay-launch-check.js";
@@ -934,14 +936,44 @@ export async function settleLaunchForWorker(input: {
       !invocation.spawned || !invocation.ready || invocation.name !== row.agentName) return false;
   const agent = await client.getSpawnedAgent(workspaceKey, row.agentName);
   if (!agent || !correlated(row, agent) || agent.id !== worker.id || agent.address !== worker.address) return false;
-  try {
-    const updated = await store.update(row, readyPatch(invocation, agent));
-    return updated.state === "ready" && updated.workerId === worker.id;
-  } catch (error) {
-    // The launch moved on (ownership changed, or a concurrent transition made readiness invalid).
-    if (error instanceof RelayToolError) return false;
-    throw error;
-  }
+  // The write, after every network call: under the agent's binding lock (as
+  // claim completion takes it), nothing may have bound this agent meanwhile,
+  // and the revision compare-and-swap leaves a concurrent transition in charge.
+  return input.database.transaction(async (tx) => {
+    await lockAgentBinding(tx, input.scope.relaycastWorkspaceId, worker.id);
+    if (await anyAgentBinding(tx, input.scope.relaycastWorkspaceId, worker.id)) return false;
+    // The retirement fence: queueing a retirement inserts a row referencing
+    // this launch (a key-share lock on it), in the transaction that ends the
+    // launcher's membership. Locking the launch and the membership here
+    // serializes with both, so a launch queued for retirement, or a launcher
+    // no longer a member, is never recorded ready.
+    const fenced = (await tx.query(
+      `SELECT 1 FROM relay_spawns s WHERE s.id = $1 AND s.revision = $2
+          AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id = s.id) FOR UPDATE OF s`,
+      [row.id, row.revision])).rows.length > 0;
+    if (!fenced || !await memberRole(tx, input.scope.workspaceId, input.scope.userId, true)) return false;
+    const locked = spawnStore({ query: tx.query.bind(tx), transaction: run => run(tx) });
+    try {
+      const updated = await locked.update(row, readyPatch(invocation, agent));
+      return updated.state === "ready" && updated.workerId === worker.id;
+    } catch (error) {
+      // The launch moved on (ownership changed, or a concurrent transition made readiness invalid).
+      if (error instanceof RelayToolError) return false;
+      throw error;
+    }
+  });
+}
+
+/** Whether any Control record already binds this Relaycast agent id, in any workspace of this installation. */
+async function anyAgentBinding(tx: Pick<SqlExecutor, "query">, relaycastWorkspaceId: string, agentId: string): Promise<boolean> {
+  return (await tx.query(
+    `SELECT 1 FROM desktop_relay_identities WHERE relaycast_workspace_id = $1 AND agent_remote_id = $2
+     UNION ALL SELECT 1 FROM hosted_relay_participants WHERE relaycast_workspace_id = $1 AND agent_remote_id = $2
+     UNION ALL SELECT 1 FROM relay_spawns WHERE relaycast_workspace_id = $1 AND worker_id = $2
+     UNION ALL SELECT 1 FROM delegation_agent_bindings WHERE relaycast_workspace_id = $1 AND agent_id = $2
+     UNION ALL SELECT 1 FROM person_identities WHERE relaycast_workspace_id = $1 AND agent_remote_id = $2
+     LIMIT 1`,
+    [relaycastWorkspaceId, agentId])).rows.length > 0;
 }
 
 function correlated(row: SpawnRow, agent: { id: string; name: string; address: string | null; status: string | null; metadata: Record<string, unknown> }) {

@@ -423,7 +423,7 @@ export function grantFitsPolicy(grant: Pick<GrantRow, "scopes" | "expires_at" | 
  * The person an agent id is bound to in Control, using Cloud's uniqueness
  * rule (#4987): exactly one binding across Desktop identities, hosted
  * participants, Control spawns (any state counts toward ambiguity; only
- * `ready` binds), completed delegate claims and, with `includePerson`, the
+ * `ready` and not queued for retirement binds), completed delegate claims and, with `includePerson`, the
  * person's own messaging identity. Any duplicate is no binding at all.
  */
 export async function resolveBinding(executor: SqlExecutor, workspaceId: string, relaycastWorkspaceId: string,
@@ -443,8 +443,9 @@ async function bindingRows(executor: SqlExecutor, workspaceId: string, relaycast
        FROM hosted_relay_participants
       WHERE workspace_id = $1 AND relaycast_workspace_id = $2 AND agent_remote_id = $3
      UNION ALL
-     SELECT 'spawn'::text, user_id::text, worker_id, agent_name, worker_address, state = 'ready'
-       FROM relay_spawns
+     SELECT 'spawn'::text, user_id::text, worker_id, agent_name, worker_address,
+            state = 'ready' AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id = s.id)
+       FROM relay_spawns s
       WHERE workspace_id = $1 AND relaycast_workspace_id = $2 AND worker_id = $3
      UNION ALL
      SELECT 'claim'::text, user_id::text, agent_id, agent_name, NULL::text, true
@@ -1384,11 +1385,11 @@ async function proveRecipient(deps: DelegationDeps, input: RecipientInput): Prom
     if (authenticated && authenticated.id === input.recipientAgentId &&
         (!authenticated.workspaceId || authenticated.workspaceId === workspace.relaycastWorkspaceId)) {
       const { settleLaunchForWorker } = await import("../mcp/relay-spawn.js");
-      if (await settleLaunchForWorker({ database: deps.database, client: deps.relaycast, workspaceKey: workspace.relaycastApiKey,
+      await settleLaunchForWorker({ database: deps.database, client: deps.relaycast, workspaceKey: workspace.relaycastApiKey,
         scope: { workspaceId: workspace.id, userId: input.callerUserId, relaycastWorkspaceId: workspace.relaycastWorkspaceId },
-        worker: { id: authenticated.id, name: authenticated.name, address: authenticated.address } })) {
-        rows = await bindingRows(deps.database, workspace.id, workspace.relaycastWorkspaceId, input.recipientAgentId, false);
-      }
+        worker: { id: authenticated.id, name: authenticated.name, address: authenticated.address } });
+      // Read again whatever settling answered: a concurrent refresh may have bound the launch meanwhile.
+      rows = await bindingRows(deps.database, workspace.id, workspace.relaycastWorkspaceId, input.recipientAgentId, false);
     }
   }
   const recipient = bindingFrom(rows);

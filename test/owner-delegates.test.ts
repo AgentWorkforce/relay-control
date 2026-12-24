@@ -6,6 +6,7 @@ import { encryptSecret } from "../src/crypto.js";
 import type { SqlExecutor } from "../src/database.js";
 import { DelegationSigner, verifyDelegationJws } from "../src/delegation/jws.js";
 import { loadPolicy, resolveStanding } from "../src/delegation/service.js";
+import { settleLaunchForWorker } from "../src/mcp/relay-spawn.js";
 import {
   actionIsValid,
   actionsCovered,
@@ -890,7 +891,7 @@ async function unpolledLaunch(env: Env, name: string, options: { userId?: string
   const row = async () => (await env.database.query<{ state: string; worker_id: string | null; worker_address: string | null;
     audit: Array<{ event: string }> }>("SELECT state, worker_id, worker_address, audit FROM relay_spawns WHERE id = $1",
   [spawnId])).rows[0]!;
-  return { ...worker, spawnId, invocationId, row };
+  return { ...worker, spawnId, invocationId, actorId: launcher.id, row };
 }
 
 test("attestation: a worker whose launcher never polled its launch is bound by its own token, and only then", async (t) => {
@@ -972,6 +973,61 @@ test("attestation: a worker whose launcher never polled its launch is bound by i
       `${synced.name}@cloud-${synced.id}`, encryptSecret(synced.token, KEYRING.active)]);
   assert.equal((await env.attest(synced, send(env, bot, synced, env.approval([prod])))).body.verdict, "delegate");
   await stays(synced);
+});
+
+test("settling a launch from its worker's proof never adds a second binding committed during verification", async (t) => {
+  const { env, bot } = await ready(t);
+  const { claim_id: claimId } = (await env.database.query<{ claim_id: string }>(
+    "SELECT claim_id FROM delegation_agent_bindings WHERE agent_id = $1", [bot.id])).rows[0]!;
+  const settle = async (worker: Awaited<ReturnType<typeof unpolledLaunch>>, during?: () => Promise<void>) => {
+    const address = `${worker.name}@cloud-${worker.id}`;
+    return settleLaunchForWorker({
+      database: env.database, workspaceKey: "rk_test",
+      scope: { workspaceId: env.workspaceId, userId: env.ownerId, relaycastWorkspaceId: "rw_primary" },
+      worker: { id: worker.id, name: worker.name, address },
+      client: {
+        getRelayInvocation: async () => ({ id: worker.invocationId, status: "completed", callerId: worker.actorId,
+          requesterAgentId: null, requesterName: null, nodeId: "node-1", name: worker.name, spawned: true, ready: true,
+          taskUnconfirmed: false, errorCode: null, errorDetailsCode: null }),
+        // Relaycast answers while another binding commits (a claim completing for the same agent).
+        getSpawnedAgent: async () => {
+          await during?.();
+          return { id: worker.id, name: worker.name, address, status: "online", kind: "agent", persona: null, lastSeen: null,
+            metadata: { fleet: { invocation_id: worker.invocationId, node_id: "node-1" } }, originNodeId: "node-1" } as never;
+        },
+      },
+    });
+  };
+
+  const raced = await unpolledLaunch(env, "raced-launch");
+  assert.equal(await settle(raced, async () => {
+    await env.database.query(
+      `INSERT INTO delegation_agent_bindings (workspace_id, relaycast_workspace_id, agent_id, agent_name, user_id, claim_id)
+       VALUES ($1, 'rw_primary', $2, $3, $4, $5)`, [env.workspaceId, raced.id, raced.name, env.ownerId, claimId]);
+  }), false);
+  const after = await raced.row();
+  assert.deepEqual([after.state, after.worker_id], ["accepted", null]);
+  // The claim stays the agent's one binding: approvals to it still resolve.
+  const bindings = (await env.database.query("SELECT 1 FROM relay_spawns WHERE worker_id = $1", [raced.id])).rows;
+  assert.deepEqual(bindings, []);
+
+  // A retirement queued while Relaycast answers (the launcher left) fences the write.
+  const retired = await unpolledLaunch(env, "retired-meanwhile");
+  assert.equal(await settle(retired, async () => {
+    await env.database.query("INSERT INTO relay_spawn_retirements (spawn_id) VALUES ($1)", [retired.spawnId]);
+  }), false);
+  assert.equal((await retired.row()).state, "accepted");
+
+  // Without the competing write, the same evidence settles it.
+  const clean = await unpolledLaunch(env, "clean-launch");
+  assert.equal(await settle(clean), true);
+  assert.equal((await clean.row()).state, "ready");
+  const prod = { class: "deploy", target: "relay:prod" };
+  assert.equal((await env.attest(clean, send(env, bot, clean, env.approval([prod])))).body.verdict, "delegate");
+  // Once that launch is queued for retirement, it no longer binds its worker.
+  await env.database.query("INSERT INTO relay_spawn_retirements (spawn_id) VALUES ($1)", [clean.spawnId]);
+  assert.deepEqual((await env.attest(clean, send(env, bot, clean, env.approval([prod])))).body,
+    { verdict: "none", reason: "not_pending" });
 });
 
 test("redeem: a not_pending refusal logs the check that refused it, never ids or tokens (relay#2479)", async (t) => {

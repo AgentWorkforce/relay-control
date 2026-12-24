@@ -142,7 +142,8 @@ step (§4.1, Khaliq's decision). Every owner action is audited.
 
 A delegate must be bound to its owner by exactly one Control record across
 `desktop_relay_identities`, `hosted_relay_participants`, `relay_spawns`
-(`ready` only; other states still count toward ambiguity), `person_identities`
+(`ready` and not queued for retirement only; other states still count toward
+ambiguity), `person_identities`
 and `delegation_agent_bindings` (a completed claim). This is Cloud's
 binding-uniqueness rule, with relay-control's own tables. Any duplicate means
 no binding. A claim is refused for an agent that already has any binding
@@ -159,8 +160,12 @@ recorded, not retiring, and with no launch already bound to the agent id. It
 uses the same evidence as the launcher's refresh, read with the workspace key:
 a completed, spawned and ready invocation whose caller is the journaled actor
 and whose node is the journaled node, plus a roster agent correlated to that
-invocation and node that is this worker. The binding is then read again under
-the uniqueness rule above. Nothing else changes: Desktop, hosted, claim and
+invocation and node that is this worker. The write happens after those reads,
+in one transaction. It holds a per-agent binding lock (claim completion takes
+the same lock), and it locks the launch row and the launcher's membership.
+Inside that transaction it re-checks that no binding appeared, the launch is
+not queued for retirement and the launcher is still a member. The binding is
+then read again under the uniqueness rule above, whatever settling answered. Nothing else changes: Desktop, hosted, claim and
 scoped spawned-actor rows are not consulted here, and other people's launches
 are never read.
 
