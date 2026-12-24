@@ -51,7 +51,7 @@ import {
 } from "./scope.js";
 import { ACTION_CLASSES } from "./scope.js";
 import { parsePushTarget } from "./push-target.js";
-import { evaluateConditions } from "./conditions.js";
+import { evaluateConditions, type PullDiagnostic } from "./conditions.js";
 import type { GithubReader } from "./github.js";
 import {
   PR_OPS_OPS, PRINCIPAL_KINDS, REQUIRED_CONDITION_TYPES, ROLES, coversNothing, decide, grantedTierO, requiredConditionsOf, sameScopes,
@@ -1214,7 +1214,7 @@ export async function expireLapsed(executor: SqlExecutor, workspaceId: string, o
 export type RefusalDetail = Record<string, string | number | boolean>;
 
 export class Refusal extends Error {
-  constructor(readonly reason: ReasonCode, readonly step?: string, readonly detail?: RefusalDetail) {
+  constructor(readonly reason: ReasonCode, readonly step?: string, readonly detail?: RefusalDetail, readonly diagnostic?: PullDiagnostic) {
     super(reason);
   }
 }
@@ -2183,7 +2183,7 @@ export type RedeemResult =
       /** The PR head the GitHub conditions were judged on, when there were any. */
       checked?: { head_sha: string } }
   | { ok: false; reason: ReasonCode; environment?: ApprovalEnvironment; target_environment?: ApprovalEnvironment;
-      unmet?: Condition[] };
+      unmet?: Condition[]; diagnostic?: PullDiagnostic };
 
 type RedeemInput = RecipientInput & {
   approvalId: string;
@@ -2276,7 +2276,7 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
     if (action!.class === "push" && parsePushTarget(action!.target)?.op !== "pr_open") refuse("condition_unavailable");
     const { github } = deps;
     const conditions = await evaluateConditions(action!, checkedConditions, github && (() => github(workspace.id)), now);
-    if (conditions.kind === "unavailable") return refuse(conditions.reason);
+    if (conditions.kind === "unavailable") throw new Refusal(conditions.reason, undefined, undefined, conditions.diagnostic);
     if (conditions.kind === "unmet") throw new ConditionUnmet(conditions.unmet);
     const checked = conditions.headSha ? { checked: { head_sha: conditions.headSha } } : {};
     if (!await memberRole(deps.database, workspace.id, input.callerUserId) ||
@@ -2345,6 +2345,7 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
   } catch (error) {
     const reason: ReasonCode = error instanceof ConditionUnmet ? "condition_unmet"
       : error instanceof Refusal ? error.reason : "unavailable";
+    const diagnostic = error instanceof Refusal ? error.diagnostic : undefined;
     const unmet = error instanceof ConditionUnmet ? error.unmet : undefined;
     if (!(error instanceof ConditionUnmet) && !(error instanceof Refusal)) logUnavailable("redeem", error,
       { workspaceId: workspace.id, approvalId: approval.id, grantId: grant?.id ?? null });
@@ -2353,14 +2354,14 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
       await recordDelegationAudit(deps.database, { workspaceId: workspace.id, event: "redeem.refused",
         actorUserId: input.callerUserId, authMethod: input.authMethod, ownerUserId: approval.owner_user_id,
         grantId: grant?.id ?? null, approvalId: approval.id, recipientAgentId: input.recipientAgentId,
-        reason, data: { action: input.action, path: "requester_self", ...(unmet ? { unmet } : {}) } })
+        reason, data: { action: input.action, path: "requester_self", ...(diagnostic ? { diagnostic } : {}), ...(unmet ? { unmet } : {}) } })
         .catch(auditError => logAuditWriteFailed("redeem", auditError, { workspaceId: workspace.id,
           approvalId: approval.id, grantId: grant?.id ?? null, event: "redeem.refused", reason }));
     }
-    logRefused("redeem", { workspaceId: workspace.id, reason, ...refusalStep(error) });
+    logRefused("redeem", { workspaceId: workspace.id, reason, ...refusalStep(error), diagnostic: diagnostic?.code });
     return { ok: false, reason, ...(verified ? { environment } : {}),
       ...(reason === "wrong_environment" ? { target_environment: input.targetEnvironment ?? issuingApprovalEnvironment() } : {}),
-      ...(unmet ? { unmet } : {}) };
+      ...(diagnostic ? { diagnostic } : {}), ...(unmet ? { unmet } : {}) };
   }
 }
 
@@ -2449,7 +2450,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
     if (action!.class === "push" && parsePushTarget(action!.target)?.op !== "pr_open") refuse("condition_unavailable");
     const { github } = deps;
     const conditions = await evaluateConditions(action!, checkedConditions, github && (() => github(workspace.id)), now);
-    if (conditions.kind === "unavailable") return refuse(conditions.reason);
+    if (conditions.kind === "unavailable") throw new Refusal(conditions.reason, undefined, undefined, conditions.diagnostic);
     if (conditions.kind === "unmet") throw new ConditionUnmet(conditions.unmet);
     const checked = conditions.headSha ? { checked: { head_sha: conditions.headSha } } : {};
     if (!await memberRole(deps.database, workspace.id, input.callerUserId)) refuse("not_pending", "recheck_membership");
@@ -2505,6 +2506,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
   } catch (error) {
     const reason: ReasonCode = error instanceof ConditionUnmet ? "condition_unmet"
       : error instanceof Refusal ? error.reason : "unavailable";
+    const diagnostic = error instanceof Refusal ? error.diagnostic : undefined;
     const unmet = error instanceof ConditionUnmet ? error.unmet : undefined;
     if (!(error instanceof ConditionUnmet) && !(error instanceof Refusal)) {
       logUnavailable("redeem", error, { workspaceId: workspace.id, approvalId: input.approvalId,
@@ -2524,13 +2526,13 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
       workspaceId: workspace.id, event: "redeem.refused", actorUserId: input.callerUserId,
       authMethod: input.authMethod, ownerUserId: context.ownerUserId ?? null, grantId: context.grantId ?? null,
       approvalId: input.approvalId, recipientAgentId: input.recipientAgentId, reason,
-      data: { action: input.action, ...(unmet ? { unmet } : {}) },
+      data: { action: input.action, ...(diagnostic ? { diagnostic } : {}), ...(unmet ? { unmet } : {}) },
     }).catch((auditError: unknown) => logAuditWriteFailed("redeem", auditError, { workspaceId: workspace.id,
       approvalId: input.approvalId, grantId: context.grantId ?? null, event: "redeem.refused", reason }));
-    logRefused("redeem", { workspaceId: workspace.id, reason, ...refusalStep(error) });
+    logRefused("redeem", { workspaceId: workspace.id, reason, ...refusalStep(error), diagnostic: diagnostic?.code });
     return { ok: false, reason, ...(reason === "wrong_environment"
       ? { environment: context.environment, target_environment: input.targetEnvironment ?? issuingApprovalEnvironment() } : {}),
-      ...(unmet ? { unmet } : {}) };
+      ...(diagnostic ? { diagnostic } : {}), ...(unmet ? { unmet } : {}) };
   }
 }
 

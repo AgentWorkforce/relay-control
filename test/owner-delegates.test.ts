@@ -1330,7 +1330,9 @@ test("conditions: not_before is checked at redeem without consuming; GitHub cond
   const gh = await env.attest(recipient, send(env, bot, recipient, env.approval([merge])));
   assert.equal(gh.body.verdict, "delegate", gh.raw);
   const ghRedeem = await env.redeem(recipient, gh.body.claims.approval_id, { class: "merge", target: merge.target });
-  assert.deepEqual(ghRedeem.body, { ok: false, reason: "github_unavailable" });
+  const { diagnostic, ...refusal } = ghRedeem.body;
+  assert.deepEqual(refusal, { ok: false, reason: "github_unavailable" });
+  assert.equal(diagnostic.code, "unavailable");
   const refused = new Set((await env.events("redeem.refused")).map(row => row.reason));
   assert.ok(refused.has("condition_unmet") && refused.has("github_unavailable"));
 

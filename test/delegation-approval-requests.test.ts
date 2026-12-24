@@ -354,9 +354,13 @@ test("an approved merge with every PR condition redeems once GitHub reports them
   const first = await approve();
   // A private repository this workspace has no connection for, then an outage: neither consumes the approval.
   github.state.privateToken = "gho_workspace";
-  assert.deepEqual(await first.viaMcp(), refused("github_no_access"));
+  const { diagnostic: pull_not_found, ...pull_not_foundResult } = await first.viaMcp();
+  assert.deepEqual(pull_not_foundResult, refused("github_no_access"));
+  assert.equal(pull_not_found.code, "pull_not_found");
   github.state.status = 503;
-  assert.deepEqual(await first.viaMcp(), refused("github_unavailable"));
+  const { diagnostic: unavailable, ...unavailableResult } = await first.viaMcp();
+  assert.deepEqual(unavailableResult, refused("github_unavailable"));
+  assert.equal(unavailable.code, "unavailable");
   github.state.status = 200;
   // The workspace's own GitHub connection reads it.
   await f.env.database.query(
