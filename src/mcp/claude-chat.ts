@@ -6,8 +6,8 @@ import { ChatEvents } from "./chatgpt-events/service.js";
 import { ChatEventsError, chatSessionHash, record } from "./chatgpt-events/protocol.js";
 import { relayService, RelayToolError } from "./relay-participants.js";
 
-import { CLAUDE_CHAT_ACTOR_TOOLS, CLAUDE_CHAT_CONNECT_TOOLS, CLAUDE_CHAT_IDENTITY_TOOLS } from "./claude-chat-protocol.js";
-export type ClaudeChatContext = { sessionHash: string | null; service: ChatEvents; chooseActor: boolean };
+import { CLAUDE_CHAT_ACTOR_TOOLS, CLAUDE_CHAT_CONNECT_TOOLS, CLAUDE_CHAT_CREATE_ACTOR_TOOLS, CLAUDE_CHAT_IDENTITY_TOOLS } from "./claude-chat-protocol.js";
+export type ClaudeChatContext = { sessionHash: string | null; service: ChatEvents; chooseActor: boolean; createActor?: boolean };
 
 /** Only composition with a verified Claude OAuth callback may call this. */
 export async function prepareClaudeChat(context: McpContext, body: unknown, headers: Headers): Promise<void> {
@@ -15,7 +15,8 @@ export async function prepareClaudeChat(context: McpContext, body: unknown, head
   const message = record(body), params = record(message.params);
   const sessionHash = chatSessionHash(params, headers, "claude-chat");
   const service = new ChatEvents(context.relay.database, context.relay.keyring, context.now);
-  context.claudeChat = { sessionHash, service, chooseActor: message.method === "tools/call" && CLAUDE_CHAT_ACTOR_TOOLS.includes(String(params.name)) };
+  context.claudeChat = { sessionHash, service, chooseActor: message.method === "tools/call" && CLAUDE_CHAT_ACTOR_TOOLS.includes(String(params.name)),
+    createActor: message.method === "tools/call" && CLAUDE_CHAT_CREATE_ACTOR_TOOLS.includes(String(params.name)) };
   console.info("[claude-chat]", JSON.stringify({ chat_context_verified: Boolean(sessionHash), native_authority: false }));
   // Identity managers act under the grant's original actor. The next ordinary
   // tool request re-resolves the selected row under the live grant lock.
@@ -48,6 +49,9 @@ export async function selectClaudeChatIdentity(context: McpContext, requestedNam
     throw new RelayToolError("A new chat identity name must have at most 64 characters. Use the connector's exact original name to reset this chat.");
   }
   const useOriginal = !identity && await chat.service.usesOriginalSession(oauth, chat.sessionHash, context.workspace.relaycastWorkspaceId);
+  if (requestedName === undefined && !identity && !useOriginal && chat.createActor === false) {
+    throw new RelayToolError("This Claude Chat has not joined Relay. Call join_relay first; reading or discovering Relay does not create a chat identity.");
+  }
   if (requestedName !== undefined || (!identity && !useOriginal)) {
     await relayService(context).nameChat(chat.sessionHash,
       requestedName ?? automaticClaudeChatName(oauth.access.grantId, chat.sessionHash), chat.service.clock(),

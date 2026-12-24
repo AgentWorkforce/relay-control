@@ -30,6 +30,16 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
     assert.equal(out.payload.error, undefined, JSON.stringify(out.payload));
     return out.result;
   };
+  for (let i = 0; i <= MAX_CHAT_NAMES; i++) {
+    const read = await call("check_relay_inbox", {}, `read-only-chat-${i}`);
+    assert.equal(read.isError, true);
+    assert.match(JSON.stringify(read), /Call join_relay first/);
+  }
+  for (const tool of ["list_relay_tasks", "list_relay_spawn_targets"]) {
+    assert.match(JSON.stringify(await call(tool, {}, "read-only-other-tools")), /Call join_relay first/);
+  }
+  assert.equal(Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count), 0,
+    "reading more than the active name limit never consumes a slot");
   const first = await call("join_relay", { description: "Claude Chat custom objective" }, "chat-one");
   assert.equal(first.isError, undefined, JSON.stringify(first));
   const a = first.structuredContent;
@@ -98,7 +108,9 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   assert.notEqual(firstSender, DEFAULT_AGENT);
   assert.ok([...f.world.messages.values()].some(message => message.text === "first send before joining" && message.agent_name === firstSender));
   const inboxFirst = await call("check_relay_inbox", {}, "chat-inbox-first");
-  assert.equal(inboxFirst.isError, undefined, JSON.stringify(inboxFirst));
+  assert.equal(inboxFirst.isError, true, JSON.stringify(inboxFirst));
+  assert.match(JSON.stringify(inboxFirst), /Call join_relay first/);
+  assert.equal((await call("join_relay", {}, "chat-inbox-first")).isError, undefined);
   const inboxName = (await call("relay_status", {}, "chat-inbox-first")).structuredContent.name;
   assert.match(inboxName, /^claude-chat-[a-f0-9]{16}$/);
   f.world.addAgent("reply-peer");
@@ -141,7 +153,7 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   assert.equal((await call("join_relay", {})).structuredContent.name, DEFAULT_AGENT);
   const legacy = f.world.sendAs("reply-peer", DEFAULT_AGENT, "existing connector conversation");
   const legacyFirstRead = await call("check_relay_inbox", {}, "legacy-chat");
-  assert.equal(legacyFirstRead.isError, undefined, JSON.stringify(legacyFirstRead));
+  assert.equal(legacyFirstRead.isError, true, JSON.stringify(legacyFirstRead));
   assert.ok(!JSON.stringify(legacyFirstRead).includes("existing connector conversation"));
   assert.equal((await call("list_relay_identities", {}, "legacy-chat")).structuredContent.original_agent, DEFAULT_AGENT);
   assert.equal((await call("use_relay_identity", { name: DEFAULT_AGENT }, "legacy-chat")).isError, undefined);

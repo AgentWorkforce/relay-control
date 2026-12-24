@@ -1,5 +1,5 @@
 import { selectClaudeChatIdentity } from "./claude-chat.js";
-import { CLAUDE_CHAT_ACTOR_TOOLS } from "./claude-chat-protocol.js";
+import { CLAUDE_CHAT_CREATE_ACTOR_TOOLS } from "./claude-chat-protocol.js";
 import { inboxKeySchema, questionIdSchema, questionInputSchema, severitySchema } from "../human-inbox/questions.js";
 import { escalationInputSchema, RESOLUTION_REASONS, taskLineageSchema } from "../human-inbox/task-ledger.js";
 import { randomUUID } from "node:crypto";
@@ -64,7 +64,7 @@ function managedChatServer(server: McpServer, context: McpContext): McpServer {
   if (context.claudeChat) {
     const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
     return { registerTool: (name: string, config: { annotations?: Record<string, unknown> }, ...rest: unknown[]) =>
-      register(name, CLAUDE_CHAT_ACTOR_TOOLS.includes(name)
+      register(name, CLAUDE_CHAT_CREATE_ACTOR_TOOLS.includes(name)
         ? { ...config, annotations: { ...config.annotations, readOnlyHint: false } } : config, ...rest) } as unknown as McpServer;
   }
   if (context.oauth || !(context.desktopCall.required || context.desktopCall.provider !== undefined)) return server;
