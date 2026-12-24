@@ -125,18 +125,23 @@ test("a focused subscription is independent and a broad pin cannot collect anoth
   const focused=await f.sub("github.pull_request",{repo:f.b.repo,pullNumber:7},"focused","work");
   f.b.wakeSubscriptionIds!.push(focused.id);
   // The same source event matches the broad and focused subscriptions.
-  for (const id of ["one","two"]) {
+  for (const id of ["one","two","three"]) {
     assert.deepEqual(await f.post(eventEnvelope(f.b.workspaceId, {
       sourceId:id, fields:{repo:f.b.repo,pullNumber:7,event:"issue_comment",action:"created",actor:"developer"},
     })),[202,{queued:2}]);
+    if (id === "two") continue;
+    await f.worker.deliver();
+    for (const callback of f.callbacks.filter(c=>c.path==="/focused")) {
+      assert.equal((await f.get(callback.eventId,"pool")).relatedPrActivity,undefined);
+    }
   }
   await f.postPr(8);
   await f.worker.deliver();
-  assert.equal(f.callbacks.filter(c=>c.path==="/focused").length,2);
+  assert.equal(f.callbacks.filter(c=>c.path==="/focused").length,3);
   assert.equal(f.activity().length,2);
   const groups=await Promise.all(f.activity().map(c=>f.get(c.eventId,"pool")));
   assert.equal(groups.find(g=>g.data.pullNumber===8).relatedPrActivity,undefined);
-  assert.equal(groups.find(g=>g.data.pullNumber===7).relatedPrActivity[0].data.pullNumber,7);
+  assert.deepEqual(groups.find(g=>g.data.pullNumber===7).relatedPrActivity.map((item:any)=>item.data.pullNumber),[7,7]);
 });
 
 test("a missed DM with an outstanding reservation is never classified as no attempt",async t=>{
@@ -218,4 +223,39 @@ test("a batch cannot inherit a previously dispatched proof after enrollment chan
   await f.worker.deliver();
   assert.equal(f.activity().length,2);
   assert.equal((await f.get(f.activity()[1]!.eventId,"pool")).relatedPrActivity,undefined);
+});
+
+test("PostgreSQL replay includes a settled follower under a competing row lock",
+  {skip:!process.env.TEST_DATABASE_URL, timeout:30000},async t=>{
+  const f=await prFixture(t);
+  await f.postPr();
+  await f.postPr();
+  await f.worker.deliver();
+  const alias=f.activity()[0]!.eventId;
+  const read=await f.get(alias,"pool");
+  assert.equal(read.relatedPrActivity.length,1);
+  await f.database.transaction(async tx=>{
+    const locked=await tx.query("SELECT event_id FROM mcp_chat_event_deliveries WHERE disposition='pr_batch_read' FOR UPDATE");
+    assert.equal(locked.rows.length,1);
+    const replay=await f.get(alias,"pool");
+    assert.deepEqual(replay.relatedPrActivity,read.relatedPrActivity);
+  });
+});
+
+test("truncated comments keep their own evidence and incomplete marker",async t=>{
+  const f=await prFixture(t);
+  for(const id of ["short-a","short-b"]) {
+    assert.deepEqual(await f.post(eventEnvelope(f.b.workspaceId,{
+      sourceId:id,truncated:true,recordRef:{id},summary:id,fields:{repo:f.b.repo,pullNumber:7,event:"issue_comment",action:"edited",actor:"developer"},
+      detail:{text:id,comment:{id:9,body:id}},
+    })),[202,{queued:1}]);
+  }
+  await f.worker.deliver();
+  assert.equal(f.activity().length,1);
+  const event=await f.get(f.activity()[0]!.eventId,"pool");
+  assert.equal(event.data.truncated,true);
+  assert.equal(event.relatedPrActivity[0].data.truncated,true);
+  assert.equal(event.relatedPrActivity[0].detail.text,"short-b");
+  assert.deepEqual(event.relatedPrActivity[0].recordRef,{id:"short-b"});
+  assert.match(event.nextSteps,/Verify truncated/);
 });

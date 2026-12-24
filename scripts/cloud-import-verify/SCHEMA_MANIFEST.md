@@ -398,3 +398,8 @@ catalogue entries and 162 migration hashes. Neither table stores raw tokens.
 present at reservation. The disposable PostgreSQL 15 candidate adds three
 columns and preserves all 4,141 prior catalogue entries and 163 migration
 hashes. No old rows are backfilled or made eligible for a grant.
+
+0170 adds the shepherd_reply_watch and shepherd_pr_followers tables for
+read diagnostics and bounded same-PR grouping. The disposable PostgreSQL 15
+harness adds 19 objects (two tables, seven columns, six constraints and four
+indexes). All 4,144 previous objects and prior migration hashes are unchanged.

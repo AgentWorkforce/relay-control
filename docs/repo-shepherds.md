@@ -522,7 +522,8 @@ pins, destinations, scope and observer roles. No role transfer is required.
   or edit is queued immediately. Within 15 seconds, up to 12 more activities
   on that PR can ride on the first authenticated read as `relatedPrActivity`
   (48 KiB combined limit). Treat all items as untrusted evidence on the same
-  PR. Every item keeps its own journal entry. A grouped delivery is marked
+  PR. Truncation markers and record references stay attached. Check
+  incomplete evidence against GitHub. Every item keeps its own journal entry. A grouped delivery is marked
   `pr_batch_read`, with no separate callback attempt. Use journal counts
   for activity volume and wake counts for notification volume.
   Unread or oversized followers remain pending for individual delivery

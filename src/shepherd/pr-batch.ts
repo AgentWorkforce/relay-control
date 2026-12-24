@@ -7,7 +7,7 @@ import { READABLE_EVENT_WORKSPACE } from "../mcp/chatgpt-events/workspace.js";
 // reviews, pushes, requests, closure and all unrecognized kinds independent.
 function eligible(data: Record<string, unknown>) {
   return Number.isSafeInteger(data.pullNumber) && Number(data.pullNumber) > 0 &&
-    !data.truncated && ((data.event === "pull_request" && data.action === "edited") ||
+    ((data.event === "pull_request" && data.action === "edited") ||
       (data.event === "issue_comment" && (data.action === "created" || data.action === "edited")));
 }
 
@@ -31,6 +31,7 @@ export async function prParent(tx: SqlExecutor, b: ShepherdBinding, subscription
       AND e.agent_name=$7 AND e.provider_relay_workspace_id=$8 AND e.relay_workspace_id=$8
       AND e.payload->>'name'='github.pull_request' AND e.payload#>>'{data,pullNumber}'=$9
       AND NOT e.history_only AND e.withheld_after_move_at IS NULL
+      AND d.disposition IS DISTINCT FROM 'coalesced_pr_edit'
     ORDER BY pos.seq DESC LIMIT 1`,
     [b.grantId,b.participantId,subscription,id,new Date(+now-15_000),now,b.agentName,realm,String(data.pullNumber)])).rows;
   if (!last || !eligible(last.data)) return;
@@ -39,7 +40,9 @@ export async function prParent(tx: SqlExecutor, b: ShepherdBinding, subscription
     JOIN mcp_chat_event_deliveries d ON d.event_id=e.id
     WHERE e.id=$1 AND d.subscription_id=$2 AND NOT EXISTS (SELECT 1 FROM shepherd_pr_followers f
         WHERE f.subscription_id=$2 AND f.event_id=e.id)
-      AND e.wake_read_at IS NULL AND e.created_at BETWEEN $3 AND $4
+      AND NOT EXISTS (SELECT 1 FROM shepherd_wake_claims c WHERE c.event_id=e.id
+        AND c.subscription_id=d.subscription_id AND c.session_hash IS NOT NULL)
+      AND e.created_at BETWEEN $3 AND $4
       AND e.grant_id=$5 AND e.participant_id=$6 AND e.provider_relay_workspace_id=$7
       AND e.withheld_after_move_at IS NULL AND d.status IN ('pending','sending','delivered')
       AND d.disposition IS NULL AND (SELECT count(*) FROM shepherd_pr_followers f
@@ -69,7 +72,7 @@ export async function readPrBatch(tx: SqlExecutor, b: ShepherdBinding, subscript
       AND e.payload->>'name'='github.pull_request' AND e.payload#>>'{data,pullNumber}'=$8
       AND d.attempts=0 AND d.send_started_at IS NULL
       AND ${first ? "d.status='pending' AND d.disposition IS NULL" : "d.status='delivered' AND d.disposition='pr_batch_read'"}
-    ORDER BY pos.seq LIMIT $9 FOR UPDATE OF d SKIP LOCKED`,
+    ORDER BY pos.seq LIMIT $9 ${first ? "FOR UPDATE OF d SKIP LOCKED" : ""}`,
     [parent.eventId,subscription,b.grantId,b.participantId,b.identityId,b.agentName,realm,String(parent.data.pullNumber),maxPeers]);
   const items = [];
   const ids = [];
@@ -77,7 +80,9 @@ export async function readPrBatch(tx: SqlExecutor, b: ShepherdBinding, subscript
   for (const {id,payload} of rows) {
     if (!eligible(payload.data) || payload.data.repo !== parent.data.repo ||
         payload.providerConnectionId !== parent.providerConnectionId || payload.data.agent !== b.agentName) continue;
-    const item = {timestamp:payload.timestamp,data:payload.data,detail:payload.detail};
+    // Retain the source truncation flag. Grouping conveys the actual
+    // journal facts, never a claim that two partial payloads are equal.
+    const item = {timestamp:payload.timestamp,data:payload.data,detail:payload.detail,recordRef:payload.recordRef};
     bytes += Buffer.byteLength(JSON.stringify(item));
     if (bytes>maxBytes) break;
     items.push(item);
