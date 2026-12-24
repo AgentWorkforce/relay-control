@@ -1,3 +1,4 @@
+import { signalApprovalDecision } from "../delegation/approval-decision-wake.js";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { approvalEnvironment } from "../delegation/scope.js";
 import { questionDigestShape, questionShapeView, resolveSelection, selectionDigest, selectionView, type ChoiceSelection } from "./choices.js";
@@ -341,6 +342,8 @@ export class OwnerInbox {
       return this.view(row, owner, actor, now);
     });
     if (result instanceof InboxError) throw result;
+    // An approval decided here tells its requester and subscribers, as a dashboard decision does.
+    if (id.startsWith("apq_")) signalApprovalDecision();
     return result;
   }
   async cancel(owner: InboxOwner, id: string, actor: InboxActor) {

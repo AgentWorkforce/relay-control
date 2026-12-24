@@ -339,7 +339,7 @@ The payload never carries the answer text, the question, the actions, `approval_
 
 **Alignment with cloud#7111 and PER-49.**
 
-- **cloud#7111.** `notifyApprovalDecision` (Relaycast `owner-approval-decisions`, `delegation_approval_decision_notices`, `notify_agents`) stays the way the *requester and subscribed agents are woken*. This bus does not send Relay DMs, so a decision never produces a duplicate DM. Once #7111 lands, Cloud's create path adds a linked approval's registered `orchestrator_id` to `notify_agents` to wake it, and the ledger still gets the durable event here. relay-control has no #7111 twin, and none is added by this stack.
+- **cloud#7111.** `notifyApprovalDecision` (Relaycast `owner-approval-decisions`, `delegation_approval_decision_notices`, `notify_agents`) stays the way the *requester and subscribed agents are woken*. This bus does not send Relay DMs, so a decision never produces a duplicate DM. Once #7111 lands, Cloud's create path adds a linked approval's registered `orchestrator_id` to `notify_agents` to wake it, and the ledger still gets the durable event here. relay-control's twin is `src/delegation/approval-decision-notice.ts` (migration 0174): the same Relaycast route and per-recipient keys, sent by a notifier that also expires due requests. It is not part of this stack.
 - **PER-49.** The `approval_request.created` webhook design composes in three ways:
   - `human_inbox_event_subscriptions` (PER-49) rows deliver through these same `human_inbox_event_deliveries` rows with `subscriber_kind='subscription'`.
   - A push dispatcher reuses the lease and fence columns.

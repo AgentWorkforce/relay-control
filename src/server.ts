@@ -64,6 +64,7 @@ import {
   emitStopping,
 } from "./analytics/lifecycle.js";
 import { createDelegationRetention } from "./delegation/retention.js";
+import { createApprovalDecisionNotifier } from "./delegation/approval-decision-notice.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { sessionAccessConfigured } from "./sessions/access.js";
 import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
@@ -262,6 +263,13 @@ const delegationRetention = createDelegationRetention({
     internalSecret: identityConfig.relaycastInternalSecret }),
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
+// Owner approval requests: expire due ones and wake each requester and subscriber when one is decided or expires.
+const approvalDecisionNotifier = createApprovalDecisionNotifier({
+  database: store.database,
+  relaycastUrl: config.relaycastUrl,
+  internalSecret: identityConfig.relaycastInternalSecret,
+  relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
+});
 const providerCleanupAbort=new AbortController();
 let directoryRenewalTimer: ReturnType<typeof setInterval> | null = null;
 let connectExpiryTimer: ReturnType<typeof setInterval> | null = null;
@@ -388,6 +396,7 @@ async function start(): Promise<void> {
   replicasSync?.start();
   eventsShimSweeper?.start();
   delegationRetention.start();
+  approvalDecisionNotifier.start();
   if(mcpOAuthActive(config)) {
     console.log("[selfhost-api] hosted MCP OAuth active", mcpOAuthActiveNotice());
     mcpOAuthTeardown.start();
@@ -580,6 +589,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await replicasSync?.stop();
   await eventsShimSweeper?.stop();
   delegationRetention.stop();
+  await approvalDecisionNotifier.stop();
   await mcpOAuthTeardown.stop();
   await launchRetirement.stop();
   await grokRoutines.stop();
