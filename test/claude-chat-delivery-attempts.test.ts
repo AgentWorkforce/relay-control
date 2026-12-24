@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { deliveryFixture, verifyDeliveryAttempts } from "./claude-chat-delivery-attempts.fixture.js";
+import { deliveryFixture, verifyDeliveryAttempts, verifyDeliveryRebinding } from "./claude-chat-delivery-attempts.fixture.js";
 
 test("Claude delivery claim takeover stops at dispatch and survives an uncertain Desktop restart", t => verifyDeliveryAttempts(t));
+test("Claude delivery receipts survive association changes without repeating dispatch", t => verifyDeliveryRebinding(t));
 
 test("Claude delivery attempts bind the personal scope, immutable Relay actor and exact native destination", async t => {
   const f = await deliveryFixture(t);
@@ -17,7 +18,7 @@ test("Claude delivery attempts bind the personal scope, immutable Relay actor an
   for (const changed of [{ nativeOrganizationId: randomUUID() }, { nativeSessionId: "cse_01AnotherNativeChat" }]) {
     assert.equal(await f.store.claim({ ...f.scope, ...changed }, "desktop-b"), null);
     assert.equal(await f.store.begin({ ...f.scope, ...changed }, "desktop-a", claim.attemptId), false);
-    assert.equal(await f.store.status({ ...f.scope, ...changed }), null);
+    assert.equal((await f.store.status({ ...f.scope, ...changed }))?.state, "claimed", "authorized current routes can see the earlier receipt fence");
   }
   await assert.rejects(f.store.claim({ ...f.scope, nativeSessionId: "local-claude-code-uuid" }, "desktop-a"));
   await assert.rejects(f.store.claim({ ...f.scope, messageId: "not-a-message-id" }, "desktop-a"));

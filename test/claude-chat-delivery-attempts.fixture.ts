@@ -48,3 +48,26 @@ export async function verifyDeliveryAttempts(t: test.TestContext, postgresUrl?: 
   assert.equal(await restarted.claim(f.scope, source), null);
   assert.equal((await restarted.status(f.scope))?.state, "delivered");
 }
+
+export async function verifyDeliveryRebinding(t: test.TestContext, postgresUrl?: string) {
+  const f = await deliveryFixture(t, postgresUrl);
+  const rebound = { ...f.scope, associationId: randomUUID(), nativeOrganizationId: randomUUID(), nativeSessionId: "cse_01ReboundNativeChat" };
+  const first = await f.store.claim(f.scope, "old-desktop");
+  assert.ok(first);
+  assert.equal(await f.store.claim(rebound, "new-desktop"), null, "an unexpired claim remains fenced across route changes");
+  f.advance(30_001);
+  const next = await f.store.claim(rebound, "new-desktop");
+  assert.ok(next, "an expired undispatched claim follows the current authorized association");
+  assert.notEqual(next.attemptId, first.attemptId);
+  assert.equal(await f.store.begin(f.scope, "old-desktop", first.attemptId), false);
+  assert.equal(await f.store.begin(f.scope, "new-desktop", next.attemptId), false, "the old native destination cannot begin the new claim");
+  assert.equal(await f.store.begin(rebound, "new-desktop", next.attemptId), true);
+  const third = { ...rebound, associationId: randomUUID() };
+  f.advance(120_001);
+  assert.equal((await f.store.status(third))?.state, "uncertain", "a later association sees a possibly dispatched receipt");
+  assert.equal(await f.store.claim(third, "third-desktop"), null);
+  assert.equal(await f.store.settle(third, "new-desktop", next.attemptId, "delivered"), false, "a new association cannot settle an older dispatch");
+  assert.equal(await f.store.settle(rebound, "new-desktop", next.attemptId, "delivered"), true);
+  assert.equal((await f.store.status(third))?.state, "delivered", "durable success remains visible for lost-ack recovery");
+  assert.equal(await f.store.claim(third, "third-desktop"), null, "a completed message is never reinjected after relinking");
+}

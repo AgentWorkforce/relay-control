@@ -77,3 +77,33 @@ test("unlink and delegated Desktop credentials cannot turn a delivery associatio
   await f.database.query("UPDATE token_sessions SET non_personal_sign_in=true WHERE id=$1", [personal.sessionId]);
   assert.equal((await request("DELETE")).status, 403);
 });
+
+test("relink recovers a lost delivered acknowledgement without granting another dispatch", async t => {
+  const f = await routesFixture(t);
+  const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
+  const path = `/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes`;
+  const request = async (method: string, suffix: string, body?: unknown) => {
+    const response = await fetch(f.base + path + suffix, { method, headers: { authorization: `Bearer ${personal.accessToken}`, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: response.status, body: await response.json() };
+  };
+  const route = await f.routes.bind(f.owner, f.native);
+  const msg = await f.dm("claude-delivery-test", "ack recovery across a route generation");
+  const prefix = `/${route.id}/deliveries/${msg.message.id}`;
+  const a = await request("POST", prefix + "/claim", { source_id: "desktop-a" });
+  const attempt = { source_id: "desktop-a", attempt_id: a.body.claim.attemptId };
+  assert.equal((await request("POST", prefix + "/begin", attempt)).body.dispatch, true);
+  const pending = f.world.pending("claude-delivery-test");
+  f.world.failNext("POST", `/v1/deliveries/${pending[0]!.id}/ack`, 503, { code: "internal_error" });
+  assert.notEqual((await request("POST", prefix + "/settle", { ...attempt, outcome: "delivered" })).status, 200);
+  assert.equal(f.world.pending("claude-delivery-test").length, 1);
+  assert.equal((await request("DELETE", `/${route.id}`)).status, 200);
+  const rebound = await f.routes.bind(f.owner, f.native);
+  assert.notEqual(rebound.id, route.id);
+  const recovered = await request("POST", `/${rebound.id}/deliveries/${msg.message.id}/claim`, { source_id: "desktop-b" });
+  assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
+  assert.equal(recovered.body.claim, null);
+  assert.equal(recovered.body.existing_state, "delivered");
+  assert.equal(f.world.pending("claude-delivery-test").length, 0);
+  assert.equal((await request("POST", prefix + "/begin", attempt)).status, 403);
+});

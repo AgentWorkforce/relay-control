@@ -411,3 +411,9 @@ additive; the new table starts empty.
 PostgreSQL 15 harness adds nine objects (one table, four columns, two
 constraints and two indexes). All 4,157 previous objects and 165 migration
 hashes are unchanged.
+
+0176 adds person-selected Claude Chat delivery routes and durable dispatch
+receipts. The disposable PostgreSQL 15 harness adds 60 catalogue objects:
+two tables, 27 columns, 18 constraints, seven indexes, five invalidation
+triggers and one function. All 4,166 prior definitions and 166 migration
+hashes are unchanged. The new tables start empty and grant no sender authority.

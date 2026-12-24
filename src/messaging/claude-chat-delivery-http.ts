@@ -1,12 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { decryptSecret, hashSecret, type EncryptionKeyring } from "../crypto.js";
+import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../crypto.js";
 import type { Database } from "../database.js";
 import type { Principal } from "../store.js";
 import { ClaudeChatDeliveryAttempts } from "./claude-chat-delivery-attempts.js";
 import { ClaudeChatRoutes, claudeRouteScope, type ClaudeChatRoute } from "./claude-chat-routes.js";
 import { MessagingHttpError } from "./http.js";
-import { createRelaycastClient, type HostedDelivery } from "./relaycast.js";
+import { createRelaycastClient, RelaycastCallError, type HostedDelivery } from "./relaycast.js";
+import { enrolHostedAtGate, freshAtGate } from "../mcp/hosted-gate.js";
 
 type Access = { principal: Principal; workspace: { id: string } };
 const source = z.string().min(1).max(200);
@@ -81,15 +82,53 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
   }
   if (deliveriesPath ? method !== "GET" : method !== "POST") throw new MessagingHttpError(405, "method_not_allowed", deliveriesPath ? "Use GET." : "Use POST.");
   const route = await routes.read(owner, routeId);
-  const client = createRelaycastClient({ internalOrigin: deps.relaygatePublicUrl ?? deps.relaycastUrl, fetchImpl: deps.fetchImpl });
+  const upstream = createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl });
+  const gate = deps.relaygatePublicUrl ? createRelaycastClient({ internalOrigin: deps.relaygatePublicUrl, fetchImpl: deps.fetchImpl }) : null;
   const credential = async (r: ClaudeChatRoute) => {
-    const row = (await deps.database.query<{ token_ciphertext: string }>(`SELECT token_ciphertext FROM hosted_relay_participants
-      WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND chat_grant_id=$4 AND relaycast_workspace_id=$5 AND agent_remote_id=$6`,
+    const row = (await deps.database.query<{ token_ciphertext: string; relaygate_agent_id: string | null; agent_name: string;
+      organization_id: string; relaycast_api_key_ciphertext: string; admitted_clients: string[] }>(`SELECT p.token_ciphertext,p.relaygate_agent_id,p.agent_name,
+      w.organization_id,w.relaycast_api_key_ciphertext,p.admitted_clients FROM hosted_relay_participants p JOIN workspaces w ON w.id=p.workspace_id
+      WHERE p.id=$1 AND p.user_id=$2 AND p.workspace_id=$3 AND p.chat_grant_id=$4 AND p.relaycast_workspace_id=$5 AND p.agent_remote_id=$6`,
     [r.participant_id, owner.userId, owner.workspaceId, r.grant_id, r.relay_workspace_id, r.relay_agent_id])).rows[0];
     if (!row) throw new MessagingHttpError(403, "claude_route_unavailable", "This Claude Chat delivery route is unavailable.");
-    return decryptSecret(row.token_ciphertext, deps.keyring);
+    const unavailable = () => new MessagingHttpError(403, "claude_route_unavailable", "This Claude Chat delivery identity is unavailable. Reconnect it before retrying.");
+    const oldToken = decryptSecret(row.token_ciphertext, deps.keyring);
+    if (!row.relaygate_agent_id) return { client: upstream, token: oldToken };
+    if (!gate) throw unavailable(); // Never send an rg_ credential to Relaycast.
+    let expired = false;
+    try {
+      const who = await gate.whoami(oldToken, AbortSignal.timeout(10_000));
+      if (who.agentId !== row.relaygate_agent_id || (who.userId !== null && who.userId !== owner.userId)) throw unavailable();
+      const remote = await gate.authenticatedAgent(oldToken, AbortSignal.timeout(10_000));
+      if (remote.id !== r.relay_agent_id || remote.name !== row.agent_name || remote.status === "released") throw unavailable();
+      if (row.admitted_clients.includes("mcp")) return { client: gate, token: oldToken };
+    } catch (error) {
+      if (!(error instanceof RelaycastCallError) || error.status !== 401) throw error;
+      expired = true;
+    }
+    // The established hosted enrolment path renews the same immutable actor;
+    // Claude Chat retains the generic MCP policy ceiling. No transaction is
+    // open during gate introspection/registration.
+    await routes.read(owner, routeId);
+    const remote = await upstream.getRosterAgent(decryptSecret(row.relaycast_api_key_ciphertext, deps.keyring), row.agent_name);
+    if (!remote || remote.id !== r.relay_agent_id || remote.status === "released") throw unavailable();
+    const enrolled = await enrolHostedAtGate({ database: deps.database, gate }, { workspaceId: owner.workspaceId,
+      organizationId: row.organization_id, userId: owner.userId, agentName: row.agent_name, client: "mcp" });
+    if (enrolled.relaycastAgentId !== r.relay_agent_id) {
+      if (freshAtGate(enrolled)) await gate.releaseOwnAgent(enrolled.token).catch(() => {});
+      throw unavailable();
+    }
+    const updated = await deps.database.transaction(async tx => {
+      await routes.authorize(tx, claudeRouteScope(r, "1"));
+      return tx.query(`UPDATE hosted_relay_participants SET token_ciphertext=$2,relaygate_agent_id=$3,admitted_clients=$4,updated_at=now()
+        WHERE id=$1 AND token_ciphertext=$5 AND relaygate_agent_id=$6 AND agent_remote_id=$7 AND chat_grant_id=$8 RETURNING id`,
+      [r.participant_id, encryptSecret(enrolled.token, deps.keyring.active), enrolled.relaygateAgentId,
+        expired ? ["mcp"] : [...new Set([...row.admitted_clients, "mcp"])], row.token_ciphertext, row.relaygate_agent_id, r.relay_agent_id, r.grant_id]);
+    });
+    if (!updated.rows.length) throw unavailable();
+    return { client: gate, token: enrolled.token };
   };
-  const token = await credential(route);
+  const { client, token } = await credential(route);
   const pending = async (): Promise<HostedDelivery[]> => {
     const messages = await client.readHostedInbox(token, AbortSignal.timeout(10_000));
     await routes.read(owner, routeId); // Recheck after the upstream read, before returning content.

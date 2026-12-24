@@ -23,9 +23,9 @@ type AttemptRow = Record<string, unknown> & {
 };
 export type ClaudeDeliveryAttempt = { attemptId: string; state: ClaudeDeliveryState; expiresAt: Date };
 
-const KEY = `user_id=$1 AND workspace_id=$2 AND grant_id=$3 AND participant_id=$4
-  AND relay_workspace_id=$5 AND relay_agent_id=$6 AND message_id=$7
-  AND native_organization_id=$8 AND native_session_id=$9 AND association_id=$10`;
+const RECEIPT_KEY = `user_id=$1 AND workspace_id=$2 AND grant_id=$3 AND participant_id=$4
+  AND relay_workspace_id=$5 AND relay_agent_id=$6 AND message_id=$7`;
+const KEY = `${RECEIPT_KEY} AND native_organization_id=$8 AND native_session_id=$9 AND association_id=$10`;
 const fields = (scope: ClaudeDeliveryScope): unknown[] => [scope.userId, scope.workspaceId, scope.grantId,
   scope.participantId, scope.relayWorkspaceId, scope.relayAgentId, scope.messageId,
   scope.nativeOrganizationId, scope.nativeSessionId, scope.associationId];
@@ -82,8 +82,9 @@ export class ClaudeChatDeliveryAttempts {
       // Only an undispatched claim can be taken over. A dead Desktop after
       // begin() leaves an uncertain outcome, never a retryable lease.
       const reclaimed = (await tx.query<AttemptRow>(`UPDATE claude_chat_delivery_attempts
-        SET desktop_source_id=$11,attempt_id=$12,lease_expires_at=$13,updated_at=$14
-        WHERE ${KEY} AND state='claimed' AND lease_expires_at <= $14 RETURNING *`,
+        SET desktop_source_id=$11,attempt_id=$12,lease_expires_at=$13,updated_at=$14,
+          native_organization_id=$8,native_session_id=$9,association_id=$10
+        WHERE ${RECEIPT_KEY} AND state='claimed' AND lease_expires_at <= $14 RETURNING *`,
       [...fields(scope), source, attempt, expires, now])).rows[0];
       return reclaimed ? publicAttempt(reclaimed) : null;
     });
@@ -109,9 +110,9 @@ export class ClaudeChatDeliveryAttempts {
 
   async status(scope: ClaudeDeliveryScope): Promise<ClaudeDeliveryAttempt | null> {
     return this.withScope(scope, async (tx, now) => {
-      await tx.query(`UPDATE claude_chat_delivery_attempts SET state='uncertain',updated_at=$11
-        WHERE ${KEY} AND state='dispatching' AND lease_expires_at <= $11`, [...fields(scope), now]);
-      const row = (await tx.query<AttemptRow>(`SELECT * FROM claude_chat_delivery_attempts WHERE ${KEY}`, fields(scope))).rows[0];
+      await tx.query(`UPDATE claude_chat_delivery_attempts SET state='uncertain',updated_at=$8
+        WHERE ${RECEIPT_KEY} AND state='dispatching' AND lease_expires_at <= $8`, [...fields(scope).slice(0, 7), now]);
+      const row = (await tx.query<AttemptRow>(`SELECT * FROM claude_chat_delivery_attempts WHERE ${RECEIPT_KEY}`, fields(scope).slice(0, 7))).rows[0];
       return row ? publicAttempt(row) : null;
     });
   }
