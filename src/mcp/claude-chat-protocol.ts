@@ -1,8 +1,8 @@
-/** Ordinary Claude Chat tool names. Keep this module free of imports. */
+import { CONNECT_TOOLS } from "./connect-tool-names.js";
+/** Ordinary Claude Chat tool names. Import leaf constants only. */
 export const CLAUDE_CHAT_IDENTITY_TOOLS = ["use_relay_identity", "list_relay_identities", "release_relay_identity"] as const;
 /** Connect has its own seat authority; never replace its approved connector actor. */
-export const CLAUDE_CHAT_CONNECT_TOOLS: readonly string[] = ["create_connect", "join_connect", "connect_send", "connect_inbox", "connect_status",
-  "extend_connect", "create_connect_observer", "list_connect_observers", "revoke_connect_observer", "end_connect"];
+export const CLAUDE_CHAT_CONNECT_TOOLS: readonly string[] = CONNECT_TOOLS;
 /** Choose once before any tool whose result or side effect belongs to the caller's inbox. */
 export const CLAUDE_CHAT_ACTOR_TOOLS: readonly string[] = [
   "relay_status", "send_relay_message", "get_relay_message_status", "read_relay_conversation", "check_relay_inbox", "set_relay_agent_card",

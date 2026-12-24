@@ -7,6 +7,20 @@ const callback = "https://claude.ai/api/mcp/auth_callback";
 const params = { _meta: { "com.anthropic/session": "claude-session-fixture" } };
 const expected = "c3c579495cb70d95c829df3e01639320565306a2de5ae3524a33485fff75c59a";
 
+test("every advertised Connect operation keeps the original connector authority", async () => {
+  const { CONNECT_TOOLS } = await import("../src/mcp/connect-tool-names.js");
+  const { prepareClaudeChat } = await import("../src/mcp/claude-chat.js");
+  for (const name of CONNECT_TOOLS) {
+    const context = { oauth: { access: { agentName: "original", agentRemoteId: "original-id" } }, relay: {
+      database: { transaction: async () => { throw new Error("Connect must not resolve a chat actor"); } },
+      keyring: { active: { id: "test", key: Buffer.alloc(32, 1) } },
+    } } as unknown as import("../src/mcp/context.js").McpContext;
+    await prepareClaudeChat(context, { method: "tools/call", params: { name, _meta: params._meta } }, new Headers());
+    assert.equal(context.oauth!.access.agentName, "original", name);
+    assert.equal(context.oauth!.chatIdentity, undefined, name);
+  }
+});
+
 test("Claude host context uses a separate stable hash namespace without transport fallback", () => {
   assert.equal(chatSessionHash(params, new Headers(), "claude-chat"), expected);
   assert.equal(chatSessionHash(params, new Headers({ "mcp-session-id": "reconnected" }), "claude-chat"), expected);

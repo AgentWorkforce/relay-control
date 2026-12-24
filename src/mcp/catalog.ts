@@ -1,3 +1,4 @@
+import { CONNECT_TOOLS } from "./connect-tool-names.js";
 import { CLAUDE_CHAT_IDENTITY_TOOLS } from "./claude-chat-protocol.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
@@ -79,7 +80,7 @@ const EVENT_TOOLS = ["get_event", "get_recent_events", "relay_events_status", "a
   "use_relay_identity", "list_relay_identities", "release_relay_identity"] as const;
 const INBOX_APP_TOOLS = ["relay_inbox", "relay_inbox_tab", "relay_inbox_refresh", "relay_inbox_conversation"] as const;
 const EVENTS_SETTINGS_TOOLS = ["settings.read", "settings.update"] as const;
-const CONNECT_TOOLS = ["create_connect", "join_connect", "recover_connect", "connect_send", "connect_inbox", "connect_status", "leave_connect", "remove_connect_guest", "extend_connect", "connect_opt_out", "end_connect"] as const;
+
 export const OWNER_INBOX_REVIEW_TOOLS = ["list_owner_requests", "get_owner_request", "approve_owner_request", "deny_owner_request", "answer_owner_question"] as const;
 export const CAPABILITY_DISCOVERY_TOOL = "describe_capabilities";
 /** A Claude Code on the web session approving its own device sign-in (Cloud #6898/#6902). */
