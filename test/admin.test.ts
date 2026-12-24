@@ -5,6 +5,9 @@ import test from "node:test";
 import { parse as parseYaml } from "yaml";
 import { createApp } from "../src/app.js";
 import { createAdminModule } from "../src/admin/routes.js";
+import { publishWorkspaceDirectory } from "../src/sessions/group-share.js";
+import { renewWorkspaceDirectories } from "../src/sessions/directory-renewal.js";
+import type { WorkspaceDirectory } from "../src/group-directory/store.js";
 import {
   DEFAULT_PROVIDERS,
   ProviderTokenError,
@@ -246,6 +249,133 @@ test("distributed directory OpenAPI references resolve from the served specifica
       value?.[segment.replace(/~1/g, "/").replace(/~0/g, "~")], directory);
     assert.ok(target, `unresolved directory reference: ${item.$ref}`);
   }
+});
+
+for (const ordering of ["renewal after commit", "renewal before commit, delivered first", "renewal before commit, delivered last"] as const) {
+  test(`directory admin writes publish their committed contents: ${ordering}`, async t => {
+    const ctx = await setup(t, { sessionReadApi: undefined });
+    const directory = new WorkspaceGroupDirectory(ctx.database, ctx.workspaceId);
+    await directory.enable();
+    let older: WorkspaceDirectory;
+    let accepted: WorkspaceDirectory | undefined;
+    let racePending = false;
+    const received: WorkspaceDirectory[] = [];
+    const gateErrors: unknown[] = [];
+    const log = t.mock.method(console, "error", () => {});
+    const renew = () => renewWorkspaceDirectories({
+      workspaceIds: [ctx.workspaceId],
+      snapshot: async () => {
+        if (ordering !== "renewal after commit") return older;
+        // Cross the 30s renewal boundary after the admin snapshot was read.
+        await ctx.database.query("UPDATE workspace_directory_heads SET issued_at=now()-interval '35 seconds' WHERE workspace_id=$1", [ctx.workspaceId]);
+        return directory.snapshot();
+      },
+      publish: snapshot => publishWorkspaceDirectory(ctx.config, snapshot, { leaseOnly: true }),
+    });
+    const gate = createServer(async (incoming, response) => {
+      try {
+        assert.equal(incoming.method, "PUT", "admin and renewal must not read the gid map");
+        assert.equal(incoming.url, "/internal/v1/directory");
+        const chunks: Buffer[] = [];
+        for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
+        const snapshot = JSON.parse(Buffer.concat(chunks).toString("utf8")) as WorkspaceDirectory;
+        received.push(snapshot);
+        const racing = racePending;
+        racePending = false;
+        if (racing && ordering !== "renewal before commit, delivered last") {
+          assert.deepEqual(await renew(), { renewed: [ctx.workspaceId], failed: [] });
+        }
+        const stale = accepted && (snapshot.directoryVersion < accepted.directoryVersion
+          || (snapshot.directoryVersion === accepted.directoryVersion
+            && JSON.stringify([snapshot.groups, snapshot.members]) !== JSON.stringify([accepted.groups, accepted.members])));
+        const outcome = stale ? "stale" : accepted?.directoryVersion === snapshot.directoryVersion ? "unchanged" : "applied";
+        if (!stale) accepted = snapshot;
+        if (racing && ordering === "renewal before commit, delivered last") {
+          assert.deepEqual(await renew(), { renewed: [], failed: [ctx.workspaceId] });
+        }
+        response.writeHead(stale ? 409 : 200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ outcome, ...(stale ? { directoryVersion: accepted!.directoryVersion } : {}) }));
+      } catch (error) {
+        gateErrors.push(error);
+        response.writeHead(500).end();
+      }
+    });
+    const gateOrigin = await listen(gate);
+    t.after(() => close(gate));
+    ctx.config.sessionReadApi = { url: gateOrigin, publicUrl: gateOrigin, secret: "test-read-secret" };
+    const base = `/api/v1/workspaces/${ctx.workspaceId}/directory/groups`;
+    let groupId = "";
+    for (const action of ["create", "add member", "remove member", "retire"] as const) {
+      older = await directory.snapshot();
+      const start = received.length;
+      racePending = true;
+      const path = action === "create" ? base : action === "add member" ? `${base}/${groupId}/members`
+        : action === "remove member" ? `${base}/${groupId}/members/${ctx.ownerId}` : `${base}/${groupId}`;
+      const result = await request(ctx.origin, path, {
+        method: action === "create" || action === "add member" ? "POST" : "DELETE",
+        token: ctx.owner,
+        ...(action === "create" ? { body: { display_name: "Readers", user_ids: [ctx.ownerId] } }
+          : action === "add member" ? { body: { user_id: ctx.memberId } } : {}),
+      });
+      assert.deepEqual(gateErrors, []);
+      assert.equal(result.status, action === "create" ? 201 : action === "add member" ? 200 : 204, result.raw);
+      if (action === "create") groupId = result.body.group.id;
+      const current = await directory.snapshot();
+      assert.deepEqual(accepted, current, `${action} is published before the admin response succeeds`);
+      assert.ok(current.directoryVersion > older.directoryVersion, "the pre-commit snapshot is always older");
+      assert.equal(received.length - start, ordering === "renewal after commit" ? 3 : 2,
+        "only a stale admin PUT takes one retry");
+      if (ordering === "renewal after commit") {
+        assert.ok(received[start + 1]!.directoryVersion > received[start]!.directoryVersion);
+        assert.deepEqual(received[start + 2], received[start + 1], "retry re-snapshots the newer revision");
+      }
+      const group = current.groups.find(row => row.groupId === groupId);
+      assert.equal(group?.state, action === "retire" ? "tombstoned" : "active");
+      const refs = (userId: string) => current.members.find(row => row.userId === userId)?.groupRefs ?? [];
+      assert.equal(refs(ctx.ownerId).includes(groupId), action === "create" || action === "add member");
+      assert.equal(refs(ctx.memberId).includes(groupId), action === "add member" || action === "remove member");
+    }
+    assert.equal((await directory.listGroups()).length, 0);
+    assert.equal((await directory.snapshot()).groups.length, 1, "the DB mutation was never replayed");
+    assert.equal(log.mock.callCount(), ordering === "renewal before commit, delivered first" ? 0 : 4);
+  });
+}
+
+test("directory admin publication failures preserve the write and only retry stale responses once", async t => {
+  const ctx = await setup(t, { sessionReadApi: undefined });
+  let attempts = 0;
+  let failures: Array<{ status: number; body: unknown }> = [];
+  const gate = createServer(async (incoming, response) => {
+    for await (const _chunk of incoming) { /* drain the snapshot */ }
+    attempts += 1;
+    const failure = failures.shift();
+    response.writeHead(failure?.status ?? 200, { "content-type": "application/json" });
+    response.end(JSON.stringify(failure?.body ?? { outcome: "applied" }));
+  });
+  const gateOrigin = await listen(gate);
+  t.after(() => close(gate));
+  ctx.config.sessionReadApi = { url: gateOrigin, publicUrl: gateOrigin, secret: "test-read-secret" };
+  const log = t.mock.method(console, "error", () => {});
+  const base = `/api/v1/workspaces/${ctx.workspaceId}/directory/groups`;
+  const cases = [
+    [{ status: 401, body: { error: "relaygate_unauthenticated" } }],
+    [{ status: 400, body: { error: "relaygate_bad_request", detail: "groups must be a list of at most 512" } }],
+    [{ status: 503, body: { error: "relaygate_unavailable" } }],
+    [{ status: 409, body: { outcome: "stale", directoryVersion: 900 } }, { status: 409, body: { outcome: "stale", directoryVersion: 901 } }],
+    [{ status: 409, body: { outcome: "stale", directoryVersion: 900 } }, { status: 401, body: { error: "relaygate_unauthenticated" } }],
+  ];
+  for (const [index, responses] of cases.entries()) {
+    failures = [...responses];
+    const before = attempts;
+    const result = await request(ctx.origin, base, { method: "POST", token: ctx.owner, body: { display_name: `Saved ${index}` } });
+    assert.equal(result.status, 503, result.raw);
+    assert.equal(result.body.error, "directory_publish_failed");
+    assert.equal(attempts - before, responses.length);
+    const groups = (await request(ctx.origin, base, { token: ctx.owner })).body.groups;
+    assert.equal(groups.length, index + 1, "a failed publish saves exactly one change");
+    assert.ok(groups.some((group: { display_name: string }) => group.display_name === `Saved ${index}`));
+  }
+  assert.equal(log.mock.callCount(), cases.flat().length);
 });
 
 test("directory group list is member-readable; administration validates names and revokes membership on retirement", async t => {
