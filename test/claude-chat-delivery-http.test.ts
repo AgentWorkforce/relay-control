@@ -107,3 +107,33 @@ test("relink recovers a lost delivered acknowledgement without granting another 
   assert.equal(f.world.pending("claude-delivery-test").length, 0);
   assert.equal((await request("POST", prefix + "/begin", attempt)).status, 403);
 });
+
+test("a retained first inbox page cannot hide later Claude deliveries", async t => {
+  const f = await routesFixture(t);
+  const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
+  const route = await f.routes.bind(f.owner, f.native);
+  for (let i = 0; i < 101; i++) await f.dm("claude-delivery-test", `paged message ${i}`);
+  const path = `${f.base}/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes/${route.id}/deliveries`;
+  const request = async (suffix = "", body?: unknown) => {
+    const response = await fetch(path + suffix, { method: body ? "POST" : "GET", headers: {
+      authorization: `Bearer ${personal.accessToken}`, "content-type": "application/json" },
+      ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: response.status, body: await response.json() };
+  };
+  const first = await request();
+  assert.equal(first.body.deliveries.length, 100);
+  const cursor = first.body.next_after_seq;
+  assert.ok(Number.isSafeInteger(cursor) && cursor > 0);
+  const next = await request(`?after_seq=${cursor}`);
+  assert.equal(next.body.deliveries.length, 1);
+  assert.equal(next.body.deliveries[0].text, "paged message 100");
+  const message = next.body.deliveries[0].message_id;
+  const claim = await request(`/${message}/claim`, { source_id: "desktop", after_seq: cursor });
+  assert.equal(claim.status, 200, JSON.stringify(claim.body));
+  assert.ok(claim.body.claim);
+  assert.equal((await request(`/${message}/begin`, { source_id: "desktop", attempt_id: claim.body.claim.attemptId, after_seq: cursor })).body.dispatch, true);
+  assert.equal((await request(`?after_seq=${next.body.next_after_seq}`)).body.next_after_seq, null);
+  assert.equal((await request("?after_seq=-1")).status, 400);
+  assert.equal((await request("?after_seq=1&after_seq=2")).status, 400);
+  assert.equal(f.world.pending("claude-delivery-test").length, 101, "pagination does not acknowledge skipped or uncertain messages");
+});

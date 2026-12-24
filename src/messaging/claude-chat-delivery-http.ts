@@ -14,7 +14,8 @@ type Access = { principal: Principal; workspace: { id: string } };
 type Credential = { client: ReturnType<typeof createRelaycastClient>; token: string };
 const renewing = new WeakMap<Database, Map<string, Promise<Credential>>>();
 const source = z.string().min(1).max(200);
-const claimBody = z.object({ source_id: source }).strict();
+const cursor = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+const claimBody = z.object({ source_id: source, after_seq: cursor.optional() }).strict();
 const beginBody = claimBody.extend({ attempt_id: z.uuid() }).strict();
 const settleBody = beginBody.extend({ outcome: z.enum(["delivered", "uncertain", "refused"]) }).strict();
 const bindBody = z.object({ identity_id: z.uuid(), native_organization_id: z.uuid(),
@@ -154,14 +155,18 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
       return result;
     } finally { if (map.get(route.id) === work) map.delete(route.id); }
   };
-  const pending = async (): Promise<Credential & { messages: HostedDelivery[] }> => {
+  const pending = async (afterSeq = 0): Promise<Credential & { messages: HostedDelivery[] }> => {
     const { client, token } = await credential();
-    const messages = await client.readHostedInbox(token, AbortSignal.timeout(10_000));
+    const messages = await client.readHostedInbox(token, AbortSignal.timeout(10_000), afterSeq);
     await routes.read(owner, routeId); // Recheck after the upstream read, before returning content.
     return { client, token, messages };
   };
   if (deliveriesPath) {
-    deps.json(response, 200, { route, deliveries: (await pending()).messages }, true);
+    const params = new URL(request.url ?? path, "http://relay.invalid").searchParams;
+    const parsed = cursor.safeParse(params.has("after_seq") ? Number(params.get("after_seq")) : 0);
+    if (!parsed.success || params.getAll("after_seq").length > 1) throw new MessagingHttpError(400, "invalid_request", "Invalid Claude inbox cursor.");
+    const messages = (await pending(parsed.data)).messages;
+    deps.json(response, 200, { route, deliveries: messages, next_after_seq: messages.at(-1)?.seq ?? null }, true);
     return true;
   }
   const scope = claudeRouteScope(route, messageId!);
@@ -169,18 +174,18 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     const input = await body(settleBody);
     const settled = await attempts.settle(scope, input.source_id, input.attempt_id, input.outcome);
     if (settled && input.outcome === "delivered") {
-      const inbox = await pending();
+      const inbox = await pending(input.after_seq);
       const delivery = inbox.messages.find(item => item.message_id === messageId);
       if (delivery) await inbox.client.acknowledgeDelivery(inbox.token, delivery.delivery_id);
     }
     deps.json(response, 200, { settled }, true);
     return true;
   }
-  const inbox = await pending();
+  const input = await body(action === "claim" ? claimBody : beginBody);
+  const inbox = await pending(input.after_seq);
   const delivery = inbox.messages.find(item => item.message_id === messageId);
   if (!delivery) throw new MessagingHttpError(409, "claude_delivery_not_pending", "This message is no longer pending for this Claude identity.");
   if (action === "claim") {
-    const input = await body(claimBody);
     const claim = await attempts.claim(scope, input.source_id);
     const existing = claim ? null : await attempts.status(scope);
     // A lost acknowledgement can be recovered by another opted-in Desktop,
@@ -188,8 +193,8 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     if (existing?.state === "delivered") await inbox.client.acknowledgeDelivery(inbox.token, delivery.delivery_id);
     deps.json(response, 200, { claim, existing_state: existing?.state ?? null }, true);
   } else {
-    const input = await body(beginBody);
-    deps.json(response, 200, { dispatch: await attempts.begin(scope, input.source_id, input.attempt_id) }, true);
+    // The union was validated against beginBody on this branch.
+    deps.json(response, 200, { dispatch: await attempts.begin(scope, input.source_id, (input as z.infer<typeof beginBody>).attempt_id) }, true);
   }
   return true;
 }
