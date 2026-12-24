@@ -9,7 +9,7 @@ export async function deliveryFixture(t: test.TestContext, postgresUrl?: string)
   await f.name("chat", "claude-delivery-test");
   const participant = (await f.database.query<{ id: string; agent_remote_id: string; relaycast_workspace_id: string }>(
     "SELECT id,agent_remote_id,relaycast_workspace_id FROM hosted_relay_participants WHERE chat_grant_id=$1", [f.owner.grantId])).rows[0]!;
-  const scope: ClaudeDeliveryScope = { userId: f.owner.userId, workspaceId: f.owner.workspaceId, grantId: f.owner.grantId,
+  const scope: ClaudeDeliveryScope = { associationId: randomUUID(), userId: f.owner.userId, workspaceId: f.owner.workspaceId, grantId: f.owner.grantId,
     participantId: participant.id, relayWorkspaceId: participant.relaycast_workspace_id, relayAgentId: participant.agent_remote_id,
     messageId: "123456789", nativeOrganizationId: randomUUID(), nativeSessionId: "cse_01NativeDeliveryTest" };
   let allowed = true, authorizations = 0;
@@ -18,7 +18,7 @@ export async function deliveryFixture(t: test.TestContext, postgresUrl?: string)
     if (!allowed || target.userId !== f.owner.userId || target.workspaceId !== f.owner.workspaceId) throw new Error("Personal routing association refused");
   } };
   const store = new ClaudeChatDeliveryAttempts(options);
-  return { ...f, scope, store, options, revokeAssociation: () => { allowed = false; }, authorizations: () => authorizations };
+  return { ...f, controlStore: f.store, scope, store, options, revokeAssociation: () => { allowed = false; }, authorizations: () => authorizations };
 }
 
 export async function verifyDeliveryAttempts(t: test.TestContext, postgresUrl?: string) {

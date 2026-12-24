@@ -1,0 +1,79 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import { routesFixture } from "./claude-chat-routes.fixture.js";
+
+test("personal Desktop HTTP routing reads only its hosted inbox and fences competing dispatches and acknowledgements", async t => {
+  const f = await routesFixture(t);
+  const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
+  const path = `/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes`;
+  const request = async (method: string, suffix = "", body?: unknown, token = personal.accessToken) => {
+    const response = await fetch(f.base + path + suffix, { method, headers: {
+      authorization: `Bearer ${token}`, "content-type": "application/json",
+    }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: response.status, body: await response.json() };
+  };
+  const mcp = await f.anotherConnection();
+  assert.ok([401, 403].includes((await request("GET", "", undefined, mcp.token)).status));
+  const inventory = await request("GET");
+  assert.equal(inventory.status, 200);
+  assert.ok(inventory.body.targets.some((target: { identity_id: string }) => target.identity_id === f.target.identity_id));
+  assert.deepEqual(inventory.body.routes, []);
+  const input = { identity_id: f.target.identity_id, native_organization_id: f.native.nativeOrganizationId,
+    native_session_id: f.native.nativeSessionId, confirmed: true };
+  assert.equal((await request("PUT", "", { ...input, confirmed: false })).status, 400);
+  assert.equal((await request("PUT", "", { ...input, assert_actor: f.scope.relayAgentId })).status, 400);
+  const bound = await request("PUT", "", input);
+  assert.equal(bound.status, 201, JSON.stringify(bound.body));
+  assert.equal((await request("PUT", "", input)).status, 409);
+  const route = bound.body.route;
+  assert.ok(!JSON.stringify(bound.body).includes("ciphertext"));
+  const msg = await f.dm("claude-delivery-test", "native inbox HTTP proof");
+  const prefix = `/${route.id}/deliveries`;
+  const deliveries = await request("GET", prefix);
+  assert.equal(deliveries.status, 200, JSON.stringify(deliveries.body));
+  assert.equal(deliveries.body.deliveries[0].message_id, msg.message.id);
+  assert.equal(deliveries.body.deliveries[0].text, "native inbox HTTP proof");
+  const item = `${prefix}/${msg.message.id}`;
+  const a = await request("POST", item + "/claim", { source_id: "desktop-a" });
+  assert.equal(a.status, 200, JSON.stringify(a.body));
+  assert.equal(a.body.claim.state, "claimed");
+  const b = await request("POST", item + "/claim", { source_id: "desktop-b" });
+  assert.equal(b.body.claim, null);
+  const start = { source_id: "desktop-a", attempt_id: a.body.claim.attemptId };
+  assert.equal((await request("POST", item + "/begin", { ...start, source_id: "desktop-b" })).body.dispatch, false);
+  assert.equal((await request("POST", item + "/begin", start)).body.dispatch, true);
+  assert.equal((await request("POST", item + "/begin", start)).body.dispatch, false);
+  assert.equal((await request("POST", item + "/settle", { ...start, outcome: "uncertain" })).body.settled, true);
+  assert.equal((await request("POST", item + "/claim", { source_id: "desktop-b" })).body.existing_state, "uncertain");
+  assert.equal(f.world.pending("claude-delivery-test").length, 1, "uncertain dispatch does not acknowledge or retry");
+  assert.equal((await request("POST", item + "/settle", { ...start, outcome: "delivered" })).body.settled, true);
+  assert.equal(f.world.pending("claude-delivery-test").length, 0);
+  assert.equal((await request("POST", item + "/settle", { ...start, outcome: "delivered" })).body.settled, true);
+  assert.deepEqual((await request("GET", prefix)).body.deliveries, []);
+  await f.database.query("UPDATE token_sessions SET revoked_at=now() WHERE id=$1", [personal.sessionId]);
+  assert.equal((await request("GET", prefix)).status, 401);
+});
+
+test("unlink and delegated Desktop credentials cannot turn a delivery association into another authority", async t => {
+  const f = await routesFixture(t);
+  const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
+  const route = await f.routes.bind(f.owner, f.native);
+  const path = `/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes/${route.id}`;
+  const request = async (method: string, suffix = "", body?: unknown) => {
+    const response = await fetch(f.base + path + suffix, { method, headers: { authorization: `Bearer ${personal.accessToken}`, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: response.status, body: await response.json() };
+  };
+  const beforeNative = (await f.database.query("SELECT * FROM desktop_relay_identities")).rows;
+  const msg = await f.dm("claude-delivery-test", "must stay hosted after unlink");
+  const claim = await request("POST", `/deliveries/${msg.message.id}/claim`, { source_id: "desktop" });
+  assert.equal(claim.status, 200, JSON.stringify(claim.body));
+  assert.equal((await request("DELETE")).status, 200);
+  assert.equal((await request("POST", `/deliveries/${msg.message.id}/begin`, { source_id: "desktop", attempt_id: claim.body.claim.attemptId })).status, 403);
+  assert.equal((await request("GET", "/deliveries")).status, 403);
+  assert.equal(f.world.pending("claude-delivery-test").length, 1);
+  assert.deepEqual((await f.database.query("SELECT * FROM desktop_relay_identities")).rows, beforeNative);
+  await f.database.query("UPDATE token_sessions SET non_personal_sign_in=true WHERE id=$1", [personal.sessionId]);
+  assert.equal((await request("DELETE")).status, 403);
+});

@@ -11,6 +11,7 @@ CREATE TABLE claude_chat_delivery_attempts (
   message_id text NOT NULL CHECK (message_id ~ '^[1-9][0-9]{0,29}$'),
   native_organization_id uuid NOT NULL,
   native_session_id text NOT NULL CHECK (native_session_id ~ '^cse_[A-Za-z0-9]{10,128}$'),
+  association_id uuid NOT NULL,
   desktop_source_id text NOT NULL CHECK (length(desktop_source_id) BETWEEN 1 AND 200),
   attempt_id uuid NOT NULL,
   state text NOT NULL CHECK (state IN ('claimed', 'dispatching', 'delivered', 'uncertain', 'refused')),
@@ -20,3 +21,65 @@ CREATE TABLE claude_chat_delivery_attempts (
   PRIMARY KEY (participant_id, relay_workspace_id, relay_agent_id, message_id)
 );
 CREATE INDEX claude_chat_delivery_attempts_grant_idx ON claude_chat_delivery_attempts(grant_id);
+
+-- A person explicitly selects this destination in Desktop. Neither provider
+-- tool IDs nor partial history scans create a row. The generation is never
+-- reused; receipt history is deliberately not a child of this table.
+CREATE TABLE claude_chat_routes (
+  id uuid PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  grant_id uuid NOT NULL REFERENCES mcp_oauth_grants(id) ON DELETE CASCADE,
+  identity_id uuid NOT NULL REFERENCES mcp_chat_identities(id) ON DELETE CASCADE,
+  participant_id uuid NOT NULL UNIQUE REFERENCES hosted_relay_participants(id) ON DELETE CASCADE,
+  relay_workspace_id text NOT NULL,
+  relay_agent_id text NOT NULL,
+  native_organization_id uuid NOT NULL,
+  native_session_id text NOT NULL CHECK (native_session_id ~ '^cse_[A-Za-z0-9]{10,128}$'),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id,workspace_id,native_organization_id,native_session_id)
+);
+CREATE INDEX claude_chat_routes_grant_idx ON claude_chat_routes(grant_id);
+CREATE INDEX claude_chat_routes_identity_idx ON claude_chat_routes(identity_id);
+
+-- Persist invalidation even if a former value is later restored. Read-time
+-- checks alone could resurrect a route after reset -> reuse of the same name.
+CREATE FUNCTION invalidate_claude_chat_route() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_TABLE_NAME='mcp_chat_identities' THEN
+    IF NEW.participant_id IS DISTINCT FROM OLD.participant_id THEN
+      DELETE FROM claude_chat_routes WHERE identity_id=OLD.id;
+    END IF;
+  ELSIF TG_TABLE_NAME='mcp_oauth_grants' THEN
+    IF NEW.revoked_at IS DISTINCT FROM OLD.revoked_at OR NEW.scopes IS DISTINCT FROM OLD.scopes
+      OR NEW.workspace_id IS DISTINCT FROM OLD.workspace_id OR NEW.user_id IS DISTINCT FROM OLD.user_id
+      OR NEW.client_id IS DISTINCT FROM OLD.client_id THEN
+      DELETE FROM claude_chat_routes WHERE grant_id=OLD.id;
+    END IF;
+  ELSIF TG_TABLE_NAME='hosted_relay_participants' THEN
+    IF NEW.chat_grant_id IS DISTINCT FROM OLD.chat_grant_id OR NEW.agent_remote_id IS DISTINCT FROM OLD.agent_remote_id
+      OR NEW.relaycast_workspace_id IS DISTINCT FROM OLD.relaycast_workspace_id
+      OR NEW.workspace_id IS DISTINCT FROM OLD.workspace_id OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
+      DELETE FROM claude_chat_routes WHERE participant_id=OLD.id;
+    END IF;
+  ELSIF TG_TABLE_NAME='workspaces' THEN
+    IF NEW.relaycast_workspace_id IS DISTINCT FROM OLD.relaycast_workspace_id OR NEW.organization_id IS DISTINCT FROM OLD.organization_id THEN
+      DELETE FROM claude_chat_routes WHERE workspace_id=OLD.id;
+    END IF;
+  ELSIF TG_TABLE_NAME='organization_memberships' THEN
+    IF TG_OP='DELETE' THEN
+      DELETE FROM claude_chat_routes r USING workspaces w
+        WHERE r.workspace_id=w.id AND w.organization_id=OLD.organization_id AND r.user_id=OLD.user_id;
+    ELSIF NEW.role IS DISTINCT FROM OLD.role THEN
+      DELETE FROM claude_chat_routes r USING workspaces w
+        WHERE r.workspace_id=w.id AND w.organization_id=OLD.organization_id AND r.user_id=OLD.user_id;
+    END IF;
+  END IF;
+  RETURN NULL;
+END;
+$$;
+CREATE TRIGGER claude_route_identity_change AFTER UPDATE ON mcp_chat_identities FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
+CREATE TRIGGER claude_route_grant_change AFTER UPDATE ON mcp_oauth_grants FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
+CREATE TRIGGER claude_route_participant_change AFTER UPDATE ON hosted_relay_participants FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
+CREATE TRIGGER claude_route_workspace_change AFTER UPDATE ON workspaces FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
+CREATE TRIGGER claude_route_membership_change AFTER UPDATE OR DELETE ON organization_memberships FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();

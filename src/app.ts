@@ -185,6 +185,7 @@ import {
   UUID,
 } from "./auth/desktop-mcp-credentials.js";
 import { handleDesktopIdentityRoutes } from "./messaging/desktop-identities.js";
+import { handleClaudeChatDeliveryRoutes } from "./messaging/claude-chat-delivery-http.js";
 import { DesktopSeatClaim, verifyDesktopSeatOwner } from "./connect/desktop-seat.js";
 import { handleChiefRoutes, type ChiefBackend } from "./chief/routes.js";
 import { handleProviderRoutes } from "./providers/routes.js";
@@ -5273,6 +5274,12 @@ finally {button.disabled=false}
         throw error;
       }
     }
+
+    if (await handleClaudeChatDeliveryRoutes(request, response, path, method, {
+      workspaceAccess, requestObject, json, database: store.database, keyring: config.encryptionKeyring,
+      relaycastUrl: config.relaycastUrl, relaygatePublicUrl: config.relaygatePublicUrl,
+      fetchImpl: input.messagingFetch, bearer,
+    })) return;
 
     if (await handleDesktopIdentityRoutes(request, response, path, method, {
       workspaceAccess,
