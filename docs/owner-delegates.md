@@ -148,6 +148,22 @@ binding-uniqueness rule, with relay-control's own tables. Any duplicate means
 no binding. A claim is refused for an agent that already has any binding
 (`409 already_bound`).
 
+A launch is recorded `ready` when its launcher calls `get_relay_spawn_status`.
+An orchestrator that never polls would otherwise leave its worker unbound, and
+attest, redeem and prompt-delegates would refuse it (`recipient_binding`,
+`binding_rows=0`). When a recipient has no binding row at all and its own token
+authenticates as exactly that agent, Control settles the caller's own pending
+launch first (`settleLaunchForWorker` in `src/mcp/relay-spawn.ts`). The launch
+must be exactly one `accepted` or `unknown` launch by that name with no worker
+recorded, not retiring, and with no launch already bound to the agent id. It
+uses the same evidence as the launcher's refresh, read with the workspace key:
+a completed, spawned and ready invocation whose caller is the journaled actor
+and whose node is the journaled node, plus a roster agent correlated to that
+invocation and node that is this worker. The binding is then read again under
+the uniqueness rule above. Nothing else changes: Desktop, hosted, claim and
+scoped spawned-actor rows are not consulted here, and other people's launches
+are never read.
+
 Claims: `POST /delegates/claims` returns `{claim_id, code, expires_at}`. The
 code is `dlg_` followed by 24 random bytes in base64url. It is valid for 10
 minutes and stored only as its SHA-256. `claims/complete` answers
