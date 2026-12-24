@@ -1,5 +1,6 @@
 import { shepherdGithub } from "../shepherd/read-app.js";
 import { ChatEvents } from "./chatgpt-events/service.js";
+import type { ChatgptSessionHistory } from "./chatgpt-events/session-history.js";
 import { iosNativeSession } from "../auth/ios-native-proof.js";
 import { CHATGPT_EVENTS_PATH } from "./chatgpt-events/protocol.js";
 import { handleChatEventsRpc } from "./chatgpt-events/rpc.js";
@@ -238,6 +239,7 @@ export function createMcpHandler(input: {
   connect?: ConnectStore;
   /** Own credential resolver, used only at these MCP routes when the module is enabled. */
   oauthSessions?: McpOAuthSessions;
+  chatgptSessionHistory?: ChatgptSessionHistory;
   grokRoutines?: GrokRoutines;
   cursorCloud?: CursorCloudDeps;
   /** get_agent_rules source; every context but a staff read grant gets it. */
@@ -734,6 +736,7 @@ export function createMcpHandler(input: {
         rpcError(response, 403, -32003, "This endpoint is for ChatGPT connections.");
         return true;
       }
+      context.chatgptSessionHistory = input.chatgptSessionHistory;
       // Observation does not require launch. The tool resolves the pinned
       // identity under the live grant lock before touching GitHub.
       if (personOnly && chatEvents.shepherds.some(binding =>

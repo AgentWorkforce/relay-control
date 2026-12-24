@@ -23,6 +23,7 @@ import { wakeDiagnostic } from "./wake-diagnostic.js";
 import { withinChannelLimit } from "./channel-policy.js";
 
 import { retireChatCallbacks } from "./retire.js";
+import { eventMessage, messageRecord, type ChatgptSessionHistory, type HistoryOwner } from "./session-history.js";
 
 import { destinationHeaders, type CallbackDestination } from "./destination.js";
 
@@ -301,7 +302,8 @@ export class ChatEventsWorker {
   private readonly events: ChatEvents;
 
   constructor(readonly options: { database: Database; keyring: EncryptionKeyring; client: RelaycastClient;
-    historyOrigin?: string; shepherds?: readonly ShepherdBinding[]; gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean }) {
+    historyOrigin?: string; shepherds?: readonly ShepherdBinding[]; gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean;
+    sessionHistory?: ChatgptSessionHistory }) {
     this.events = new ChatEvents(options.database, options.keyring, options.now, false, undefined, options.shepherds);
   }
 
@@ -822,7 +824,7 @@ export class ChatEventsWorker {
       };
       try {
         // Release can retire a claimed callback before any network write.
-        const current = await database.query<CallbackScope & { send_started_at: Date | null; renewal_id: string | null }>(`SELECT ${CALLBACK_SCOPE}, d.send_started_at, s.renewal_id FROM mcp_chat_event_deliveries d
+        const current = await database.query<CallbackScope & { organization_id: string; send_started_at: Date | null; renewal_id: string | null }>(`SELECT ${CALLBACK_SCOPE}, g.organization_id, d.send_started_at, s.renewal_id FROM mcp_chat_event_deliveries d
           JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id ${AVAILABLE_INBOX}
           ${EVENT_ORIGIN_ALLOWED}
           AND d.event_id = $2 AND d.subscription_id = $3 AND d.attempts = $4
@@ -853,6 +855,21 @@ export class ChatEventsWorker {
           lastError = "event_body_too_large";
           deliveryFailed = true;
           return;
+        }
+        const message = eventMessage(row.payload);
+        const history = this.options.sessionHistory;
+        // A shepherd inbox records only under its own historySync setting.
+        const shepherdInbox = this.events.shepherds.some(b => b.participantId === sub.participant_id);
+        if (message && !shepherdInbox && history?.readiness(sub.workspace_id) === "configured") {
+          const owner: HistoryOwner = { grantId: row.grant_id, userId: sub.user_id,
+            organizationId: sub.organization_id, workspaceId: sub.workspace_id };
+          const prepared = messageRecord(owner, message);
+          const outcome = prepared ? await history.record(owner, [prepared]) : "disabled";
+          if (outcome === "failed" || outcome === "push_session_unavailable") {
+            // Leave the durable delivery pending. Retry uses the same source
+            // id if ingest committed but its receipt was lost.
+            throw new Error("chatgpt_history_retry");
+          }
         }
         // Record this row's own dispatch, before the callback can read the event.
         // Handover copies inherit attempts, but never this nullable receipt.

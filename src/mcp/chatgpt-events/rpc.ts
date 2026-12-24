@@ -19,6 +19,7 @@ import { chatListenKey, chatIdentityForSession } from "./identities.js";
 import { automationPrompt, ChatEventsError, MCP_EVENTS_ERRORS, subscribeStageOf, chatSessionHash, modernProtocol, MODERN_PROTOCOL, record, RELAY_MESSAGE_EVENT } from "./protocol.js";
 import type { ChatEvents } from "./service.js";
 import { ChatEventsWorker } from "./worker.js";
+import { toolRecords as relayToolRecords } from "./session-history.js";
 import { additionalGitHubEventDefinitions } from "./github-events.js";
 import { GITHUB_PULL_REQUEST_EVENT_DEFINITION } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT_DEFINITION } from "./slack-message.js";
@@ -438,6 +439,8 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         inboxId: inbox.id, agent: inbox.name, inbox_address: inbox.name, subscriptions, ...replyStatus(reply),
         ...(pinned?.writerEpoch !== undefined && !pinned.stagingWriterReplies ? { replyMode:"notes-only",
           handling:"Generic replies are disabled by the repository writer fence. Saved consent is unchanged." } : {}),
+        // The Relay-only pilot; `session_history` above is the shepherd's own outbox.
+        relay_session_history: context.chatgptSessionHistory?.readiness(context.workspace.id) ?? "disabled",
         wake_progress: await service.wakeProgress(oauth, inbox),
         ...(identity && session ? { listen_key: chatListenKey(service.keyring, session) } : {}),
         next_steps: [
@@ -551,6 +554,21 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
             history, tool, args, result, startedAt, service.clock(), verifiedReply && history.historySync === "messages",
           ));
         } catch { console.warn("[shepherd-history] tool capture unavailable"); }
+      }
+      const relayHistory = context.chatgptSessionHistory;
+      // A shepherd chat records only under its own historySync setting.
+      const shepherdChat = pinned || (current && service.shepherds.some(b => b.participantId === current.participant_id));
+      if (relayHistory && !shepherdChat && method === "tools/call" && relayHistory.readiness(context.workspace.id) === "configured") {
+        try {
+          const args = record(params.arguments);
+          const owner = { grantId: oauth.access.grantId, userId: context.principal.userId,
+            organizationId: context.workspace.organizationId, workspaceId: context.workspace.id };
+          // Same exclusions as the shepherd history: no approval or person sends, and a private draft keeps no text.
+          if (!Object.hasOwn(args, "owner_approval") && !args.as_person) {
+            const captured = Object.hasOwn(args, "automatic_event_id") && !verifiedReply ? { ...args, text: undefined } : args;
+            await relayHistory.defer(owner, relayToolRecords(owner, tool, captured, result, startedAt, service.clock()));
+          }
+        } catch { console.warn("[chatgpt-history] preparation failed"); }
       }
       return result.result ? ok(record(result.result)) : envelope({ error: result.error }, response.status);
     } finally {

@@ -11,6 +11,7 @@ import { decryptSecret } from "./crypto.js";
 import { DesktopSkip } from "./skip/desktop.js";
 import { skipProvider } from "./skip/provider.js";
 import { ChatEventsWorker } from "./mcp/chatgpt-events/worker.js";
+import { createChatgptSessionHistory } from "./mcp/chatgpt-events/session-history.js";
 import { ownerLockFetch } from "./mcp/owner-lock-deadline.js";
 import { composeOpAuthority } from "./op-authority.js";
 import { setTimeout as delay } from "node:timers/promises";
@@ -213,10 +214,12 @@ const launchRetirement = new LaunchRetirement({
 const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
   database, tenancyMode: store.tenancy, client: createRelaycastClient({ internalOrigin: config.relaycastUrl }),
 }));
+const chatgptSessionHistory = createChatgptSessionHistory(database, config.chatgptSessionSyncWorkspaces ?? []);
 const historyPump = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
   config.mcpOAuth.pumpEnabled && config.mcpOAuth.shepherds?.some(b => b.historySync)
   ? new HistoryPump(database, config) : null;
 const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
+  sessionHistory: chatgptSessionHistory,
   pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
   shepherds: config.mcpOAuth?.shepherds, historyOrigin: config.relayhistoryPublicUrl,
   database, keyring: config.encryptionKeyring,
@@ -337,6 +340,7 @@ const workloadPruning = workloadRuntime ? setInterval(() => {
 }, 60_000).unref() : undefined;
 
 const app = createApp({
+  chatgptSessionHistory,
   messagingPolicySync,
   sessionAudienceEngine: audienceEngine,
   workloadOAuth: workloadRuntime?.workloadOAuth,
@@ -599,6 +603,8 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await factory.stop();
   identity.stop();
   await Promise.all([httpStopped, tlsStopped, inboxStopped, messagingPolicySyncStopped, teamSyncBackfillStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
+  // In-flight requests are done; let their history uploads settle before the database closes.
+  await chatgptSessionHistory.drain();
   await inboxMaintenance.close();
   process.exit(0);
 }

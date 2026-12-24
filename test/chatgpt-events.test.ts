@@ -15,6 +15,7 @@ import {
 } from "./support/published-mcp-events.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
+import { createChatgptSessionHistory } from "../src/mcp/chatgpt-events/session-history.js";
 import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { createRelaycastClient, type WakeConversations } from "../src/messaging/relaycast.js";
@@ -1376,4 +1377,55 @@ test("only the assigned branch chat can bind a snapshot to its live review head 
   assert.equal(evidence.commitsBehind, 2);
   assert.equal(evidence.status, "queued");
   assert.equal(evidence.snapshot, snapshot);
+});
+
+test("Relay-only history pilot captures a callback before any ChatGPT read and dedupes its tool overlap", async t => {
+  const f = await fixture(t, undefined, undefined, undefined, true, undefined, true);
+  await f.subscribe("pilot-local-contract");
+  await f.dm(DEFAULT_AGENT, "safe-pilot-marker api_key=do-not-retain");
+  await f.worker.runOnce();
+  const callbackMessage = f.historyRequests.flatMap(r => r.batch.records).filter(r => String(r.payload.prompt).includes("safe-pilot-marker"));
+  assert.equal(callbackMessage.length, 1);
+  assert.ok(!JSON.stringify(callbackMessage).includes("do-not-retain"));
+  const delivered = f.callbacks.find(callback => !callback.data.identityCheck)!;
+  await f.get(delivered.eventId);
+  await f.history.drain();
+  const afterRead = f.historyRequests.flatMap(r => r.batch.records).filter(r => String(r.payload.prompt).includes("safe-pilot-marker"));
+  assert.equal(afterRead.length, 2);
+  assert.equal(new Set(afterRead.map(r => r.record_id)).size, 1);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await f.tool("send_relay_message", { to: "sender", text: "pilot-outgoing-marker", idempotency_key: "pilot-send-retry-001" });
+    await f.history.drain();
+  }
+  const outgoing = f.historyRequests.flatMap(r => r.batch.records).filter(r => r.payload.text === "pilot-outgoing-marker");
+  assert.equal(outgoing.length, 2);
+  assert.equal(new Set(outgoing.map(r => r.record_id)).size, 1);
+  const foreignWorkspace = randomUUID();
+  const foreign = createChatgptSessionHistory(f.database, [f.owner.workspaceId, foreignWorkspace], async () => {
+    throw new Error("must not mint for a foreign tenant");
+  });
+  assert.equal(await foreign.record({ ...f.owner, workspaceId: foreignWorkspace }, [{ eventId: "untrusted", sessionId: "test", content: "must not upload" }]), "unauthorized");
+  const beforeRevocation = f.historyRequests.length;
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at = now() WHERE id = $1", [f.owner.grantId]);
+  assert.equal(await f.history.record(f.owner, [{ eventId: "untrusted", sessionId: "test", content: "must not upload" }]), "unauthorized");
+  assert.equal(f.historyRequests.length, beforeRevocation);
+});
+
+test("the Relay-only pilot leaves shepherd chats to their own history setting and keeps its own status key", async t => {
+  const f = await fixture(t, undefined, undefined, undefined, true, undefined, true);
+  await f.name("lead", "gpt-repo-example");
+  const plain = await f.tool("relay_events_status", {}, "lead");
+  assert.equal(plain.relay_session_history, "configured");
+  assert.equal(plain.session_history, undefined);
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...plain.enrollment, repo: "example/repo", repoId: "12" }])));
+  await f.subscribe("lead", {}, "lead");
+  await f.history.drain();
+  const before = f.historyRequests.length;
+  await f.dm("gpt-repo-example", "shepherd-only-marker");
+  await f.worker.runOnce();
+  const delivered = f.callbacks.find(callback => callback.path === "/lead" && !callback.data.identityCheck)!;
+  await f.get(delivered.eventId, "lead");
+  assert.deepEqual((await f.tool("relay_events_status", {}, "lead")).session_history, { mode: "disabled" });
+  await f.history.drain();
+  assert.equal(f.historyRequests.length, before);
 });

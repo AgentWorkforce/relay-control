@@ -1,5 +1,6 @@
 import type { ShepherdGithub } from "../shepherd/read-app.js";
 import type { CursorCloudDeps } from "./cursor-cloud.js";
+import type { ChatgptSessionHistory } from "./chatgpt-events/session-history.js";
 import type { MemoryPolicy } from "@agent-relay/spawn-placement";
 import type { CapyBindings } from "../capy/bindings.js";
 import type { AmpDeps } from "../amp/service.js";
@@ -65,6 +66,7 @@ export type McpContext = {
   providerManagement?: boolean;
   now?: () => Date;
   chatEventsEndpoint?: string;
+  chatgptSessionHistory?: ChatgptSessionHistory;
   desktopCall: DesktopCallContext;
   /** Server-bound exact bearer recheck. Scoped worker inbox transactions fail
    * closed if the runtime did not supply this credential adapter. */

@@ -7,6 +7,7 @@ import pg from "pg";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
+import { createChatgptSessionHistory } from "../src/mcp/chatgpt-events/session-history.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
 import { ShepherdReconciler } from "../src/shepherd/reconcile.js";
 import { McpOAuthConnection } from "../src/mcp/oauth/admission.js";
@@ -44,7 +45,7 @@ export function assertCallbackSignatures(event: Callback, request: CallbackReque
 }
 
 export async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch,
-  shepherdReadApp?: SelfhostConfig["shepherdReadApp"], providerEventsEnabled = true, postgresUrl?: string) {
+  shepherdReadApp?: SelfhostConfig["shepherdReadApp"], providerEventsEnabled = true, postgresUrl?: string, relayHistoryPilot = false) {
   const database = postgresUrl ? await (async () => {
     const admin = new pg.Pool({ connectionString: postgresUrl });
     const schema = `wake_recovery_${randomUUID().replaceAll("-", "")}`;
@@ -111,9 +112,21 @@ export async function fixture(t: test.TestContext, scopes = ["relay:events", "re
   const cast = createRelaycastClient({ internalOrigin: "http://fake-relay.test", fetchImpl: relayFetch });
   const callbacks: Callback[] = [];
   const callbackRequests: CallbackRequest[] = [];
+  const historyRequests: Array<{ batch: { batch_id: string; records: Array<{ record_id: string; revision_id: string; payload: Record<string, unknown> }> } }> = [];
+  const history = createChatgptSessionHistory(database, relayHistoryPilot ? [owner.workspaceId] : [], async scope => {
+    assert.equal(scope.workspaceId, owner.workspaceId);
+    assert.equal(scope.userId, owner.userId);
+    assert.equal(scope.organizationId, owner.organizationId);
+    return { baseUrl: "https://safe-pipeline-contract.test", accessToken: "fake-internal-push" };
+  }, async (_url, init) => {
+    const request = JSON.parse(String(init?.body));
+    historyRequests.push(request);
+    return Response.json({ batchId: request.batch.batch_id, acceptedRevisionIds: request.batch.records.map((r: { revision_id: string }) => r.revision_id) });
+  });
+  t.after(() => history.drain());
   const callback = { status: 202, onSend: async (_event: Callback) => {} };
   const shepherds: ShepherdBinding[] = [];
-  const worker = new ChatEventsWorker({ database, shepherds, historyOrigin: "https://history.example.test", keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
+  const worker = new ChatEventsWorker({ sessionHistory: history, database, shepherds, historyOrigin: "https://history.example.test", keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
     const path = new URL(String(input)).pathname;
     const headers = new Headers(init?.headers);
     const body = String(init?.body);
@@ -141,7 +154,7 @@ export async function fixture(t: test.TestContext, scopes = ["relay:events", "re
     mcpOAuth: { shepherds, enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: providerEventsEnabled ? PROVIDER_TOKEN : undefined, oidc: null },
   };
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
-  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, taskGithubFetch, now: () => now }));
+  const server = createServer(createApp({ config, store, chatgptSessionHistory: history, messagingFetch: relayFetch, taskGithubFetch, now: () => now }));
   const base = await listen(server);
   t.after(() => close(server));
   const requestRpc = async (method: string, params: Record<string, unknown> = {}, session?: string, serverError = false) => {
@@ -201,7 +214,7 @@ export async function fixture(t: test.TestContext, scopes = ["relay:events", "re
     assert.ok(access);
     return new McpOAuthConnection(access, pair.accessToken, { tenancyMode: "multi", requiredScope: "relay:events", now: () => now });
   };
-  return { config, messaging, anotherConnection, signing, shepherds, verification, rpc, requestRpc, tool, name, get, getUnavailable, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callbackRequests, callback, database, world, store, owner, cast, base, connection,
+  return { history, historyRequests, config, messaging, anotherConnection, signing, shepherds, verification, rpc, requestRpc, tool, name, get, getUnavailable, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callbackRequests, callback, database, world, store, owner, cast, base, connection,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
