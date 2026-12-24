@@ -83,3 +83,18 @@ CREATE TRIGGER claude_route_grant_change AFTER UPDATE ON mcp_oauth_grants FOR EA
 CREATE TRIGGER claude_route_participant_change AFTER UPDATE ON hosted_relay_participants FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
 CREATE TRIGGER claude_route_workspace_change AFTER UPDATE ON workspaces FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
 CREATE TRIGGER claude_route_membership_change AFTER UPDATE OR DELETE ON organization_memberships FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
+
+-- Direct-node minting rotates its token. Cache it encrypted across streams and
+-- server instances; no credential column is exposed by the route collection.
+CREATE TABLE claude_chat_push_credentials (
+  participant_id uuid PRIMARY KEY REFERENCES hosted_relay_participants(id) ON DELETE CASCADE,
+  relay_workspace_id text NOT NULL,
+  relay_agent_id text NOT NULL,
+  agent_credential_hash text NOT NULL,
+  node_id text NOT NULL,
+  node_name text NOT NULL,
+  credential_ciphertext text NOT NULL,
+  updated_at timestamptz NOT NULL,
+  stream_id uuid,
+  stream_until timestamptz
+);

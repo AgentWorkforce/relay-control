@@ -2,7 +2,7 @@
 
 This API provides person-selected delivery associations and durable dispatch
 receipts for the Desktop consumer. The paired macOS/GTK destination picker
-and poller are developed in relay-app; Cloud parity is tracked in cloud#7343.
+and push consumer are developed in relay-app; Cloud parity is tracked in cloud#7343.
 This server change alone does not provide installed end-to-end delivery.
 
 Each receipt binds one message to the exact user, workspace, OAuth grant,
@@ -65,6 +65,7 @@ The API lives under `/api/v1/workspaces/:workspace/messaging/claude-chat-routes`
 | GET collection | Eligible owned Claude identities and active routes; no credentials |
 | PUT collection | Explicit `confirmed: true`, identity ID, native organization ID and CSE create a route; conflicts refuse |
 | DELETE `/:route` | Idempotent unlink; durable dispatch receipts survive |
+| GET `/:route/events` | Recipient-bound SSE notifications; subscribe before a finite inbox catch-up |
 | GET `/:route/deliveries?after_seq=N` | Up to 100 pending deliveries for that exact hosted participant; returns `next_after_seq` |
 | POST `/:route/deliveries/:message/claim` | One source holds an undispatched lease; an earlier durable success can recover acknowledgement |
 | POST `/:route/deliveries/:message/begin` | Current source and attempt begin dispatch once, after checking the message is still pending |
@@ -94,4 +95,32 @@ HTTP tests use real personal and OAuth tokens against the local application and
 a synthetic Relaycast boundary. They prove authorization, competing-source
 fences, retry-safe success acknowledgement, unlink and revocation. PostgreSQL
 checks use only disposable QA databases on the existing local server. These
-checks do not prove installed Desktop polling or live Cloud delivery.
+checks do not prove installed Desktop injection or live Cloud delivery.
+
+
+## Push delivery without inbox polling
+
+Desktop subscribes to `/:route/events` before its first catch-up. The server
+registers the exact hosted recipient through `/v1/node/ws`, waits for a successful
+registration reply, then emits `ready`. A recipient delivery emits `inbox_changed`.
+Both SSE events contain only the selected route ID. No message body, agent
+credential or node credential reaches this stream. Neither socket frames nor
+SSE events acknowledge messages or authorize native injection.
+
+While idle, socket heartbeats maintain transport presence and SSE comments
+renew the authorized stream lease. They do not read an inbox. Only `ready` or
+`inbox_changed` starts a finite, paginated inbox drain. Reconnecting subscribes
+first and catches up from zero, so messages arriving during a disconnect are
+covered by durable receipts. A known undispatched claim may return `retry_at`;
+the consumer can schedule one retry at that lease deadline. Dispatching,
+uncertain and refused receipts never schedule automatic reinjection.
+
+Minting a direct node credential rotates it upstream. The server therefore
+stores one encrypted credential per owned participant and serializes renewal;
+it does not mint on each connection. A single 60-second opaque stream lease
+prevents two servers from competing for the same node connection. Authorization
+is rechecked at acquisition and every renewal. An explicit upstream 401/403 or a correlated `node_token_invalid`
+registration refusal can renew a refused token once. Redirects, timeouts and malformed upgrades cannot.
+Node credentials remain server-only. A closed stream releases only its own
+lease; a crashed server's lease expires. Cloud uses its Worker upgrade API;
+self-hosted Control uses a server-side WebSocket connection.

@@ -1,3 +1,4 @@
+import { serveClaudeChatPush } from "./claude-chat-push.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../crypto.js";
@@ -30,7 +31,9 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     json(response: ServerResponse, status: number, body: unknown, privateResponse?: boolean): void;
     bearer(request: IncomingMessage): string | null;
   }): Promise<boolean> {
-  const match = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/claude-chat-routes(?:\/([0-9a-f-]{36})(?:\/deliveries(?:\/([1-9][0-9]{0,29})\/(claim|begin|settle))?)?)?$/.exec(path);
+  const eventsPath = /\/claude-chat-routes\/[0-9a-f-]{36}\/events$/.test(path);
+  const routePath = eventsPath ? path.slice(0, -"/events".length) : path;
+  const match = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/claude-chat-routes(?:\/([0-9a-f-]{36})(?:\/deliveries(?:\/([1-9][0-9]{0,29})\/(claim|begin|settle))?)?)?$/.exec(routePath);
   if (!match) return false;
   let workspaceId: string;
   try { workspaceId = decodeURIComponent(match[1]!); } catch { throw new MessagingHttpError(404, "workspace_not_found", "Workspace not found"); }
@@ -78,13 +81,13 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     } else throw new MessagingHttpError(405, "method_not_allowed", "Use GET or PUT.");
     return true;
   }
-  if (!deliveriesPath && !action) {
+  if (!deliveriesPath && !action && !eventsPath) {
     if (method !== "DELETE") throw new MessagingHttpError(405, "method_not_allowed", "Use DELETE.");
     await routes.unbind(owner, routeId);
     deps.json(response, 200, { unlinked: true }, true);
     return true;
   }
-  if (deliveriesPath ? method !== "GET" : method !== "POST") throw new MessagingHttpError(405, "method_not_allowed", deliveriesPath ? "Use GET." : "Use POST.");
+  if ((deliveriesPath || eventsPath) ? method !== "GET" : method !== "POST") throw new MessagingHttpError(405, "method_not_allowed", (deliveriesPath || eventsPath) ? "Use GET." : "Use POST.");
   const route = await routes.read(owner, routeId);
   const upstream = createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl });
   const gate = deps.relaygatePublicUrl ? createRelaycastClient({ internalOrigin: deps.relaygatePublicUrl, fetchImpl: deps.fetchImpl }) : null;
@@ -155,6 +158,14 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
       return result;
     } finally { if (map.get(route.id) === work) map.delete(route.id); }
   };
+  if (eventsPath) {
+    await serveClaudeChatPush({ request, response, route, database: deps.database, keyring: deps.keyring,
+      authorize: (tx, scope) => routes.authorize(tx, scope), credential: async () => {
+        const current = await credential();
+        return { ...current, baseUrl: current.client === gate ? deps.relaygatePublicUrl! : deps.relaycastUrl };
+      } });
+    return true;
+  }
   const pending = async (afterSeq = 0): Promise<Credential & { messages: HostedDelivery[] }> => {
     const { client, token } = await credential();
     const messages = await client.readHostedInbox(token, AbortSignal.timeout(10_000), afterSeq);
@@ -191,7 +202,8 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     // A lost acknowledgement can be recovered by another opted-in Desktop,
     // using the durable success proof; it never authorizes another injection.
     if (existing?.state === "delivered") await inbox.client.acknowledgeDelivery(inbox.token, delivery.delivery_id);
-    deps.json(response, 200, { claim, existing_state: existing?.state ?? null }, true);
+    deps.json(response, 200, { claim, existing_state: existing?.state ?? null,
+      retry_at: existing?.state === "claimed" ? existing.expiresAt.toISOString() : null }, true);
   } else {
     // The union was validated against beginBody on this branch.
     deps.json(response, 200, { dispatch: await attempts.begin(scope, input.source_id, (input as z.infer<typeof beginBody>).attempt_id) }, true);

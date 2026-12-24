@@ -440,6 +440,7 @@ export function createRelaycastClient(input: {
     idempotencyKey?: string,
     allowNotFound = false,
     signal?: AbortSignal,
+    redirect?: RequestRedirect,
   ): Promise<unknown> {
     let response: Response;
     try {
@@ -453,6 +454,7 @@ export function createRelaycastClient(input: {
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
         ...(signal ? { signal } : {}),
+        ...(redirect ? { redirect } : {}),
       });
     } catch {
       throw new RelaycastCallError(0, "", true);
@@ -1045,6 +1047,13 @@ export function createRelaycastClient(input: {
 
     async heartbeat(token: string, signal?: AbortSignal): Promise<void> {
       await labeled("heartbeat", () => call("POST", "/v1/agents/heartbeat", token, {}, undefined, false, signal));
+    },
+
+    async mintDirectNodeCredential(token: string, agentId: string, signal?: AbortSignal) {
+      const data = record(await labeled("claude_push_node", () => call("POST", "/v1/agent/node-token", token, {}, undefined, false, signal, "error")));
+      const nodeId = text(data?.node_id), nodeName = text(data?.node_name), credential = text(data?.token);
+      if (nodeId !== `node_direct_${agentId}` || !nodeName || !credential || credential.length > 4096) throw new RelaycastCallError(502, "", true);
+      return { nodeId, nodeName, token: credential };
     },
 
     /** Up to 100 unacknowledged deliveries for an agent token. */

@@ -27,6 +27,8 @@ test("personal Desktop HTTP routing reads only its hosted inbox and fences compe
   assert.equal(bound.status, 201, JSON.stringify(bound.body));
   assert.equal((await request("PUT", "", input)).status, 409);
   const route = bound.body.route;
+  assert.ok([401,403].includes((await request("GET", `/${route.id}/events`, undefined, mcp.token)).status));
+  assert.equal((await request("POST", `/${route.id}/events`, {})).status, 405);
   assert.ok(!JSON.stringify(bound.body).includes("ciphertext"));
   const msg = await f.dm("claude-delivery-test", "native inbox HTTP proof");
   const prefix = `/${route.id}/deliveries`;
@@ -40,6 +42,8 @@ test("personal Desktop HTTP routing reads only its hosted inbox and fences compe
   assert.equal(a.body.claim.state, "claimed");
   const b = await request("POST", item + "/claim", { source_id: "desktop-b" });
   assert.equal(b.body.claim, null);
+  assert.equal(b.body.existing_state, "claimed");
+  assert.ok(Date.parse(b.body.retry_at) > Date.now());
   const start = { source_id: "desktop-a", attempt_id: a.body.claim.attemptId };
   assert.equal((await request("POST", item + "/begin", { ...start, source_id: "desktop-b" })).body.dispatch, false);
   assert.equal((await request("POST", item + "/begin", start)).body.dispatch, true);
@@ -53,6 +57,7 @@ test("personal Desktop HTTP routing reads only its hosted inbox and fences compe
   assert.deepEqual((await request("GET", prefix)).body.deliveries, []);
   await f.database.query("UPDATE token_sessions SET revoked_at=now() WHERE id=$1", [personal.sessionId]);
   assert.equal((await request("GET", prefix)).status, 401);
+  assert.equal((await request("GET", `/${route.id}/events`)).status, 401);
 });
 
 test("unlink and delegated Desktop credentials cannot turn a delivery association into another authority", async t => {
@@ -72,6 +77,7 @@ test("unlink and delegated Desktop credentials cannot turn a delivery associatio
   assert.equal((await request("DELETE")).status, 200);
   assert.equal((await request("POST", `/deliveries/${msg.message.id}/begin`, { source_id: "desktop", attempt_id: claim.body.claim.attemptId })).status, 403);
   assert.equal((await request("GET", "/deliveries")).status, 403);
+  assert.equal((await request("GET", "/events")).status, 403);
   assert.equal(f.world.pending("claude-delivery-test").length, 1);
   assert.deepEqual((await f.database.query("SELECT * FROM desktop_relay_identities")).rows, beforeNative);
   await f.database.query("UPDATE token_sessions SET non_personal_sign_in=true WHERE id=$1", [personal.sessionId]);
