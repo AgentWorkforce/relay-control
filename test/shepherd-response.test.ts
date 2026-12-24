@@ -217,3 +217,27 @@ test("an earlier journal timestamp and retried transport cannot accelerate a fre
   await f.worker.recoverUnreadWakes();
   assert.equal(f.callbacks.length, 3);
 });
+
+test("a failed diagnostic waits a minute without delaying unread DM recovery", async t => {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  const { alias } = await f.deliver("unread");
+  const query = f.database.query.bind(f.database);
+  let scans = 0;
+  t.mock.method(f.database, "query", async (sql: string, params: unknown[] = []) => {
+    if (sql.includes("SET wake_stalled_at=")) {
+      scans++;
+      throw new Error("diagnostic unavailable");
+    }
+    return query(sql, params);
+  });
+  f.advance(60_000);
+  await assert.rejects(f.worker.deliver(), /diagnostic unavailable/);
+  f.advance(30_000);
+  await f.worker.deliver();
+  assert.equal(scans, 1);
+  assert.equal(f.callbacks.length, 2);
+  assert.equal(f.callbacks.at(-1)!.eventId, alias);
+  f.advance(30_000);
+  await assert.rejects(f.worker.deliver(), /diagnostic unavailable/);
+  assert.equal(scans, 2);
+});

@@ -967,8 +967,8 @@ export class ChatEventsWorker {
     if (+this.now() >= this.wakeRecoveryAfter) {
       this.wakeRecoveryAfter = +this.now() + RECOVERY_SCAN_MS;
       const diagnosticsDue = +this.now() >= this.wakeDiagnosticsAfter;
-      await this.recoverUnreadWakes(diagnosticsDue);
       if (diagnosticsDue) this.wakeDiagnosticsAfter = +this.now() + 60_000;
+      await this.recoverUnreadWakes(diagnosticsDue);
     }
   }
 
