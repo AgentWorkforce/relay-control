@@ -8,8 +8,11 @@ import { ClaudeChatRoutes, claudeRouteScope, type ClaudeChatRoute } from "./clau
 import { MessagingHttpError } from "./http.js";
 import { createRelaycastClient, RelaycastCallError, type HostedDelivery } from "./relaycast.js";
 import { enrolHostedAtGate, freshAtGate } from "../mcp/hosted-gate.js";
+import { HOSTED_SOURCE, ownerHash } from "../mcp/relay-participants.js";
 
 type Access = { principal: Principal; workspace: { id: string } };
+type Credential = { client: ReturnType<typeof createRelaycastClient>; token: string };
+const renewing = new WeakMap<Database, Map<string, Promise<Credential>>>();
 const source = z.string().min(1).max(200);
 const claimBody = z.object({ source_id: source }).strict();
 const beginBody = claimBody.extend({ attempt_id: z.uuid() }).strict();
@@ -84,7 +87,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
   const route = await routes.read(owner, routeId);
   const upstream = createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl });
   const gate = deps.relaygatePublicUrl ? createRelaycastClient({ internalOrigin: deps.relaygatePublicUrl, fetchImpl: deps.fetchImpl }) : null;
-  const credential = async (r: ClaudeChatRoute) => {
+  const loadCredential = async (r: ClaudeChatRoute): Promise<Credential> => {
     const row = (await deps.database.query<{ token_ciphertext: string; relaygate_agent_id: string | null; agent_name: string;
       organization_id: string; relaycast_api_key_ciphertext: string; admitted_clients: string[] }>(`SELECT p.token_ciphertext,p.relaygate_agent_id,p.agent_name,
       w.organization_id,w.relaycast_api_key_ciphertext,p.admitted_clients FROM hosted_relay_participants p JOIN workspaces w ON w.id=p.workspace_id
@@ -93,10 +96,10 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     if (!row) throw new MessagingHttpError(403, "claude_route_unavailable", "This Claude Chat delivery route is unavailable.");
     const unavailable = () => new MessagingHttpError(403, "claude_route_unavailable", "This Claude Chat delivery identity is unavailable. Reconnect it before retrying.");
     const oldToken = decryptSecret(row.token_ciphertext, deps.keyring);
-    if (!row.relaygate_agent_id) return { client: upstream, token: oldToken };
+    if (!row.relaygate_agent_id && !gate) return { client: upstream, token: oldToken };
     if (!gate) throw unavailable(); // Never send an rg_ credential to Relaycast.
-    let expired = false;
-    try {
+    let expired = row.relaygate_agent_id === null;
+    if (row.relaygate_agent_id) try {
       const who = await gate.whoami(oldToken, AbortSignal.timeout(10_000));
       if (who.agentId !== row.relaygate_agent_id || (who.userId !== null && who.userId !== owner.userId)) throw unavailable();
       const remote = await gate.authenticatedAgent(oldToken, AbortSignal.timeout(10_000));
@@ -112,30 +115,53 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     await routes.read(owner, routeId);
     const remote = await upstream.getRosterAgent(decryptSecret(row.relaycast_api_key_ciphertext, deps.keyring), row.agent_name);
     if (!remote || remote.id !== r.relay_agent_id || remote.status === "released") throw unavailable();
+    if (!row.relaygate_agent_id && (remote.metadata.source !== HOSTED_SOURCE || remote.metadata.owner_hash !== ownerHash(owner.userId)
+      || remote.metadata.cloud_workspace_id !== owner.workspaceId || remote.metadata.chat_grant_id !== r.grant_id)) throw unavailable();
     const enrolled = await enrolHostedAtGate({ database: deps.database, gate }, { workspaceId: owner.workspaceId,
       organizationId: row.organization_id, userId: owner.userId, agentName: row.agent_name, client: "mcp" });
     if (enrolled.relaycastAgentId !== r.relay_agent_id) {
       if (freshAtGate(enrolled)) await gate.releaseOwnAgent(enrolled.token).catch(() => {});
       throw unavailable();
     }
-    const updated = await deps.database.transaction(async tx => {
+    const saved = await deps.database.transaction(async tx => {
+      // Keep grant -> participant lock order. Acquire an exclusive participant
+      // lock before authorize's shared locks, avoiding two concurrent upgrades.
+      await tx.query("SELECT id FROM mcp_oauth_grants WHERE id=$1 FOR SHARE", [r.grant_id]);
+      const current = (await tx.query<{ token_ciphertext: string; relaygate_agent_id: string | null; admitted_clients: string[] }>(
+        "SELECT token_ciphertext,relaygate_agent_id,admitted_clients FROM hosted_relay_participants WHERE id=$1 FOR UPDATE", [r.participant_id])).rows[0];
       await routes.authorize(tx, claudeRouteScope(r, "1"));
-      return tx.query(`UPDATE hosted_relay_participants SET token_ciphertext=$2,relaygate_agent_id=$3,admitted_clients=$4,updated_at=now()
-        WHERE id=$1 AND token_ciphertext=$5 AND relaygate_agent_id=$6 AND agent_remote_id=$7 AND chat_grant_id=$8 RETURNING id`,
+      if (!current) throw unavailable();
+      if (current.token_ciphertext !== row.token_ciphertext || current.relaygate_agent_id !== row.relaygate_agent_id) {
+        if (!current.relaygate_agent_id || !current.admitted_clients.includes("mcp")) throw unavailable();
+        return decryptSecret(current.token_ciphertext, deps.keyring);
+      }
+      await tx.query(`UPDATE hosted_relay_participants SET token_ciphertext=$2,relaygate_agent_id=$3,admitted_clients=$4,updated_at=now()
+        WHERE id=$1 AND token_ciphertext=$5 AND relaygate_agent_id IS NOT DISTINCT FROM $6 AND agent_remote_id=$7 AND chat_grant_id=$8`,
       [r.participant_id, encryptSecret(enrolled.token, deps.keyring.active), enrolled.relaygateAgentId,
         expired ? ["mcp"] : [...new Set([...row.admitted_clients, "mcp"])], row.token_ciphertext, row.relaygate_agent_id, r.relay_agent_id, r.grant_id]);
+      return enrolled.token;
     });
-    if (!updated.rows.length) throw unavailable();
-    return { client: gate, token: enrolled.token };
+    return { client: gate, token: saved };
   };
-  const { client, token } = await credential(route);
-  const pending = async (): Promise<HostedDelivery[]> => {
+  const credential = async (): Promise<Credential> => {
+    let map = renewing.get(deps.database);
+    if (!map) { map = new Map(); renewing.set(deps.database, map); }
+    let work = map.get(route.id);
+    if (!work) { work = loadCredential(route); map.set(route.id, work); }
+    try {
+      const result = await work;
+      await routes.read(owner, routeId);
+      return result;
+    } finally { if (map.get(route.id) === work) map.delete(route.id); }
+  };
+  const pending = async (): Promise<Credential & { messages: HostedDelivery[] }> => {
+    const { client, token } = await credential();
     const messages = await client.readHostedInbox(token, AbortSignal.timeout(10_000));
     await routes.read(owner, routeId); // Recheck after the upstream read, before returning content.
-    return messages;
+    return { client, token, messages };
   };
   if (deliveriesPath) {
-    deps.json(response, 200, { route, deliveries: await pending() }, true);
+    deps.json(response, 200, { route, deliveries: (await pending()).messages }, true);
     return true;
   }
   const scope = claudeRouteScope(route, messageId!);
@@ -143,13 +169,15 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     const input = await body(settleBody);
     const settled = await attempts.settle(scope, input.source_id, input.attempt_id, input.outcome);
     if (settled && input.outcome === "delivered") {
-      const delivery = (await pending()).find(item => item.message_id === messageId);
-      if (delivery) await client.acknowledgeDelivery(token, delivery.delivery_id);
+      const inbox = await pending();
+      const delivery = inbox.messages.find(item => item.message_id === messageId);
+      if (delivery) await inbox.client.acknowledgeDelivery(inbox.token, delivery.delivery_id);
     }
     deps.json(response, 200, { settled }, true);
     return true;
   }
-  const delivery = (await pending()).find(item => item.message_id === messageId);
+  const inbox = await pending();
+  const delivery = inbox.messages.find(item => item.message_id === messageId);
   if (!delivery) throw new MessagingHttpError(409, "claude_delivery_not_pending", "This message is no longer pending for this Claude identity.");
   if (action === "claim") {
     const input = await body(claimBody);
@@ -157,7 +185,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     const existing = claim ? null : await attempts.status(scope);
     // A lost acknowledgement can be recovered by another opted-in Desktop,
     // using the durable success proof; it never authorizes another injection.
-    if (existing?.state === "delivered") await client.acknowledgeDelivery(token, delivery.delivery_id);
+    if (existing?.state === "delivered") await inbox.client.acknowledgeDelivery(inbox.token, delivery.delivery_id);
     deps.json(response, 200, { claim, existing_state: existing?.state ?? null }, true);
   } else {
     const input = await body(beginBody);
