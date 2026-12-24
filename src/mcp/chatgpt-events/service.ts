@@ -169,6 +169,10 @@ export class ChatEvents {
       [grant, oauth.access.principal.workspaceId, oauth.access.principal.userId, relay, name])).rows[0];
       if (!participant) throw new ChatEventsError("This connection has no chat identity with that name.", -32004);
       if (participant.agent_remote_id === oauth.access.agentRemoteId) throw new ChatEventsError(baseAgent, -32003);
+      if (original && (await tx.query(`SELECT 1 FROM relay_spawns WHERE workspace_id=$1 AND actor_id=$2
+        AND state NOT IN ('failed','released') LIMIT 1`, [oauth.access.principal.workspaceId, participant.agent_remote_id])).rows.length) {
+        throw new ChatEventsError(`Relay identity ${JSON.stringify(name)} still owns active launches. Select it with use_relay_identity and use get_relay_spawn_status and release_relay_agent before removing it.`, -32003);
+      }
       await retireChatCallbacks(tx, grant, participant.id);
       if (original) {
         const own = await tx.query(`SELECT 1 FROM hosted_relay_participants WHERE id=$1 AND chat_grant_id IS NULL

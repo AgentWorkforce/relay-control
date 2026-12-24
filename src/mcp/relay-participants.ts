@@ -2337,9 +2337,15 @@ function createRelayService(context: McpContext) {
           if (gate && enrolled && freshAtGate(enrolled)) await gate.releaseOwnAgent(enrolled.token).catch(() => {});
           throw new RelayToolError("The workspace Relaycast binding changed. Retry the request.");
         }
-        const previous = (await tx.query<{ id: string; agent_name: string }>(`SELECT i.id, p.agent_name FROM mcp_chat_identities i
+        const previous = (await tx.query<{ id: string; agent_name: string; agent_remote_id: string }>(`SELECT i.id, p.agent_name, p.agent_remote_id FROM mcp_chat_identities i
           JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1 AND i.session_hash = $2`,
           [grant, sessionHash])).rows[0];
+        const priorName = previous?.agent_name ?? oauth.access.agentName;
+        const priorId = previous?.agent_remote_id ?? oauth.access.agentRemoteId;
+        if (context.claudeChat && priorName !== name && priorId
+          && await hasActiveLaunches(tx, workspaceId, priorId)) {
+          throw new RelayToolError(`Relay identity ${JSON.stringify(priorName)} still owns active launches. Keep or select that identity and use get_relay_spawn_status and release_relay_agent before changing it.`);
+        }
         if (name === oauth.access.agentName) {
           if (context.claudeChat && !defaultInbox) return needsDefaultInbox;
           if (previous) {

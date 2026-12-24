@@ -48,6 +48,21 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   assert.ok([...f.world.invocations.values()].some(invocation => invocation.caller_id === f.world.agents.get(launchSender)?.id));
   f.world.sendAs("claude-continuity-worker", launchSender, "worker reply to launch actor");
   assert.ok(JSON.stringify(await call("check_relay_inbox", {}, "chat-launch-first")).includes("worker reply to launch actor"));
+  for (const [tool, args, session] of [
+    ["use_relay_identity", { name: "changed-launch-owner" }, "chat-launch-first"],
+    ["use_relay_identity", { name: DEFAULT_AGENT }, "chat-launch-first"],
+    ["release_relay_identity", { name: launchSender }, "chat-launch-first"],
+    ["release_relay_identity", { name: launchSender }, "chat-two"],
+  ] as const) {
+    const blocked = await call(tool, args, session);
+    assert.equal(blocked.isError, true, JSON.stringify(blocked));
+    assert.ok(JSON.stringify(blocked).includes(launchSender));
+    assert.match(JSON.stringify(blocked), /active launches/);
+  }
+  const spawnId = launched.structuredContent.spawn_id;
+  assert.equal((await call("get_relay_spawn_status", { spawn_id: spawnId }, "chat-launch-first")).isError, undefined);
+  assert.equal((await call("release_relay_agent", { spawn_id: spawnId }, "chat-launch-first")).structuredContent.status, "released");
+  assert.equal((await call("use_relay_identity", { name: "changed-launch-owner" }, "chat-launch-first")).isError, undefined);
   const createdTask = await call("create_relay_task", { title: "Claude actor continuity task" }, "chat-task-first");
   assert.equal(createdTask.isError, false, JSON.stringify(createdTask));
   const taskSender = (await call("relay_status", {}, "chat-task-first")).structuredContent.name;
