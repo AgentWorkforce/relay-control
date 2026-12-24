@@ -458,6 +458,20 @@ async function replace(
       [workspace.id, principal.userId, sourceId, ordinary.map(row => row.remoteId), workspace.relaycastWorkspaceId],
     );
     for (const row of ordinary) {
+      const nativeKind = row.native_session?.kind === "claude" && claudeVersion === 2 ? "claude_bound" : row.native_session?.kind ?? null;
+      const nativeId = row.native_session?.id ?? null;
+      // An omitted native session breaks continuity for existing links.
+      // Lock the changed row so a bind cannot race the invalidation.
+      const previous = await tx.query<{ id: string }>(
+        `SELECT id FROM desktop_relay_identities
+          WHERE workspace_id = $1 AND user_id = $2 AND source_id = $3 AND agent_remote_id = $4
+            AND (native_session_kind, native_session_id) IS DISTINCT FROM ($5::text, $6::text)
+          FOR UPDATE`,
+        [workspace.id, principal.userId, sourceId, row.remoteId, nativeKind, nativeId],
+      );
+      if (previous.rows[0]) {
+        await tx.query("DELETE FROM desktop_relay_session_bindings WHERE desktop_identity_id = $1", [previous.rows[0].id]);
+      }
       await tx.query(
         `INSERT INTO desktop_relay_identities
            (id, workspace_id, organization_id, user_id, relaycast_workspace_id, source_id, agent_name,
@@ -480,9 +494,7 @@ async function replace(
         [
           workspace.id, workspace.organizationId, principal.userId, workspace.relaycastWorkspaceId, sourceId,
           row.name, row.remoteId, row.address, encryptSecret(row.token, keyring.active),
-          // Keep the negotiated proof mode on the same row as its SID and credential.
-          row.native_session?.kind === "claude" && claudeVersion === 2 ? "claude_bound" : row.native_session?.kind ?? null,
-          row.native_session?.id ?? null, randomUUID(),
+          nativeKind, nativeId, randomUUID(),
         ],
       );
     }
@@ -870,10 +882,11 @@ export type DesktopIdentityRow = {
   address: string;
   tokenCiphertext: string;
   nativeSessionKind?: string | null;
+  nativeSessionId?: string | null;
   codexSenderRequired?: boolean;
 };
 
-const IDENTITY_COLUMNS = `i.id, i.source_id, i.relaycast_workspace_id, i.agent_name, i.agent_remote_id, i.address, i.token_ciphertext, i.native_session_kind, i.codex_sender_required`;
+const IDENTITY_COLUMNS = `i.id, i.source_id, i.relaycast_workspace_id, i.agent_name, i.agent_remote_id, i.address, i.token_ciphertext, i.native_session_kind, i.native_session_id, i.codex_sender_required`;
 
 function identityRow(row: Record<string, unknown>): DesktopIdentityRow {
   return {
@@ -885,6 +898,7 @@ function identityRow(row: Record<string, unknown>): DesktopIdentityRow {
     address: String(row.address),
     tokenCiphertext: String(row.token_ciphertext),
     nativeSessionKind: typeof row.native_session_kind === "string" ? row.native_session_kind : null,
+    nativeSessionId: typeof row.native_session_id === "string" ? row.native_session_id : null,
     codexSenderRequired: row.codex_sender_required === true,
   };
 }
@@ -903,18 +917,18 @@ export async function findDesktopIdentityByAddress(
   return result.rows[0] ? identityRow(result.rows[0]) : null;
 }
 
-/** This owner's newest synced identity with an exact agent name, for the alias hint when an address misses. */
+/** An address hint is safe only when the current relay has one matching registration. */
 export async function findDesktopIdentityByName(
-  database: SqlExecutor, workspaceId: string, userId: string, name: string,
+  database: SqlExecutor, workspaceId: string, userId: string, relaycastWorkspaceId: string, name: string,
 ): Promise<DesktopIdentityRow | null> {
   const result = await database.query(
     `SELECT ${IDENTITY_COLUMNS} FROM desktop_relay_identities i
-      WHERE i.workspace_id = $1 AND i.user_id = $2 AND i.agent_name = $3
-      ORDER BY i.updated_at DESC, i.id
-      LIMIT 1`,
-    [workspaceId, userId, name],
+      WHERE i.workspace_id = $1 AND i.user_id = $2 AND i.relaycast_workspace_id = $3 AND i.agent_name = $4
+        AND i.native_session_kind IS DISTINCT FROM 'codex_sender'
+      LIMIT 2`,
+    [workspaceId, userId, relaycastWorkspaceId, name],
   );
-  return result.rows[0] ? identityRow(result.rows[0]) : null;
+  return result.rows.length === 1 ? identityRow(result.rows[0]!) : null;
 }
 
 /** The synced identity a hosted MCP session (by the hash of its Mcp-Session-Id) is linked to. */
@@ -942,14 +956,19 @@ export const DESKTOP_BINDING_GONE = "The desktop identity is no longer synced to
  */
 export async function bindDesktopSession(database: Database | SqlExecutor, input: {
   workspaceId: string; userId: string; sessionHash: string; identityId: string;
+  expected?: Pick<DesktopIdentityRow, "nativeSessionId" | "nativeSessionKind">;
 }): Promise<void> {
   const run = async (tx: SqlExecutor) => {
     const owned = await tx.query(
-      `SELECT native_session_kind FROM desktop_relay_identities WHERE id = $1 AND workspace_id = $2 AND user_id = $3 FOR UPDATE`,
+      `SELECT native_session_kind, native_session_id FROM desktop_relay_identities WHERE id = $1 AND workspace_id = $2 AND user_id = $3 FOR UPDATE`,
       [input.identityId, input.workspaceId, input.userId],
     );
-    if (owned.rows.length === 0) throw new DesktopIdentityUnavailable(DESKTOP_BINDING_GONE);
-    if (owned.rows[0]!.native_session_kind === "codex_sender") throw new CodexSenderLinkError();
+    const row = owned.rows[0];
+    if (!row || (input.expected && (
+      row.native_session_kind !== input.expected.nativeSessionKind ||
+      row.native_session_id !== input.expected.nativeSessionId
+    ))) throw new DesktopIdentityUnavailable(DESKTOP_BINDING_GONE);
+    if (row.native_session_kind === "codex_sender") throw new CodexSenderLinkError();
     await tx.query(
       `INSERT INTO desktop_relay_session_bindings (id, workspace_id, user_id, session_hash, desktop_identity_id)
        VALUES ($1, $2, $3, $4, $5)
@@ -1145,7 +1164,7 @@ export async function linkedDesktopIdentity(input: {
 }): Promise<LinkedDesktopIdentity> {
   // Only ordinary Claude sessions have two on-disk proof modes. Keep the
   // single-kind lookup for other providers, including the Codex sender.
-  const nativeRows = () => input.nativeSession.kind === "claude" ? input.database.query(
+  const allNativeRows = () => input.nativeSession.kind === "claude" ? input.database.query(
     `SELECT ${IDENTITY_COLUMNS} FROM desktop_relay_identities i
       WHERE i.workspace_id = $1 AND i.user_id = $2 AND i.native_session_kind IN ('claude', 'claude_bound') AND i.native_session_id = $3`,
     [input.workspaceId, input.userId, input.nativeSession.id],
@@ -1154,12 +1173,20 @@ export async function linkedDesktopIdentity(input: {
       WHERE i.workspace_id = $1 AND i.user_id = $2 AND i.native_session_kind = $3 AND i.native_session_id = $4`,
     [input.workspaceId, input.userId, input.nativeSession.kind, input.nativeSession.id],
   );
+  const source = input.sourceId === undefined ? undefined : normalizeDesktopSourceId(input.sourceId);
+  // Apply the same verified source selection on the post-verification read.
+  // A Codex sender must remain unique across sources.
+  const nativeRows = async () => {
+    const result = await allNativeRows();
+    if (!result.rows.length) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.notSynced);
+    const rows = source === undefined || input.nativeSession.kind === "codex_sender" ? result.rows
+      : result.rows.filter(row => normalizeDesktopSourceId(String(row.source_id)) === source);
+    return { rows };
+  };
   const result = await nativeRows();
   if (result.rows.length > 1) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.duplicate);
   const row = result.rows[0] ? identityRow(result.rows[0]) : null;
-  if (!row) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.notSynced);
-  if (input.sourceId !== undefined &&
-      normalizeDesktopSourceId(row.sourceId) !== normalizeDesktopSourceId(input.sourceId)) {
+  if (!row || (source !== undefined && normalizeDesktopSourceId(row.sourceId) !== source)) {
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.sourceMismatch);
   }
   const binding = input.claudeSender;

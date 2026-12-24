@@ -875,15 +875,22 @@ for (const scenario of ["orphan", "wrong_thread", "duplicate_senders", "duplicat
 test("rotating current sender preserves the registration row and legacy session binding; rename-back uses the registration", async t => {
   const f = await fixture(t);
   const row = (await f.env.database.query<{ id: string }>("SELECT id FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0]!;
-  await bindDesktopSession(f.env.database, { workspaceId: f.env.workspaceId, userId: f.env.ownerId,
-    identityId: row.id, sessionHash: "legacy-fixture" });
+  const linkAddress = f.identity(f.original, "codex").address;
+  const { client } = await ordinaryClient(t, f);
+  const join = (session: Client) => session.callTool({ name: "join_relay", arguments: { desktop_address: linkAddress } });
+  assert.equal(value(await join(client)).address, linkAddress);
   const next = f.env.world.addAgent("newest-alias", { ...f.owned, alias_of: f.original.name });
   f.original.metadata.renamed_to = next.name;
   const updated = await f.sync([f.identity(f.original, "codex"), f.identity(next, "codex_sender")]);
   assert.equal(updated.status, 200, updated.raw);
+  assert.deepEqual((await f.env.database.query(
+    "SELECT id, address FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id],
+  )).rows, [{ id: row.id, address: linkAddress }]);
+  assert.equal(value(await join(client)).already_joined, true);
+  const { client: fresh } = await ordinaryClient(t, f);
+  assert.equal(value(await join(fresh)).address, linkAddress);
   assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "rotated" })).from, next.name);
-  assert.equal((await f.env.database.query("SELECT id FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0]!.id, row.id);
-  assert.equal((await f.env.database.query("SELECT desktop_identity_id FROM desktop_relay_session_bindings WHERE session_hash=$1", ["legacy-fixture"])).rows[0]!.desktop_identity_id, row.id);
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_session_bindings WHERE desktop_identity_id=$1", [row.id])).rows.length, 2);
   assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.current.id])).rows.length, 0);
   delete f.original.metadata.renamed_to;
   assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "renamed back" })).from, f.original.name);
