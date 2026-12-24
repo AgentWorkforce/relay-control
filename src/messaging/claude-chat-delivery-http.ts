@@ -5,6 +5,8 @@ import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from
 import type { Database } from "../database.js";
 import type { Principal } from "../store.js";
 import { ClaudeChatDeliveryAttempts } from "./claude-chat-delivery-attempts.js";
+import { ClaudeChatInbox } from "./claude-chat-inbox.js";
+import { observeClaudeChat } from "./claude-chat-observation.js";
 import { ClaudeChatRoutes, claudeRouteScope, type ClaudeChatRoute } from "./claude-chat-routes.js";
 import { MessagingHttpError } from "./http.js";
 import { createRelaycastClient, RelaycastCallError, type HostedDelivery } from "./relaycast.js";
@@ -65,6 +67,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     }
   } });
   const attempts = new ClaudeChatDeliveryAttempts({ database: deps.database, authorize: (tx, scope) => routes.authorize(tx, scope) });
+  const inboxPages = new ClaudeChatInbox({ database: deps.database, authorize: (tx, scope) => routes.authorize(tx, scope) });
   const body = async <T>(schema: z.ZodType<T>): Promise<T> => {
     const parsed = schema.safeParse(await deps.requestObject(request));
     if (!parsed.success) throw new MessagingHttpError(400, "invalid_request", "Invalid Claude Chat delivery request.");
@@ -176,32 +179,56 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     const params = new URL(request.url ?? path, "http://relay.invalid").searchParams;
     const parsed = cursor.safeParse(params.has("after_seq") ? Number(params.get("after_seq")) : 0);
     if (!parsed.success || params.getAll("after_seq").length > 1) throw new MessagingHttpError(400, "invalid_request", "Invalid Claude inbox cursor.");
-    const messages = (await pending(parsed.data)).messages;
-    deps.json(response, 200, { route, deliveries: messages, next_after_seq: messages.at(-1)?.seq ?? null }, true);
+    const routeScope = claudeRouteScope(route, "1");
+    const after = Math.max(parsed.data, await inboxPages.cursor(routeScope));
+    const messages = (await pending(after)).messages;
+    deps.json(response, 200, { route, ...await inboxPages.page(routeScope, after,
+      messages.map(item => ({ ...item, seq: item.seq ?? NaN }))) }, true);
     return true;
   }
   const scope = claudeRouteScope(route, messageId!);
-  if (action === "settle") {
-    const input = await body(settleBody);
-    const settled = await attempts.settle(scope, input.source_id, input.attempt_id, input.outcome);
-    if (settled && input.outcome === "delivered") {
-      const inbox = await pending(input.after_seq);
+  const acknowledge = async (afterSeq?: number) => {
+    try {
+    const id = await attempts.acknowledgement(scope);
+    if (id) {
+      const current = await credential();
+      await current.client.acknowledgeDelivery(current.token, id);
+    } else {
+      // Compatibility for a receipt created before delivery IDs were saved.
+      const inbox = await pending(afterSeq);
       const delivery = inbox.messages.find(item => item.message_id === messageId);
       if (delivery) await inbox.client.acknowledgeDelivery(inbox.token, delivery.delivery_id);
     }
+    } catch (error) { observeClaudeChat("ack_failed"); throw error; }
+  };
+  if (action === "settle") {
+    const input = await body(settleBody);
+    const settled = await attempts.settle(scope, input.source_id, input.attempt_id, input.outcome);
+    if (settled && input.outcome !== "uncertain") await acknowledge(input.after_seq);
     deps.json(response, 200, { settled }, true);
     return true;
   }
   const input = await body(action === "claim" ? claimBody : beginBody);
-  const inbox = await pending(input.after_seq);
+  if (action === "begin") {
+    // The durable claim and opaque attempt prove membership; no inbox read.
+    deps.json(response, 200, { dispatch: await attempts.begin(scope, input.source_id, (input as z.infer<typeof beginBody>).attempt_id) }, true);
+    return true;
+  }
+  const previous = await attempts.status(scope);
+  if (previous && ["delivered", "refused", "uncertain"].includes(previous.state)) {
+    if (previous.state !== "uncertain") await acknowledge(input.after_seq);
+    deps.json(response, 200, { claim: null, existing_state: previous.state, retry_at: null }, true);
+    return true;
+  }
+  const inbox = await pending(Math.max(input.after_seq ?? 0, await inboxPages.cursor(scope)));
   const delivery = inbox.messages.find(item => item.message_id === messageId);
   if (!delivery) throw new MessagingHttpError(409, "claude_delivery_not_pending", "This message is no longer pending for this Claude identity.");
   if (action === "claim") {
-    const claim = await attempts.claim(scope, input.source_id);
+    const claim = await attempts.claim(scope, input.source_id, delivery.delivery_id);
     const existing = claim ? null : await attempts.status(scope);
     // A lost acknowledgement can be recovered by another opted-in Desktop,
     // using the durable success proof; it never authorizes another injection.
-    if (existing?.state === "delivered") await inbox.client.acknowledgeDelivery(inbox.token, delivery.delivery_id);
+    if (existing?.state === "delivered" || existing?.state === "refused") await acknowledge(input.after_seq);
     deps.json(response, 200, { claim, existing_state: existing?.state ?? null,
       retry_at: existing?.state === "claimed" ? existing.expiresAt.toISOString() : null }, true);
   } else {

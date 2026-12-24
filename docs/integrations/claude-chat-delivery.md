@@ -68,27 +68,32 @@ The API lives under `/api/v1/workspaces/:workspace/messaging/claude-chat-routes`
 | GET `/:route/events` | Recipient-bound SSE notifications; subscribe before a finite inbox catch-up |
 | GET `/:route/deliveries?after_seq=N` | Up to 100 pending deliveries for that exact hosted participant; returns `next_after_seq` |
 | POST `/:route/deliveries/:message/claim` | One source holds an undispatched lease; an earlier durable success can recover acknowledgement |
-| POST `/:route/deliveries/:message/begin` | Current source and attempt begin dispatch once, after checking the message is still pending |
-| POST `/:route/deliveries/:message/settle` | Record delivered/uncertain/refused; acknowledge upstream only after durable delivered state |
+| POST `/:route/deliveries/:message/begin` | Current durable claim and opaque attempt begin dispatch once; no upstream inbox read |
+| POST `/:route/deliveries/:message/settle` | Record delivered/uncertain/refused; acknowledge delivered or refused only after that durable terminal state |
 
-Inbox paging starts at `after_seq=0` (the default). A nonempty response returns
-`next_after_seq`, the last delivery sequence in that page; use it for the next
-read. An empty page returns null, after which the consumer rotates back to zero.
-Paging never acknowledges messages. This lets a consumer reach newer messages
-while older uncertain or refused messages remain pending. Cursors are bound
-locally to the signed-in account generation and route, and reset on changes.
+Inbox paging starts at `after_seq=0` (the default). The server skips its durable
+contiguous terminal prefix and filters terminal receipts from each raw page.
+`next_after_seq` is the last raw sequence, including when all items were filtered
+and `deliveries` is empty. Continue while this cursor is non-null. Only an empty
+upstream page returns null. A later page cannot advance the saved prefix over
+an unscanned gap or an undispatched claim. The prefix survives reconnects for
+the exact owned participant, grant, realm and immutable actor. Paging never
+acknowledges uncertain messages, which remain retained upstream.
 
-Include the page's `after_seq` in claim, begin and settle bodies, alongside
-`source_id` and the applicable `attempt_id`/`outcome`. This lets the server
-verify or acknowledge the same pending delivery on pages after the first 100.
-The field remains optional for older clients. If a successful settle omits or
-loses its page cursor, the delivered receipt is still durable; a later claim
-on the correct page recovers the acknowledgement without another injection.
+Include the page's `after_seq` in claim bodies alongside `source_id`. Claim
+verifies upstream membership once and saves its observed delivery ID. Begin
+uses the durable receipt and does not read an inbox. Settlement acknowledges
+the saved ID directly, even if its optional page cursor is missing. The old
+cursor lookup remains only for a legacy receipt without a saved delivery ID.
+Delivered/refused acknowledgement failures are observable and recoverable by
+a later terminal claim without another injection.
 Invalid, negative, unsafe or duplicate GET cursors are refused.
 
 A new association cannot reuse an old claim, including when relinked to the same
 CSE. An old possibly-dispatched receipt blocks another automatic injection.
-Uncertain or refused messages remain in the hosted inbox for explicit recovery.
+Uncertain messages remain in the hosted inbox for explicit recovery. Refused
+messages can be acknowledged after the terminal receipt commits. Receipts do
+not expire automatically: they protect against replay after unlink/relink.
 No receipt promises that Claude accepted a send whose result is unknown.
 
 HTTP tests use real personal and OAuth tokens against the local application and
@@ -124,3 +129,26 @@ registration refusal can renew a refused token once. Redirects, timeouts and mal
 Node credentials remain server-only. A closed stream releases only its own
 lease; a crashed server's lease expires. Cloud uses its Worker upgrade API;
 self-hosted Control uses a server-side WebSocket connection.
+
+Both transports use Authorization headers, with no token in the URL. Minting
+and encryption happen outside authorization transactions. An independent
+35-second stalled-reader deadline and ten-minute stream lifetime close the
+upstream node. Unlink/invalidation clears the cached ciphertext while preserving
+the old stream's opaque lease until cleanup. Fixed aggregate reason counters
+cover minting, refusal, contention, timeout, closure, uncertainty and ACK failure;
+they contain no identities, URLs, tokens or message bodies.
+
+Before activation, the owning Relaycast service must confirm strict
+`GET /v1/deliveries?after_seq=N` pagination and that an attached node which sends
+no `delivery.ack` leaves messages readable through the hosted HTTP inbox until
+explicit acknowledgement. This is a required contract, not a claim about the
+currently deployed service. The paired branches remain held until confirmed.
+
+A bounded Hellerud Windows QA check at 2026-12-24T23:29:35Z opened a
+header-authenticated direct socket for its own isolated native actor, received
+registration acknowledgement and a matching `deliver`, sent no delivery ACK,
+and read the same message from HTTP while the socket remained attached.
+`after_seq` equal to that message's sequence returned an empty page. This is
+one live native-actor retention/cursor observation; hosted admission, long-lived
+redelivery/backoff and the deployed service revision still require the owning
+service's confirmation. It does not prove native Chat injection or history sync.

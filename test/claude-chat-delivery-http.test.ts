@@ -143,3 +143,46 @@ test("a retained first inbox page cannot hide later Claude deliveries", async t 
   assert.equal((await request("?after_seq=1&after_seq=2")).status, 400);
   assert.equal(f.world.pending("claude-delivery-test").length, 101, "pagination does not acknowledge skipped or uncertain messages");
 });
+
+test("terminal prefixes do not hide fresh messages and begin/settle do not reread the inbox", async t => {
+  const f = await routesFixture(t);
+  const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
+  const route = await f.routes.bind(f.owner, f.native);
+  const messages = [];
+  for (let i = 0; i < 201; i++) messages.push(await f.dm("claude-delivery-test", `terminal-prefix-${i}`));
+  await f.database.query(`INSERT INTO claude_chat_delivery_attempts
+    (user_id,workspace_id,grant_id,participant_id,relay_workspace_id,relay_agent_id,message_id,
+     native_organization_id,native_session_id,association_id,desktop_source_id,attempt_id,state,lease_expires_at,created_at,updated_at)
+    SELECT $1,$2,$3,$4,$5,$6,id,$7,$8,$9,'seed',gen_random_uuid(),'uncertain',now(),now(),now()
+    FROM jsonb_array_elements_text($10::jsonb) AS id`, [route.user_id,route.workspace_id,route.grant_id,
+    route.participant_id,route.relay_workspace_id,route.relay_agent_id,route.native_organization_id,
+    route.native_session_id,route.id,JSON.stringify(messages.slice(0,200).map(item => item.message.id))]);
+  const path = `${f.base}/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes/${route.id}/deliveries`;
+  const request = async (suffix = "", body?: unknown) => {
+    const response = await fetch(path + suffix, { method: body ? "POST" : "GET", headers: {
+      authorization: `Bearer ${personal.accessToken}`, "content-type": "application/json" },
+      ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: response.status, body: await response.json() };
+  };
+  const first = await request();
+  assert.deepEqual(first.body.deliveries, []);
+  assert.ok(first.body.next_after_seq > 0);
+  const second = await request(`?after_seq=${first.body.next_after_seq}`);
+  assert.deepEqual(second.body.deliveries, []);
+  assert.ok(second.body.next_after_seq > first.body.next_after_seq);
+  const fresh = await request(`?after_seq=${second.body.next_after_seq}`);
+  assert.equal(fresh.body.deliveries.length, 1);
+  assert.equal(fresh.body.deliveries[0].message_id, messages[200]!.message.id);
+  const restarted = await request();
+  assert.equal(restarted.body.deliveries.length, 1, "a new ready starts after the durable terminal prefix");
+  const messageId = messages[200]!.message.id;
+  const claim = await request(`/${messageId}/claim`, { source_id: "desktop" });
+  assert.equal(claim.status, 200, JSON.stringify(claim.body));
+  const attempt = { source_id: "desktop", attempt_id: claim.body.claim.attemptId };
+  f.world.failNext("GET", "/v1/deliveries", 503, { code: "inbox_read_forbidden_in_this_phase" });
+  assert.equal((await request(`/${messageId}/begin`, attempt)).body.dispatch, true);
+  assert.equal((await request(`/${messageId}/settle`, { ...attempt, outcome: "delivered" })).body.settled, true,
+    "the saved upstream delivery ID acknowledges a later-page message without after_seq");
+  assert.equal(f.world.pending("claude-delivery-test").length, 200, "uncertain messages remain retained");
+  assert.notEqual((await request()).status, 200, "the forced read failure was not consumed by begin or settle");
+});

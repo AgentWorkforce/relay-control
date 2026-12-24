@@ -9,6 +9,7 @@ CREATE TABLE claude_chat_delivery_attempts (
   relay_workspace_id text NOT NULL,
   relay_agent_id text NOT NULL,
   message_id text NOT NULL CHECK (message_id ~ '^[1-9][0-9]{0,29}$'),
+  delivery_id text,
   native_organization_id uuid NOT NULL,
   native_session_id text NOT NULL CHECK (native_session_id ~ '^cse_[A-Za-z0-9]{10,128}$'),
   association_id uuid NOT NULL,
@@ -21,6 +22,19 @@ CREATE TABLE claude_chat_delivery_attempts (
   PRIMARY KEY (participant_id, relay_workspace_id, relay_agent_id, message_id)
 );
 CREATE INDEX claude_chat_delivery_attempts_grant_idx ON claude_chat_delivery_attempts(grant_id);
+
+-- Optimization only: skip a contiguous prefix with durable terminal receipts.
+-- No offset acknowledges a message or grants permission to dispatch.
+CREATE TABLE claude_chat_inbox_offsets (
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  grant_id uuid NOT NULL REFERENCES mcp_oauth_grants(id) ON DELETE CASCADE,
+  participant_id uuid NOT NULL REFERENCES hosted_relay_participants(id) ON DELETE CASCADE,
+  relay_workspace_id text NOT NULL,
+  relay_agent_id text NOT NULL,
+  terminal_after_seq bigint NOT NULL DEFAULT 0 CHECK (terminal_after_seq BETWEEN 0 AND 9007199254740991),
+  PRIMARY KEY (participant_id,relay_workspace_id,relay_agent_id)
+);
 
 -- A person explicitly selects this destination in Desktop. Neither provider
 -- tool IDs nor partial history scans create a row. The generation is never
@@ -98,3 +112,15 @@ CREATE TABLE claude_chat_push_credentials (
   stream_id uuid,
   stream_until timestamptz
 );
+
+-- Every explicit unlink and trigger-driven invalidation clears the kept
+-- secret. The old stream still has to close/relinquish its opaque lease.
+CREATE FUNCTION clear_claude_chat_push_secret() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE claude_chat_push_credentials SET credential_ciphertext=NULL,agent_credential_hash='',updated_at=now()
+    WHERE participant_id=OLD.participant_id;
+  RETURN NULL;
+END;
+$$;
+CREATE TRIGGER claude_route_clear_push_secret AFTER DELETE ON claude_chat_routes
+  FOR EACH ROW EXECUTE FUNCTION clear_claude_chat_push_secret();

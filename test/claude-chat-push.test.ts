@@ -31,7 +31,8 @@ test("a real node socket registers before ready and wakes only its recipient wit
     upgrades++;
     const url = new URL(request.url!, "http://local.test");
     assert.equal(url.pathname, "/v1/node/ws");
-    assert.equal(url.searchParams.get("token"), "nt_disposable_test");
+    assert.equal(url.searchParams.has("token"), false);
+    assert.equal(request.headers.authorization, "Bearer nt_disposable_test");
     sockets.handleUpgrade(request, socket, head, ws => {
       ws.on("message", raw => {
         const frame = JSON.parse(raw.toString()); frames.push(frame);

@@ -1,4 +1,5 @@
 import type { DirectNodeCredential } from "./claude-chat-push-credentials.js";
+import { observeClaudeChat, type ClaudeChatObserver } from "./claude-chat-observation.js";
 export type DirectSocket = {
   send(text: string): void; close(): void;
   onMessage(callback: (text: unknown) => void): void;
@@ -65,18 +66,19 @@ const encoder=new TextEncoder();
 const frame=(event:string,routeId:string)=>encoder.encode(`event: ${event}\ndata: ${JSON.stringify({route_id:routeId})}\n\n`);
 /** Subscribe first, then emit ready for one catch-up. Idle heartbeats never read an inbox. */
 export function claudeChatWakeResponse(input:{routeId:string;source:DirectWake;signal:AbortSignal;
-  authorize():Promise<boolean>;onClose():Promise<void>;heartbeatMs?:number;maxStreamMs?:number;stallMs?:number}):Response{
+  authorize():Promise<boolean>;onClose():Promise<void>;heartbeatMs?:number;maxStreamMs?:number;stallMs?:number;observe?:ClaudeChatObserver}):Response{
+  const observe=input.observe??observeClaudeChat;
   let closed=false,cleanup:Promise<void>|null=null;
   let lifetime:ReturnType<typeof setTimeout>|undefined,stalled:ReturnType<typeof setTimeout>|undefined;
   const started=Date.now(), iterator=input.source.events[Symbol.asyncIterator]();
   let pending:Promise<IteratorResult<void>>|null=null;
   let stop!:()=>void;const stopped=new Promise<void>(resolve=>{stop=resolve;});
   const abort=()=>{void close();};
-  const close=()=>{if(!closed){closed=true;if(lifetime)clearTimeout(lifetime);if(stalled)clearTimeout(stalled);input.signal.removeEventListener("abort",abort);try{input.source.close();}catch{/* Transport already closed. */}stop();}return cleanup??=Promise.resolve().then(()=>input.onClose()).catch(()=>{});};
+  const close=()=>{if(!closed){closed=true;observe("closed");if(lifetime)clearTimeout(lifetime);if(stalled)clearTimeout(stalled);input.signal.removeEventListener("abort",abort);try{input.source.close();}catch{/* Transport already closed. */}stop();}return cleanup??=Promise.resolve().then(()=>input.onClose()).catch(()=>{});};
   input.signal.addEventListener("abort",abort,{once:true});
   if(input.signal.aborted)void close();
-  const progress=()=>{if(stalled)clearTimeout(stalled);stalled=setTimeout(()=>{void close();},input.stallMs??35_000);};
-  if(!closed){lifetime=setTimeout(()=>{void close();},input.maxStreamMs??10*60_000);progress();}
+  const progress=()=>{if(stalled)clearTimeout(stalled);stalled=setTimeout(()=>{observe("stalled");void close();},input.stallMs??35_000);};
+  if(!closed){lifetime=setTimeout(()=>{observe("lifetime");void close();},input.maxStreamMs??10*60_000);progress();}
   const body=new ReadableStream<Uint8Array>({
     start(controller){if(!closed)controller.enqueue(frame("ready",input.routeId));},
     async pull(controller){
@@ -94,7 +96,9 @@ export function claudeChatWakeResponse(input:{routeId:string;source:DirectWake;s
         pending=null;
         if(event.item.done){await close();controller.close();return;}
         controller.enqueue(frame("inbox_changed",input.routeId));
-      }catch{await close();controller.error(new Error("Claude Chat push closed"));}
+      }catch(error){await close();
+        if(error&&typeof error==="object"&&"status" in error&&error.status===403)controller.close();
+        else controller.error(new Error("Claude Chat push closed"));}
       finally{if(timer)clearTimeout(timer);}
     },
     async cancel(){await close();},
