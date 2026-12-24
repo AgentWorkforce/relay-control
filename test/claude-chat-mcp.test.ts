@@ -1,5 +1,8 @@
+import { ChatEvents } from "../src/mcp/chatgpt-events/service.js";
+import { McpOAuthAccessRefused } from "../src/mcp/oauth/admission.js";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { MAX_CHAT_NAMES } from "../src/mcp/chatgpt-events/identities.js";
 import { fixture, DEFAULT_AGENT, ORIGIN } from "./chatgpt-events.fixture.js";
 
 test("ordinary Claude MCP separates chats, preserves reconnect identity, and never adopts a native sender", async t => {
@@ -15,7 +18,7 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
       authorization: `Bearer ${connector.token}`, "content-type": "application/json", accept: "application/json, text/event-stream",
       "mcp-session-id": transport,
     }, body: JSON.stringify({ jsonrpc: "2.0", id: ++requestId, method, params: {
-      name, arguments: args, ...(session === undefined ? {} : { _meta: { "com.anthropic/session": session } }),
+      name, arguments: args, ...(session === undefined ? {} : { _meta: { "com.anthropic/session": session, "claudecode/toolUseId": `toolu_${String(requestId).padStart(24, "0")}` } }),
     } }) });
     const payload = await response.json();
     return { response, payload, result: payload.result };
@@ -26,20 +29,47 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
     assert.equal(out.payload.error, undefined, JSON.stringify(out.payload));
     return out.result;
   };
-  const first = await call("join_relay", {}, "chat-one");
+  const first = await call("join_relay", { description: "Claude Chat custom objective" }, "chat-one");
   assert.equal(first.isError, undefined, JSON.stringify(first));
   const a = first.structuredContent;
   assert.match(a.name, /^claude-chat-[a-f0-9]{16}$/);
+  assert.equal(f.world.agents.get(a.name)?.metadata.objective, "Claude Chat custom objective");
   assert.equal((await call("relay_status", {}, "chat-one", "new-transport")).structuredContent.name, a.name);
   const b = (await call("join_relay", {}, "chat-two")).structuredContent;
   assert.notEqual(a.name, b.name);
   assert.equal((await call("join_relay", {}, "chat-one")).structuredContent.name, a.name);
-  const impersonation = await call("send_relay_message", { to: "peer", text: "cannot send as sibling", as: a.name }, "chat-two");
+  const beforeNative = Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count);
+  {
+    const denied = await call("send_relay_message", { to: a.name, text: "native before join", expected_sender_mode: "verified_native" }, "never-joined-native");
+    assert.equal(denied.isError, true);
+    assert.equal(Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count), beforeNative);
+  }
+  const sent = await call("send_relay_message", { to: a.name, text: "first send before joining" }, "chat-first-send");
+  assert.equal(sent.isError, undefined, JSON.stringify(sent));
+  const firstSender = (await call("relay_status", {}, "chat-first-send")).structuredContent.name;
+  assert.match(firstSender, /^claude-chat-[a-f0-9]{16}$/);
+  assert.notEqual(firstSender, DEFAULT_AGENT);
+  assert.ok([...f.world.messages.values()].some(message => message.text === "first send before joining" && message.agent_name === firstSender));
+  const remote = f.world.agents.get(firstSender)!;
+  f.world.agents.delete(firstSender);
+  const missing = await call("join_relay", {}, "chat-first-send");
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0].text, /release_relay_identity.*join_relay/);
+  f.world.agents.set(firstSender, remote);
+  const beforeBatch = Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count);
+  const batch = await fetch(f.base + "/mcp", { method: "POST", headers: { authorization: `Bearer ${connector.token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify([1, 2].map(id => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "join_relay", arguments: {}, _meta: { "com.anthropic/session": `batch-${id}` } } }))) });
+  assert.equal(batch.status, 400);
+  assert.equal(Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count), beforeBatch);
+  const impersonation = await call("send_relay_message", { to: a.name, text: "cannot send as sibling", as: a.name }, "chat-two");
   assert.equal(impersonation.isError, true);
-  const native = await call("send_relay_message", { to: "peer", text: "requires native proof", expected_sender_mode: "verified_native" }, "chat-one");
+  assert.match(impersonation.content[0].text, /approved|authorized|acts only/);
+  const native = await call("send_relay_message", { to: a.name, text: "requires native proof", expected_sender_mode: "verified_native" }, "chat-one");
   assert.equal(native.isError, true);
+  assert.match(native.content[0].text, /no verified native Desktop chat authority/);
   const desktop = await call("join_relay", { desktop_address: "desktop@machine" }, "chat-one");
   assert.equal(desktop.isError, true);
+  assert.match(desktop.content[0].text, /cannot link a desktop identity/);
   const renamed = await call("use_relay_identity", { name: "claude-chat-proof" }, "chat-one");
   assert.equal(renamed.isError, undefined, JSON.stringify(renamed));
   assert.equal((await call("relay_status", {}, "chat-one")).structuredContent.name, "claude-chat-proof");
@@ -47,6 +77,52 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   const released = await call("release_relay_identity", { name: "claude-chat-proof" }, "chat-one");
   assert.equal(released.isError, undefined, JSON.stringify(released));
   assert.equal((await call("relay_status", {}, "chat-one")).structuredContent.name, DEFAULT_AGENT);
+  const countNames = async () => Number((await f.database.query<{ count: string }>("SELECT count(DISTINCT p.agent_name) FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id=i.participant_id WHERE i.grant_id=$1", [connector.grantId])).rows[0]!.count);
+  let freeName = "";
+  for (let i = await countNames(); i < MAX_CHAT_NAMES; i++) {
+    const joined = await call("join_relay", {}, `cap-${i}`);
+    assert.equal(joined.isError, undefined, JSON.stringify(joined));
+    freeName ||= joined.structuredContent.name;
+  }
+  const sentBeforeCap = f.world.messages.size;
+  for (const tool of ["join_relay", "send_relay_message"]) {
+    const capped = await call(tool, tool === "send_relay_message" ? { to: b.name, text: "overflow must not send" } : {}, "cap-overflow");
+    assert.equal(capped.isError, true);
+    assert.match(capped.content[0].text, /chat identities.*release_relay_identity/);
+  }
+  assert.equal(await countNames(), MAX_CHAT_NAMES);
+  assert.equal(f.world.messages.size, sentBeforeCap);
+  assert.equal((await call("release_relay_identity", { name: freeName }, "cap-manager")).isError, undefined);
+  const afterRelease = await call("join_relay", {}, "cap-overflow");
+  assert.equal(afterRelease.isError, undefined, JSON.stringify(afterRelease));
+  assert.notEqual(afterRelease.structuredContent.name, DEFAULT_AGENT);
+  assert.equal(await countNames(), MAX_CHAT_NAMES);
+  const longDefault = "claude-" + "x".repeat(90);
+  await f.database.query("UPDATE mcp_oauth_grants SET agent_name=$2, agent_remote_id=NULL WHERE id=$1", [connector.grantId, longDefault]);
+  const reset = await call("use_relay_identity", { name: longDefault }, "chat-two");
+  assert.equal(reset.isError, undefined, JSON.stringify(reset));
+  assert.equal(reset.structuredContent.agent, longDefault);
+  const resetSend = await call("send_relay_message", { to: firstSender, text: "explicit original actor persists" }, "chat-two", "reset-new-transport");
+  assert.equal(resetSend.isError, undefined, JSON.stringify(resetSend));
+  assert.equal((await call("join_relay", {}, "chat-two")).structuredContent.name, longDefault);
+  assert.ok([...f.world.messages.values()].some(message => message.text === "explicit original actor persists" && message.agent_name === longDefault));
   await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now() WHERE id=$1", [connector.grantId]);
   assert.equal((await rpc("tools/call", "relay_status", {}, "chat-two")).response.status, 401);
+});
+
+
+test("a grant refused during Claude context resolution is a refusal, not an outage or a shared-actor fallback", async t => {
+  const f = await fixture(t);
+  const connector = await f.anotherConnection();
+  await f.database.query(`UPDATE mcp_oauth_clients SET redirect_uris=$2 WHERE client_id=(SELECT client_id FROM mcp_oauth_grants WHERE id=$1)`,
+    [connector.grantId, ["https://claude.ai/api/mcp/auth_callback"]]);
+  await f.database.query("UPDATE mcp_oauth_grants SET resource=$2,chatgpt_events=false WHERE id=$1", [connector.grantId, ORIGIN + "/mcp"]);
+  const stub = t.mock.method(ChatEvents.prototype, "resolveSession", async () => { throw new McpOAuthAccessRefused(); });
+  t.after(() => stub.mock.restore());
+  const response = await fetch(f.base + "/mcp", { method: "POST", headers: { authorization: `Bearer ${connector.token}`,
+    "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1,
+    method: "tools/call", params: { name: "relay_status", arguments: {}, _meta: { "com.anthropic/session": "revoked-after-admission" } } }) });
+  assert.equal(response.status, 403);
+  assert.equal((await response.json()).error.code, -32003);
+  assert.equal(Number((await f.database.query<{ count: string }>("SELECT count(*) FROM hosted_relay_participants WHERE chat_grant_id=$1", [connector.grantId])).rows[0]!.count), 0);
 });

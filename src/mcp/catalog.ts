@@ -1,4 +1,4 @@
-import { CLAUDE_CHAT_IDENTITY_TOOLS } from "./claude-chat.js";
+import { CLAUDE_CHAT_IDENTITY_TOOLS } from "./claude-chat-protocol.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import type { ProviderStatus } from "../providers/registry.js";

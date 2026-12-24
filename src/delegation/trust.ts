@@ -2,12 +2,12 @@ import type { SqlExecutor } from "../database.js";
 import { connectorKind, type ConnectorKind } from "../mcp/oauth/connector-kind.js";
 
 /**
- * Delegation roles bind the kinds in roles.ts CONNECTOR_KINDS. A Slashy grant
- * keeps the generic "mcp" connector kind it had before Slashy was classified,
+ * Delegation roles bind the kinds in roles.ts CONNECTOR_KINDS. Slashy and Claude Chat grants
+ * keep the generic "mcp" connector kind it had before Slashy was classified,
  * so existing connector:mcp bindings still cover it (as in Cloud).
  */
-function delegationConnectorKind(kind: ConnectorKind): Exclude<ConnectorKind, "slashy"> {
-  return kind === "slashy" ? "mcp" : kind;
+function delegationConnectorKind(kind: ConnectorKind): Exclude<ConnectorKind, "slashy" | "claude-chat"> {
+  return kind === "slashy" || kind === "claude-chat" ? "mcp" : kind;
 }
 import { sha256Hex } from "./scope.js";
 

@@ -134,6 +134,17 @@ export class ChatEvents {
     return this.withGrant(oauth, (tx, grant, now) => chatIdentityForSession(tx, grant, session, relay, now));
   }
 
+  /** A Claude chat's explicit return to the grant actor is not a named identity. */
+  async usesOriginalSession(oauth: McpOAuthConnection, session: string, relay: string) {
+    return this.withGrant(oauth, async (tx, grant) => (await tx.query(`SELECT 1 FROM mcp_chat_identities i
+      JOIN hosted_relay_participants p ON p.id = i.participant_id
+      WHERE i.grant_id = $1 AND i.session_hash = $2 AND p.chat_grant_id IS NULL
+        AND p.workspace_id = $3 AND p.user_id = $4 AND p.relaycast_workspace_id = $5
+        AND p.agent_name = $6 AND p.agent_remote_id = $7`,
+    [grant, session, oauth.access.principal.workspaceId, oauth.access.principal.userId, relay,
+      oauth.access.agentName, oauth.access.agentRemoteId])).rows.length > 0);
+  }
+
   async listIdentities(oauth: McpOAuthConnection, relay: string) {
     return this.withGrant(oauth, async (tx, grant) => {
       const rows = await tx.query<{ name: string; active: boolean }>(`SELECT p.agent_name AS name,

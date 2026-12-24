@@ -3,11 +3,10 @@ import { z } from "zod";
 import { hashSecret } from "../crypto.js";
 import type { McpContext } from "./context.js";
 import { ChatEvents } from "./chatgpt-events/service.js";
-import { ChatEventsWorker } from "./chatgpt-events/worker.js";
 import { ChatEventsError, chatSessionHash, record } from "./chatgpt-events/protocol.js";
 import { relayService, RelayToolError } from "./relay-participants.js";
 
-export const CLAUDE_CHAT_IDENTITY_TOOLS = ["use_relay_identity", "list_relay_identities", "release_relay_identity"] as const;
+import { CLAUDE_CHAT_IDENTITY_TOOLS } from "./claude-chat-protocol.js";
 export type ClaudeChatContext = { sessionHash: string | null; service: ChatEvents };
 
 /** Only composition with a verified Claude OAuth callback may call this. */
@@ -35,14 +34,18 @@ export function automaticClaudeChatName(grant: string, sessionHash: string): str
 }
 
 /** Naming creates only a grant-owned hosted participant, never a Desktop link. */
-export async function selectClaudeChatIdentity(context: McpContext, requestedName?: string): Promise<void> {
+export async function selectClaudeChatIdentity(context: McpContext, requestedName?: string, description?: string): Promise<void> {
   const chat = context.claudeChat, oauth = context.oauth;
   if (!chat?.sessionHash || !oauth) throw new RelayToolError("This request has no verified Claude Chat context. Reconnect the Claude connector and retry from the chat.");
   let identity = await chat.service.resolveSession(oauth, chat.sessionHash, context.workspace.relaycastWorkspaceId);
-  if (requestedName !== undefined || !identity) {
+  if (requestedName !== undefined && requestedName !== oauth.access.agentName && requestedName.length > 64) {
+    throw new RelayToolError("A new chat identity name must have at most 64 characters. Use the connector's exact original name to reset this chat.");
+  }
+  const useOriginal = !identity && await chat.service.usesOriginalSession(oauth, chat.sessionHash, context.workspace.relaycastWorkspaceId);
+  if (requestedName !== undefined || (!identity && !useOriginal)) {
     await relayService(context).nameChat(chat.sessionHash,
       requestedName ?? automaticClaudeChatName(oauth.access.grantId, chat.sessionHash), chat.service.clock(),
-      (...args) => chat.service.moveNamedChat(...args));
+      (...args) => chat.service.moveNamedChat(...args), [], description);
     identity = await chat.service.resolveSession(oauth, chat.sessionHash, context.workspace.relaycastWorkspaceId);
   }
   oauth.chatIdentity = identity ?? undefined;
@@ -64,7 +67,7 @@ export function registerClaudeChatTools(server: McpServer, context: McpContext):
       return { isError: true, content: [{ type: "text" as const, text: error.message }] };
     }
   };
-  const name = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
+  const name = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
   server.registerTool("use_relay_identity", {
     description: "Give this Claude Chat a Relay agent name when the person asks for it. Pass this connector's original agent name to return just this chat to it. This never adopts a Desktop sender.",
     inputSchema: { name }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -80,6 +83,7 @@ export function registerClaudeChatTools(server: McpServer, context: McpContext):
     description: "Remove this connector's named chat identity only when the person explicitly requests it. All chats sharing that name return to the connector's original agent.",
     inputSchema: { name }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, ({ name }) => run(async () => {
+    const { ChatEventsWorker } = await import("./chatgpt-events/worker.js");
     const worker = new ChatEventsWorker({ database: context.relay.database, keyring: context.relay.keyring,
       client: context.relay.client, gate: context.relay.gateClient });
     return chat.service.releaseIdentity(oauth, context.workspace.relaycastWorkspaceId, name,

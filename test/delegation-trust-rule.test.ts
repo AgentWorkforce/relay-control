@@ -1,3 +1,4 @@
+import { decide, PRESETS, type BindingView } from "../src/delegation/roles.js";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
@@ -789,4 +790,21 @@ test("role-seed and role-quiesce answer the operator credential through the dele
     body: { apply: true } });
   assert.deepEqual([quiesced.status, quiesced.body.bindings.length], [200, 1], quiesced.raw);
   assert.equal((await env.bearer("/delegates/bindings")).body.bindings.length, 0);
+});
+
+test("Claude Chat preserves its existing MCP delegation root", async () => {
+  const row = { grantId: "g-claude", clientName: "Claude", redirectUris: ["https://claude.ai/api/mcp/auth_callback"],
+    participantName: "claude", createdAt: new Date("2026-11-01"), grantCreatedAt: new Date("2026-11-01") };
+  const proof = await resolveTrustPath(fakeReader({ connectors: () => [row],
+    participants: () => [{ userId: "owner", workspaceId: "ws" }] }),
+  { workspaceId: "ws", relaycastWorkspaceId: "rw", ownerUserId: "owner", agentId: "claude" });
+  assert.equal(proof?.path.root.kind === "connector" && proof.path.root.connector, "mcp");
+  assert.ok(proof);
+  const binding = (role: "trusted" | "read_only", id: string, principalKind: "relay_agents" | "connector_kind", principalRef: string | null): BindingView => ({
+    id, principalKind, principalRef, role, classes: [...PRESETS[role].classes], requireTierO: [...PRESETS[role].requireTierO],
+    prOpsLimit: PRESETS[role].prOpsLimit, requiredConditions: PRESETS[role].requiredConditions, targets: null, expiresAt: null,
+  });
+  const decision = decide([binding("trusted", "fallback", "relay_agents", null), binding("read_only", "mcp-only", "connector_kind", "mcp")],
+    { agentId: "claude", path: proof.path, groupIds: [] }, new Date());
+  assert.equal((decision as { binding: BindingView }).binding.id, "mcp-only");
 });

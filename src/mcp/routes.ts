@@ -1,3 +1,4 @@
+import { McpOAuthAccessRefused, McpOAuthActorRefused } from "./oauth/admission.js";
 import { prepareClaudeChat } from "./claude-chat.js";
 import { shepherdGithub } from "../shepherd/read-app.js";
 import { ChatEvents } from "./chatgpt-events/service.js";
@@ -755,7 +756,18 @@ export function createMcpHandler(input: {
           FROM mcp_oauth_clients c WHERE c.client_id=$1`, [oauth.access.clientId, oauth.access.grantId])).rows[0];
       const kind = client ? connectorKind({ clientName: client.client_name, redirectUris: client.redirect_uris }) : "mcp";
       const admittedKind = client ? admissionConnectorKind({ clientName: client.client_name, redirectUris: client.redirect_uris }, client.used) : "mcp";
-      if (admittedKind === "claude-chat" && principal.scopes.includes("relay:mcp")) await prepareClaudeChat(context, body, headers);
+      if (admittedKind === "claude-chat" && principal.scopes.includes("relay:mcp")) {
+        if (Array.isArray(body)) {
+          rpcError(response, 400, -32600, "Claude Chat requires one JSON-RPC request per call.");
+          return true;
+        }
+        try { await prepareClaudeChat(context, body, headers); }
+        catch (error) {
+          if (!(error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused)) throw error;
+          rpcError(response, 403, -32003, error.message);
+          return true;
+        }
+      }
       if (input.grokRoutines && isGrokRoutineKind(kind)) context.grokRoutines = input.grokRoutines;
       // Slashy's reminder setup and owner-verified inbox senders (docs/slashy.md).
       if (kind === "slashy") context.slashy = true;

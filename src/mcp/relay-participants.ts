@@ -1066,7 +1066,9 @@ function createRelayService(context: McpContext) {
     const remote = released && tokenUsable ? null : proof;
     if (((!remote || (released && options.leadership)) && !allowGone) || identityChanged) {
       const reason = released && !identityChanged ? "released" : "identity_changed";
-      throw new RelayRefusalError(reason === "released" && options.leadership ? leaderReleasedGuidance(false) : "The hosted participant is no longer available. Its relay identity changed.",
+      const guidance = context.claudeChat && oauth?.chatIdentity
+        ? ` To recover, explicitly release_relay_identity with name ${JSON.stringify(row.agentName)}, then call join_relay again. Releasing affects every chat sharing that name.` : "";
+      throw new RelayRefusalError(reason === "released" && options.leadership ? leaderReleasedGuidance(false) : "The hosted participant is no longer available. Its relay identity changed." + guidance,
         reason, { id: row.agentRemoteId, name: row.agentName });
     }
     let name = row.agentName;
@@ -2318,10 +2320,10 @@ function createRelayService(context: McpContext) {
 
   async function nameChat(sessionHash: string, name: string, now: Date,
     moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>,
-    wakeOnlyIds: readonly string[] = []) {
+    wakeOnlyIds: readonly string[] = [], description?: string) {
     if (!oauth || oauth.chatIdentity) throw new RelayToolError("This connection cannot name a chat.");
     const grant = oauth.access.grantId;
-    const objective = context.claudeChat ? "Hosted Claude Chat inbox" : "Hosted ChatGPT inbox";
+    const objective = description ?? (context.claudeChat ? "Hosted Claude Chat inbox" : "Hosted ChatGPT inbox");
     let enrolled: GateEnrolment | undefined;
     const needsDefaultInbox = Symbol();
     let defaultInbox: Awaited<ReturnType<typeof chatInbox>> | undefined;
@@ -2339,6 +2341,7 @@ function createRelayService(context: McpContext) {
           JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1 AND i.session_hash = $2`,
           [grant, sessionHash])).rows[0];
         if (name === oauth.access.agentName) {
+          if (context.claudeChat && !defaultInbox) return needsDefaultInbox;
           if (previous) {
             if (!defaultInbox) return needsDefaultInbox;
             const current = await tx.query(`SELECT 1 FROM hosted_relay_participants
@@ -2348,7 +2351,14 @@ function createRelayService(context: McpContext) {
             if (!current.rows.length) throw new RelayToolError("The connection inbox changed. Retry the request.");
             await moveSubscriptions(tx, grant, previous.id, defaultInbox, now, true);
           }
-          await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, sessionHash]);
+          if (context.claudeChat) {
+            // This default-actor row is excluded from named identity resolution
+            // and authority checks by chat_grant_id. It only persists the choice.
+            await tx.query(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
+              VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (grant_id, session_hash) DO UPDATE SET
+              participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at`,
+            [randomUUID(), grant, sessionHash, defaultInbox!.id, now]);
+          } else await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, sessionHash]);
           return { name, previous: previous?.agent_name, own: false };
         }
         const rows = (await tx.query<{ id: string; agent_name: string; agent_remote_id: string; token_ciphertext: string; chat_ensured_at: Date | string | null }>(
