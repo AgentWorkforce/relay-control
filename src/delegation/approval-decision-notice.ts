@@ -64,9 +64,20 @@ function approvalNoticeBody(request: ApprovalRequestRecord, recipient: Recipient
   return body;
 }
 
-/** A definite client refusal. 408 and 429 can still succeed on a later pass. */
-function terminalRefusal(status: number): boolean {
+/**
+ * A definite refusal of this one notice. 408 and 429 can still succeed later.
+ * 401 and 403 (RELAYCAST_INTERNAL_SECRET out of sync) and a 404 for a missing
+ * route (Relaycast older than relaycast#773) are deployment faults: they stay
+ * owed, so a later pass sends once the fault clears.
+ */
+function terminalRefusal(status: number, routeMissing: boolean): boolean {
+  if (status === 401 || status === 403 || routeMissing) return false;
   return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+function routeMissing(envelope: unknown): boolean {
+  const error = (envelope as { error?: { code?: unknown; message?: unknown } } | null)?.error;
+  return error?.code === "not_found" && error.message === "Route not found";
 }
 
 export type ApprovalDecisionNotifierDeps = {
@@ -89,7 +100,11 @@ export function createApprovalDecisionNotifier(deps: ApprovalDecisionNotifierDep
   let running: Promise<unknown> | null = null;
   let again = false;
 
-  /** `send` still owes a try (claimed_at moves to now); `sent` already has a definite receipt. */
+  /**
+   * `send` still owes a try (claimed_at moves to now); `sent` already has a
+   * definite receipt. Not a lease: two replicas can both send, and the
+   * per-recipient, per-status idempotency key makes that one DM.
+   */
   async function claim(requestId: string, recipientAgentId: string, status: NoticeStatus): Promise<"send" | "sent"> {
     const row = (await deps.database.query<{ request_id: string }>(
       `INSERT INTO delegation_approval_decision_notices (request_id, recipient_agent_id, status) VALUES ($1, $2, $3)
@@ -110,12 +125,24 @@ export function createApprovalDecisionNotifier(deps: ApprovalDecisionNotifierDep
     const secret = deps.internalSecret;
     if (!recipients.length || !secret) return;
     const status = request.status as NoticeStatus;
+    // No binding, or an owner who left the workspace: nobody can be woken. Recorded as done, so it is not selected again.
     const binding = await deps.relaycastBinding(request.workspaceId);
-    if (!binding) return;
-    // An owner who left the workspace wakes nobody.
-    if (!await memberRole(deps.database, request.workspaceId, request.ownerUserId)) return;
+    if (!binding || !await memberRole(deps.database, request.workspaceId, request.ownerUserId)) {
+      for (const recipient of recipients) {
+        if (await claim(request.id, recipient.agentId, status) === "send") await complete(request.id, recipient.agentId, status);
+      }
+      return;
+    }
     const url = `${base}/internal/workspaces/${encodeURIComponent(binding.relaycastWorkspaceId)}/owner-approval-decisions`;
-    for (const recipient of recipients) {
+    // Never-tried recipients first, then the least recently tried, so one that keeps timing out cannot spend
+    // every pass's budget ahead of the others.
+    const tried = new Map((await deps.database.query<{ recipient_agent_id: string; claimed_at: Date | string }>(
+      `SELECT recipient_agent_id, claimed_at FROM delegation_approval_decision_notices WHERE request_id = $1 AND status = $2`,
+      [request.id, status])).rows.map(row => [row.recipient_agent_id, new Date(row.claimed_at).getTime()]));
+    const ordered = recipients.map((recipient, index) => ({ recipient, index }))
+      .sort((left, right) => (tried.get(left.recipient.agentId) ?? -1) - (tried.get(right.recipient.agentId) ?? -1) || left.index - right.index)
+      .map(item => item.recipient);
+    for (const recipient of ordered) {
       if (Date.now() >= deadlineAt) return;
       if (await claim(request.id, recipient.agentId, status) === "sent") continue;
       const init: RequestInit = { method: "POST", redirect: "manual",
@@ -124,11 +151,13 @@ export function createApprovalDecisionNotifier(deps: ApprovalDecisionNotifierDep
         body: JSON.stringify(approvalNoticeBody(request, recipient)) };
       // A lost response can follow a committed send; the same key replays the same receipt.
       const send = () => fetchImpl(url, { ...init, signal: AbortSignal.timeout(NOTICE_ATTEMPT_TIMEOUT_MS) }).catch(() => null);
-      const response = await send() ?? await send();
+      const response = await send() ?? (Date.now() < deadlineAt ? await send() : null);
       if (!response) continue;
       const envelope: unknown = await response.json().catch(() => null);
       if (!response.ok) {
-        if (terminalRefusal(response.status)) await complete(request.id, recipient.agentId, status);
+        if (terminalRefusal(response.status, response.status === 404 && routeMissing(envelope))) {
+          await complete(request.id, recipient.agentId, status);
+        }
         continue;
       }
       if (receiptSchema.safeParse(envelope).success) await complete(request.id, recipient.agentId, status);

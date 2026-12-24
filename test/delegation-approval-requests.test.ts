@@ -986,3 +986,63 @@ test("a started notifier sends as soon as the owner decides, without waiting for
   assert.equal(sent[0]?.body.recipient_agent_id, requester.id);
   assert.equal(sent[0]?.body.decision, "approved");
 });
+
+test("deployment faults keep a notice owed, and a request long past its deadline is expired without a notice", async (t) => {
+  const { f, requester, notifier } = await noticeFixture(t);
+  const asked = await f.ask({ actions: [MERGE] });
+  assert.equal((await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "deny" })).status, 200);
+  const answers: Array<{ status: number; body: unknown }> = [
+    { status: 401, body: { ok: false, error: { code: "unauthorized" } } },
+    { status: 403, body: { ok: false, error: { code: "forbidden" } } },
+    { status: 404, body: { ok: false, error: { code: "not_found", message: "Route not found" } } },
+  ];
+  let calls = 0;
+  const { createApprovalDecisionNotifier } = await import("../src/delegation/approval-decision-notice.js");
+  const faulty = createApprovalDecisionNotifier({ database: f.env.database, relaycastUrl: "https://relaycast.test",
+    internalSecret: "synthetic-internal-secret", relaycastBinding: async () => ({ relaycastWorkspaceId: "rw_notices" }),
+    fetchImpl: (async () => {
+      calls += 1;
+      const answer = answers.shift() ?? { status: 201, body: { ok: true, data: { message_id: "m", delivery_id: "d" } } };
+      return Response.json(answer.body, { status: answer.status });
+    }) as typeof fetch });
+  for (let pass = 0; pass < 4; pass += 1) await faulty.sweep();
+  assert.equal(calls, 4, "each fault stays owed until the fourth pass is sent");
+  await faulty.sweep();
+  assert.equal(calls, 4);
+  const sent = await f.env.database.query<{ sent: boolean }>(
+    "SELECT sent_at IS NOT NULL AS sent FROM delegation_approval_decision_notices WHERE request_id = $1 AND recipient_agent_id = $2",
+    [asked.request_id, requester.id]);
+  assert.deepEqual(sent.rows, [{ sent: true }]);
+
+  // A request whose deadline passed three hours ago is expired, but nobody is told now.
+  const stale = await f.ask({ actions: [{ class: "merge", target: "acme/web#9" }], expires_in_minutes: 1 });
+  const before = calls;
+  assert.deepEqual(await notifier(() => new Date(Date.now() + 3 * 3_600_000)).sweep(), { expired: 1, notified: 0 });
+  assert.equal(calls, before);
+  const row = await f.env.database.query<{ status: string }>("SELECT status FROM delegation_approval_requests WHERE id = $1", [stale.request_id]);
+  assert.equal(row.rows[0]!.status, "expired");
+});
+
+test("within one request, a recipient that keeps failing does not starve the next one", async (t) => {
+  const { f, requester, watcher } = await noticeFixture(t);
+  const asked = await f.ask({ actions: [MERGE], notify: ["watcher-bot"] });
+  assert.equal((await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "deny" })).status, 200);
+  const order: string[] = [];
+  const { createApprovalDecisionNotifier } = await import("../src/delegation/approval-decision-notice.js");
+  const notifier = createApprovalDecisionNotifier({ database: f.env.database, relaycastUrl: "https://relaycast.test",
+    internalSecret: "synthetic-internal-secret", relaycastBinding: async () => ({ relaycastWorkspaceId: "rw_notices" }),
+    fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      const recipient = (JSON.parse(String(init?.body)) as { recipient_agent_id: string }).recipient_agent_id;
+      order.push(recipient);
+      // The requester is always unavailable.
+      return recipient === requester.id ? Response.json({ ok: false }, { status: 503 })
+        : Response.json({ ok: true, data: { message_id: "m", delivery_id: "d" } }, { status: 201 });
+    }) as typeof fetch });
+  // Simulate a pass whose budget ran out after the requester: only its claim was touched.
+  await f.env.database.query(`INSERT INTO delegation_approval_decision_notices (request_id, recipient_agent_id, status)
+    VALUES ($1, $2, 'denied')`, [asked.request_id, requester.id]);
+  const { owedApprovalDecisions } = await import("../src/delegation/approval-requests.js");
+  const [owed] = await owedApprovalDecisions(f.env.database, new Date(0), 10);
+  await notifier.notify(owed!);
+  assert.deepEqual(order, [watcher.id, requester.id], "the never-tried subscriber goes first");
+});

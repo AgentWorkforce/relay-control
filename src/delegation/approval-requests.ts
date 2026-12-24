@@ -474,6 +474,8 @@ export async function owedApprovalDecisions(executor: SqlExecutor, since: Date, 
     `SELECT ${COLUMNS} FROM delegation_approval_requests r
        WHERE r.status IN ('approved', 'denied', 'expired') AND r.cancelled_at IS NULL
          AND r.decided_at IS NOT NULL AND r.decided_at >= $1
+         -- An old request a pass only now expires is expired silently: an expiry notice is owed only for a recent deadline.
+         AND (r.status <> 'expired' OR r.expires_at >= $1)
          AND EXISTS (
            SELECT 1 FROM (
              SELECT r.requester_agent_id AS recipient
