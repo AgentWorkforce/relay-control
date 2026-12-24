@@ -33,6 +33,11 @@ export function automaticClaudeChatName(grant: string, sessionHash: string): str
   return `claude-chat-${hashSecret(`claude-chat-name:v1:${grant}:${sessionHash}`).slice(0, 16)}`;
 }
 
+/** Shared by all actor-bearing tool groups after their input validation. */
+export async function ensureClaudeChatActor(context: McpContext): Promise<void> {
+  if (context.claudeChat?.sessionHash && !context.oauth?.chatIdentity) await selectClaudeChatIdentity(context);
+}
+
 /** Naming creates only a grant-owned hosted participant, never a Desktop link. */
 export async function selectClaudeChatIdentity(context: McpContext, requestedName?: string, description?: string): Promise<void> {
   const chat = context.claudeChat, oauth = context.oauth;

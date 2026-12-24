@@ -921,6 +921,8 @@ export function registerTaskTools(server: McpServer, context: McpContext) {
   async function run(fn: () => Promise<Record<string, unknown>>) {
     let value: Record<string, unknown>;
     try {
+      const { ensureClaudeChatActor } = await import("./claude-chat.js");
+      await ensureClaudeChatActor(context);
       value = await fn();
     } catch (error) {
       value = { error: taskFailure(error).error };

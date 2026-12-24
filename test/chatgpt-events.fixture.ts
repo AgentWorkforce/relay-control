@@ -20,6 +20,7 @@ import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen } from "./support/harness.js";
 import { freshMigratedDatabase } from "./support/migrated-database.js";
+import { NO_FEATURES } from "../src/features.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
 
 export const ORIGIN = "https://relay.example.test";
@@ -44,7 +45,7 @@ export function assertCallbackSignatures(event: Callback, request: CallbackReque
 }
 
 export async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch,
-  shepherdReadApp?: SelfhostConfig["shepherdReadApp"], providerEventsEnabled = true, postgresUrl?: string) {
+  shepherdReadApp?: SelfhostConfig["shepherdReadApp"], providerEventsEnabled = true, postgresUrl?: string, launch = false) {
   const database = postgresUrl ? await (async () => {
     const admin = new pg.Pool({ connectionString: postgresUrl });
     const schema = `wake_recovery_${randomUUID().replaceAll("-", "")}`;
@@ -141,7 +142,8 @@ export async function fixture(t: test.TestContext, scopes = ["relay:events", "re
     mcpOAuth: { shepherds, enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: providerEventsEnabled ? PROVIDER_TOKEN : undefined, oidc: null },
   };
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
-  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, taskGithubFetch, now: () => now }));
+  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, taskGithubFetch, now: () => now,
+    ...(launch ? { features: { ...NO_FEATURES, launch: true } } : {}) }));
   const base = await listen(server);
   t.after(() => close(server));
   const requestRpc = async (method: string, params: Record<string, unknown> = {}, session?: string, serverError = false) => {

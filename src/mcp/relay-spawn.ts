@@ -1020,7 +1020,11 @@ export function relaySpawnDeps(context: McpContext, afterReserve?: (tx: SqlExecu
       return new Map(result.rows.map(row => [String(row.node_id), { userId: String(row.user_id),
         name: typeof row.name === "string" ? row.name : null }]));
     },
-    withActor: fn => relayService(context).withSpawnActor(fn),
+    withActor: async fn => {
+      const { ensureClaudeChatActor } = await import("./claude-chat.js");
+      await ensureClaudeChatActor(context);
+      return relayService(context).withSpawnActor(fn);
+    },
     ...(context.relay.relaygatePublicUrl ? { launchCredentials: relayLaunchCredentials(database, context.relay.keyring) } : {}),
     ...(context.relay.launchCheck ? { launchCheck: context.relay.launchCheck } : {}),
     ...(context.relay.spawnMemoryPolicy ? { memoryPolicy: context.relay.spawnMemoryPolicy } : {}),
@@ -1047,6 +1051,8 @@ const RELEASE_HINT = "Agent launch operation failed. Keep the same idempotency_k
 export function registerRelaySpawnTools(server: McpServer, context: McpContext, deps: RelaySpawnDeps = relaySpawnDeps(context)): void {
   const run = async (fn: (service: ReturnType<typeof relaySpawnService>) => Promise<unknown>) => {
     try {
+      const { ensureClaudeChatActor } = await import("./claude-chat.js");
+      await ensureClaudeChatActor(context);
       const data = await fn(relaySpawnService(context, deps));
       const failed = typeof data === "object" && data !== null && "status" in data && (data as { status: unknown }).status === "failed";
       return { ...(failed ? { isError: true as const } : {}), structuredContent: data as Record<string, unknown>,
@@ -1063,7 +1069,7 @@ export function registerRelaySpawnTools(server: McpServer, context: McpContext, 
   };
   server.registerTool("list_relay_spawn_targets", {
     description: "List the live machines in the current workspace's fleet that can launch agents, ranked best first. Each target reports target_node (its id; pass it to spawn_relay_agent, which also accepts a node name that only one node has, live), name, kind, machine, owner, allowed status, repositories, harnesses and versions, available slots, load, memory, per-harness subscription usage (used_percent, exhausted, limited_until, plan, windows) and ranking reason. Pass harness (the one you intend to launch) so memory and that harness's usage are judged for it. A target with allowed false cannot accept this connection's launch; one with admissible false would refuse that launch now or its login for that harness is used up (exhausted until limited_until), and ranks after targets that are not. Requires current workspace owner or admin access. Does not provision machines.",
-    inputSchema: targetsInput.shape, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    inputSchema: targetsInput.shape, annotations: { readOnlyHint: !context.claudeChat, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, input => run(service => service.targets(input)));
   server.registerTool("spawn_relay_agent", {
     description: "Start an agent on one exact allowed target_node (a node id from list_relay_spawn_targets, or a name that only one node has, live) with a harness that target advertises. Among nodes sharing a name case-insensitively, the exact (case-sensitive) stored name wins when that node is live; otherwise the name is refused, and a value matching nothing is refused with the valid ids and names. The receipt always records the node id. worker_cwd (strongly recommended) is the absolute working directory on that machine. approval_profile is optional and needs node-advertised support when explicit; its field description says what each profile, and leaving it out, comes to, and the result reports what applies (node_default_profile, prompts_to). Nothing is selected, queued, retried or rerouted automatically. Permission, capacity, availability and (when the memory policy enforces) free memory are rechecked; a rejection returns a structured failure and allowed alternatives that would take the launch now. spawn_memory_low is retryable. An accepted result includes spawn_id and is not yet a readiness confirmation; poll get_relay_spawn_status.",

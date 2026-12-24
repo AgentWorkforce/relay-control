@@ -6,7 +6,8 @@ import { MAX_CHAT_NAMES } from "../src/mcp/chatgpt-events/identities.js";
 import { fixture, DEFAULT_AGENT, KEYRING, ORIGIN } from "./chatgpt-events.fixture.js";
 
 test("ordinary Claude MCP separates chats, preserves reconnect identity, and never adopts a native sender", async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, undefined, undefined, undefined, true, undefined, true);
+  await f.database.query("UPDATE organization_memberships SET role='admin' WHERE user_id=$1", [f.owner.userId]);
   const connector = await f.anotherConnection();
   await f.database.query(`UPDATE mcp_oauth_clients SET redirect_uris=$2
     WHERE client_id=(SELECT client_id FROM mcp_oauth_grants WHERE id=$1)`,
@@ -38,6 +39,21 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   const b = (await call("join_relay", {}, "chat-two")).structuredContent;
   assert.notEqual(a.name, b.name);
   assert.equal((await call("join_relay", {}, "chat-one")).structuredContent.name, a.name);
+  f.world.nodes.set("rk_fake", [{ id: "broker", name: "broker", live: true, handlers_live: true, max_agents: 0, active_agents: 0,
+    reserved_agents: 0, capabilities: [{ name: "spawn:codex", metadata: { configured: { node_kind: "broker" } } }] }]);
+  const launched = await call("spawn_relay_agent", { name: "claude-continuity-worker", cli: "codex", target_node: "broker", task: "Continuity fixture" }, "chat-launch-first");
+  assert.equal(launched.isError, undefined, JSON.stringify(launched));
+  const launchSender = (await call("relay_status", {}, "chat-launch-first")).structuredContent.name;
+  assert.match(launchSender, /^claude-chat-[a-f0-9]{16}$/);
+  assert.ok([...f.world.invocations.values()].some(invocation => invocation.caller_id === f.world.agents.get(launchSender)?.id));
+  f.world.sendAs("claude-continuity-worker", launchSender, "worker reply to launch actor");
+  assert.ok(JSON.stringify(await call("check_relay_inbox", {}, "chat-launch-first")).includes("worker reply to launch actor"));
+  const createdTask = await call("create_relay_task", { title: "Claude actor continuity task" }, "chat-task-first");
+  assert.equal(createdTask.isError, false, JSON.stringify(createdTask));
+  const taskSender = (await call("relay_status", {}, "chat-task-first")).structuredContent.name;
+  assert.match(taskSender, /^claude-chat-[a-f0-9]{16}$/);
+  assert.equal((await call("check_relay_inbox", {}, "chat-task-first")).isError, undefined);
+  assert.equal((await call("relay_status", {}, "chat-task-first")).structuredContent.name, taskSender);
   const beforeNative = Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count);
   {
     const denied = await call("send_relay_message", { to: a.name, text: "native before join", expected_sender_mode: "verified_native" }, "never-joined-native");
