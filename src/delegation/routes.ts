@@ -1,4 +1,5 @@
 import { signalApprovalDecision } from "./approval-decision-wake.js";
+import { lockAgentBinding } from "./binding-lock.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE } from "../auth/ios-native-proof.js";
 import { choiceIdSchema } from "../human-inbox/choices.js";
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
@@ -1122,6 +1123,8 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
         if (!await memberRole(tx, claim.workspace_id, claim.user_id, true)) return INVALID_CLAIM();
         // Serialize claim completion with policy changes.
         if (!(await loadPolicy(tx, claim.workspace_id, true)).delegation_enabled) return NOT_ENABLED();
+        // A launch recorded ready from its worker's proof takes the same lock (settleLaunchForWorker).
+        await lockAgentBinding(tx, relaycastWorkspaceId, agent.id);
         if (await hasNonClaimBinding(tx, claim.workspace_id, relaycastWorkspaceId, agent.id)) {
           return fail("already_bound", "This agent already has a workspace binding", 409);
         }

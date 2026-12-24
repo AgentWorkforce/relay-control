@@ -6,6 +6,7 @@ import { encryptSecret } from "../src/crypto.js";
 import type { SqlExecutor } from "../src/database.js";
 import { DelegationSigner, verifyDelegationJws } from "../src/delegation/jws.js";
 import { loadPolicy, resolveStanding } from "../src/delegation/service.js";
+import { settleLaunchForWorker } from "../src/mcp/relay-spawn.js";
 import {
   actionIsValid,
   actionsCovered,
@@ -863,6 +864,170 @@ test("attestation: each not_pending refusal logs the check that refused it, neve
   assert.deepEqual(await refused(send(env, bot, recipient, env.approval(merge))),
     { step: "recipient_binding", binding_rows: 2, binding_sources: "claim,desktop", binding_verified: false, binding_resolved: false,
       binding_owner_match: false });
+});
+
+/**
+ * A Control launch by the owner (or `userId`) whose launcher never asked its
+ * status: journaled `accepted` with no worker recorded, while Relaycast holds
+ * the completed invocation and the correlated worker, as a spawn whose
+ * orchestrator never polls get_relay_spawn_status leaves it.
+ */
+async function unpolledLaunch(env: Env, name: string, options: { userId?: string; callerId?: string; status?: string;
+  fleetInvocation?: string } = {}) {
+  const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+  const launcher = env.world.addAgent(`${name}-launcher`);
+  const invocationId = `inv_unpolled_${randomUUID()}`;
+  const worker = env.world.addAgent(name, { fleet: { invocation_id: options.fleetInvocation ?? invocationId, node_id: "node-1" } });
+  env.world.invocations.set(invocationId, { id: invocationId, status: options.status ?? "completed",
+    caller_id: options.callerId ?? launcher.id, dispatched_node_id: "node-1", input: { name },
+    output: { name, spawned: true, ready: true } });
+  const spawnId = randomUUID();
+  await env.database.query(
+    `INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
+       request_hash, agent_name, cli, node_id, state, invocation_id, audit)
+     VALUES ($1, $2, $3, $4, 'rw_primary', $5, $6, $7, $8, 'claude', 'node-1', 'accepted', $9, '[]'::jsonb)`,
+    [spawnId, env.workspaceId, options.userId ?? env.ownerId, sha(spawnId), launcher.id, sha(`i${spawnId}`), sha(`r${spawnId}`),
+      name, invocationId]);
+  const row = async () => (await env.database.query<{ state: string; worker_id: string | null; worker_address: string | null;
+    audit: Array<{ event: string }> }>("SELECT state, worker_id, worker_address, audit FROM relay_spawns WHERE id = $1",
+  [spawnId])).rows[0]!;
+  return { ...worker, spawnId, invocationId, actorId: launcher.id, row };
+}
+
+test("attestation: a worker whose launcher never polled its launch is bound by its own token, and only then", async (t) => {
+  const { env, bot } = await ready(t);
+  const merge = [{ class: "merge", target: "AgentWorkforce/relay#2250" }];
+  const unbound = { state: "accepted", worker_id: null, worker_address: null };
+  const stays = async (worker: Awaited<ReturnType<typeof unpolledLaunch>>) => {
+    const { audit: _audit, ...state } = await worker.row();
+    assert.deepEqual(state, unbound);
+  };
+
+  // The launch records readiness from Relaycast's own launch record when its
+  // worker proves who it is, and the approval sent to it then attests and redeems.
+  const worker = await unpolledLaunch(env, "ios-release-worker");
+  await stays(worker);
+  const prod = { class: "deploy", target: "relay:prod" };
+  const messageId = send(env, bot, worker, env.approval([prod]));
+  const attested = await env.attest(worker, messageId);
+  assert.equal(attested.status, 200, attested.raw);
+  assert.equal(attested.body.verdict, "delegate", attested.raw);
+  assert.equal(attested.body.claims.recipient_agent_id, worker.id);
+  const settled = await worker.row();
+  assert.deepEqual([settled.state, settled.worker_id, settled.worker_address],
+    ["ready", worker.id, `${worker.name}@cloud-${worker.id}`]);
+  assert.equal(settled.audit.at(-1)!.event, "ready");
+  const redeemed = await env.redeem(worker, attested.body.claims.approval_id as string, prod);
+  assert.equal(redeemed.status, 200, redeemed.raw);
+  assert.equal(redeemed.body.ok, true, redeemed.raw);
+
+  const refused = async (recipient: { id: string; token: string }, to: { name: string } = recipient as never) => {
+    const result = await env.attest(recipient, send(env, bot, to, env.approval(merge)));
+    assert.equal(result.status, 200, result.raw);
+    assert.deepEqual(result.body, { verdict: "none", reason: "not_pending" }, result.raw);
+  };
+
+  // Relaycast names someone else as the invocation's caller.
+  const forged = await unpolledLaunch(env, "forged-caller", { callerId: bot.id });
+  await refused(forged);
+  await stays(forged);
+  // The invocation has not completed.
+  const running = await unpolledLaunch(env, "still-running", { status: "running" });
+  await refused(running);
+  await stays(running);
+  // The roster agent of that name belongs to another launch.
+  const other = await unpolledLaunch(env, "other-launch", { fleetInvocation: "inv_someone_else" });
+  await refused(other);
+  await stays(other);
+  // Another member's launch never binds to the caller.
+  const bobs = await unpolledLaunch(env, "bobs-launch", { userId: await env.addMember("bob@acme.test") });
+  await refused(bobs);
+  await stays(bobs);
+  // Being retired (its launcher left): not settled.
+  const retiring = await unpolledLaunch(env, "retiring-launch");
+  await env.database.query("INSERT INTO relay_spawn_retirements (spawn_id) VALUES ($1)", [retiring.spawnId]);
+  await refused(retiring);
+  await stays(retiring);
+  // A token of another agent does not prove this worker.
+  const borrowed = await unpolledLaunch(env, "borrowed-token");
+  await refused({ id: borrowed.id, token: worker.token }, borrowed);
+  await stays(borrowed);
+  // Two pending launches by the same name: neither is chosen.
+  const twin = await unpolledLaunch(env, "twin-launch");
+  const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+  const twinId = randomUUID();
+  await env.database.query(
+    `INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
+       request_hash, agent_name, cli, node_id, state, invocation_id, audit)
+     VALUES ($1, $2, $3, $4, 'rw_primary', 'ag_x', $5, $6, 'twin-launch', 'claude', 'node-1', 'accepted', 'inv_twin', '[]'::jsonb)`,
+    [twinId, env.workspaceId, env.ownerId, sha(twinId), sha(`i${twinId}`), sha(`r${twinId}`)]);
+  await refused(twin);
+  await stays(twin);
+  // A worker that already has a binding elsewhere is not settled into a duplicate.
+  const synced = await unpolledLaunch(env, "already-synced");
+  await env.database.query(
+    `INSERT INTO desktop_relay_identities
+       (id, workspace_id, organization_id, user_id, relaycast_workspace_id, source_id, agent_name, agent_remote_id, address, token_ciphertext)
+     VALUES ($1, $2, $3, $4, 'rw_primary', $5, $6, $7, $8, $9)`,
+    [randomUUID(), env.workspaceId, env.orgId, env.ownerId, randomUUID(), synced.name, synced.id,
+      `${synced.name}@cloud-${synced.id}`, encryptSecret(synced.token, KEYRING.active)]);
+  assert.equal((await env.attest(synced, send(env, bot, synced, env.approval([prod])))).body.verdict, "delegate");
+  await stays(synced);
+});
+
+test("settling a launch from its worker's proof never adds a second binding committed during verification", async (t) => {
+  const { env, bot } = await ready(t);
+  const { claim_id: claimId } = (await env.database.query<{ claim_id: string }>(
+    "SELECT claim_id FROM delegation_agent_bindings WHERE agent_id = $1", [bot.id])).rows[0]!;
+  const settle = async (worker: Awaited<ReturnType<typeof unpolledLaunch>>, during?: () => Promise<void>) => {
+    const address = `${worker.name}@cloud-${worker.id}`;
+    return settleLaunchForWorker({
+      database: env.database, workspaceKey: "rk_test",
+      scope: { workspaceId: env.workspaceId, userId: env.ownerId, relaycastWorkspaceId: "rw_primary" },
+      worker: { id: worker.id, name: worker.name, address },
+      client: {
+        getRelayInvocation: async () => ({ id: worker.invocationId, status: "completed", callerId: worker.actorId,
+          requesterAgentId: null, requesterName: null, nodeId: "node-1", name: worker.name, spawned: true, ready: true,
+          taskUnconfirmed: false, errorCode: null, errorDetailsCode: null }),
+        // Relaycast answers while another binding commits (a claim completing for the same agent).
+        getSpawnedAgent: async () => {
+          await during?.();
+          return { id: worker.id, name: worker.name, address, status: "online", kind: "agent", persona: null, lastSeen: null,
+            metadata: { fleet: { invocation_id: worker.invocationId, node_id: "node-1" } }, originNodeId: "node-1" } as never;
+        },
+      },
+    });
+  };
+
+  const raced = await unpolledLaunch(env, "raced-launch");
+  assert.equal(await settle(raced, async () => {
+    await env.database.query(
+      `INSERT INTO delegation_agent_bindings (workspace_id, relaycast_workspace_id, agent_id, agent_name, user_id, claim_id)
+       VALUES ($1, 'rw_primary', $2, $3, $4, $5)`, [env.workspaceId, raced.id, raced.name, env.ownerId, claimId]);
+  }), false);
+  const after = await raced.row();
+  assert.deepEqual([after.state, after.worker_id], ["accepted", null]);
+  // The claim stays the agent's one binding: approvals to it still resolve.
+  const bindings = (await env.database.query("SELECT 1 FROM relay_spawns WHERE worker_id = $1", [raced.id])).rows;
+  assert.deepEqual(bindings, []);
+
+  // A retirement queued while Relaycast answers (the launcher left) fences the write.
+  const retired = await unpolledLaunch(env, "retired-meanwhile");
+  assert.equal(await settle(retired, async () => {
+    await env.database.query("INSERT INTO relay_spawn_retirements (spawn_id) VALUES ($1)", [retired.spawnId]);
+  }), false);
+  assert.equal((await retired.row()).state, "accepted");
+
+  // Without the competing write, the same evidence settles it.
+  const clean = await unpolledLaunch(env, "clean-launch");
+  assert.equal(await settle(clean), true);
+  assert.equal((await clean.row()).state, "ready");
+  const prod = { class: "deploy", target: "relay:prod" };
+  assert.equal((await env.attest(clean, send(env, bot, clean, env.approval([prod])))).body.verdict, "delegate");
+  // Once that launch is queued for retirement, it no longer binds its worker.
+  await env.database.query("INSERT INTO relay_spawn_retirements (spawn_id) VALUES ($1)", [clean.spawnId]);
+  assert.deepEqual((await env.attest(clean, send(env, bot, clean, env.approval([prod])))).body,
+    { verdict: "none", reason: "not_pending" });
 });
 
 test("redeem: a not_pending refusal logs the check that refused it, never ids or tokens (relay#2479)", async (t) => {

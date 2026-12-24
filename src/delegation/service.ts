@@ -423,7 +423,7 @@ export function grantFitsPolicy(grant: Pick<GrantRow, "scopes" | "expires_at" | 
  * The person an agent id is bound to in Control, using Cloud's uniqueness
  * rule (#4987): exactly one binding across Desktop identities, hosted
  * participants, Control spawns (any state counts toward ambiguity; only
- * `ready` binds), completed delegate claims and, with `includePerson`, the
+ * `ready` and not queued for retirement binds), completed delegate claims and, with `includePerson`, the
  * person's own messaging identity. Any duplicate is no binding at all.
  */
 export async function resolveBinding(executor: SqlExecutor, workspaceId: string, relaycastWorkspaceId: string,
@@ -443,8 +443,9 @@ async function bindingRows(executor: SqlExecutor, workspaceId: string, relaycast
        FROM hosted_relay_participants
       WHERE workspace_id = $1 AND relaycast_workspace_id = $2 AND agent_remote_id = $3
      UNION ALL
-     SELECT 'spawn'::text, user_id::text, worker_id, agent_name, worker_address, state = 'ready'
-       FROM relay_spawns
+     SELECT 'spawn'::text, user_id::text, worker_id, agent_name, worker_address,
+            state = 'ready' AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id = s.id)
+       FROM relay_spawns s
       WHERE workspace_id = $1 AND relaycast_workspace_id = $2 AND worker_id = $3
      UNION ALL
      SELECT 'claim'::text, user_id::text, agent_id, agent_name, NULL::text, true
@@ -1367,10 +1368,30 @@ type RecipientInput = {
 async function proveRecipient(deps: DelegationDeps, input: RecipientInput): Promise<AgentBinding> {
   const { workspace } = input;
   if (!await memberRole(deps.database, workspace.id, input.callerUserId)) refuse("not_pending", "caller_membership");
-  // No Relaycast call precedes the owner check, so a foreign recipient cannot
-  // probe whether a message or agent exists.
-  const rows = await bindingRows(deps.database, workspace.id, workspace.relaycastWorkspaceId,
+  // No Relaycast call about anyone else precedes the owner check, so a foreign
+  // recipient cannot probe whether a message or agent exists. With no binding
+  // at all, only the presented token itself is authenticated (it names the
+  // agent its holder already is) and only the caller's own launches are read.
+  let rows = await bindingRows(deps.database, workspace.id, workspace.relaycastWorkspaceId,
     input.recipientAgentId, false);
+  let authenticated: Awaited<ReturnType<RelaycastClient["authenticatedAgent"]>> | undefined;
+  if (!rows.length && !deps.gateOnly) {
+    // A worker launched by this person whose launcher never asked its status
+    // has no binding yet: its launch was never recorded as ready. Its own
+    // token proves which agent it is; settleLaunchForWorker then records
+    // readiness from Relaycast's launch record for the caller's own launch
+    // only, and the binding is read again under the same uniqueness rule.
+    authenticated = await authenticatedOrNull(deps, input.recipientToken) ?? undefined;
+    if (authenticated && authenticated.id === input.recipientAgentId &&
+        (!authenticated.workspaceId || authenticated.workspaceId === workspace.relaycastWorkspaceId)) {
+      const { settleLaunchForWorker } = await import("../mcp/relay-spawn.js");
+      await settleLaunchForWorker({ database: deps.database, client: deps.relaycast, workspaceKey: workspace.relaycastApiKey,
+        scope: { workspaceId: workspace.id, userId: input.callerUserId, relaycastWorkspaceId: workspace.relaycastWorkspaceId },
+        worker: { id: authenticated.id, name: authenticated.name, address: authenticated.address } });
+      // Read again whatever settling answered: a concurrent refresh may have bound the launch meanwhile.
+      rows = await bindingRows(deps.database, workspace.id, workspace.relaycastWorkspaceId, input.recipientAgentId, false);
+    }
+  }
   const recipient = bindingFrom(rows);
   if (!recipient || recipient.userId !== input.callerUserId) {
     // Counts and source kinds only: which rows made the binding ambiguous,
@@ -1380,14 +1401,15 @@ async function proveRecipient(deps: DelegationDeps, input: RecipientInput): Prom
       binding_verified: rows.length === 1 && rows[0]!.verified, binding_resolved: Boolean(recipient),
       binding_owner_match: recipient?.userId === input.callerUserId });
   }
-  let authenticated;
-  try {
-    authenticated = await deps.relaycast.authenticatedAgent(input.recipientToken);
-  } catch (error) {
-    if (error instanceof RelaycastCallError && [401, 403, 404].includes(error.status)) {
-      return refuse("not_pending", "recipient_token", { relaycast_status: error.status });
+  if (!authenticated) {
+    try {
+      authenticated = await deps.relaycast.authenticatedAgent(input.recipientToken);
+    } catch (error) {
+      if (error instanceof RelaycastCallError && [401, 403, 404].includes(error.status)) {
+        return refuse("not_pending", "recipient_token", { relaycast_status: error.status });
+      }
+      throw error;
     }
-    throw error;
   }
   const mismatched = [
     authenticated.id !== recipient!.agentId && "id",
@@ -1399,6 +1421,16 @@ async function proveRecipient(deps: DelegationDeps, input: RecipientInput): Prom
     refuse("not_pending", "recipient_identity", { mismatched: mismatched.join(","), binding_source: recipient!.source ?? "unknown" });
   }
   return recipient!;
+}
+
+/** The agent a token authenticates as, or null when Relaycast refuses the token. Other failures throw. */
+async function authenticatedOrNull(deps: DelegationDeps, token: string) {
+  try {
+    return await deps.relaycast.authenticatedAgent(token);
+  } catch (error) {
+    if (error instanceof RelaycastCallError && [401, 403, 404].includes(error.status)) return null;
+    throw error;
+  }
 }
 
 /**

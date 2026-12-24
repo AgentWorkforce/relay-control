@@ -8,6 +8,8 @@ import type { SqlExecutor } from "../database.js";
 import {
   RELAY_HARNESS_ID_PATTERN, RELAY_EFFORTS, RELAY_APPROVAL_PROFILES, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelayApprovalProfile, type RelaycastClient, type RelaySpawnApplied, type RelaySpawnInvocation, type RelaySpawnPromptsTo, type RelaySpawnTarget, spawnOrchestratorFrom, type SpawnOrchestrator,
 } from "../messaging/relaycast.js";
+import { lockAgentBinding } from "../delegation/binding-lock.js";
+import { memberRole } from "../delegation/service.js";
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import type { McpContext } from "./context.js";
 import type { RelayLaunchCheck } from "./relay-launch-check.js";
@@ -271,6 +273,24 @@ export function spawnStore(database: { query: SqlExecutor["query"]; transaction<
   }
   return {
     find,
+    /**
+     * The person's own launches that a worker of this name could have become:
+     * accepted or unknown, sent, with no worker recorded yet, not being
+     * retired, and with no launch in this Relaycast workspace already bound to
+     * that agent id. At most two, so a caller can require exactly one.
+     */
+    async pendingForWorker(scope: { workspaceId: string; userId: string; relaycastWorkspaceId: string },
+      worker: { id: string; name: string }): Promise<SpawnRow[]> {
+      const result = await database.query(
+        `SELECT ${COLUMNS} FROM relay_spawns s
+          WHERE s.workspace_id = $1 AND s.user_id = $2 AND s.relaycast_workspace_id = $3 AND s.agent_name = $4
+            AND s.state IN ('accepted', 'unknown') AND s.invocation_id IS NOT NULL AND s.worker_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id = s.id)
+            AND NOT EXISTS (SELECT 1 FROM relay_spawns k WHERE k.relaycast_workspace_id = $3 AND k.worker_id = $5)
+          ORDER BY s.created_at DESC, s.id LIMIT 2`,
+        [scope.workspaceId, scope.userId, scope.relaycastWorkspaceId, worker.name, worker.id]);
+      return result.rows.map(rowFrom);
+    },
     async findKey(owner: SpawnOwner, hash: string, lookup: SpawnLookup = COMPARE_AUTHORITY): Promise<SpawnRow | null> {
       const { clause, params } = ownedClause(owner, lookup);
       const result = await database.query(
@@ -550,10 +570,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
     if (!agent || !correlated(row, agent)) {
       throw new RelayToolError("The launched agent identity is not yet verified. Check status again; do not launch a replacement.");
     }
-    return deps.store.update(row, { state: "ready", workerId: agent.id, workerAddress: agent.address!,
-      // relay#2499: kept as reported (provenance, never authority); older nodes send neither.
-      taskUnconfirmed: invocation.taskUnconfirmed, orchestrator: invocation.orchestrator ?? null, taskId: invocation.taskId ?? null,
-      ...(invocation.applied ? { applied: invocation.applied } : {}) });
+    return deps.store.update(row, readyPatch(invocation, agent));
   }
 
   const memoryPolicy = deps.memoryPolicy ?? DEFAULT_MEMORY_POLICY;
@@ -867,6 +884,96 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       return result(await refresh(actor, row));
     }),
   };
+}
+
+/** The one readiness transition, for the launcher's refresh and for settleLaunchForWorker alike. */
+function readyPatch(invocation: RelaySpawnInvocation, agent: { id: string; address: string | null }): SpawnPatch {
+  return { state: "ready", workerId: agent.id, workerAddress: agent.address!,
+    // relay#2499: kept as reported (provenance, never authority); older nodes send neither.
+    taskUnconfirmed: invocation.taskUnconfirmed, orchestrator: invocation.orchestrator ?? null, taskId: invocation.taskId ?? null,
+    ...(invocation.applied ? { applied: invocation.applied } : {}) };
+}
+
+/**
+ * Records readiness for a launch whose launcher never asked its status, when
+ * the worker itself proves who it is (its own token authenticated as
+ * `worker`). Readiness is otherwise written only by refresh() on the
+ * launcher's get_relay_spawn_status or release, so a launcher that does not
+ * poll leaves its worker with no Control binding: owner approvals sent to it
+ * cannot be attested or redeemed, and Desktop gets no launch receipt for it.
+ *
+ * The evidence is the same as refresh()'s, read with the workspace key as
+ * launch retirement reads it: exactly one of the person's own pending
+ * launches by this name, a completed, spawned and ready invocation of that
+ * launch whose caller is the launch's actor and whose node is its node, and
+ * a roster agent correlated to the launch (fleet invocation and node) that is
+ * this very worker. Nothing here binds a worker to anyone but the person who
+ * launched it, and the revision compare-and-swap keeps a concurrent refresh,
+ * release or retirement authoritative. True only when the launch is now
+ * ready and bound to this worker.
+ */
+export async function settleLaunchForWorker(input: {
+  database: { query: SqlExecutor["query"]; transaction<T>(run: (tx: SqlExecutor) => Promise<T>): Promise<T> };
+  client: Pick<RelaycastClient, "getRelayInvocation" | "getSpawnedAgent">;
+  workspaceKey: string;
+  scope: { workspaceId: string; userId: string; relaycastWorkspaceId: string };
+  worker: { id: string; name: string; address: string | null };
+}): Promise<boolean> {
+  const { client, workspaceKey, worker } = input;
+  if (!worker.address) return false;
+  const store = spawnStore(input.database);
+  const candidates = await store.pendingForWorker(input.scope, worker);
+  if (candidates.length !== 1) return false;
+  const row = candidates[0]!;
+  let invocation: RelaySpawnInvocation;
+  try {
+    invocation = await client.getRelayInvocation(workspaceKey, "spawn", row.invocationId!);
+  } catch (error) {
+    if (error instanceof RelaycastCallError && [401, 403, 404].includes(error.status)) return false;
+    throw error;
+  }
+  if (invocation.callerId !== row.actorId || invocation.nodeId !== row.nodeId || invocation.status !== "completed" ||
+      !invocation.spawned || !invocation.ready || invocation.name !== row.agentName) return false;
+  const agent = await client.getSpawnedAgent(workspaceKey, row.agentName);
+  if (!agent || !correlated(row, agent) || agent.id !== worker.id || agent.address !== worker.address) return false;
+  // The write, after every network call: under the agent's binding lock (as
+  // claim completion takes it), nothing may have bound this agent meanwhile,
+  // and the revision compare-and-swap leaves a concurrent transition in charge.
+  return input.database.transaction(async (tx) => {
+    await lockAgentBinding(tx, input.scope.relaycastWorkspaceId, worker.id);
+    if (await anyAgentBinding(tx, input.scope.relaycastWorkspaceId, worker.id)) return false;
+    // The retirement fence: queueing a retirement inserts a row referencing
+    // this launch (a key-share lock on it), in the transaction that ends the
+    // launcher's membership. Locking the launch and the membership here
+    // serializes with both, so a launch queued for retirement, or a launcher
+    // no longer a member, is never recorded ready.
+    const fenced = (await tx.query(
+      `SELECT 1 FROM relay_spawns s WHERE s.id = $1 AND s.revision = $2
+          AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id = s.id) FOR UPDATE OF s`,
+      [row.id, row.revision])).rows.length > 0;
+    if (!fenced || !await memberRole(tx, input.scope.workspaceId, input.scope.userId, true)) return false;
+    const locked = spawnStore({ query: tx.query.bind(tx), transaction: run => run(tx) });
+    try {
+      const updated = await locked.update(row, readyPatch(invocation, agent));
+      return updated.state === "ready" && updated.workerId === worker.id;
+    } catch (error) {
+      // The launch moved on (ownership changed, or a concurrent transition made readiness invalid).
+      if (error instanceof RelayToolError) return false;
+      throw error;
+    }
+  });
+}
+
+/** Whether any Control record already binds this Relaycast agent id, in any workspace of this installation. */
+async function anyAgentBinding(tx: Pick<SqlExecutor, "query">, relaycastWorkspaceId: string, agentId: string): Promise<boolean> {
+  return (await tx.query(
+    `SELECT 1 FROM desktop_relay_identities WHERE relaycast_workspace_id = $1 AND agent_remote_id = $2
+     UNION ALL SELECT 1 FROM hosted_relay_participants WHERE relaycast_workspace_id = $1 AND agent_remote_id = $2
+     UNION ALL SELECT 1 FROM relay_spawns WHERE relaycast_workspace_id = $1 AND worker_id = $2
+     UNION ALL SELECT 1 FROM delegation_agent_bindings WHERE relaycast_workspace_id = $1 AND agent_id = $2
+     UNION ALL SELECT 1 FROM person_identities WHERE relaycast_workspace_id = $1 AND agent_remote_id = $2
+     LIMIT 1`,
+    [relaycastWorkspaceId, agentId])).rows.length > 0;
 }
 
 function correlated(row: SpawnRow, agent: { id: string; name: string; address: string | null; status: string | null; metadata: Record<string, unknown> }) {
