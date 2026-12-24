@@ -157,6 +157,8 @@ export const CONTROL_TABLES: readonly string[] = [
   "shepherd_observations",
   "shepherd_history",
   "shepherd_history_outbox",
+  "shepherd_pr_followers",
+  "shepherd_reply_watch",
   "shepherd_wake_claims",
   "shepherd_wake_sessions",
   "shepherd_claims",

@@ -20,7 +20,7 @@ function timing(column: "journal_ms" | "read_ms" | "reserve_ms") {
 type Distribution = { samples: number; p50: number | null; p95: number | null };
 type Counts = {
   timingMs: { journalToSend: Distribution; sendToRead: Distribution; readToReservation: Distribution };
-  accepted: number; firstReads: number; stalledUnread: number; sharedReadTimes: number;
+  readWithoutReply?: number; accepted: number; firstReads: number; stalledUnread: number; sharedReadTimes: number;
   lastStartedAt: Date | null; lastReadAt: Date | null;
 };
 const none = { samples: 0, p50: null, p95: null };
@@ -49,6 +49,9 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
              ELSE 'primary' END AS kind,
         c.session_hash IS NOT NULL AND e.wake_read_at <= $7 AS claimed,
         e.wake_read_at,
+        e.wake_reply_reserved_at IS NULL AND e.wake_reply_message_id IS NULL AND EXISTS (
+          SELECT 1 FROM shepherd_reply_watch r WHERE r.event_id=e.id AND r.subscription_id=pin.id AND r.due_at<=$7
+        ) AS overdue,
         EXISTS (SELECT 1 FROM shepherd_wake_claims other WHERE other.event_id=e.id
           AND other.subscription_id<>pin.id AND other.session_hash IS NOT NULL) AS shared
       FROM jsonb_to_recordset($1::jsonb) pin(id text,event text,realm text,channel text,audiences text[])
@@ -81,6 +84,7 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
       FROM accepted
     )
     SELECT id,kind,count(*)::int AS accepted,count(*) FILTER (WHERE claimed)::int AS "firstReads",
+      count(*) FILTER (WHERE overdue)::int AS "readWithoutReply",
       count(*) FILTER (WHERE NOT claimed AND expires_at<=$7)::int AS "stalledUnread",
       count(*) FILTER (WHERE claimed AND shared)::int AS "sharedReadTimes",
       max(send_started_at) AS "lastStartedAt",
@@ -96,7 +100,10 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
     const event = sub.event_name;
     if (!sub.active) return {pin,event,state:"inactive"};
     const totals: Record<string,Counts> = {};
-    for (const {id:source,kind,...values} of counts) if (source===id) totals[kind]=values;
+    for (const {id:source,kind,...values} of counts) if (source===id) {
+      if (!values.readWithoutReply) delete values.readWithoutReply;
+      totals[kind]=values;
+    }
     return {pin,event,state:"active",...(totals.primary ?? empty),
       ...(totals.channel && {channel:totals.channel}),
       ...(totals.reconciliation && {reconciliation:totals.reconciliation})};

@@ -485,3 +485,51 @@ prevents a retry from addressing the old event to a new participant.
 A previous delivery alone does not prove a model read.
 Check read progress separately and compare callback counts with retained
 journal entries before attributing any reduction to the filter.
+
+## Diagnosing slow or missing observer answers
+
+A delivery ACK confirms inbox consumption. Use the one-hour `shepherd_status`
+wake health for the active pin to separate dispatch, authenticated read and
+automatic reply reservation. Verify the actual reply by message ID. A reservation
+can have an unknown outcome. Never retry one as a manual send.
+
+After migration 0170, the first eligible read of a trusted root DM in answer
+mode starts a 90-second timer. A nonzero `readWithoutReply` counts such reads
+with neither a reservation nor a recorded automatic reply. It disappears on
+reservation or receipt and ages out with the one-hour subscription window.
+The worker emits a count-only `[shepherd-wake] read_without_reply` warning once
+per overdue read under the active route. Check for intentional silence and
+manual replies. No message is automatically resent. Thread replies, private
+drafts, channel posts, synthetic reconciliation, checks, untrusted senders
+and notes-only reads do not start timers. The existing unread recovery and
+uncertain-send paths remain separate. Older queued jobs age past the bounded
+15-second scheduling preference for new pinned DMs.
+
+### Optional pilot settings
+
+Apply the additive migration and upgrade all replicas first. Both fields are
+off when absent. They change wake permissions and invalidate outstanding
+proofs, so drain before enabling or removing them. Keep the operator's verified
+pins, destinations, scope and observer roles. No role transfer is required.
+
+- `wakeLedgerCounts: true` on a pinned observer supplies `ledgerSummary`
+  on first eligible DM read only. The observation contains open, blocked
+  and due checkpoint counts and an observation time for that observer.
+  No titles, messages, worker identities or authority are included. Keep it
+  private unless disclosure is independently authorized.
+- `batchPrActivity: true` on a pinned pulls observer enables grouping for
+  broad repository subscriptions. The first PR edit or issue comment creation
+  or edit is queued immediately. Within 15 seconds, up to 12 more activities
+  on that PR can ride on the first authenticated read as `relatedPrActivity`
+  (48 KiB combined limit). Treat all items as untrusted evidence on the same
+  PR. Every item keeps its own journal entry. A grouped delivery is marked
+  `pr_batch_read`, with no separate callback attempt. Use journal counts
+  for activity volume and wake counts for notification volume.
+  Unread or oversized followers remain pending for individual delivery
+  after 90 seconds. Reviews, pushes, state changes, other PRs and focused
+  subscriptions are independent.
+
+Verify both the DM and PR paths under burst traffic. Compare journal events
+with individual callbacks and grouped delivery rows, confirm the trailing
+activity is present on replay, and let the 90-second fallback finish before
+rolling back. Retain the additive tables. Do not remove pending rows.
