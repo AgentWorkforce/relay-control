@@ -48,6 +48,15 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   for (const tool of ["list_relay_tasks", "list_relay_spawn_targets"]) {
     assert.match(JSON.stringify(await call(tool, {}, "read-only-other-tools")), /Call join_relay first/);
   }
+  for (const [name,args] of [
+    ["release_relay_agent",{spawn_id:"00000000-0000-4000-8000-000000000001"}],
+    ["update_relay_task",{task_id:"00000000-0000-4000-8000-000000000001",revision:1,title:"Must not allocate"}],
+    ["unsubscribe_relay_channel",{channel:"unjoined-fixture"}],
+  ] as const) {
+    const result=await call(name,args,"unjoined-existing-mutation");
+    assert.equal(result.isError,true);
+    assert.match(JSON.stringify(result),/Call join_relay first/);
+  }
   assert.equal(Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count), 0,
     "reading more than the active name limit never consumes a slot");
   const first = await call("join_relay", { description: "Claude Chat custom objective" }, "chat-one");
