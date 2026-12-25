@@ -1,3 +1,6 @@
+-- Fail closed on a contended metadata lock; retry the gated migration later.
+SET LOCAL lock_timeout = '1s';
+
 -- Delivery receipts only. These rows never confer a Relay sender or a native
 -- Desktop identity. An attempt that might have reached Claude cannot be
 -- reclaimed automatically, even after its dispatch deadline expires.
@@ -5,7 +8,7 @@ CREATE TABLE claude_chat_delivery_attempts (
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   grant_id uuid REFERENCES mcp_oauth_grants(id) ON DELETE SET NULL,
-  participant_id uuid NOT NULL REFERENCES hosted_relay_participants(id) ON DELETE CASCADE,
+  participant_id uuid REFERENCES hosted_relay_participants(id) ON DELETE SET NULL,
   relay_workspace_id text NOT NULL,
   relay_agent_id text NOT NULL,
   message_id text NOT NULL CHECK (message_id ~ '^[1-9][0-9]{0,29}$'),
@@ -22,12 +25,12 @@ CREATE TABLE claude_chat_delivery_attempts (
   lease_expires_at timestamptz NOT NULL,
   created_at timestamptz NOT NULL,
   updated_at timestamptz NOT NULL,
-  PRIMARY KEY (participant_id, relay_workspace_id, relay_agent_id, message_id)
+  PRIMARY KEY (user_id, workspace_id, relay_workspace_id, relay_agent_id, message_id)
 );
 CREATE INDEX claude_chat_delivery_attempts_grant_idx ON claude_chat_delivery_attempts(grant_id);
 
 CREATE INDEX claude_chat_delivery_attempts_ack_idx ON claude_chat_delivery_attempts
-  (participant_id,relay_workspace_id,relay_agent_id,next_ack_at,created_at,message_id)
+  (user_id,workspace_id,relay_workspace_id,relay_agent_id,next_ack_at,created_at,message_id)
   WHERE acknowledged_at IS NULL AND state IN ('delivered','refused');
 
 -- A person explicitly selects this destination in Desktop. Neither provider
@@ -78,7 +81,7 @@ BEGIN
     IF TG_OP='DELETE' THEN
       DELETE FROM claude_chat_routes r USING workspaces w
         WHERE r.workspace_id=w.id AND w.organization_id=OLD.organization_id AND r.user_id=OLD.user_id;
-    ELSIF NEW.role IS DISTINCT FROM OLD.role THEN
+    ELSIF NEW.role IS DISTINCT FROM OLD.role OR NEW.organization_id IS DISTINCT FROM OLD.organization_id OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
       DELETE FROM claude_chat_routes r USING workspaces w
         WHERE r.workspace_id=w.id AND w.organization_id=OLD.organization_id AND r.user_id=OLD.user_id;
     END IF;
@@ -86,11 +89,11 @@ BEGIN
   RETURN NULL;
 END;
 $$;
-CREATE TRIGGER claude_route_identity_change AFTER UPDATE ON mcp_chat_identities FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
-CREATE TRIGGER claude_route_grant_change AFTER UPDATE ON mcp_oauth_grants FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
-CREATE TRIGGER claude_route_participant_change AFTER UPDATE ON hosted_relay_participants FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
-CREATE TRIGGER claude_route_workspace_change AFTER UPDATE ON workspaces FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
-CREATE TRIGGER claude_route_membership_change AFTER UPDATE OR DELETE ON organization_memberships FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
+CREATE TRIGGER claude_route_identity_change AFTER UPDATE OF participant_id ON mcp_chat_identities FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
+CREATE TRIGGER claude_route_grant_change AFTER UPDATE OF revoked_at,scopes,workspace_id,user_id,client_id ON mcp_oauth_grants FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
+CREATE TRIGGER claude_route_participant_change AFTER UPDATE OF chat_grant_id,agent_remote_id,relaycast_workspace_id,workspace_id,user_id ON hosted_relay_participants FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
+CREATE TRIGGER claude_route_workspace_change AFTER UPDATE OF relaycast_workspace_id,organization_id ON workspaces FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
+CREATE TRIGGER claude_route_membership_change AFTER UPDATE OF role,organization_id,user_id OR DELETE ON organization_memberships FOR EACH ROW EXECUTE FUNCTION invalidate_claude_chat_route();
 
 -- Direct-node minting rotates its token. Cache it encrypted across streams and
 -- server instances; no credential column is exposed by the route collection.

@@ -23,10 +23,10 @@ export class ClaudeChatInbox {
       await this.options.authorize(tx, scope);
       const ids = items.map(item => item.message_id);
       const expired = await tx.query(`UPDATE claude_chat_delivery_attempts SET state='uncertain',updated_at=clock_timestamp()
-        WHERE ${key} AND message_id=ANY($6::text[]) AND state='dispatching' AND lease_expires_at<=clock_timestamp() RETURNING message_id`, [...owner(scope), ids]);
+        WHERE ${key} AND message_id=ANY($5::text[]) AND state='dispatching' AND lease_expires_at<=clock_timestamp() RETURNING message_id`, [...owner(scope), ids]);
       if (expired.rows.length) observeClaudeChat("uncertain", expired.rows.length);
       const rows = (await tx.query<{ message_id: string; state: string }>(
-        `SELECT message_id,state FROM claude_chat_delivery_attempts WHERE ${key} AND message_id=ANY($6::text[])`, [...owner(scope), ids])).rows;
+        `SELECT message_id,state FROM claude_chat_delivery_attempts WHERE ${key} AND message_id=ANY($5::text[])`, [...owner(scope), ids])).rows;
       const states = new Map(rows.map(row => [row.message_id, row.state]));
       return { deliveries: items.filter(item => !terminal.has(states.get(item.message_id) ?? "")),
         next_after_seq: items.at(-1)?.seq ?? null };

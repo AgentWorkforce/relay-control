@@ -7,6 +7,18 @@ import { openDirectWake } from "../src/messaging/claude-chat-direct-wake.js";
 import { listen, close } from "./support/harness.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
 
+test("a synchronous registration send failure safely consumes the closed ready promise", async () => {
+  let closed: (() => void) | undefined;
+  await assert.rejects(openDirectWake({
+    node: { nodeId: "node_direct_fixture", nodeName: "direct", token: "nt_fixture" },
+    agentId: "fixture", instanceId: "fixture", socket: async () => ({
+      send() { throw new Error("synchronous send failed"); }, close() { closed?.(); },
+      onMessage() {}, onError() {}, onClose(callback) { closed = callback; },
+    }),
+  }), /synchronous send failed/);
+  await new Promise<void>(resolve => setImmediate(resolve));
+});
+
 test("direct push credential minting validates the immutable recipient and sends only its agent credential",async()=>{
   const calls:Array<{url:string;init?:RequestInit}>=[];
   const client=createRelaycastClient({internalOrigin:"https://relay.test",fetchImpl:async(input,init)=>{

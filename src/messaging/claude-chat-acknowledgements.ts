@@ -15,6 +15,7 @@ export async function acknowledgeClaudeDelivery(input: {
   let stop!: () => void;
   const stopped = new Promise<boolean>(resolve => { stop = () => { abort.abort(); resolve(false); }; });
   input.signal?.addEventListener("abort", stop, { once: true });
+  let accepted = false;
   try {
     if (input.signal?.aborted) return false;
     timer = setTimeout(stop, input.timeoutMs ?? CLAUDE_ACK_TIMEOUT_MS);
@@ -25,15 +26,19 @@ export async function acknowledgeClaudeDelivery(input: {
         if (status !== 404 && status !== 410) return false;
       }
       if (abort.signal.aborted) return false;
-      await input.mark();
       return true;
     })().catch(() => false);
-    return await Promise.race([work, stopped]);
+    accepted = await Promise.race([work, stopped]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     abort.abort();
     input.signal?.removeEventListener("abort", stop);
   }
+  // The network deadline must not include a second authorization transaction.
+  // Repair still has its independent total budget around this whole helper.
+  if (!accepted || input.signal?.aborted) return false;
+  try { await input.mark(); return !input.signal?.aborted; }
+  catch { return false; }
 }
 
 /** Four reserved rows, a hard total budget, no idle retries. Reservation moves
@@ -45,9 +50,15 @@ export async function repairClaudeAcknowledgements(input: {
   observe?: ClaudeChatObserver;
 }): Promise<void> {
   const abort = new AbortController();
-  let failed = 0, reported = false, timer: ReturnType<typeof setTimeout> | undefined;
+  let failed = 0, repaired = 0, reported = false, timer: ReturnType<typeof setTimeout> | undefined;
   const report = () => {
-    if (!reported && failed) { reported = true; try { (input.observe ?? observeClaudeChat)("ack_failed", failed); } catch { /* Diagnostic only. */ } }
+    if (reported) return;
+    reported = true;
+    try {
+      const observe = input.observe ?? observeClaudeChat;
+      if (failed) observe("ack_repair_failed", failed);
+      if (repaired) observe("ack_repaired", repaired);
+    } catch { /* Diagnostic only. */ }
   };
   const budget = new Promise<void>(resolve => {
     timer = setTimeout(() => { failed++; abort.abort(); report(); resolve(); }, CLAUDE_ACK_REPAIR_BUDGET_MS);
@@ -60,6 +71,7 @@ export async function repairClaudeAcknowledgements(input: {
         send: signal => input.send(row.delivery_id, signal),
         mark: () => input.attempts.acknowledged({ ...input.scope, messageId: row.message_id }, row.delivery_id),
       })) failed++;
+      else repaired++;
     }
   })().catch(() => { failed++; }).finally(report);
   try { await Promise.race([work, budget]); }

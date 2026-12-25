@@ -1,7 +1,40 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { routesFixture } from "./claude-chat-routes.fixture.js";
+
+test("inline ACK succeeds after slow credential and route authorization setup", async t => {
+  const f = await routesFixture(t);
+  const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
+  const route = await f.routes.bind(f.owner, f.native);
+  const msg = await f.dm("claude-delivery-test", "slow setup still acknowledges native delivery");
+  const url = `${f.base}/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes/${route.id}/deliveries/${msg.message.id}`;
+  const post = async (action: string, body: unknown) => {
+    const response = await fetch(url + "/" + action, { method: "POST", headers: {
+      authorization: `Bearer ${personal.accessToken}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const claim = await post("claim", { source_id: "desktop" });
+  const attempt = { source_id: "desktop", attempt_id: claim.claim.attemptId };
+  assert.equal((await post("begin", attempt)).dispatch, true);
+  const query = f.database.query.bind(f.database), transaction = f.database.transaction.bind(f.database);
+  let credentials = 0, authorizations = 0;
+  f.database.query = (async (sql: string, params?: unknown[]) => {
+    if (sql.includes("p.token_ciphertext,p.relaygate_agent_id")) { credentials++; await delay(180); }
+    return query(sql, params);
+  }) as typeof f.database.query;
+  f.database.transaction = async (run, signal) => transaction(async tx => run({ exec: sql => tx.exec(sql),
+    query: (async (sql: string, params?: unknown[]) => {
+      if (sql.includes("SELECT 1 FROM claude_chat_routes")) { authorizations++; await delay(180); }
+      return tx.query(sql, params);
+    }) as typeof tx.query,
+  }), signal);
+  assert.deepEqual(await post("settle", { ...attempt, outcome: "delivered" }), { settled: true, acknowledged: true });
+  assert.ok(credentials > 0 && authorizations > 0);
+  assert.equal(f.world.pending("claude-delivery-test").length, 0);
+});
 
 test("personal Desktop HTTP routing reads only its hosted inbox and fences competing dispatches and acknowledgements", async t => {
   const f = await routesFixture(t);
@@ -148,6 +181,14 @@ test("a retained first inbox page cannot hide later Claude deliveries", async t 
   const f = await routesFixture(t);
   const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
   const route = await f.routes.bind(f.owner, f.native);
+  const transaction = f.database.transaction.bind(f.database);
+  let repairs = 0;
+  f.database.transaction = async (run, signal) => transaction(async tx => run({ exec: sql => tx.exec(sql),
+    query: (async (sql: string, params?: unknown[]) => {
+      if (sql.includes("WITH pending AS")) repairs++;
+      return tx.query(sql, params);
+    }) as typeof tx.query,
+  }), signal);
   for (let i = 0; i < 101; i++) await f.dm("claude-delivery-test", `paged message ${i}`);
   const path = `${f.base}/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes/${route.id}/deliveries`;
   const request = async (suffix = "", body?: unknown) => {
@@ -161,10 +202,13 @@ test("a retained first inbox page cannot hide later Claude deliveries", async t 
   const cursor = first.body.next_after_seq;
   assert.ok(Number.isSafeInteger(cursor) && cursor > 0);
   const next = await request(`?after_seq=${cursor}`);
+  assert.equal(repairs, 1, "a scan repairs only its first page, not every continuation");
   assert.equal(next.body.deliveries.length, 1);
   assert.equal(next.body.deliveries[0].text, "paged message 100");
   const message = next.body.deliveries[0].message_id;
   assert.equal((await request(`/${message}/claim`, { source_id: "desktop" })).status, 409);
+  assert.equal((await request(`/${message}/claim`, { source_id: "desktop", after_seq: next.body.next_after_seq })).status, 409,
+    "the page-end cursor must not be used to claim an item from that page");
   const claim = await request(`/${message}/claim`, { source_id: "desktop", after_seq: cursor });
   assert.equal(claim.status, 200, JSON.stringify(claim.body));
   assert.ok(claim.body.claim);

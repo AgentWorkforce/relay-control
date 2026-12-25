@@ -71,3 +71,34 @@ export async function verifyDeliveryRebinding(t: test.TestContext, postgresUrl?:
   assert.equal((await f.store.status(third))?.state, "delivered", "durable success remains visible for lost-ack recovery");
   assert.equal(await f.store.claim(third, "third-desktop"), null, "a completed message is never reinjected after relinking");
 }
+
+export async function verifyParticipantReprovision(t: test.TestContext, postgresUrl?: string) {
+  const f = await deliveryFixture(t, postgresUrl);
+  const states = ["uncertain", "delivered", "refused"] as const;
+  for (const [index, state] of states.entries()) {
+    const scope = { ...f.scope, messageId: String(900 + index) };
+    const attempt = await f.store.claim(scope, "desktop", "retained-" + state);
+    assert.ok(attempt);
+    assert.equal(await f.store.begin(scope, "desktop", attempt.attemptId), true);
+    assert.equal(await f.store.settle(scope, "desktop", attempt.attemptId, state), true);
+  }
+  const saved = (await f.database.query<{ value: Record<string, unknown> }>(
+    "SELECT to_jsonb(p) AS value FROM hosted_relay_participants p WHERE id=$1", [f.scope.participantId])).rows[0]!.value;
+  await f.database.query("DELETE FROM hosted_relay_participants WHERE id=$1", [f.scope.participantId]);
+  assert.equal((await f.database.query("SELECT 1 FROM claude_chat_delivery_attempts WHERE participant_id IS NULL")).rows.length, 3,
+    "participant deletion must detach provenance rather than erase dispatch fences");
+  const participantId = randomUUID();
+  await f.database.query("INSERT INTO hosted_relay_participants SELECT (jsonb_populate_record(NULL::hosted_relay_participants,$1::jsonb)).*",
+    [JSON.stringify({ ...saved, id: participantId })]);
+  const rebound = { ...f.scope, participantId, associationId: randomUUID() };
+  for (const [index, state] of states.entries()) {
+    const scope = { ...rebound, messageId: String(900 + index) };
+    assert.equal((await f.store.status(scope))?.state, state);
+    assert.equal(await f.store.claim(scope, "reprovisioned-desktop"), null,
+      "the same immutable upstream actor never gets a new dedupe domain");
+  }
+  const repair = await f.store.pendingAcknowledgements(rebound);
+  assert.deepEqual(repair.map(row => row.delivery_id).sort(), ["retained-delivered", "retained-refused"]);
+  for (const row of repair) await f.store.acknowledged({ ...rebound, messageId: row.message_id }, row.delivery_id);
+  assert.equal((await f.store.pendingAcknowledgements(rebound)).length, 0);
+}

@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { acknowledgeClaudeDelivery, repairClaudeAcknowledgements } from "../src/messaging/claude-chat-acknowledgements.js";
 import type { ClaudeDeliveryScope } from "../src/messaging/claude-chat-delivery-attempts.js";
+
+test("the ACK network deadline does not time out a subsequent durable receipt write", async () => {
+  let marked = false;
+  assert.equal(await acknowledgeClaudeDelivery({ timeoutMs: 20, send: async () => {},
+    mark: async () => { await delay(60); marked = true; } }), true);
+  assert.equal(marked, true);
+});
 
 test("ACK absence is terminal, transient errors stay pending, and a hung sender cannot hold the caller", async () => {
   for (const status of [404,410,401,403,409,500,503]) {

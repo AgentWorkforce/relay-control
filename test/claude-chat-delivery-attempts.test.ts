@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { deliveryFixture, verifyDeliveryAttempts, verifyDeliveryRebinding } from "./claude-chat-delivery-attempts.fixture.js";
+import { deliveryFixture, verifyDeliveryAttempts, verifyDeliveryRebinding, verifyParticipantReprovision } from "./claude-chat-delivery-attempts.fixture.js";
 
 test("Claude delivery claim takeover stops at dispatch and survives an uncertain Desktop restart", t => verifyDeliveryAttempts(t));
 test("Claude delivery receipts survive association changes without repeating dispatch", t => verifyDeliveryRebinding(t));
+test("Claude delivery fences survive participant deletion and same-actor reprovision", t => verifyParticipantReprovision(t));
 
 test("Claude delivery attempts bind the personal scope, immutable Relay actor and exact native destination", async t => {
   const f = await deliveryFixture(t);

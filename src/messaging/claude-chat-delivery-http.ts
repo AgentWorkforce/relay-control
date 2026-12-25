@@ -18,7 +18,8 @@ type Access = { principal: Principal; workspace: { id: string } };
 type Credential = { client: ReturnType<typeof createRelaycastClient>; token: string };
 const renewing = new WeakMap<Database, Map<string, Promise<Credential>>>();
 const source = z.string().min(1).max(200);
-const cursor = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+const cursor = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
+  .describe("Page-start after_seq used to read the page containing this message; use 0 for its first page, never that page's next_after_seq.");
 const claimBody = z.object({ source_id: source, after_seq: cursor.optional() }).strict();
 const beginBody = claimBody.extend({ attempt_id: z.uuid() }).strict();
 const settleBody = beginBody.extend({ outcome: z.enum(["delivered", "uncertain", "refused"]) }).strict();
@@ -194,7 +195,8 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
       if (error instanceof ClaudeChatInboxPageError) throw new MessagingHttpError(503, "claude_inbox_unavailable", "Claude Chat inbox is unavailable.");
       throw error;
     }
-    await repairClaudeAcknowledgements({ scope: routeScope, attempts,
+    // One bounded repair per pushed scan, rather than once on every page.
+    if (after === 0) await repairClaudeAcknowledgements({ scope: routeScope, attempts,
       send: (id, signal) => current.client.acknowledgeDelivery(current.token, id, signal) });
     await routes.read(owner, routeId);
     deps.json(response, 200, { route, ...page }, true);
@@ -203,22 +205,27 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
   const scope = claudeRouteScope(route, messageId!);
   const acknowledge = async (afterSeq?: number): Promise<boolean> => {
     let id = await attempts.acknowledgement(scope);
+    let current: Credential;
+    try {
+      if (id) current = await credential();
+      else {
+        const page = await pending(afterSeq);
+        current = page;
+        id = page.messages.find(item => item.message_id === messageId)?.delivery_id ?? null;
+      }
+      if (!id) throw new Error("ACK unavailable");
+    } catch {
+      observeClaudeChat("ack_inline_failed");
+      return false;
+    }
+    // Resolve credentials, authorization and legacy lookup before starting the
+    // network-only deadline. Never leave setup work racing an ACK timeout.
+    const deliveryId = id;
     const acknowledged = await acknowledgeClaudeDelivery({
-      send: async signal => {
-        if (id) {
-          const current = await credential();
-          if (signal.aborted) throw new Error("ACK deadline");
-          await current.client.acknowledgeDelivery(current.token, id, signal);
-        } else {
-          const current = await pending(afterSeq);
-          id = current.messages.find(item => item.message_id === messageId)?.delivery_id ?? null;
-          if (!id || signal.aborted) throw new Error("ACK unavailable");
-          await current.client.acknowledgeDelivery(current.token, id, signal);
-        }
-      },
-      mark: () => id ? attempts.acknowledged(scope, id) : Promise.resolve(),
+      send: signal => current.client.acknowledgeDelivery(current.token, deliveryId, signal),
+      mark: () => attempts.acknowledged(scope, deliveryId),
     });
-    if (!acknowledged) observeClaudeChat("ack_failed");
+    if (!acknowledged) observeClaudeChat("ack_inline_failed");
     return acknowledged;
   };
   if (action === "settle") {
@@ -242,7 +249,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
   }
   const inbox = await pending(input.after_seq ?? 0);
   const delivery = inbox.messages.find(item => item.message_id === messageId);
-  if (!delivery) throw new MessagingHttpError(409, "claude_delivery_not_pending", "This message is no longer pending for this Claude identity.");
+  if (!delivery) throw new MessagingHttpError(409, "claude_delivery_not_pending", "This message is not in the supplied page. Use the page-start after_seq that returned it, or rescan from zero.");
   if (action === "claim") {
     const claim = await attempts.claim(scope, input.source_id, delivery.delivery_id);
     const existing = claim ? null : await attempts.status(scope);

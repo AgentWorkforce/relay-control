@@ -24,13 +24,14 @@ type AttemptRow = Record<string, unknown> & {
 };
 export type ClaudeDeliveryAttempt = { attemptId: string; state: ClaudeDeliveryState; expiresAt: Date };
 
-// Grant is checked by withScope/route authorization; it is provenance, not a
-// new dedupe domain. An owned immutable actor keeps its fence on reauthorization.
-export const CLAUDE_RECEIPT_OWNER_KEY = `user_id=$1 AND workspace_id=$2 AND participant_id=$3
-  AND relay_workspace_id=$4 AND relay_agent_id=$5`;
-export const claudeReceiptOwner = (s: ClaudeDeliveryScope): unknown[] => [s.userId,s.workspaceId,s.participantId,s.relayWorkspaceId,s.relayAgentId];
-const RECEIPT_KEY = `${CLAUDE_RECEIPT_OWNER_KEY} AND message_id=$6`;
-const KEY = `${RECEIPT_KEY} AND native_organization_id=$7 AND native_session_id=$8 AND association_id=$9`;
+// Grant and participant are revalidated by withScope/route authorization.
+// They are nullable provenance, not new dedupe domains: an owned immutable
+// upstream actor retains its fences across deletion and reprovisioning.
+export const CLAUDE_RECEIPT_OWNER_KEY = `user_id=$1 AND workspace_id=$2
+  AND relay_workspace_id=$3 AND relay_agent_id=$4`;
+export const claudeReceiptOwner = (s: ClaudeDeliveryScope): unknown[] => [s.userId,s.workspaceId,s.relayWorkspaceId,s.relayAgentId];
+const RECEIPT_KEY = `${CLAUDE_RECEIPT_OWNER_KEY} AND message_id=$5`;
+const KEY = `${RECEIPT_KEY} AND native_organization_id=$6 AND native_session_id=$7 AND association_id=$8`;
 const receiptFields = (s: ClaudeDeliveryScope): unknown[] => [...claudeReceiptOwner(s),s.messageId,s.nativeOrganizationId,s.nativeSessionId,s.associationId];
 const fields = (scope: ClaudeDeliveryScope): unknown[] => [scope.userId, scope.workspaceId, scope.grantId,
   scope.participantId, scope.relayWorkspaceId, scope.relayAgentId, scope.messageId,
@@ -83,23 +84,23 @@ export class ClaudeChatDeliveryAttempts {
         (user_id,workspace_id,grant_id,participant_id,relay_workspace_id,relay_agent_id,message_id,
          native_organization_id,native_session_id,association_id,desktop_source_id,attempt_id,state,lease_expires_at,created_at,updated_at,delivery_id)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'claimed',$13,$14,$14,$15)
-        ON CONFLICT (participant_id,relay_workspace_id,relay_agent_id,message_id) DO NOTHING RETURNING *`,
+        ON CONFLICT (user_id,workspace_id,relay_workspace_id,relay_agent_id,message_id) DO NOTHING RETURNING *`,
       [...fields(scope), source, attempt, expires, now, deliveryId ?? null])).rows[0];
       if (row) return publicAttempt(row);
       const reclaimed = (await tx.query<AttemptRow>(`UPDATE claude_chat_delivery_attempts
-        SET desktop_source_id=$10,attempt_id=$11,lease_expires_at=$12,updated_at=$13,
-          native_organization_id=$7,native_session_id=$8,association_id=$9,delivery_id=$14,grant_id=$15
-        WHERE ${RECEIPT_KEY} AND state='claimed' AND lease_expires_at <= $13 RETURNING *`,
-      [...receiptFields(scope), source, attempt, expires, now, deliveryId ?? null, scope.grantId])).rows[0];
+        SET desktop_source_id=$9,attempt_id=$10,lease_expires_at=$11,updated_at=$12,
+          native_organization_id=$6,native_session_id=$7,association_id=$8,delivery_id=$13,grant_id=$14,participant_id=$15
+        WHERE ${RECEIPT_KEY} AND state='claimed' AND lease_expires_at <= $12 RETURNING *`,
+      [...receiptFields(scope), source, attempt, expires, now, deliveryId ?? null, scope.grantId, scope.participantId])).rows[0];
       return reclaimed ? publicAttempt(reclaimed) : null;
     });
   }
 
   async begin(scope: ClaudeDeliveryScope, source: string, attemptId: string): Promise<boolean> {
     return this.withScope(scope, async (tx, now) => (await tx.query(`UPDATE claude_chat_delivery_attempts
-      SET state='dispatching',lease_expires_at=$13,updated_at=$12
-      WHERE ${KEY} AND desktop_source_id=$10 AND attempt_id=$11
-        AND state='claimed' AND lease_expires_at > $12 RETURNING attempt_id`,
+      SET state='dispatching',lease_expires_at=$12,updated_at=$11
+      WHERE ${KEY} AND desktop_source_id=$9 AND attempt_id=$10
+        AND state='claimed' AND lease_expires_at > $11 RETURNING attempt_id`,
     [...receiptFields(scope), source, attemptId, now, new Date(now.getTime() + 120_000)])).rows.length > 0);
   }
 
@@ -107,22 +108,22 @@ export class ClaudeChatDeliveryAttempts {
     outcome: "delivered" | "uncertain" | "refused"): Promise<boolean> {
     if (!["delivered", "uncertain", "refused"].includes(outcome)) throw new Error("Invalid Claude delivery outcome");
     return this.withScope(scope, async (tx, now) => {
-      const changed = await tx.query(`UPDATE claude_chat_delivery_attempts SET state=$12,updated_at=$13
-        WHERE ${KEY} AND desktop_source_id=$10 AND attempt_id=$11
-          AND (state='dispatching' OR state='uncertain') AND state<>$12 RETURNING attempt_id`,
+      const changed = await tx.query(`UPDATE claude_chat_delivery_attempts SET state=$11,updated_at=$12
+        WHERE ${KEY} AND desktop_source_id=$9 AND attempt_id=$10
+          AND (state='dispatching' OR state='uncertain') AND state<>$11 RETURNING attempt_id`,
       [...receiptFields(scope), source, attemptId, outcome, now]);
       if (changed.rows.length) { if (outcome === "uncertain") observeClaudeChat("uncertain"); return true; }
       return (await tx.query(`SELECT 1 FROM claude_chat_delivery_attempts WHERE ${KEY}
-        AND desktop_source_id=$10 AND attempt_id=$11 AND state=$12`, [...receiptFields(scope), source, attemptId, outcome])).rows.length > 0;
+        AND desktop_source_id=$9 AND attempt_id=$10 AND state=$11`, [...receiptFields(scope), source, attemptId, outcome])).rows.length > 0;
     });
   }
 
   async status(scope: ClaudeDeliveryScope): Promise<ClaudeDeliveryAttempt | null> {
     return this.withScope(scope, async (tx, now) => {
-      const expired = await tx.query(`UPDATE claude_chat_delivery_attempts SET state='uncertain',updated_at=$7
-        WHERE ${RECEIPT_KEY} AND state='dispatching' AND lease_expires_at <= $7 RETURNING message_id`, [...receiptFields(scope).slice(0,6), now]);
+      const expired = await tx.query(`UPDATE claude_chat_delivery_attempts SET state='uncertain',updated_at=$6
+        WHERE ${RECEIPT_KEY} AND state='dispatching' AND lease_expires_at <= $6 RETURNING message_id`, [...receiptFields(scope).slice(0,5), now]);
       if (expired.rows.length) observeClaudeChat("uncertain", expired.rows.length);
-      const row = (await tx.query<AttemptRow>(`SELECT * FROM claude_chat_delivery_attempts WHERE ${RECEIPT_KEY}`, receiptFields(scope).slice(0,6))).rows[0];
+      const row = (await tx.query<AttemptRow>(`SELECT * FROM claude_chat_delivery_attempts WHERE ${RECEIPT_KEY}`, receiptFields(scope).slice(0,5))).rows[0];
       return row ? publicAttempt(row) : null;
     });
   }
@@ -130,7 +131,7 @@ export class ClaudeChatDeliveryAttempts {
   async acknowledgement(scope: ClaudeDeliveryScope): Promise<string | null> {
     return this.withScope(scope, async tx => (await tx.query<{ delivery_id: string | null }>(
       `SELECT delivery_id FROM claude_chat_delivery_attempts WHERE ${RECEIPT_KEY} AND state IN ('delivered','refused')`,
-      receiptFields(scope).slice(0,6))).rows[0]?.delivery_id ?? null);
+      receiptFields(scope).slice(0,5))).rows[0]?.delivery_id ?? null);
   }
 
   /** Reserve a small, fair batch. Failed rows wait 30s instead of monopolizing
@@ -138,21 +139,21 @@ export class ClaudeChatDeliveryAttempts {
   async pendingAcknowledgements(scope: ClaudeDeliveryScope): Promise<{ message_id: string; delivery_id: string }[]> {
     return this.withScope(scope, async tx => (await tx.query<{ message_id: string; delivery_id: string }>(
       `WITH pending AS (
-        SELECT participant_id,relay_workspace_id,relay_agent_id,message_id FROM claude_chat_delivery_attempts
+        SELECT user_id,workspace_id,relay_workspace_id,relay_agent_id,message_id FROM claude_chat_delivery_attempts
         WHERE ${CLAUDE_RECEIPT_OWNER_KEY} AND state IN ('delivered','refused') AND delivery_id IS NOT NULL
           AND acknowledged_at IS NULL AND next_ack_at<=clock_timestamp()
         ORDER BY next_ack_at,created_at,message_id LIMIT 4 FOR UPDATE SKIP LOCKED
       ) UPDATE claude_chat_delivery_attempts a SET ack_attempts=a.ack_attempts+1,
           next_ack_at=clock_timestamp()+interval '30 seconds'
-        FROM pending p WHERE a.participant_id=p.participant_id AND a.relay_workspace_id=p.relay_workspace_id
+        FROM pending p WHERE a.user_id=p.user_id AND a.workspace_id=p.workspace_id AND a.relay_workspace_id=p.relay_workspace_id
           AND a.relay_agent_id=p.relay_agent_id AND a.message_id=p.message_id
         RETURNING a.message_id,a.delivery_id`, claudeReceiptOwner(scope))).rows);
   }
 
   async acknowledged(scope: ClaudeDeliveryScope, deliveryId: string): Promise<void> {
     await this.withScope(scope, async tx => { await tx.query(
-      `UPDATE claude_chat_delivery_attempts SET acknowledged_at=clock_timestamp(),delivery_id=COALESCE(delivery_id,$7)
-       WHERE ${RECEIPT_KEY} AND (delivery_id=$7 OR delivery_id IS NULL) AND state IN ('delivered','refused')`,
-      [...receiptFields(scope).slice(0,6), deliveryId]); });
+      `UPDATE claude_chat_delivery_attempts SET acknowledged_at=clock_timestamp(),delivery_id=COALESCE(delivery_id,$6)
+       WHERE ${RECEIPT_KEY} AND (delivery_id=$6 OR delivery_id IS NULL) AND state IN ('delivered','refused')`,
+      [...receiptFields(scope).slice(0,5), deliveryId]); });
   }
 }

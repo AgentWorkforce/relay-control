@@ -16,6 +16,8 @@ export async function openDirectWake(input: { node: DirectNodeCredential; agentI
   const readyId=`register-${input.node.nodeId}`;
   let accepted!:()=>void, rejected!:(error:Error)=>void;
   const ready=new Promise<void>((resolve,reject)=>{accepted=resolve;rejected=reject;});
+  // A synchronous register send failure can close before `await ready` runs.
+  void ready.catch(()=>{});
   const notify=()=>{wake?.();wake=null;};
   const close=()=>{if(closed)return;closed=true;if(heartbeat)clearInterval(heartbeat);socket.close();notify();};
   const fail=(reason:Error=new Error("Claude Chat push unavailable"))=>{failure=reason;rejected(failure);close();};
