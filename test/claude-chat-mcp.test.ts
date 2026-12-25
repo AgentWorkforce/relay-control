@@ -54,6 +54,7 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   assert.equal(first.isError, undefined, JSON.stringify(first));
   const a = first.structuredContent;
   assert.match(a.name, /^claude-chat-[a-f0-9]{16}$/);
+  assert.equal((await call("use_relay_identity", { name: a.name }, "chat-one")).isError, undefined);
   assert.equal(f.world.agents.get(a.name)?.metadata.objective, "Claude Chat custom objective");
   assert.equal((await call("relay_status", {}, "chat-one", "new-transport")).structuredContent.name, a.name);
   const b = (await call("join_relay", {}, "chat-two")).structuredContent;
@@ -193,6 +194,11 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   assert.equal((await call("join_relay", {}, "chat-one")).structuredContent.name, DEFAULT_AGENT);
   assert.ok([...f.world.messages.values()].some(message => message.text === "release keeps original inbox" && message.agent_name === DEFAULT_AGENT));
   const countNames = async () => Number((await f.database.query<{ count: string }>("SELECT count(DISTINCT p.agent_name) FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id=i.participant_id AND p.chat_grant_id=i.grant_id WHERE i.grant_id=$1 AND p.agent_name ~ '^claude-chat-[0-9a-f]{16}$'", [connector.grantId])).rows[0]!.count);
+  const beforeReserved = await countNames();
+  const reserved = await call("use_relay_identity", { name: "claude-chat-0000000000000001" }, "reserved-pattern-attempt");
+  assert.equal(reserved.isError, true);
+  assert.match(reserved.content[0].text, /reserved for automatic/);
+  assert.equal(await countNames(), beforeReserved);
   const template=(await f.database.query<{ value: Record<string, unknown> }>("SELECT to_jsonb(p) AS value FROM hosted_relay_participants p WHERE p.chat_grant_id=$1 AND p.agent_name ~ '^claude-chat-[0-9a-f]{16}$' LIMIT 1",[connector.grantId])).rows[0]!.value;
   let seeded=0;
   const fillTo=async(target:number)=>{

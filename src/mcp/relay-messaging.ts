@@ -189,7 +189,9 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
   }, "join"));
 
   server.registerTool("leave_relay", {
-    description: "Unlink this MCP session: remove its desktop link (the Desktop's agent keeps running), or else remove its hosted inbox participant.",
+    description: context.claudeChat
+      ? "Report whether this Claude Chat already uses the original connector inbox. Leave never removes its hosted actor: explicitly use release_relay_identity to release a named chat identity, or select original_agent with use_relay_identity to return this chat to the original inbox. Active or unknown launches can refuse an identity change."
+      : "Unlink this MCP session: remove its desktop link (the Desktop's agent keeps running), or else remove its hosted inbox participant.",
     inputSchema: { as }, annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   }, input => run(service => service.leave(input.as), "leave"));
 

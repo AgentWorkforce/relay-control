@@ -42,6 +42,9 @@ test("PostgreSQL push servers share an encrypted credential and one revocable st
     "SELECT credential_ciphertext FROM claude_chat_push_credentials WHERE participant_id=$1", [f.scope.participantId])).rows[0]!.credential_ciphertext, null);
   const replacement = await cache().acquire(f.scope);
   assert.ok(replacement);
+  assert.equal(await cache().renew(f.scope, lease), false);
+  await cache().release(f.scope, lease);
+  assert.equal(await cache().acquire(f.scope), null, "late cleanup cannot clear the replacement's lease");
   assert.equal((await cache().get(f.scope, replacement, "agent-test", mint)).token, "nt_test_4");
   f.revokeAssociation();
   await assert.rejects(cache().renew(f.scope, replacement), /refused/);

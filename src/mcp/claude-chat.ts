@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { automaticClaudeChatName, claudeChatIdentitiesEnabled, MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES } from "./claude-chat-policy.js";
+import { automaticClaudeChatName, claudeChatIdentitiesEnabled, isAutomaticClaudeChatName, MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES } from "./claude-chat-policy.js";
 export { automaticClaudeChatName } from "./claude-chat-policy.js";
 import type { McpContext } from "./context.js";
 import { ChatEvents } from "./chatgpt-events/service.js";
@@ -45,6 +45,10 @@ export async function selectClaudeChatIdentity(context: McpContext, requestedNam
   let identity = await chat.service.resolveSession(oauth, chat.sessionHash, context.workspace.relaycastWorkspaceId);
   if (requestedName !== undefined && requestedName !== oauth.access.agentName && requestedName.length > 64) {
     throw new RelayToolError("A new chat identity name must have at most 64 characters. Use the connector's exact original name to reset this chat.");
+  }
+  if (requestedName !== undefined && requestedName !== oauth.access.agentName && isAutomaticClaudeChatName(requestedName)
+    && requestedName !== automaticClaudeChatName(oauth.access.grantId, chat.sessionHash)) {
+    throw new RelayToolError("That name is reserved for automatic Claude Chat identities. Choose another name, or use this chat's own automatic name.");
   }
   const useOriginal = !identity && await chat.service.usesOriginalSession(oauth, chat.sessionHash, context.workspace.relaycastWorkspaceId);
   if (requestedName === undefined && !identity && !useOriginal && chat.createActor === false) {

@@ -18,6 +18,10 @@ connector name can be selected explicitly without consuming another slot.
 Identity creation accepts new names of at most 64 characters, including an
 exception for that exact original name; existing longer names remain releasable.
 
+The automatic name pattern is reserved. Explicit selection permits only this
+chat's derived automatic name or the exact original connector name; other
+matching names refuse before allocation, preserving the person-chosen quota.
+
 Shipping these defaults does not enable production traffic. A production flip
 requires its own authorized rollout, current validation and rollback contract.
 
