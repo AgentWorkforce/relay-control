@@ -62,3 +62,25 @@ History delegation and the Events pump remain later integration work. Store
 and route work waits for #20 and the multi-tenant access helpers; History uses
 the separately agreed read-only `mcp-grant` proxy contract. No deployment or
 client cutover is enabled by this slice.
+
+
+Claude Chat ACK repair reserves one row for30s without charging a retry. At most
+four sends run in one pushed first-page catch-up, within the600ms total budget,
+with500ms available before each send. Only an invoked send is charged, once,
+using the exact reserved database timestamp and prior count. Twelve charged
+attempts suspend automatic repair without removing the dispatch fence. A crash
+can lose a charge after a real send; this undercount is not permission to inject
+again. Late reservation completion never charges an unsent row.
+
+Migration startup checks effective invalidation-trigger privileges for every
+non-system authority-writer role after configured runtime grants, inside the
+same transaction. Missing route or credential-clearing privileges abort before
+COMMIT. Inherited and column-only grants are included; no role, grant or
+SECURITY DEFINER function is added by this check. Cloud0553 enforces the same
+check inside its migration transaction. Target role/lock admission and actual
+stage/installed acceptance remain separate from these source checks.
+
+ACK backlog age starts at the durable terminal settlement timestamp, rather than
+the original claim. Repair counters describe outcomes observed within the request
+budget; a receipt write that finishes after that budget is not added to that
+request’s repair counters. The durable backlog snapshot remains authoritative.

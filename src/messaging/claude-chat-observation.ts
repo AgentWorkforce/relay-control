@@ -1,6 +1,6 @@
 const reasons = ["ready", "closed", "stalled", "lifetime", "lease_contended", "lease_release_failed",
   "mint_started", "mint_succeeded", "credential_refused", "credential_renewed", "upstream_timeout",
-  "push_unavailable", "uncertain", "ack_failed", "ack_inline_failed", "ack_repair_failed", "ack_repaired", "ack_unavailable"] as const;
+  "push_unavailable", "uncertain", "ack_inline_failed", "ack_repair_failed", "ack_repaired", "ack_unavailable"] as const;
 export type ClaudeChatReason = typeof reasons[number];
 export type ClaudeChatObserver = (reason: ClaudeChatReason, count?: number) => void;
 

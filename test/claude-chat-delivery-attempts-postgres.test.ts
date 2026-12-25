@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import pg from "pg";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { migrate } from "../src/migrations.js";
 import { deliveryFixture, verifyDeliveryAttempts, verifyDeliveryDeferral, verifyDeliveryRebinding, verifyParticipantReprovision } from "./claude-chat-delivery-attempts.fixture.js";
 
 const postgresUrl = process.env.TEST_DATABASE_URL;
@@ -57,3 +59,63 @@ test("PostgreSQL retains every Claude route invalidation trigger and limits upda
       assert.doesNotMatch(row.definition, /updated_at/);
     }
   });
+
+
+test("PostgreSQL migration rejects an unprivileged authority writer and accepts least-column trigger grants",
+  {skip:!postgresUrl?"TEST_DATABASE_URL is not set":false},async t=>{
+    const f=await deliveryFixture(t,postgresUrl),role="claude_writer_"+randomUUID().replaceAll("-","");
+    await f.database.exec(`CREATE ROLE "${role}" NOLOGIN`);
+    const roleAdmin=new pg.Pool({connectionString:postgresUrl!,max:1});
+    t.after(async()=>{try{await roleAdmin.query(`DROP OWNED BY "${role}"; DROP ROLE "${role}"`);}finally{await roleAdmin.end();}});
+    const schema=(await f.database.query<{schema:string}>("SELECT current_schema() AS schema")).rows[0]!.schema;
+    await f.database.exec(`GRANT USAGE ON SCHEMA "${schema}" TO "${role}";
+      GRANT SELECT,UPDATE,DELETE ON organization_memberships TO "${role}";
+      GRANT SELECT(id,organization_id) ON workspaces TO "${role}";
+      -- Existing 0145/0165 membership-trigger permissions, before Claude grants.
+      GRANT SELECT,INSERT,UPDATE ON workspace_messaging_policy,session_audience_role_history TO "${role}";
+      GRANT USAGE ON SEQUENCE session_audience_role_history_id_seq TO "${role}";`);
+    await assert.rejects(migrate(f.database),/Claude Chat invalidation privileges missing/);
+    await f.database.exec(`GRANT DELETE ON claude_chat_routes TO "${role}";
+      GRANT SELECT(user_id,workspace_id) ON claude_chat_routes TO "${role}";
+      GRANT SELECT(participant_id) ON claude_chat_push_credentials TO "${role}";
+      GRANT UPDATE(credential_ciphertext,agent_credential_hash,updated_at) ON claude_chat_push_credentials TO "${role}";`);
+    await migrate(f.database);
+    await f.database.query(`INSERT INTO claude_chat_routes(id,user_id,workspace_id,grant_id,identity_id,participant_id,
+      relay_workspace_id,relay_agent_id,native_organization_id,native_session_id)
+      SELECT $1,$2,$3,$4,id,$5,$6,$7,$8,$9 FROM mcp_chat_identities WHERE grant_id=$4 AND participant_id=$5`,
+      [f.scope.associationId,f.scope.userId,f.scope.workspaceId,f.scope.grantId,f.scope.participantId,
+       f.scope.relayWorkspaceId,f.scope.relayAgentId,f.scope.nativeOrganizationId,f.scope.nativeSessionId]);
+    await f.database.query(`INSERT INTO claude_chat_push_credentials(participant_id,relay_workspace_id,relay_agent_id,
+      agent_credential_hash,node_id,node_name,credential_ciphertext,updated_at) VALUES($1,$2,$3,'fixture','fixture','fixture','fixture',now())`,
+      [f.scope.participantId,f.scope.relayWorkspaceId,f.scope.relayAgentId]);
+    await f.database.transaction(async tx=>{
+      await tx.exec(`SET LOCAL ROLE "${role}"`);
+      await tx.query("UPDATE organization_memberships SET role='admin' WHERE organization_id=$1 AND user_id=$2",[f.owner.organizationId,f.owner.userId]);
+    });
+    assert.equal((await f.database.query("SELECT 1 FROM claude_chat_routes WHERE id=$1",[f.scope.associationId])).rows.length,0);
+    assert.deepEqual((await f.database.query("SELECT credential_ciphertext,agent_credential_hash FROM claude_chat_push_credentials WHERE participant_id=$1",[f.scope.participantId])).rows[0],
+      {credential_ciphertext:null,agent_credential_hash:""});
+});
+
+test("PostgreSQL unsent ACK reservations consume no attempt and stale reservations cannot charge",
+  {skip:!postgresUrl?"TEST_DATABASE_URL is not set":false},async t=>{
+    const f=await deliveryFixture(t,postgresUrl);
+    for(const messageId of ["9101","9102","9103","9104"]){
+      const scope={...f.scope,messageId},claim=(await f.store.claim(scope,"desktop","delivery-"+messageId))!;
+      await f.store.begin(scope,"desktop",claim.attemptId);await f.store.settle(scope,"desktop",claim.attemptId,"delivered");
+    }
+    await f.database.exec("UPDATE claude_chat_delivery_attempts SET created_at=clock_timestamp()-interval '1 day',updated_at=clock_timestamp()");
+    assert.ok((await f.store.acknowledgementSummary(f.scope)).oldest_pending_seconds<5,"ACK age begins at settlement, not an old claim");
+    const [reserved]=await f.store.pendingAcknowledgements(f.scope);assert.ok(reserved);
+    assert.equal((await f.database.query<{count:string}>("SELECT sum(ack_attempts)::text AS count FROM claude_chat_delivery_attempts")).rows[0]!.count,"0");
+    const scope={...f.scope,messageId:reserved.message_id};
+    await f.database.query("UPDATE claude_chat_delivery_attempts SET next_ack_at=clock_timestamp()-interval '1 second' WHERE message_id=$1",[reserved.message_id]);
+    // Other rows are held back only in this test so the next reservation is for the same message.
+    await f.database.query("UPDATE claude_chat_delivery_attempts SET next_ack_at=clock_timestamp()+interval '1 hour' WHERE message_id<>$1",[reserved.message_id]);
+    const [next]=await f.store.pendingAcknowledgements(scope);assert.ok(next);
+    assert.equal(await f.store.acknowledgementAttempted(scope,reserved),false);
+    assert.equal(await f.store.acknowledgementAttempted(scope,next),true);
+    assert.equal(await f.store.acknowledgementAttempted(scope,next),false);
+    const counts=(await f.database.query<{message_id:string;ack_attempts:number}>("SELECT message_id,ack_attempts FROM claude_chat_delivery_attempts ORDER BY message_id")).rows;
+    for(const row of counts)assert.equal(row.ack_attempts,row.message_id===reserved.message_id?1:0);
+});

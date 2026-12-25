@@ -39,8 +39,8 @@ test("inbox paging fences an expired dispatch without a status poll, retry or AC
     row.message_id === expired.messageId ? { ...row, state: "uncertain" } : row));
   assert.deepEqual(await inbox.page(expired, 0, items), page);
   assert.equal(await f.store.claim(expired, "another-desktop"), null);
-  assert.deepEqual(await f.store.pendingAcknowledgements(expired), []);
+  assert.deepEqual((await f.store.pendingAcknowledgements(expired)).map(({message_id,delivery_id})=>({message_id,delivery_id})), []);
   assert.equal(await f.store.settle(expired, "desktop", attempt, "delivered"), true);
-  assert.deepEqual(await f.store.pendingAcknowledgements(expired),
+  assert.deepEqual((await f.store.pendingAcknowledgements(expired)).map(({message_id,delivery_id})=>({message_id,delivery_id})),
     [{ message_id: expired.messageId, delivery_id: "delivery-" + expired.messageId }]);
 });

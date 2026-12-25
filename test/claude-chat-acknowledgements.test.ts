@@ -5,6 +5,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { acknowledgeClaudeDelivery, repairClaudeAcknowledgements } from "../src/messaging/claude-chat-acknowledgements.js";
 import type { ClaudeDeliveryScope } from "../src/messaging/claude-chat-delivery-attempts.js";
 
+function reserveRows(rows: Array<{ message_id: string; delivery_id: string }>) {
+  const queue=rows.map(row=>({...row,ack_attempts:0,reservation_at:"2026-12-25 00:00:00+00"}));
+  return {pendingAcknowledgements:async()=>{const row=queue.shift();return row?[row]:[];},
+    acknowledgementAttempted:async()=>true};
+}
+
 test("an ordinary 200ms ACK completes within the repair network budget", async () => {
   let marked = false;
   assert.equal(await acknowledgeClaudeDelivery({ send: async () => { await delay(200); },
@@ -74,7 +80,7 @@ test("ACK repair has a hard request budget and never exceeds four attempts", asy
   const scope={} as ClaudeDeliveryScope;
   const started=Date.now();
   await repairClaudeAcknowledgements({scope,observe:()=>{},attempts:{
-    pendingAcknowledgements:async()=>Array.from({length:100},(_,i)=>({message_id:String(i),delivery_id:String(i)})),
+    ...reserveRows(Array.from({length:100},(_,i)=>({message_id:String(i),delivery_id:String(i)}))),
     acknowledged:async()=>{marks++;return true;},
     unavailable:async()=>{throw new Error("No definitive lookup miss");},
   },send:async()=>{sends++;await new Promise(()=>{});}});
@@ -84,7 +90,7 @@ test("ACK repair has a hard request budget and never exceeds four attempts", asy
 test("ACK repair records each completed receipt and observations cannot fail it", async () => {
   const marked:string[]=[];
   await repairClaudeAcknowledgements({scope:{} as ClaudeDeliveryScope,observe:()=>{throw new Error("sink");},attempts:{
-    pendingAcknowledgements:async()=>[{message_id:"1",delivery_id:"gone"},{message_id:"2",delivery_id:"ok"},{message_id:"3",delivery_id:"retry"}],
+    ...reserveRows([{message_id:"1",delivery_id:"gone"},{message_id:"2",delivery_id:"ok"},{message_id:"3",delivery_id:"retry"}]),
     acknowledged:async(s,id)=>{marked.push(s.messageId+":"+id);return true;},
     unavailable:async(s,id)=>{marked.push("unavailable:"+s.messageId+":"+id);return true;},
   },send:async id=>{if(id==="gone")return missingDelivery(404, "delivery_not_found").acknowledgeDelivery("fixture", id);if(id==="retry")throw new Error("temporary");}});
@@ -94,7 +100,7 @@ test("ACK repair records each completed receipt and observations cannot fail it"
 test("an unavailable ACK is never counted as repaired",async()=>{
   const events:Array<[string,number|undefined]>=[];
   await repairClaudeAcknowledgements({scope:{} as ClaudeDeliveryScope,observe:(event,count)=>events.push([event,count]),attempts:{
-    pendingAcknowledgements:async()=>[{message_id:"1",delivery_id:"gone"}],
+    ...reserveRows([{message_id:"1",delivery_id:"gone"}]),
     acknowledged:async()=>{throw new Error("Must not record ACK success");},unavailable:async()=>true,
   },send:()=>missingDelivery(404,"delivery_not_found").acknowledgeDelivery("fixture","gone")});
   assert.deepEqual(events,[["ack_unavailable",1]]);
@@ -104,7 +110,48 @@ test("a losing ACK writer is unchanged and cannot count a repair",async()=>{
   const events:string[]=[];
   assert.equal(await acknowledgeClaudeDelivery({send:async()=>{},mark:async()=>false}),"unchanged");
   await repairClaudeAcknowledgements({scope:{} as ClaudeDeliveryScope,observe:event=>events.push(event),attempts:{
-    pendingAcknowledgements:async()=>[{message_id:"1",delivery_id:"race"}],acknowledged:async()=>false,unavailable:async()=>false,
+    ...reserveRows([{message_id:"1",delivery_id:"race"}]),acknowledged:async()=>false,unavailable:async()=>false,
   },send:async()=>{}});
   assert.deepEqual(events,[]);
+});
+
+
+test("a hanging ACK charges only the row actually sent",async()=>{
+  const rows=Array.from({length:4},(_,i)=>({message_id:String(i+1),delivery_id:String(i+1)}));
+  const sent:string[]=[],charged:string[]=[];const reserve=reserveRows(rows);
+  await repairClaudeAcknowledgements({scope:{} as ClaudeDeliveryScope,observe:()=>{},attempts:{...reserve,
+    acknowledgementAttempted:async(scope,row)=>{assert.equal(scope.messageId,row.message_id);charged.push(row.message_id);return true;},
+    acknowledged:async()=>{throw new Error("No confirmed ACK");},unavailable:async()=>{throw new Error("No scoped miss");},
+  },send:async id=>{sent.push(id);await new Promise(()=>{});}});
+  assert.deepEqual(sent,["1"]);assert.deepEqual(charged,["1"]);
+  assert.deepEqual((await reserve.pendingAcknowledgements()).map(r=>r.message_id),["2"]);
+});
+
+test("a reservation completing after the request budget never charges or sends",async()=>{
+  let release!:(rows:Awaited<ReturnType<ReturnType<typeof reserveRows>["pendingAcknowledgements"]>>)=>void;
+  let sent=0,charged=0;const reserved=new Promise<Awaited<ReturnType<ReturnType<typeof reserveRows>["pendingAcknowledgements"]>>>(resolve=>{release=resolve;});
+  await repairClaudeAcknowledgements({scope:{} as ClaudeDeliveryScope,observe:()=>{},attempts:{
+    pendingAcknowledgements:()=>reserved,acknowledgementAttempted:async()=>{charged++;return true;},
+    acknowledged:async()=>true,unavailable:async()=>true,
+  },send:async()=>{sent++;}});
+  release([{message_id:"1",delivery_id:"1",ack_attempts:0,reservation_at:"2026-12-25 00:00:00+00"}]);
+  await delay(5);assert.equal(sent,0);assert.equal(charged,0);
+});
+
+test("an ACK is not started without a full network timeout remaining",async()=>{
+  let sent=0,charged=0;
+  await repairClaudeAcknowledgements({scope:{} as ClaudeDeliveryScope,observe:()=>{},attempts:{
+    pendingAcknowledgements:async()=>{await delay(200);return [{message_id:"1",delivery_id:"1",ack_attempts:0,reservation_at:"2026-12-25 00:00:00+00"}];},
+    acknowledgementAttempted:async()=>{charged++;return true;},acknowledged:async()=>true,unavailable:async()=>true,
+  },send:async()=>{sent++;}});
+  assert.equal(sent,0);assert.equal(charged,0);
+});
+
+test("fast catch-up sends at most four and leaves later rows unreserved",async()=>{
+  let sent=0,charged=0;const reserve=reserveRows(Array.from({length:5},(_,i)=>({message_id:String(i),delivery_id:String(i)})));
+  await repairClaudeAcknowledgements({scope:{} as ClaudeDeliveryScope,observe:()=>{},attempts:{...reserve,
+    acknowledgementAttempted:async()=>{charged++;return true;},acknowledged:async()=>true,unavailable:async()=>true,
+  },send:async()=>{sent++;}});
+  assert.equal(sent,4);assert.equal(charged,4);
+  assert.deepEqual((await reserve.pendingAcknowledgements()).map(r=>r.message_id),["4"]);
 });

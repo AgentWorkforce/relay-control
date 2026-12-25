@@ -95,7 +95,7 @@ test("token-free fixed observations count uncertain outcomes and cannot fail del
   ]);
   observe("nt_do_not_log" as never); assert.equal(events.length, 3);
   const broken = createClaudeChatObserver(() => { throw new Error("sink failure"); });
-  assert.doesNotThrow(() => broken("ack_failed"));
+  assert.doesNotThrow(() => broken("ack_inline_failed"));
 });
 
  test("an expired setup lease cannot mint or open a node", async () => {

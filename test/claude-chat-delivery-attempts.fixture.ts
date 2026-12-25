@@ -101,7 +101,7 @@ export async function verifyDeliveryAttempts(t: test.TestContext, postgresUrl?: 
   const boundedClaim=(await restarted.claim(bounded,"desktop","bounded-ack"))!;
   await restarted.begin(bounded,"desktop",boundedClaim.attemptId);
   await restarted.settle(bounded,"desktop",boundedClaim.attemptId,"delivered");
-  // Advance only the clock condition so the real reservation count drives backoff.
+  // Advance only the clock condition so the real send count drives backoff.
   const makeDue = () => f.database.query(
     "UPDATE claude_chat_delivery_attempts SET next_ack_at=clock_timestamp()-interval '1 second' WHERE message_id=$1",
     [bounded.messageId]);
@@ -109,12 +109,15 @@ export async function verifyDeliveryAttempts(t: test.TestContext, postgresUrl?: 
     await makeDue();
     const rows = await restarted.pendingAcknowledgements(bounded);
     assert.deepEqual(rows.map(row => row.message_id), [bounded.messageId]);
+    assert.equal(rows[0]!.ack_attempts,attempt-1,"reserving never charges an unsent ACK");
+    assert.equal(await restarted.acknowledgementAttempted(bounded,rows[0]!),true);
+    assert.equal(await restarted.acknowledgementAttempted(bounded,rows[0]!),false,"a reservation cannot be charged twice");
     const row = (await f.database.query<{ count: number; stopped: boolean; seconds: string | null }>(
       `SELECT ack_attempts AS count, next_ack_at='infinity'::timestamptz AS stopped,
         CASE WHEN isfinite(next_ack_at) THEN extract(epoch FROM next_ack_at-clock_timestamp()) END AS seconds
        FROM claude_chat_delivery_attempts WHERE message_id=$1`, [bounded.messageId])).rows[0]!;
     assert.equal(row.count, attempt);
-    assert.equal(row.stopped, attempt === 12, "only the last reservation sets infinity");
+    assert.equal(row.stopped, attempt === 12, "only the last charged attempt sets infinity");
     if (attempt < 12) {
       const expected = Math.min(3600, 30 * 2 ** (attempt - 1));
       assert.ok(Number(row.seconds) > expected - 2 && Number(row.seconds) <= expected);
@@ -179,8 +182,13 @@ export async function verifyParticipantReprovision(t: test.TestContext, postgres
     assert.equal(await f.store.claim(scope, "reprovisioned-desktop"), null,
       "the same immutable upstream actor never gets a new dedupe domain");
   }
-  const repair = await f.store.pendingAcknowledgements(rebound);
+  const repair = [];
+  for (let n = 0; n < 2; n++) {
+    const row = (await f.store.pendingAcknowledgements(rebound))[0];
+    assert.ok(row);
+    repair.push(row);
+    await f.store.acknowledged({ ...rebound, messageId: row.message_id }, row.delivery_id);
+  }
   assert.deepEqual(repair.map(row => row.delivery_id).sort(), ["retained-delivered", "retained-refused"]);
-  for (const row of repair) await f.store.acknowledged({ ...rebound, messageId: row.message_id }, row.delivery_id);
   assert.equal((await f.store.pendingAcknowledgements(rebound)).length, 0);
 }

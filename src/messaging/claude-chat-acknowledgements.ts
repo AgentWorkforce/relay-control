@@ -49,16 +49,19 @@ export async function acknowledgeClaudeDelivery(input: {
   catch { return "pending"; }
 }
 
-/** Four reserved rows, a hard total budget, no idle retries. Reservation moves
- * failures into durable backoff so later rows get a turn on the next catch-up. */
+/** At most four sends per catch-up, one reservation at a time. A reservation
+ * charges no retry until send is invoked; an expired budget cannot exhaust
+ * an unsent row. Each send starts only with a full network timeout remaining. */
 export async function repairClaudeAcknowledgements(input: {
   scope: ClaudeDeliveryScope;
-  attempts: Pick<ClaudeChatDeliveryAttempts, "pendingAcknowledgements" | "acknowledged" | "unavailable">;
+  attempts: Pick<ClaudeChatDeliveryAttempts, "pendingAcknowledgements" | "acknowledgementAttempted" | "acknowledged" | "unavailable">;
   send(id: string, signal: AbortSignal): Promise<void>;
   observe?: ClaudeChatObserver;
 }): Promise<void> {
   const abort = new AbortController();
-  let failed = 0, repaired = 0, unavailable = 0, reported = false, timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline=performance.now()+CLAUDE_ACK_REPAIR_BUDGET_MS;
+  const canSend=()=>!abort.signal.aborted&&performance.now()+CLAUDE_ACK_TIMEOUT_MS<=deadline;
+  let failed = 0, repaired = 0, unavailable = 0, reported = false, inFlight=false, timer: ReturnType<typeof setTimeout> | undefined;
   const report = () => {
     if (reported) return;
     reported = true;
@@ -70,16 +73,29 @@ export async function repairClaudeAcknowledgements(input: {
     } catch { /* Diagnostic only. */ }
   };
   const budget = new Promise<void>(resolve => {
-    timer = setTimeout(() => { failed++; abort.abort(); report(); resolve(); }, CLAUDE_ACK_REPAIR_BUDGET_MS);
+    // A stalled reservation is not an upstream ACK failure. In-flight marks
+    // remain request-bounded; a late outcome is not added to this report.
+    timer = setTimeout(() => { if(inFlight)failed++; abort.abort(); report(); resolve(); }, CLAUDE_ACK_REPAIR_BUDGET_MS);
   });
   const work = (async () => {
-    const rows = await input.attempts.pendingAcknowledgements(input.scope);
-    for (const row of rows.slice(0, 4)) {
-      if (abort.signal.aborted) break;
+    for (let index=0;index<4&&canSend();index++) {
+      const row=(await input.attempts.pendingAcknowledgements(input.scope))[0];
+      if (!row||!canSend()) break;
       const outcome=await acknowledgeClaudeDelivery({ signal: abort.signal,
-        send: signal => input.send(row.delivery_id, signal),
+        send: async signal => {
+          inFlight=true;
+          // Invoke send before charging; both promises are observed even when
+          // the upstream rejects synchronously or accounting later fails.
+          const sending=(async()=>input.send(row.delivery_id,signal))();
+          const accounting=input.attempts.acknowledgementAttempted({...input.scope,messageId:row.message_id},row);
+          const [sent,recorded]=await Promise.allSettled([sending,accounting]);
+          if(recorded.status==="rejected")throw recorded.reason;
+          if(!recorded.value)throw new Error("ACK reservation changed");
+          if(sent.status==="rejected")throw sent.reason;
+        },
         mark: result => input.attempts[result==="acknowledged"?"acknowledged":"unavailable"]({ ...input.scope, messageId: row.message_id }, row.delivery_id),
       });
+      inFlight=false;
       if(outcome==="pending")failed++;
       else if(outcome==="unavailable")unavailable++;
       else if(outcome==="acknowledged")repaired++;

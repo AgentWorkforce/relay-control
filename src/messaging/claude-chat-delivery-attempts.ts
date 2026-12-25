@@ -23,6 +23,9 @@ type AttemptRow = Record<string, unknown> & {
   lease_expires_at: Date | string;
 };
 export type ClaudeDeliveryAttempt = { attemptId: string; state: ClaudeDeliveryState; expiresAt: Date };
+export type ClaudeAcknowledgementReservation = {
+  message_id: string; delivery_id: string; ack_attempts: number; reservation_at: string;
+};
 
 // Grant and participant are revalidated by withScope/route authorization.
 // They are nullable provenance, not new dedupe domains: an owned immutable
@@ -153,30 +156,43 @@ export class ClaudeChatDeliveryAttempts {
     });
   }
 
-  /** Four automatic repairs with 30s exponential backoff capped at 1h. After
-   * twelve reservations, retain the dispatch fence and stop automatic repair;
-   * an authenticated repeat settlement can still confirm the ACK. */
-  async pendingAcknowledgements(scope: ClaudeDeliveryScope): Promise<{ message_id: string; delivery_id: string }[]> {
-    return this.withScope(scope, async tx => (await tx.query<{ message_id: string; delivery_id: string }>(
+  /** Reserve one row for 30s without charging an attempt. The exact database
+   * timestamp and previous count bind the later charge to this reservation. */
+  async pendingAcknowledgements(scope: ClaudeDeliveryScope): Promise<ClaudeAcknowledgementReservation[]> {
+    return this.withScope(scope, async tx => (await tx.query<ClaudeAcknowledgementReservation>(
       `WITH pending AS (
         SELECT user_id,workspace_id,relay_workspace_id,relay_agent_id,message_id FROM claude_chat_delivery_attempts
         WHERE ${CLAUDE_RECEIPT_OWNER_KEY} AND state IN ('delivered','refused') AND delivery_id IS NOT NULL
           AND acknowledged_at IS NULL AND ack_unavailable_at IS NULL AND ack_attempts<12 AND next_ack_at<=clock_timestamp()
-        ORDER BY next_ack_at,created_at,message_id LIMIT 4 FOR UPDATE SKIP LOCKED
-      ) UPDATE claude_chat_delivery_attempts a SET ack_attempts=a.ack_attempts+1,
-          next_ack_at=CASE WHEN a.ack_attempts+1>=12 THEN 'infinity'::timestamptz
-            ELSE clock_timestamp()+interval '1 second'*LEAST(3600,30*power(2,LEAST(a.ack_attempts,7))) END
+        ORDER BY next_ack_at,created_at,message_id LIMIT 1 FOR UPDATE SKIP LOCKED
+      ) UPDATE claude_chat_delivery_attempts a SET next_ack_at=clock_timestamp()+interval '30 seconds'
         FROM pending p WHERE a.user_id=p.user_id AND a.workspace_id=p.workspace_id AND a.relay_workspace_id=p.relay_workspace_id
           AND a.relay_agent_id=p.relay_agent_id AND a.message_id=p.message_id
-        RETURNING a.message_id,a.delivery_id`, claudeReceiptOwner(scope))).rows);
+        RETURNING a.message_id,a.delivery_id,a.ack_attempts,a.next_ack_at::text AS reservation_at`, claudeReceiptOwner(scope))).rows);
   }
 
-  /** Payload-free backlog snapshot. Exhaustion never means ACK success. */
+  /** Called only after send was invoked. Twelve charged attempts stop automatic
+   * repair; a repeat authenticated settlement can still resolve the ACK.
+   * A lost charge after a process crash can undercount, never charge an unsent row. */
+  async acknowledgementAttempted(scope: ClaudeDeliveryScope, row: ClaudeAcknowledgementReservation): Promise<boolean> {
+    return this.withScope(scope, async tx => (await tx.query(
+      `UPDATE claude_chat_delivery_attempts SET ack_attempts=ack_attempts+1,
+         next_ack_at=CASE WHEN ack_attempts+1>=12 THEN 'infinity'::timestamptz
+           ELSE clock_timestamp()+interval '1 second'*LEAST(3600,30*power(2,LEAST(ack_attempts,7))) END
+       WHERE ${RECEIPT_KEY} AND delivery_id=$6 AND ack_attempts=$7 AND next_ack_at=$8::timestamptz
+         AND ack_attempts<12 AND state IN ('delivered','refused')
+         AND acknowledged_at IS NULL AND ack_unavailable_at IS NULL RETURNING message_id`,
+      [...receiptFields(scope).slice(0,5),row.delivery_id,row.ack_attempts,row.reservation_at])).rows.length===1);
+  }
+
+  /** Payload-free backlog snapshot. Age starts at terminal settlement (updated_at),
+   * not the original claim. ACK reservation/charging never changes that timestamp.
+   * Exhaustion never means ACK success. */
   async acknowledgementSummary(scope:ClaudeDeliveryScope):Promise<{pending:number;retry_exhausted:number;oldest_pending_seconds:number}>{
     return this.withScope(scope,async tx=>{
       const row=(await tx.query<{pending:string;retry_exhausted:string;oldest_pending_seconds:string}>(
         `SELECT count(*)::text AS pending,count(*) FILTER(WHERE ack_attempts>=12)::text AS retry_exhausted,
-          COALESCE(GREATEST(0,floor(extract(epoch FROM clock_timestamp()-min(created_at)))),0)::text AS oldest_pending_seconds
+          COALESCE(GREATEST(0,floor(extract(epoch FROM clock_timestamp()-min(updated_at)))),0)::text AS oldest_pending_seconds
          FROM claude_chat_delivery_attempts WHERE ${CLAUDE_RECEIPT_OWNER_KEY}
            AND state IN ('delivered','refused') AND delivery_id IS NOT NULL
            AND acknowledged_at IS NULL AND ack_unavailable_at IS NULL`,claudeReceiptOwner(scope))).rows[0]!;
