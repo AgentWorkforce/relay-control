@@ -7,6 +7,24 @@ import { openDirectWake } from "../src/messaging/claude-chat-direct-wake.js";
 import { listen, close } from "./support/harness.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
 
+test("native socket error events reject with Error during registration and after ready",async()=>{
+  for(const registered of [false,true]){
+    let message:(text:unknown)=>void=()=>{},failed:()=>void=()=>{},closed=false;
+    let ready!:()=>void;const registration=new Promise<void>(resolve=>{ready=resolve;});
+    const node={nodeId:"node_direct_fixture",nodeName:"direct",token:"nt_fixture"};
+    const opening=openDirectWake({node,agentId:"fixture",instanceId:"fixture",socket:async()=>({
+      send(){ready();},close(){closed=true;},onMessage(callback){message=callback;},
+      onClose(){},onError(callback){failed=callback;},
+    })});
+    await registration;
+    if(registered)message(JSON.stringify({type:"reply",id:`register-${node.nodeId}`,ok:true}));
+    const rejected=registered?(await opening).events[Symbol.asyncIterator]().next():opening;
+    Reflect.apply(failed,undefined,[new Event("error")]);
+    await assert.rejects(rejected,error=>error instanceof Error);
+    assert.equal(closed,true);
+  }
+});
+
 test("a synchronous registration send failure safely consumes the closed ready promise", async () => {
   let closed: (() => void) | undefined;
   await assert.rejects(openDirectWake({

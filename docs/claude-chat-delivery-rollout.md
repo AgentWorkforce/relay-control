@@ -1,5 +1,16 @@
 # Claude Chat delivery rollout notes
 
+## Upstream liveness hold
+
+Canonical Relaycast node heartbeats do not currently return a positive reply.
+SSE keepalives prove downstream reader progress, not upstream liveness. A
+half-open upstream can remain dark until the ten-minute stream lifetime;
+the sixty-second lease-expiry bound applies only after a detected disconnect.
+Positive node-level ping/pong or an equivalent confirmed contract, with a
+silent-socket regression, remains a pre-enablement gate. Closing every quiet
+socket would reconnect healthy idle streams and trigger periodic catch-up
+reads, so it is not a polling-free fix.
+
 ## Dormant identity switch
 
 `CLAUDE_CHAT_IDENTITIES_ENABLED` enables the identity and delivery paths only

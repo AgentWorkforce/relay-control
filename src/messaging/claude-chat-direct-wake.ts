@@ -23,7 +23,8 @@ export async function openDirectWake(input: { node: DirectNodeCredential; agentI
   const fail=(reason:Error=new Error("Claude Chat push unavailable"))=>{failure=reason;rejected(failure);close();};
   const timeout=setTimeout(fail,input.handshakeMs??10_000);
   socket.onClose(()=>{rejected(new Error("Claude Chat push closed"));close();});
-  socket.onError(fail);
+  // Native WebSocket listeners receive an Event, not an Error reason.
+  socket.onError(()=>fail());
   socket.onMessage(raw=>{
     if(closed)return;
     if(typeof raw!=="string"||raw.length>4*1024*1024){fail();return;}
