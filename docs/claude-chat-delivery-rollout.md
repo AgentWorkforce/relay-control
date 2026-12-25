@@ -32,7 +32,7 @@ this switch remains a separately authorized operation.
 `CLAUDE_CHAT_IDENTITIES_ENABLED` enables the identity and delivery paths only
 when its value is exactly `true`. It is non-secret configuration read on every
 request. Unset or `false` preserves the original connector actor and shared
-inbox. Delivery endpoints refuse authenticated requests with 503 while disabled.
+inbox. Delivery content and mutation endpoints refuse authenticated requests with 503 while disabled; personal delete-only unlink remains available.
 Disabling the switch does not delete chat identities or dispatch fences;
 re-enabling it resolves the same grant/session identity again. Other connector
 types retain their existing behavior.
@@ -87,9 +87,15 @@ unrelated timestamp/settings updates. The canonical schema manifest tracks these
 actual PostgreSQL tests also assert all six
 triggers and their UPDATE column restrictions after applying the migration.
 
-Short FOR SHARE authorization transactions prevent a binding from committing
-across an authority change that otherwise invalidates only already-visible
-routes. Network mint, inbox and ACK calls run outside these locks. Initial live
+Bind retains short FOR SHARE locks on authority rows until association insertion,
+so a concurrent authority change cannot miss a newly committed association.
+Existing-route reads and transitions instead lock only the exact association,
+then its personal token session. Invalidation triggers serialize authority changes
+by deleting that association; shared workspace/membership/grant rows are read
+without row locks on the hot path. Real PostgreSQL tests prove the shared rows
+can be locked independently and that grant/membership invalidation racing a
+transition blocks and then refuses it. Network mint, inbox and ACK calls run
+outside these locks. Initial live
 QA is one selected actor/workspace with one leased stream. A broader rollout
 still requires an authorized concurrent-stream/load budget and monitoring of
 lock waits, pg_multixact SLRU activity and oldest multixact age. Coalesced wakes
@@ -101,3 +107,37 @@ participant or grant provenance does not prune them. Any future archival must
 retain the owned actor/message key and terminal/uncertain state as a durable
 tombstone. No automatic TTL is safe until deployed upstream retention and replay
 bounds are certified; an upstream default TTL alone is not that certificate.
+
+### ACK backlog and rollback follow-up
+
+Automatic ACK repair reserves at most four rows per push-triggered first page.
+Failed reservations back off from 30s exponentially to a 1h cap. After twelve
+automatic reservations, `next_ack_at` becomes infinity and the row is excluded
+from further automatic repair. This is a suspended ACK, never successful delivery
+acknowledgement or permission to reinject. Its terminal dispatch fence survives.
+A valid authenticated repeat settlement can still confirm the saved upstream ACK;
+no direct database edit, automatic discard or fence deletion is permitted.
+
+Delivery pages expose `acknowledgements` with pending count, retry-exhausted count
+and oldest pending age in seconds. First-page scans emit the same payload-free
+`claude_chat_ack_backlog` snapshot (not an additive counter). This query is scoped
+to the authorized immutable actor; representative database latency and retained
+fence growth remain rollout capacity gates, not measured production claims.
+
+The 600ms total repair budget deliberately includes reservation work. Moving it
+after a potentially slow reservation would weaken the fresh-page latency bound.
+A slow reservation can postpone at most four automatic attempts; exponential
+backoff and exhaustion remain observable and do not consume a message. This is
+an explicit tradeoff for review, not a claim that every reserved row was sent.
+
+Personal DELETE-only unlink remains allowed when the delivery or identity switch
+is off. It removes the association/cached ciphertext, retaining identity and
+receipt fences. All content, bind, transition and stream operations still refuse.
+Credential/inbox setup is reused only within a finite HTTP request, with fresh
+route authorization; long-lived stream retries still refresh credentials.
+
+The generic Desktop `InjectOutcome::Refused` includes temporary consent, runtime
+and account changes. It does not satisfy permanent-discard semantics. The private
+consumer fix maps those post-begin results to uncertain, preserving the upstream
+message and dispatch fence. Its independent Desktop review/release and live proof
+remain separate gates; do not claim the installed consumer already has this fix.

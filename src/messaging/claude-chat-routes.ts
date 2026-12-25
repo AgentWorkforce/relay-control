@@ -59,7 +59,6 @@ export class ClaudeChatRoutes {
 
   async read(owner: ClaudeDeliveryOwner, routeId: string): Promise<ClaudeChatRoute> {
     return this.options.database.transaction(async tx => {
-      await this.options.authorizePerson(tx, owner);
       const row = (await tx.query<ClaudeChatRoute>("SELECT * FROM claude_chat_routes WHERE id::text=$1 AND user_id=$2 AND workspace_id=$3",
         [routeId, owner.userId, owner.workspaceId])).rows[0];
       if (!row) throw forbidden();
@@ -102,15 +101,22 @@ export class ClaudeChatRoutes {
   }
 
   async authorize(tx: SqlExecutor, scope: ClaudeDeliveryScope) {
+    // Invalidation triggers delete this exact association on authority changes.
+    // Lock it before reading authority, so committed invalidation cannot leave
+    // a stale transition. Bind still locks authority rows until insertion.
+    const route = (await tx.query<ClaudeChatRoute>(`SELECT * FROM claude_chat_routes
+      WHERE id=$1 AND participant_id=$2 AND grant_id=$3 AND user_id=$4 AND workspace_id=$5
+        AND relay_workspace_id=$6 AND relay_agent_id=$7
+        AND native_organization_id=$8 AND native_session_id=$9 FOR SHARE`,
+      [scope.associationId,scope.participantId,scope.grantId,scope.userId,scope.workspaceId,
+       scope.relayWorkspaceId,scope.relayAgentId,scope.nativeOrganizationId,scope.nativeSessionId])).rows[0];
+    if (!route) throw forbidden();
     await this.options.authorizePerson(tx, scope);
-    const target = (await tx.query<Target>(targetSql + " AND p.id=$3 AND i.id=(SELECT identity_id FROM claude_chat_routes WHERE id=$4) FOR SHARE OF g,p,w,i,m", [scope.userId, scope.workspaceId, scope.participantId, scope.associationId])).rows
-      .find(t => t.grant_id === scope.grantId && t.relay_workspace_id === scope.relayWorkspaceId && t.relay_agent_id === scope.relayAgentId && isClaude(t));
+    const target = (await tx.query<Target>(targetSql + " AND p.id=$3 AND i.id=$4",
+      [scope.userId,scope.workspaceId,scope.participantId,route.identity_id])).rows
+      .find(t => t.grant_id === scope.grantId && t.relay_workspace_id === scope.relayWorkspaceId
+        && t.relay_agent_id === scope.relayAgentId && isClaude(t));
     if (!target) throw forbidden();
-    const result = await tx.query(`SELECT 1 FROM claude_chat_routes WHERE id=$1 AND identity_id=$2 AND participant_id=$3
-      AND grant_id=$4 AND user_id=$5 AND workspace_id=$6 AND relay_workspace_id=$7 AND relay_agent_id=$8
-      AND native_organization_id=$9 AND native_session_id=$10 FOR SHARE`, [scope.associationId, target.identity_id, scope.participantId,
-      scope.grantId, scope.userId, scope.workspaceId, scope.relayWorkspaceId, scope.relayAgentId, scope.nativeOrganizationId, scope.nativeSessionId]);
-    if (!result.rows.length) throw forbidden();
   }
 }
 

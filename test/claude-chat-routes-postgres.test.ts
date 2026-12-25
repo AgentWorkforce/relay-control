@@ -30,3 +30,23 @@ test("PostgreSQL competing native routes select one destination and retain an un
     await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=NULL WHERE id=$1", [scope.grantId]);
     assert.deepEqual(await f.routes.list(f.owner), []);
   });
+
+test("PostgreSQL route authorization locks only its destination, not shared authority rows",
+  { skip: !postgresUrl ? "TEST_DATABASE_URL is not set" : false }, async t => {
+    const f=await routesFixture(t,postgresUrl),route=await f.routes.bind(f.owner,f.native);
+    const scope={...f.scope,associationId:route.id,participantId:route.participant_id,
+      relayAgentId:route.relay_agent_id,relayWorkspaceId:route.relay_workspace_id};
+    let ready!:()=>void,release!:()=>void;
+    const started=new Promise<void>(resolve=>{ready=resolve;}),finish=new Promise<void>(resolve=>{release=resolve;});
+    const held=f.database.transaction(async tx=>{await f.routes.authorize(tx,scope);ready();await finish;});
+    await started;
+    try{
+      await f.database.transaction(async tx=>{
+        await tx.query("SELECT 1 FROM workspaces WHERE id=$1 FOR UPDATE NOWAIT",[scope.workspaceId]);
+        await tx.query("SELECT 1 FROM organization_memberships WHERE user_id=$1 FOR UPDATE NOWAIT",[scope.userId]);
+        await tx.query("SELECT 1 FROM mcp_oauth_grants WHERE id=$1 FOR UPDATE NOWAIT",[scope.grantId]);
+        await tx.query("SELECT 1 FROM hosted_relay_participants WHERE id=$1 FOR UPDATE NOWAIT",[scope.participantId]);
+      });
+      await assert.rejects(f.database.transaction(tx=>tx.query("SELECT 1 FROM claude_chat_routes WHERE id=$1 FOR UPDATE NOWAIT",[route.id])),{code:"55P03"});
+    }finally{release();await held;}
+  });

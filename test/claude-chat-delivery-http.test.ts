@@ -19,6 +19,17 @@ test("delivery can be disabled while retaining identities and routes",async t=>{
   assert.equal((await get()).status,200);
 });
 
+test("personal unlink remains available while delivery is disabled",async t=>{
+  const f=await routesFixture(t),personal=await f.controlStore.issueDesktopSession({...f.controlOwner,tokenFamilyId:randomUUID()});
+  const route=await f.routes.bind(f.owner,f.native);
+  delete process.env.CLAUDE_CHAT_DELIVERY_ENABLED;
+  const url=`${f.base}/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes/${route.id}`;
+  const response=await fetch(url,{method:"DELETE",headers:{authorization:`Bearer ${personal.accessToken}`}});
+  assert.equal(response.status,200);
+  assert.equal((await f.database.query("SELECT 1 FROM claude_chat_routes")).rows.length,0);
+  assert.ok((await f.database.query("SELECT 1 FROM mcp_chat_identities")).rows.length>0);
+});
+
 test("inline ACK succeeds after slow credential and route authorization setup", async t => {
   const f = await routesFixture(t);
   const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
@@ -42,7 +53,7 @@ test("inline ACK succeeds after slow credential and route authorization setup", 
   }) as typeof f.database.query;
   f.database.transaction = async (run, signal) => transaction(async tx => run({ exec: sql => tx.exec(sql),
     query: (async (sql: string, params?: unknown[]) => {
-      if (sql.includes("SELECT 1 FROM claude_chat_routes")) { authorizations++; await delay(180); }
+      if (sql.includes("FROM claude_chat_routes") && sql.includes("FOR SHARE")) { authorizations++; await delay(180); }
       return tx.query(sql, params);
     }) as typeof tx.query,
   }), signal);

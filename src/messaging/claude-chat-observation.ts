@@ -15,3 +15,9 @@ export function createClaudeChatObserver(sink: (event: unknown) => void): Claude
   };
 }
 export const observeClaudeChat = createClaudeChatObserver(event => console.info(JSON.stringify(event)));
+
+/** Snapshot samples, not additive counters. No actor, route or message labels. */
+export function observeClaudeChatBacklog(summary:{pending:number;retry_exhausted:number;oldest_pending_seconds:number}):void {
+  try { console.info(JSON.stringify({event:"claude_chat_ack_backlog",...summary})); }
+  catch { /* Diagnostic only. */ }
+}

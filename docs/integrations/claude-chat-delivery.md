@@ -175,7 +175,7 @@ reserves up to four pending delivered or refused ACKs. Each repair has a
 access before returning the page.
 
 Each reservation increments `ack_attempts` and sets `next_ack_at` to
-30 seconds after the database time. Ordering by that deadline gives later
+30 seconds after the database time initially, doubling to a one-hour cap. After twelve automatic reservations, repair stops with next_ack_at=infinity; the pending ACK and dispatch fence remain visible through the authorized backlog snapshot. Ordering by that deadline gives later
 rows a turn. Only the typed ACK operation's structured HTTP404
 `delivery_not_found`, without an unknown outcome, records unavailable to the
 bound caller. It sets `ack_unavailable_at`, leaves `acknowledged_at` NULL,
@@ -189,7 +189,7 @@ A partial index bounds this recovery lookup. Idle streams do no ACK repair or
 inbox reads. Lifecycle observations emit immediately so short-lived Worker
 isolates do not lose their counts.
 
-Refused means a definitive terminal refusal, not a transient wait for native
+The generic native Refused outcome can be temporary and must be settled uncertain. API refused means a definitive terminal refusal, not a transient wait for native
 input authority. A refusal commits its receipt before ACK deliberately removes
 that pending delivery. It is not automatically retried. Begin honors an owned,
 unexpired claim for at most 30 seconds even if another reader acknowledges the

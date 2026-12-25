@@ -22,7 +22,7 @@ async function heartbeatFixture(reply=true){
   return {source:await opening,sent,receive,closed:()=>closed};
 }
 
-test("correlated bound-agent heartbeat replies maintain an idle socket without HTTP reads",async t=>{
+test("correlated bound-agent heartbeat replies maintain an idle socket without HTTP reads",{timeout:10_000},async t=>{
   t.mock.timers.enable({apis:["setInterval","setTimeout"]});
   const fetch=t.mock.method(globalThis,"fetch",async()=>{throw new Error("No idle HTTP requests allowed");});
   const f=await heartbeatFixture();t.after(()=>f.source.close());
@@ -40,7 +40,7 @@ test("a silent upstream closes after its outstanding beat deadline",{timeout:10_
   assert.equal(f.closed(),true);assert.equal(f.sent.filter(frame=>frame.type==="node.heartbeat").length,1);
 });
 
-test("heartbeat replies require exact version, success and bound agent; stale replies do not extend liveness",async t=>{
+test("heartbeat replies require exact version, success and bound agent; stale replies do not extend liveness",{timeout:10_000},async t=>{
   t.mock.timers.enable({apis:["setInterval","setTimeout"]});
   for(const patch of [{v:2},{type:"error"},{ok:false},{data:{agent_presence:false,agent_id:"fixture"}},{data:{agent_presence:true,agent_id:"foreign"}}]){
     const f=await heartbeatFixture(false);

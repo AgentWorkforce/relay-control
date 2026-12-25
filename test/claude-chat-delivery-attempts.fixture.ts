@@ -72,6 +72,25 @@ export async function verifyDeliveryAttempts(t: test.TestContext, postgresUrl?: 
   assert.equal(winner.outcome,writes[0]?"acknowledged":"unavailable");
   assert.equal(await restarted.acknowledged(race,"ack-race"),false);
   assert.equal(await second.unavailable(race,"ack-race"),false);
+  const bounded={...f.scope,messageId:"987654322"};
+  const boundedClaim=(await restarted.claim(bounded,"desktop","bounded-ack"))!;
+  await restarted.begin(bounded,"desktop",boundedClaim.attemptId);
+  await restarted.settle(bounded,"desktop",boundedClaim.attemptId,"delivered");
+  for(const [prior,seconds] of [[0,30],[1,60],[7,3600],[10,3600]]){
+    await f.database.query("UPDATE claude_chat_delivery_attempts SET ack_attempts=$1,next_ack_at=clock_timestamp()-interval '1 second' WHERE message_id=$2",[prior,bounded.messageId]);
+    assert.equal((await restarted.pendingAcknowledgements(bounded)).length,1);
+    const delay=Number((await f.database.query<{seconds:string}>("SELECT extract(epoch FROM next_ack_at-clock_timestamp()) AS seconds FROM claude_chat_delivery_attempts WHERE message_id=$1",[bounded.messageId])).rows[0]!.seconds);
+    assert.ok(delay>seconds!-2 && delay<=seconds!);
+  }
+  await f.database.query("UPDATE claude_chat_delivery_attempts SET ack_attempts=11,next_ack_at=clock_timestamp()-interval '1 second' WHERE message_id=$1",[bounded.messageId]);
+  assert.equal((await restarted.pendingAcknowledgements(bounded)).length,1);
+  assert.deepEqual(await restarted.pendingAcknowledgements(bounded),[]);
+  const summary=await restarted.acknowledgementSummary(bounded);
+  assert.ok(summary.pending>=1);assert.ok(summary.retry_exhausted>=1);
+  assert.equal((await restarted.acknowledgement(bounded))?.outcome,"pending");
+  assert.equal(await restarted.claim(bounded,"other-desktop"),null);
+  assert.equal(await restarted.acknowledged(bounded,"bounded-ack"),true);
+
 }
 
 export async function verifyDeliveryRebinding(t: test.TestContext, postgresUrl?: string) {

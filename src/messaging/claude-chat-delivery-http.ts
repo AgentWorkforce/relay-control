@@ -7,7 +7,7 @@ import type { Database } from "../database.js";
 import type { Principal } from "../store.js";
 import { ClaudeChatDeliveryAttempts } from "./claude-chat-delivery-attempts.js";
 import { ClaudeChatInbox, ClaudeChatInboxPageError } from "./claude-chat-inbox.js";
-import { observeClaudeChat } from "./claude-chat-observation.js";
+import { observeClaudeChat, observeClaudeChatBacklog } from "./claude-chat-observation.js";
 import { ClaudeChatRoutes, claudeRouteScope, type ClaudeChatRoute } from "./claude-chat-routes.js";
 import { MessagingHttpError } from "./http.js";
 import { createRelaycastClient, RelaycastCallError, type HostedDelivery } from "./relaycast.js";
@@ -52,10 +52,11 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     return access;
   };
   const access = await personal(), owner = { userId: access.principal.userId, workspaceId: access.workspace.id };
-  if (!claudeChatDeliveryEnabled()) throw new MessagingHttpError(503, "claude_chat_delivery_disabled", "Claude Chat delivery is not enabled for this deployment.");
+  const unlinkOnly=method==="DELETE" && Boolean(match[2]) && !eventsPath && !path.includes("/deliveries");
+  if (!unlinkOnly && !claudeChatDeliveryEnabled()) throw new MessagingHttpError(503, "claude_chat_delivery_disabled", "Claude Chat delivery is not enabled for this deployment.");
   const tokenHash = hashSecret(deps.bearer(request)!);
   const routes = new ClaudeChatRoutes({ database: deps.database, authorizePerson: async (tx, scope) => {
-    if (!claudeChatDeliveryEnabled()) throw new MessagingHttpError(503, "claude_chat_delivery_disabled", "Claude Chat delivery is not enabled for this deployment.");
+    if (!unlinkOnly && !claudeChatDeliveryEnabled()) throw new MessagingHttpError(503, "claude_chat_delivery_disabled", "Claude Chat delivery is not enabled for this deployment.");
     // Use the current transaction's executor, including on single-connection
     // databases. Re-entering workspaceAccess here can deadlock that connection.
     const live = await tx.query(`SELECT 1 FROM token_sessions s
@@ -65,7 +66,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
         AND s.revoked_at IS NULL AND s.access_token_expires_at>clock_timestamp()
         AND 'cli:auth'=ANY(s.scopes) AND NOT ('mcp:desktop'=ANY(s.scopes))
         AND s.desktop_exchange_challenge IS NULL AND s.provisioned_by_token_id IS NULL
-        AND NOT s.non_personal_sign_in AND m.role<>'guest'`,
+        AND NOT s.non_personal_sign_in AND m.role<>'guest' FOR SHARE OF s`,
     [access.principal.sessionId, tokenHash, scope.userId, scope.workspaceId]);
     if (!live.rows.length) {
       throw new MessagingHttpError(403, "claude_route_unavailable", "This Claude Chat delivery route is unavailable.");
@@ -155,7 +156,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     });
     return { client: gate, token: saved };
   };
-  const credential = async (): Promise<Credential> => {
+  const resolveCredential = async (): Promise<Credential> => {
     let map = renewing.get(deps.database);
     if (!map) { map = new Map(); renewing.set(deps.database, map); }
     let work = map.get(route.id);
@@ -165,6 +166,12 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
       await routes.read(owner, routeId);
       return result;
     } finally { if (map.get(route.id) === work) map.delete(route.id); }
+  };
+  let credentialForRequest:Promise<Credential>|undefined;
+  const credential=async():Promise<Credential>=>{
+    const current=await (eventsPath?resolveCredential():credentialForRequest??=resolveCredential());
+    await routes.read(owner,routeId);
+    return current;
   };
   if (eventsPath) {
     await serveClaudeChatPush({ request, response, route, database: deps.database, keyring: deps.keyring,
@@ -188,7 +195,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
   if (deliveriesPath) {
     const params = new URL(request.url ?? path, "http://relay.invalid").searchParams;
     const parsed = cursor.safeParse(params.has("after_seq") ? Number(params.get("after_seq")) : 0);
-    if (!parsed.success || params.getAll("after_seq").length > 1) throw new MessagingHttpError(400, "invalid_request", "Invalid Claude inbox cursor.");
+    if (!parsed.success || params.getAll("after_seq").length > 1 || (params.has("after_seq") && !/^\d+$/.test(params.get("after_seq")!))) throw new MessagingHttpError(400, "invalid_request", "Invalid Claude inbox cursor.");
     const routeScope = claudeRouteScope(route, "1");
     const after = parsed.data;
     const current = await pending(after);
@@ -202,7 +209,9 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     if (after === 0) await repairClaudeAcknowledgements({ scope: routeScope, attempts,
       send: (id, signal) => current.client.acknowledgeDelivery(current.token, id, signal) });
     await routes.read(owner, routeId);
-    deps.json(response, 200, { route, ...page }, true);
+    const acknowledgements=await attempts.acknowledgementSummary(routeScope);
+    if(after===0)observeClaudeChatBacklog(acknowledgements);
+    deps.json(response, 200, { route, ...page, acknowledgements }, true);
     return true;
   }
   const scope = claudeRouteScope(route, messageId!);

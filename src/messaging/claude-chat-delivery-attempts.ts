@@ -60,7 +60,8 @@ export class ClaudeChatDeliveryAttempts {
     }
     return this.options.database.transaction(async tx => {
       await this.options.authorize(tx, scope);
-      // Recheck and lock the exact live grant and its own named participant.
+      // Recheck the exact live grant and its own named participant.
+      // The injected authorizer locks the association invalidated by revocation.
       // The shared grant actor and all Desktop/native actors are excluded.
       const allowed = await tx.query(`SELECT 1 FROM mcp_oauth_grants g
         JOIN hosted_relay_participants p ON p.chat_grant_id=g.id
@@ -69,7 +70,7 @@ export class ClaudeChatDeliveryAttempts {
           AND p.user_id=g.user_id AND p.workspace_id=g.workspace_id
           AND p.relaycast_workspace_id=$5 AND p.agent_remote_id=$6
           AND g.revoked_at IS NULL AND 'relay:mcp'=ANY(g.scopes)
-        FOR SHARE OF g, p, w`, fields(scope).slice(0, 6));
+        `, fields(scope).slice(0, 6));
       if (!allowed.rows.length) throw new Error("Claude chat delivery is no longer authorized");
       const now = this.options.now?.() ?? new Date((await tx.query<{ now: Date | string }>("SELECT clock_timestamp() AS now")).rows[0]!.now);
       return work(tx, now);
@@ -137,20 +138,35 @@ export class ClaudeChatDeliveryAttempts {
     });
   }
 
-  /** Reserve a small, fair batch. Failed rows wait 30s instead of monopolizing
-   * every catch-up. Current grant authorization is separate from actor dedupe. */
+  /** Four automatic repairs with 30s exponential backoff capped at 1h. After
+   * twelve reservations, retain the dispatch fence and stop automatic repair;
+   * an authenticated repeat settlement can still confirm the ACK. */
   async pendingAcknowledgements(scope: ClaudeDeliveryScope): Promise<{ message_id: string; delivery_id: string }[]> {
     return this.withScope(scope, async tx => (await tx.query<{ message_id: string; delivery_id: string }>(
       `WITH pending AS (
         SELECT user_id,workspace_id,relay_workspace_id,relay_agent_id,message_id FROM claude_chat_delivery_attempts
         WHERE ${CLAUDE_RECEIPT_OWNER_KEY} AND state IN ('delivered','refused') AND delivery_id IS NOT NULL
-          AND acknowledged_at IS NULL AND ack_unavailable_at IS NULL AND next_ack_at<=clock_timestamp()
+          AND acknowledged_at IS NULL AND ack_unavailable_at IS NULL AND ack_attempts<12 AND next_ack_at<=clock_timestamp()
         ORDER BY next_ack_at,created_at,message_id LIMIT 4 FOR UPDATE SKIP LOCKED
       ) UPDATE claude_chat_delivery_attempts a SET ack_attempts=a.ack_attempts+1,
-          next_ack_at=clock_timestamp()+interval '30 seconds'
+          next_ack_at=CASE WHEN a.ack_attempts+1>=12 THEN 'infinity'::timestamptz
+            ELSE clock_timestamp()+interval '1 second'*LEAST(3600,30*power(2,LEAST(a.ack_attempts,7))) END
         FROM pending p WHERE a.user_id=p.user_id AND a.workspace_id=p.workspace_id AND a.relay_workspace_id=p.relay_workspace_id
           AND a.relay_agent_id=p.relay_agent_id AND a.message_id=p.message_id
         RETURNING a.message_id,a.delivery_id`, claudeReceiptOwner(scope))).rows);
+  }
+
+  /** Payload-free backlog snapshot. Exhaustion never means ACK success. */
+  async acknowledgementSummary(scope:ClaudeDeliveryScope):Promise<{pending:number;retry_exhausted:number;oldest_pending_seconds:number}>{
+    return this.withScope(scope,async tx=>{
+      const row=(await tx.query<{pending:string;retry_exhausted:string;oldest_pending_seconds:string}>(
+        `SELECT count(*)::text AS pending,count(*) FILTER(WHERE ack_attempts>=12)::text AS retry_exhausted,
+          COALESCE(GREATEST(0,floor(extract(epoch FROM clock_timestamp()-min(created_at)))),0)::text AS oldest_pending_seconds
+         FROM claude_chat_delivery_attempts WHERE ${CLAUDE_RECEIPT_OWNER_KEY}
+           AND state IN ('delivered','refused') AND delivery_id IS NOT NULL
+           AND acknowledged_at IS NULL AND ack_unavailable_at IS NULL`,claudeReceiptOwner(scope))).rows[0]!;
+      return {pending:Number(row.pending),retry_exhausted:Number(row.retry_exhausted),oldest_pending_seconds:Number(row.oldest_pending_seconds)};
+    });
   }
 
   async acknowledged(scope: ClaudeDeliveryScope, deliveryId: string): Promise<boolean> {
