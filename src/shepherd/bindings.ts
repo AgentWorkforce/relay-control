@@ -46,6 +46,7 @@ const binding = z.strictObject({
 export type ShepherdBinding = z.infer<typeof binding> & {
   stagingEventTriageWorkspace?: string;
   stagingWakeEvidence?: true;
+  stagingReplyReminder?: true;
   stagingWriterReplies?: true;
 };
 

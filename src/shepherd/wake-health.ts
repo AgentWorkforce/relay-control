@@ -43,7 +43,9 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
   const counts = sources.length ? (await tx.query<Counts & { id:string; kind:string }>(`
     WITH accepted AS (
       SELECT pin.id,d.send_started_at,c.expires_at,e.created_at,c.replied_at,
-        d.attempts=1 AND c.recovery_attempted_at IS NULL AS initial,
+        -- A reminder after the first read cannot affect that read's latency.
+        d.attempts=1 AND (c.recovery_attempted_at IS NULL OR e.wake_read_at < c.recovery_attempted_at) AS initial,
+        c.recovery_attempted_at IS NULL AS no_recovery,
         CASE WHEN e.payload->>'name'='relay.channel_message' THEN 'channel'
              WHEN pin.event='relay.message' AND e.payload#>'{data,shepherdWake}'='true'::jsonb THEN 'reconciliation'
              ELSE 'primary' END AS kind,
@@ -78,7 +80,7 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
           THEN round(extract(epoch FROM (send_started_at-created_at))*1000) END AS journal_ms,
         CASE WHEN initial AND claimed AND NOT shared AND wake_read_at>=send_started_at
           THEN round(extract(epoch FROM (wake_read_at-send_started_at))*1000) END AS read_ms,
-        CASE WHEN initial AND claimed AND NOT shared AND wake_read_at>=send_started_at
+        CASE WHEN initial AND no_recovery AND claimed AND NOT shared AND wake_read_at>=send_started_at
           AND replied_at BETWEEN wake_read_at AND $7
           THEN round(extract(epoch FROM (replied_at-wake_read_at))*1000) END AS reserve_ms
       FROM accepted

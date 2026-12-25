@@ -279,7 +279,7 @@ export async function verifyUnreadWake(t: test.TestContext, postgresUrl?: string
   const original = await receipt();
   const originalCursor = f.callbacks.at(-1)!.cursor;
   const sent = f.callbacks.length;
-  f.advance(90_000 - 1);
+  f.advance(60_000 - 1);
   await f.worker.recoverUnreadWakes();
   assert.equal(f.callbacks.length, sent);
   f.advance(1);

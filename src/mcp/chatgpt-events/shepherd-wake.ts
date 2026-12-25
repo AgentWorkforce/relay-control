@@ -443,11 +443,21 @@ export async function wakeTool(
       // Grant-locked snapshot, rechecked under the sender lock before the
       // external write. replied_at records a reservation, not a receipt.
       // Relay's DM list cannot prove whether someone replied manually.
+      // The callback alias and canonical journal ID are both invalid send
+      // arguments. Give the model the exact session-bound route in one read.
+      const direct = read.event.name === "relay.message" && read.event.data.threadId == null &&
+        !read.event.data.identityCheck && !read.event.data.shepherdWake && !("draftRequestId" in read.event);
       const event = read.event.trustedSender && read.event.replyMode === "answer"
         ? { ...read.event,
             ...(githubEvidence ? { githubEvidence } : {}),
+            ...(direct ? { replyRoute: {
+              automatic_event_id: read.event.eventId, reply_to: read.event.data.messageId,
+              as: read.event.data.agent, to: read.event.data.from,
+            } } : {}),
             wakeReply: { scope: "retained_event", hasPriorAutomaticAttempt: false, manualReplies: "unknown", singleUse: true },
-            nextSteps: "No prior automatic wake reply attempt is recorded for this retained event. " +
+            nextSteps: (direct
+              ? "For an unanswered question or acknowledgment request, use send_relay_message with the four replyRoute fields and your text in this turn. Follow the privacy and triage rules below. Do not send if already handled. "
+              : "") + "No prior automatic wake reply attempt is recorded for this retained event. " +
               "The server rechecks and reserves one attempt before sending. Manual replies are unknown. " +
               "For a direct question, respond promptly within the allowed scope. If evidence is unavailable, say what is unknown. " +
               "Never disclose private ledger data without authorization. A read alone is not a reply. " +
