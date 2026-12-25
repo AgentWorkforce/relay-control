@@ -22,6 +22,13 @@ in force; there is no generic ping or polling fallback.
 
 ## Dormant identity switch
 
+Delivery additionally requires `CLAUDE_CHAT_DELIVERY_ENABLED=true`, independently
+default-off. Disabling delivery preserves identities, destination rows and
+dispatch fences, refuses new delivery calls and closes existing streams at
+their next authorization check (at most twenty seconds). It neither revokes
+the selected Relay identity nor enables another sender. Enable/rollback of
+this switch remains a separately authorized operation.
+
 `CLAUDE_CHAT_IDENTITIES_ENABLED` enables the identity and delivery paths only
 when its value is exactly `true`. It is non-secret configuration read on every
 request. Unset or `false` preserves the original connector actor and shared

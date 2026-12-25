@@ -41,6 +41,7 @@ test("PostgreSQL retains every Claude route invalidation trigger and limits upda
       });
     });
     assert.equal((await f.database.query("SELECT 1 FROM pg_indexes WHERE schemaname=current_schema() AND indexname='claude_chat_delivery_attempts_participant_idx'")).rows.length,1);
+    assert.equal((await f.database.query("SELECT 1 FROM pg_indexes WHERE schemaname=current_schema() AND indexname IN ('claude_chat_delivery_attempts_workspace_idx','claude_chat_routes_workspace_idx')")).rows.length,2);
     const rows = (await f.database.query<{ tgname: string; definition: string }>(
       `SELECT t.tgname, pg_get_triggerdef(t.oid) AS definition
          FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid

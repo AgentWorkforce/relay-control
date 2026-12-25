@@ -6,7 +6,10 @@ import { fixture } from "./chatgpt-events.fixture.js";
 
 export async function deliveryFixture(t: test.TestContext, postgresUrl?: string) {
   const prior = process.env.CLAUDE_CHAT_IDENTITIES_ENABLED;
+  const priorDelivery = process.env.CLAUDE_CHAT_DELIVERY_ENABLED;
   process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = "true";
+  process.env.CLAUDE_CHAT_DELIVERY_ENABLED = "true";
+  t.after(() => { if(priorDelivery===undefined)delete process.env.CLAUDE_CHAT_DELIVERY_ENABLED;else process.env.CLAUDE_CHAT_DELIVERY_ENABLED=priorDelivery; });
   t.after(() => { if (prior === undefined) delete process.env.CLAUDE_CHAT_IDENTITIES_ENABLED; else process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = prior; });
   const f = await fixture(t, undefined, undefined, undefined, true, postgresUrl);
   await f.name("chat", "claude-delivery-test");

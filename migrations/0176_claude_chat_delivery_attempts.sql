@@ -39,6 +39,7 @@ CREATE INDEX claude_chat_delivery_attempts_grant_idx ON claude_chat_delivery_att
 
 -- Reprovisioning a participant must not scan unrelated delivery receipts.
 CREATE INDEX claude_chat_delivery_attempts_participant_idx ON claude_chat_delivery_attempts(participant_id);
+CREATE INDEX claude_chat_delivery_attempts_workspace_idx ON claude_chat_delivery_attempts(workspace_id);
 
 CREATE INDEX claude_chat_delivery_attempts_ack_idx ON claude_chat_delivery_attempts
   (user_id,workspace_id,relay_workspace_id,relay_agent_id,next_ack_at,created_at,message_id)
@@ -63,6 +64,7 @@ CREATE TABLE claude_chat_routes (
 );
 CREATE INDEX claude_chat_routes_grant_idx ON claude_chat_routes(grant_id);
 CREATE INDEX claude_chat_routes_identity_idx ON claude_chat_routes(identity_id);
+CREATE INDEX claude_chat_routes_workspace_idx ON claude_chat_routes(workspace_id);
 
 -- Persist invalidation even if a former value is later restored. Read-time
 -- checks alone could resurrect a route after reset -> reuse of the same name.

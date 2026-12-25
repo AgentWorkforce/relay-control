@@ -4,6 +4,21 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { routesFixture } from "./claude-chat-routes.fixture.js";
 
+test("delivery can be disabled while retaining identities and routes",async t=>{
+  const f=await routesFixture(t),personal=await f.controlStore.issueDesktopSession({...f.controlOwner,tokenFamilyId:randomUUID()});
+  await f.routes.bind(f.owner,f.native);
+  const url=`${f.base}/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes`;
+  const get=()=>fetch(url,{headers:{authorization:`Bearer ${personal.accessToken}`}});
+  assert.equal((await get()).status,200);
+  delete process.env.CLAUDE_CHAT_DELIVERY_ENABLED;
+  assert.equal(process.env.CLAUDE_CHAT_IDENTITIES_ENABLED,"true");
+  assert.equal((await get()).status,503);
+  assert.equal((await f.database.query("SELECT 1 FROM claude_chat_routes")).rows.length,1);
+  assert.ok((await f.database.query("SELECT 1 FROM mcp_chat_identities")).rows.length>0);
+  process.env.CLAUDE_CHAT_DELIVERY_ENABLED="true";
+  assert.equal((await get()).status,200);
+});
+
 test("inline ACK succeeds after slow credential and route authorization setup", async t => {
   const f = await routesFixture(t);
   const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });

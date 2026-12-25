@@ -5,6 +5,11 @@ export function claudeChatIdentitiesEnabled(): boolean {
   return process.env.CLAUDE_CHAT_IDENTITIES_ENABLED === "true";
 }
 
+/** Delivery can be rolled back without changing a chat's selected identity. */
+export function claudeChatDeliveryEnabled(): boolean {
+  return claudeChatIdentitiesEnabled() && process.env.CLAUDE_CHAT_DELIVERY_ENABLED === "true";
+}
+
 /** Automatic actors have a separate bounded namespace from person-chosen names. */
 export const MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES = 1_000;
 export const isAutomaticClaudeChatName = (name: string): boolean => /^claude-chat-[0-9a-f]{16}$/.test(name);
