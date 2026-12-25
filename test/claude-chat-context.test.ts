@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { before, after } from "node:test";
 import { admissionConnectorKind, connectorKind } from "../src/mcp/oauth/connector-kind.js";
 import { chatSessionHash } from "../src/mcp/chatgpt-events/protocol.js";
+
+const priorClaudeFlag = process.env.CLAUDE_CHAT_IDENTITIES_ENABLED;
+before(() => { process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = "true"; });
+after(() => { if (priorClaudeFlag === undefined) delete process.env.CLAUDE_CHAT_IDENTITIES_ENABLED; else process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = priorClaudeFlag; });
 
 const callback = "https://claude.ai/api/mcp/auth_callback";
 const params = { _meta: { "com.anthropic/session": "claude-session-fixture" } };

@@ -1,5 +1,26 @@
 # Claude Chat delivery rollout notes
 
+## Dormant identity switch
+
+`CLAUDE_CHAT_IDENTITIES_ENABLED` enables the identity and delivery paths only
+when its value is exactly `true`. It is non-secret configuration read on every
+request. Unset or `false` preserves the original connector actor and shared
+inbox. Delivery endpoints refuse authenticated requests with 503 while disabled.
+Disabling the switch does not delete chat identities or dispatch fences;
+re-enabling it resolves the same grant/session identity again. Other connector
+types retain their existing behavior.
+
+Automatic `claude-chat-<16 hex digits>` names have a separate limit of 1,000 per
+grant. Person-chosen names retain their 100-name budget. At either limit, reuse
+or explicitly release a name; automatic selection fails closed rather than
+silently moving a conversation into the shared inbox. The exact original
+connector name can be selected explicitly without consuming another slot.
+Identity creation accepts new names of at most 64 characters, including an
+exception for that exact original name; existing longer names remain releasable.
+
+Shipping these defaults does not enable production traffic. A production flip
+requires its own authorized rollout, current validation and rollback contract.
+
 ## Latency, paging and rollout limits
 
 Inline acknowledgement resolves the credential, revalidates the route and, for

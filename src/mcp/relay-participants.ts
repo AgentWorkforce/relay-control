@@ -3,6 +3,7 @@ import * as humanInbox from "../human-inbox/questions.js";
 import { resolveInputSchema, resolveOwnerRequest, taskLineageSchema, withTaskView, type EscalationInput, type TaskLineage } from "../human-inbox/task-ledger.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
 import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
+import { claudeChatIdentityBudget } from "./claude-chat-policy.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
 import { resolveSpawnedDesktopActor, verifySpawnedDesktopActorInTransaction, type SpawnedActorProof } from "../messaging/spawned-desktop-actors.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -2375,8 +2376,10 @@ function createRelayService(context: McpContext) {
           FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id AND p.chat_grant_id = i.grant_id
           WHERE i.grant_id = $1 AND i.session_hash <> $2 AND p.relaycast_workspace_id = $3`,
         [grant, sessionHash, relayWorkspaceId])).rows.map(row => row.agent_name).sort();
-        if (!names.includes(name) && names.length >= MAX_CHAT_NAMES) {
-          throw new RelayToolError(`This connection already has ${MAX_CHAT_NAMES} chat identities. Reuse one of them or free a name with release_relay_identity: ${names.join(", ")}.${context.claudeChat ? ` To use the original inbox without another slot, select ${JSON.stringify(oauth.access.agentName)} with use_relay_identity.` : ""}`);
+        const budget = context.claudeChat ? claudeChatIdentityBudget(name, names, MAX_CHAT_NAMES) : { limit: MAX_CHAT_NAMES, names };
+        if (!names.includes(name) && budget.names.length >= budget.limit) {
+          const examples = context.claudeChat ? budget.names.slice(0, 10).join(", ") + (budget.names.length > 10 ? ", … (list_relay_identities shows all names)" : "") : names.join(", ");
+          throw new RelayToolError(`This connection already has ${budget.limit} chat identities${context.claudeChat ? " in this name category" : ""}. Reuse one of them or free a name with release_relay_identity: ${examples}.${context.claudeChat ? ` To use the original inbox without another slot, select ${JSON.stringify(oauth.access.agentName)} with use_relay_identity.` : ""}`);
         }
         let participantId = holder?.id;
         if (!participantId) {

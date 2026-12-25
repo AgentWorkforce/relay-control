@@ -5,6 +5,9 @@ import { ClaudeChatDeliveryAttempts, type ClaudeDeliveryScope } from "../src/mes
 import { fixture } from "./chatgpt-events.fixture.js";
 
 export async function deliveryFixture(t: test.TestContext, postgresUrl?: string) {
+  const prior = process.env.CLAUDE_CHAT_IDENTITIES_ENABLED;
+  process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = "true";
+  t.after(() => { if (prior === undefined) delete process.env.CLAUDE_CHAT_IDENTITIES_ENABLED; else process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = prior; });
   const f = await fixture(t, undefined, undefined, undefined, true, postgresUrl);
   await f.name("chat", "claude-delivery-test");
   const participant = (await f.database.query<{ id: string; agent_remote_id: string; relaycast_workspace_id: string }>(

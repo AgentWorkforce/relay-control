@@ -48,6 +48,9 @@ test("personal Desktop HTTP routing reads only its hosted inbox and fences compe
   };
   const mcp = await f.anotherConnection();
   assert.ok([401, 403].includes((await request("GET", "", undefined, mcp.token)).status));
+  process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = "false";
+  try { assert.equal((await request("GET")).status, 503); }
+  finally { process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = "true"; }
   const inventory = await request("GET");
   assert.equal(inventory.status, 200);
   assert.ok(inventory.body.targets.some((target: { identity_id: string }) => target.identity_id === f.target.identity_id));

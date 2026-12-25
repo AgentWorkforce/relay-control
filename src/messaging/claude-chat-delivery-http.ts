@@ -13,6 +13,7 @@ import { MessagingHttpError } from "./http.js";
 import { createRelaycastClient, RelaycastCallError, type HostedDelivery } from "./relaycast.js";
 import { enrolHostedAtGate, freshAtGate } from "../mcp/hosted-gate.js";
 import { HOSTED_SOURCE, ownerHash } from "../mcp/relay-participants.js";
+import { claudeChatIdentitiesEnabled } from "../mcp/claude-chat-policy.js";
 
 type Access = { principal: Principal; workspace: { id: string } };
 type Credential = { client: ReturnType<typeof createRelaycastClient>; token: string };
@@ -51,6 +52,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     return access;
   };
   const access = await personal(), owner = { userId: access.principal.userId, workspaceId: access.workspace.id };
+  if (!claudeChatIdentitiesEnabled()) throw new MessagingHttpError(503, "claude_chat_delivery_disabled", "Claude Chat delivery is not enabled for this deployment.");
   const tokenHash = hashSecret(deps.bearer(request)!);
   const routes = new ClaudeChatRoutes({ database: deps.database, authorizePerson: async (tx, scope) => {
     // Use the current transaction's executor, including on single-connection
