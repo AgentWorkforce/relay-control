@@ -1014,6 +1014,8 @@ export class ChatEventsWorker {
         AND e.wake_read_at <= $1::timestamptz - interval '45 seconds'
         AND e.wake_reply_message_id IS NULL
         AND e.participant_id=ANY($3::uuid[])
+        AND EXISTS (SELECT 1 FROM mcp_chat_reply_preferences pref
+          WHERE pref.grant_id=e.grant_id AND pref.participant_id=e.participant_id AND pref.reply)
         AND ($4::jsonb -> s.id::text -> 'audience' ->> 0)=c.audience_hash
         AND EXISTS (SELECT 1 FROM shepherd_reply_watch w
           WHERE w.event_id=e.id AND w.subscription_id=s.id)`
@@ -1049,21 +1051,27 @@ export class ChatEventsWorker {
           WHERE owed.subscription_id=s.id AND owed.status IN ('pending','sending')),c.dispatch_cursor))::text AS cursor
         ${eligible} AND c.recovery_attempted_at IS NULL
         ORDER BY early_pr, e.wake_started_at, e.id, d.subscription_id LIMIT $5`,
-      [now, JSON.stringify(pins), routeParameter, JSON.stringify(audiences), reminder ? 5 : PAGE])).rows;
+      [now, JSON.stringify(pins), routeParameter, JSON.stringify(audiences), PAGE])).rows;
       // Keep accelerated PR recovery to one concurrent batch per sweep.
       // Older recoveries and DMs sort first and retain the full page.
       let earlyPRs = 0;
+      let reminders = 0;
       const selected = due.filter(row => !row.early_pr || ++earlyPRs <= EARLY_PR_LIMIT);
       await this.inBatches(selected, async row => {
         const binding = bindings.find(b => b.participantId === row.participant_id);
         if (!binding || !callbackAllowed(bindings, row, row.payload)) return;
         if (reminder) {
+          if (reminders >= 5) return;
           // Recheck current consent before notifying. The authenticated read and
           // the single-use send still enforce the original session and all gates.
           const steps = await messageSteps(database, binding.grantId, binding.participantId, {
             workspaceId: binding.workspaceId, userId: binding.userId, relaycastWorkspaceId: row.relaycast_workspace_id,
           }, row.payload.data, true);
+          // Budget eligible callbacks, not rows. A sender who lost membership
+          // must not consume the other observer's reminder slot.
           if (!steps.trustedSender || steps.replyMode !== "answer" || "draftRequestId" in steps) return;
+          if (reminders >= 5) return;
+          reminders++;
         }
         // Re-evaluate all live gates while atomically reserving this attempt.
         // Reads keep seeing delivered throughout; no cursor or attempt rewrites.

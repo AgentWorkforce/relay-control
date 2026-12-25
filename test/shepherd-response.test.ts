@@ -309,3 +309,25 @@ test("reminders never follow a reservation, revoked consent, or an unread recove
   await f.worker.recoverUnreadWakes();
   assert.equal(f.callbacks.length,4);
 });
+
+test("five no-longer-trusted senders cannot consume the eligible reminder budget", async t => {
+  const f = await reminderFixture(t);
+  const roots = [];
+  for (let n = 0; n < 11; n++) {
+    const dm = await f.deliver("pending " + n);
+    await f.get(dm.alias, "pool");
+    roots.push(dm);
+  }
+  // Simulate the first five watches now pointing at senders without membership.
+  for (const dm of roots.slice(0,5)) {
+    await f.database.query(`UPDATE mcp_chat_events SET payload=jsonb_set(payload,
+      '{data,senderAgentId}', '"former-member"'::jsonb) WHERE id=$1`,[dm.canonical]);
+  }
+  f.advance(45_000);
+  await f.worker.recoverUnreadWakes(false);
+  assert.equal(f.callbacks.length,16);
+  const valid = roots.slice(5).map(dm => dm.alias);
+  assert.ok(f.callbacks.slice(11).every(c => valid.includes(c.eventId)));
+  await f.worker.recoverUnreadWakes(false);
+  assert.deepEqual(f.callbacks.slice(11).map(c => c.eventId).sort(),valid.sort());
+});
