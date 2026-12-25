@@ -168,7 +168,7 @@
     {"name":"0169_wag_spawn_enrollment.sql","sha256":"49a4ff609a1dfce5d92cc5dedfc36a5eed7cc127afe17ded28ffce0ce2bf6750"},
     {"name":"0174_approval_request_subscribers.sql","sha256":"272254595d179f28cdabf443952134241e2d97465049b4047fc661b79f2178e9"},
     {"name":"0175_shepherd_response.sql","sha256":"4e1af20d54621c8f6bc24e4409eb9042542c8e51278a872dabbf6e3fd0cf2150"},
-    {"name":"0176_claude_chat_delivery_attempts.sql","sha256":"1919207d2ba6c531c979a7105a208743325ebc781069fd3ccbe35189956eb03a"}
+    {"name":"0176_claude_chat_delivery_attempts.sql","sha256":"c419a5c2c40bc0d6cab524642be4a8c80b6e49968ca7a52366c707bf4b496ee5"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -3624,6 +3624,7 @@
     {"kind":"index","name":"public.capy_grant_permits.capy_grant_permits_pkey","definition":{"definition":"CREATE UNIQUE INDEX capy_grant_permits_pkey ON public.capy_grant_permits USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.claude_chat_delivery_attempts.claude_chat_delivery_attempts_ack_idx","definition":{"definition":"CREATE INDEX claude_chat_delivery_attempts_ack_idx ON public.claude_chat_delivery_attempts USING btree (user_id, workspace_id, relay_workspace_id, relay_agent_id, next_ack_at, created_at, message_id) WHERE ((acknowledged_at IS NULL) AND (state = ANY (ARRAY['delivered'::text, 'refused'::text])))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.claude_chat_delivery_attempts.claude_chat_delivery_attempts_grant_idx","definition":{"definition":"CREATE INDEX claude_chat_delivery_attempts_grant_idx ON public.claude_chat_delivery_attempts USING btree (grant_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
+    {"kind":"index","name":"public.claude_chat_delivery_attempts.claude_chat_delivery_attempts_participant_idx","definition":{"definition":"CREATE INDEX claude_chat_delivery_attempts_participant_idx ON public.claude_chat_delivery_attempts USING btree (participant_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.claude_chat_delivery_attempts.claude_chat_delivery_attempts_pkey","definition":{"definition":"CREATE UNIQUE INDEX claude_chat_delivery_attempts_pkey ON public.claude_chat_delivery_attempts USING btree (user_id, workspace_id, relay_workspace_id, relay_agent_id, message_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.claude_chat_push_credentials.claude_chat_push_credentials_pkey","definition":{"definition":"CREATE UNIQUE INDEX claude_chat_push_credentials_pkey ON public.claude_chat_push_credentials USING btree (participant_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.claude_chat_routes.claude_chat_routes_grant_idx","definition":{"definition":"CREATE INDEX claude_chat_routes_grant_idx ON public.claude_chat_routes USING btree (grant_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
@@ -4422,5 +4423,5 @@
   "optional":{
 
   },
-  "sha256":"0b6fb5ee58ff0599c5e1648758b4bd7aacab0d406efd485f10ad94d58a5b3664"
+  "sha256":"eebb33e254ee5f94a4851a4a7193bdf552271b9a5a13eb44e2fb7a76128e9c6f"
 }

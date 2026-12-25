@@ -230,15 +230,33 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   for (const tool of ["join_relay", "send_relay_message"]) {
     const capped = await call(tool, tool === "send_relay_message" ? { to: b.name, text: "overflow must not send" } : {}, "cap-overflow");
     assert.equal(capped.isError, true);
-    assert.match(capped.content[0].text, /chat identities.*release_relay_identity/);
+    const message = capped.content[0].text;
+    assert.match(message, /1000 automatic chat identities/);
+    assert.match(message, /list_relay_identities.*release_relay_identity/);
+    assert.match(message, /use_relay_identity/);
+    assert.ok(message.includes(JSON.stringify(DEFAULT_AGENT)));
+    assert.doesNotMatch(message, /reuse one|claude-chat-[0-9a-f]{16}/i);
   }
   assert.equal(await countNames(), MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES);
   assert.equal(f.world.messages.size, sentBeforeCap);
+  const otherChat = await call("use_relay_identity", { name: freeName }, "cap-overflow");
+  assert.match(otherChat.content[0].text, /reserved for automatic/);
+  const original = await call("use_relay_identity", { name: DEFAULT_AGENT }, "cap-original");
+  assert.equal(original.structuredContent.agent, DEFAULT_AGENT);
+  const named = await call("use_relay_identity", { name: "cap-named-chat" }, "cap-named");
+  assert.equal(named.structuredContent.agent, "cap-named-chat");
+  assert.equal(await countNames(), MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES);
   assert.equal((await call("release_relay_identity", { name: freeName }, "cap-manager")).isError, undefined);
   const afterRelease = await call("join_relay", {}, "cap-overflow");
   assert.equal(afterRelease.isError, undefined, JSON.stringify(afterRelease));
   assert.notEqual(afterRelease.structuredContent.name, DEFAULT_AGENT);
   assert.equal(await countNames(), MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES);
+  const maxName = "c".repeat(64);
+  const allowed = await call("use_relay_identity", { name: maxName }, "chat-limit");
+  assert.equal(allowed.structuredContent.agent, maxName);
+  const tooLong = await call("use_relay_identity", { name: maxName + "x" }, "chat-limit");
+  assert.equal(tooLong.isError, true);
+  assert.equal((await call("relay_status", {}, "chat-limit")).structuredContent.name, maxName);
   const longDefault = "claude-" + "x".repeat(90);
   await f.database.query("UPDATE mcp_oauth_grants SET agent_name=$2, agent_remote_id=NULL WHERE id=$1", [connector.grantId, longDefault]);
   const reset = await call("use_relay_identity", { name: longDefault }, "chat-two");

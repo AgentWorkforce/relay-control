@@ -5,9 +5,14 @@ receipts for the Desktop consumer. The paired macOS/GTK destination picker
 and push consumer are developed in relay-app; Cloud parity is tracked in cloud#7343.
 This server change alone does not provide installed end-to-end delivery.
 
-Each receipt binds one message to the exact user, workspace, OAuth grant,
-grant-owned participant, Relay realm and immutable agent ID, native Claude
-organization and CSE. It contains no message body or provider credential.
+Enable this path only with `CLAUDE_CHAT_IDENTITIES_ENABLED=true`. See the
+[rollout notes](../claude-chat-delivery-rollout.md) for defaults and limits.
+
+Each receipt identifies a message by user, workspace, Relay realm, immutable
+agent ID and message ID. It records the native Claude organization, CSE and
+association. The grant and participant references can become null on deletion.
+The receipt contains no message body or provider credential.
+
 The personal caller and the current delivery association must be authorized
 inside every transaction. The store also locks and checks the live grant,
 Relay scope, owned named participant and current workspace realm.
@@ -71,22 +76,22 @@ The API lives under `/api/v1/workspaces/:workspace/messaging/claude-chat-routes`
 | POST `/:route/deliveries/:message/begin` | Current durable claim and opaque attempt begin dispatch once; no upstream inbox read |
 | POST `/:route/deliveries/:message/settle` | Record delivered/uncertain/refused; acknowledge delivered or refused only after that durable terminal state |
 
-Inbox paging starts at `after_seq=0` (the default). The server skips its durable
-contiguous terminal prefix and filters terminal receipts from each raw page.
-`next_after_seq` is the last raw sequence, including when all items were filtered
-and `deliveries` is empty. Continue while this cursor is non-null. Only an empty
-upstream page returns null. A later page cannot advance the saved prefix over
-an unscanned gap or an undispatched claim. The prefix survives reconnects for
-the exact owned participant, grant, realm and immutable actor. Paging never
-acknowledges uncertain messages, which remain retained upstream.
+Start every push or reconnect at `after_seq=0` (the default). Each request
+reads up to 100 pending messages. The server filters delivered, refused and
+uncertain receipts. An expired dispatch becomes uncertain before filtering.
+The response's `next_after_seq` is the last raw sequence, even if all messages
+were filtered and `deliveries` is empty. Use it to fetch the next page.
+Stop only when an empty upstream page returns null.
 
-Include the page's `after_seq` in claim bodies alongside `source_id`. Claim
-verifies upstream membership once and saves its observed delivery ID. Begin
-uses the durable receipt and does not read an inbox. Settlement acknowledges
-the saved ID directly, even if its optional page cursor is missing. The old
-cursor lookup remains only for a legacy receipt without a saved delivery ID.
-Delivered/refused acknowledgement failures are observable and recoverable by
-a later terminal claim without another injection.
+Keep the **start** cursor of each page for claim, begin and settle. For
+example, if the request used `after_seq=120` and the response returns
+`next_after_seq=220`, use 120 for messages in that response and 220 for
+the next GET. Claim verifies upstream membership and saves the delivery ID.
+Begin uses the durable claim without an inbox read. Settlement acknowledges
+the saved ID directly. Only a legacy receipt without a saved ID needs an
+inbox lookup for acknowledgement. A later terminal claim can recover a
+failed acknowledgement without repeating native dispatch.
+
 Invalid, negative, unsafe or duplicate GET cursors are refused.
 
 A new association cannot reuse an old claim, including when relinked to the same
@@ -162,14 +167,21 @@ that exact unexpired lease. Tests force database-clock expiry between mint and
 publication and refuse the stale result without replacing a later holder.
 
 A terminal delivery's upstream identifier and successful ACK time are durable.
-Each finite, push-triggered catch-up repairs at most four pending delivered/refused
-ACKs after reading the page, independently of the saved terminal prefix. Each ACK
-has a 150ms deadline and the entire repair has a 600ms budget, including a sender
-that ignores cancellation. A reserved row increments ack_attempts and receives
-a database-clock next_ack_at 30s later. Ordering by that deadline gives later
-rows a turn instead of repeating the oldest failures. Confirmed absence (404/410)
-finishes ACK repair; transient errors stay queued;
-they cannot authorize another injection and never acknowledge uncertain work.
+Inline ACKs allow two seconds of network time after credential setup,
+route validation and any legacy delivery lookup. Only the first page
+(`after_seq=0`) attempts ACK repair. After reading that page the server
+reserves up to four pending delivered or refused ACKs. Each repair has a
+500 ms network limit within a 600 ms total budget. The server rechecks
+access before returning the page.
+
+Each reservation increments `ack_attempts` and sets `next_ack_at` to
+30 seconds after the database time. Ordering by that deadline gives later
+rows a turn. Only a Relaycast ACK response with HTTP 404 and code
+`delivery_not_found` confirms absence for the verified actor. A generic
+404 or 410 leaves the ACK pending.
+Transient failures stay queued. Repair never acknowledges uncertain work
+or authorizes another injection.
+
 A partial index bounds this recovery lookup. Idle streams do no ACK repair or
 inbox reads. Lifecycle observations emit immediately so short-lived Worker
 isolates do not lose their counts.
@@ -187,28 +199,21 @@ indefinite retention or bypass the fence with direct database changes. Clearing
 cached ciphertext on unlink leaves only lease/actor metadata until participant
 cascade removes the cache row.
 
-The current service contract remains UNCONFIRMED in paired
-[Control #716](https://github.com/AgentWorkforce/relay-control/pull/716): no-node-ACK
-redelivery/backoff, node health/eviction, inbox retention bounds, and monotonic
-sequence visibility. Once sequence N is visible, a previously invisible lower
-sequence must not appear later behind the saved prefix. The bounded Hellerud
-observation does not establish those long-lived or hosted-policy properties.
+The bounded Hellerud observation did not establish long-lived redelivery
+and backoff without a node ACK, node eviction behavior or inbox retention
+limits. A lower sequence can become visible after a scan passes it.
+Starting each new scan at zero lets the client discover it on a later
+push or reconnect while it remains pending.
 
-Grant authorization and receipt identity are separate: each operation validates
-the current grant, while receipts and offsets match the same owned immutable
-actor (person, workspace, participant, realm and agent). Reauthorization does
-not create a new dedupe domain. The optional stored grant is provenance; deleting
-an old grant sets it null rather than deleting a fence. An uncertain/terminal
-receipt remains actionable and filtered after rotation. Actor cursor continuity
-is preserved under the same owner, subject to the unconfirmed monotonic
-visibility contract.
+Every operation validates the current grant. Rotating the grant or recreating
+a participant for the same owned Relay agent preserves the receipt key.
+Previously delivered, refused or uncertain messages remain filtered.
 
-Settlement returns durable settled separately from acknowledged. A successful
-settle with an unavailable ACK is HTTP 200 with settled=true, acknowledged=false;
-this means ACK confirmation is pending, not that native dispatch should repeat.
-Claim without after_seq checks only the first page after the saved actor cursor;
-callers claiming later-page messages must carry that page's cursor. A missing
-cursor can return 409 even if the message exists on a later page.
+Settlement reports the durable outcome separately from the upstream ACK.
+HTTP 200 with `settled=true` and `acknowledged=false` means confirmation
+is pending. Do not repeat native dispatch. Without `after_seq`, a fresh
+claim searches only the first 100 pending messages. A missing or incorrect
+page-start cursor can return 409. Rescan from zero to recover the cursor.
 
 Unlink/revocation closes a live stream on its next authorization heartbeat,
 within 20 seconds; it does not confer permission during that interval. Current

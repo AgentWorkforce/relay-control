@@ -1,5 +1,12 @@
--- Fail closed on a contended metadata lock; retry the gated migration later.
-SET LOCAL lock_timeout = '1s';
+-- The migration runner shares a transaction with later migrations and grants.
+-- Cap metadata lock waits for this migration only, respecting a tighter limit.
+DO $migration$
+DECLARE
+  prior_lock_timeout text := current_setting('lock_timeout');
+BEGIN
+  IF prior_lock_timeout = '0' OR prior_lock_timeout::interval > interval '1 second' THEN
+    SET LOCAL lock_timeout = '1s';
+  END IF;
 
 -- Delivery receipts only. These rows never confer a Relay sender or a native
 -- Desktop identity. An attempt that might have reached Claude cannot be
@@ -28,6 +35,9 @@ CREATE TABLE claude_chat_delivery_attempts (
   PRIMARY KEY (user_id, workspace_id, relay_workspace_id, relay_agent_id, message_id)
 );
 CREATE INDEX claude_chat_delivery_attempts_grant_idx ON claude_chat_delivery_attempts(grant_id);
+
+-- Reprovisioning a participant must not scan unrelated delivery receipts.
+CREATE INDEX claude_chat_delivery_attempts_participant_idx ON claude_chat_delivery_attempts(participant_id);
 
 CREATE INDEX claude_chat_delivery_attempts_ack_idx ON claude_chat_delivery_attempts
   (user_id,workspace_id,relay_workspace_id,relay_agent_id,next_ack_at,created_at,message_id)
@@ -121,3 +131,7 @@ END;
 $$;
 CREATE TRIGGER claude_route_clear_push_secret AFTER DELETE ON claude_chat_routes
   FOR EACH ROW EXECUTE FUNCTION clear_claude_chat_push_secret();
+
+  PERFORM set_config('lock_timeout', prior_lock_timeout, true);
+END;
+$migration$;

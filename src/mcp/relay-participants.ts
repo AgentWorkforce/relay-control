@@ -2376,8 +2376,14 @@ function createRelayService(context: McpContext) {
           FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id AND p.chat_grant_id = i.grant_id
           WHERE i.grant_id = $1 AND i.session_hash <> $2 AND p.relaycast_workspace_id = $3`,
         [grant, sessionHash, relayWorkspaceId])).rows.map(row => row.agent_name).sort();
-        const budget = context.claudeChat ? claudeChatIdentityBudget(name, names, MAX_CHAT_NAMES) : { limit: MAX_CHAT_NAMES, names };
+        const budget = context.claudeChat ? claudeChatIdentityBudget(name, names, MAX_CHAT_NAMES) : { automatic: false, limit: MAX_CHAT_NAMES, names };
         if (!names.includes(name) && budget.names.length >= budget.limit) {
+          if (budget.automatic) {
+            throw new RelayToolError(`This connection already has ${budget.limit} automatic chat identities. `
+              + "Each automatic name belongs to its own chat. Review names with list_relay_identities. "
+              + "Only if the person explicitly asks, free an unused automatic name with release_relay_identity and retry. "
+              + `They can also select a custom name or the original shared inbox ${JSON.stringify(oauth.access.agentName)} with use_relay_identity.`);
+          }
           const examples = context.claudeChat ? budget.names.slice(0, 10).join(", ") + (budget.names.length > 10 ? ", … (list_relay_identities shows all names)" : "") : names.join(", ");
           throw new RelayToolError(`This connection already has ${budget.limit} chat identities${context.claudeChat ? " in this name category" : ""}. Reuse one of them or free a name with release_relay_identity: ${examples}.${context.claudeChat ? ` To use the original inbox without another slot, select ${JSON.stringify(oauth.access.agentName)} with use_relay_identity.` : ""}`);
         }
