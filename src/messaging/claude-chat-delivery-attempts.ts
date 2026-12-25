@@ -133,6 +133,7 @@ export class ClaudeChatDeliveryAttempts {
         WHERE ${KEY} AND desktop_source_id=$9 AND attempt_id=$10
           AND state='dispatching' AND lease_expires_at>$12 RETURNING lease_expires_at`,
       [...receiptFields(scope), source, attemptId, randomUUID(), now, new Date(now.getTime() + 30_000)])).rows[0];
+      if (row) observeClaudeChat("deferred");
       return row ? new Date(row.lease_expires_at) : null;
     });
   }

@@ -68,35 +68,39 @@ CREATE INDEX claude_chat_routes_workspace_idx ON claude_chat_routes(workspace_id
 
 -- Persist invalidation even if a former value is later restored. Read-time
 -- checks alone could resurrect a route after reset -> reuse of the same name.
-CREATE FUNCTION invalidate_claude_chat_route() RETURNS trigger LANGUAGE plpgsql AS $$
+-- Bind all data relations to the trigger table namespace; the pinned path
+-- resolves builtins only and puts temporary relations last. No definer rights.
+CREATE FUNCTION invalidate_claude_chat_route() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
   IF TG_TABLE_NAME='mcp_chat_identities' THEN
     IF NEW.participant_id IS DISTINCT FROM OLD.participant_id THEN
-      DELETE FROM claude_chat_routes WHERE identity_id=OLD.id;
+      EXECUTE format('DELETE FROM %I.claude_chat_routes WHERE identity_id=$1',TG_TABLE_SCHEMA) USING OLD.id;
     END IF;
   ELSIF TG_TABLE_NAME='mcp_oauth_grants' THEN
     IF NEW.revoked_at IS DISTINCT FROM OLD.revoked_at OR NEW.scopes IS DISTINCT FROM OLD.scopes
       OR NEW.workspace_id IS DISTINCT FROM OLD.workspace_id OR NEW.user_id IS DISTINCT FROM OLD.user_id
       OR NEW.client_id IS DISTINCT FROM OLD.client_id THEN
-      DELETE FROM claude_chat_routes WHERE grant_id=OLD.id;
+      EXECUTE format('DELETE FROM %I.claude_chat_routes WHERE grant_id=$1',TG_TABLE_SCHEMA) USING OLD.id;
     END IF;
   ELSIF TG_TABLE_NAME='hosted_relay_participants' THEN
     IF NEW.chat_grant_id IS DISTINCT FROM OLD.chat_grant_id OR NEW.agent_remote_id IS DISTINCT FROM OLD.agent_remote_id
       OR NEW.relaycast_workspace_id IS DISTINCT FROM OLD.relaycast_workspace_id
       OR NEW.workspace_id IS DISTINCT FROM OLD.workspace_id OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
-      DELETE FROM claude_chat_routes WHERE participant_id=OLD.id;
+      EXECUTE format('DELETE FROM %I.claude_chat_routes WHERE participant_id=$1',TG_TABLE_SCHEMA) USING OLD.id;
     END IF;
   ELSIF TG_TABLE_NAME='workspaces' THEN
     IF NEW.relaycast_workspace_id IS DISTINCT FROM OLD.relaycast_workspace_id OR NEW.organization_id IS DISTINCT FROM OLD.organization_id THEN
-      DELETE FROM claude_chat_routes WHERE workspace_id=OLD.id;
+      EXECUTE format('DELETE FROM %I.claude_chat_routes WHERE workspace_id=$1',TG_TABLE_SCHEMA) USING OLD.id;
     END IF;
   ELSIF TG_TABLE_NAME='organization_memberships' THEN
     IF TG_OP='DELETE' THEN
-      DELETE FROM claude_chat_routes r USING workspaces w
-        WHERE r.workspace_id=w.id AND w.organization_id=OLD.organization_id AND r.user_id=OLD.user_id;
+      EXECUTE format('DELETE FROM %1$I.claude_chat_routes r USING %1$I.workspaces w
+        WHERE r.workspace_id=w.id AND w.organization_id=$1 AND r.user_id=$2',TG_TABLE_SCHEMA)
+        USING OLD.organization_id,OLD.user_id;
     ELSIF NEW.role IS DISTINCT FROM OLD.role OR NEW.organization_id IS DISTINCT FROM OLD.organization_id OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
-      DELETE FROM claude_chat_routes r USING workspaces w
-        WHERE r.workspace_id=w.id AND w.organization_id=OLD.organization_id AND r.user_id=OLD.user_id;
+      EXECUTE format('DELETE FROM %1$I.claude_chat_routes r USING %1$I.workspaces w
+        WHERE r.workspace_id=w.id AND w.organization_id=$1 AND r.user_id=$2',TG_TABLE_SCHEMA)
+        USING OLD.organization_id,OLD.user_id;
     END IF;
   END IF;
   RETURN NULL;
@@ -125,10 +129,10 @@ CREATE TABLE claude_chat_push_credentials (
 
 -- Every explicit unlink and trigger-driven invalidation clears the kept
 -- secret. The old stream still has to close/relinquish its opaque lease.
-CREATE FUNCTION clear_claude_chat_push_secret() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION clear_claude_chat_push_secret() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
-  UPDATE claude_chat_push_credentials SET credential_ciphertext=NULL,agent_credential_hash='',updated_at=now()
-    WHERE participant_id=OLD.participant_id;
+  EXECUTE format('UPDATE %I.claude_chat_push_credentials SET credential_ciphertext=NULL,agent_credential_hash=$1,updated_at=now()
+    WHERE participant_id=$2',TG_TABLE_SCHEMA) USING '',OLD.participant_id;
   RETURN NULL;
 END;
 $$;
