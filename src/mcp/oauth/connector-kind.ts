@@ -1,7 +1,7 @@
-// Which MCP client an OAuth grant belongs to, from its registered redirect
-// URIs. A leaf (no imports) so the request-auth path can classify a grant
-// without loading the connectors dashboard module.
+// Classify registered callbacks using only the leaf rollout policy, so the
+// request-auth path never loads the connector dashboard or relay service graph.
 
+import { claudeChatIdentitiesEnabled } from "../claude-chat-policy.js";
 export type ConnectorKind = "claude-chat" | "chatgpt" | "grok-bot" | "cursor-cloud" | "muse" | "slashy" | "mcp";
 
 /**
@@ -58,7 +58,7 @@ export function connectorKind(client: { clientName: string | null; redirectUris:
   const hosts = client.redirectUris.map(hostOf).filter((value) => value !== null);
   // Conservative for display and grants without a consumed-code record: one
   // provider callback beside an arbitrary callback does not verify the client.
-  if (client.redirectUris.length > 0 && client.redirectUris.every(isClaudeChatCallback)) return "claude-chat";
+  if (claudeChatIdentitiesEnabled() && client.redirectUris.length > 0 && client.redirectUris.every(isClaudeChatCallback)) return "claude-chat";
   if (hosts.some(({ host, path }) => under(host, "cursor.com") && path.startsWith("/agents/"))) return "cursor-cloud";
   if (hosts.some(({ host }) => under(host, "x.ai"))) return "grok-bot";
   if (hosts.some(({ host }) => under(host, "chatgpt.com") || under(host, "openai.com"))) return "chatgpt";

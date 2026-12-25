@@ -1,4 +1,5 @@
 import { parseSentDmDelivery, type SentDmDelivery, parseMessageDeliveries, type MessageDelivery } from "./delivery-status.js";
+export const HOSTED_INBOX_PAGE_SIZE = 100;
 
 export class RelaycastCallError extends Error {
   readonly code: string | null;
@@ -440,6 +441,7 @@ export function createRelaycastClient(input: {
     idempotencyKey?: string,
     allowNotFound = false,
     signal?: AbortSignal,
+    redirect?: RequestRedirect,
   ): Promise<unknown> {
     let response: Response;
     try {
@@ -453,6 +455,7 @@ export function createRelaycastClient(input: {
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
         ...(signal ? { signal } : {}),
+        ...(redirect ? { redirect } : {}),
       });
     } catch {
       throw new RelaycastCallError(0, "", true);
@@ -1047,9 +1050,16 @@ export function createRelaycastClient(input: {
       await labeled("heartbeat", () => call("POST", "/v1/agents/heartbeat", token, {}, undefined, false, signal));
     },
 
+    async mintDirectNodeCredential(token: string, agentId: string, signal?: AbortSignal) {
+      const data = record(await labeled("claude_push_node", () => call("POST", "/v1/agent/node-token", token, {}, undefined, false, signal, "error")));
+      const nodeId = text(data?.node_id), nodeName = text(data?.node_name), credential = text(data?.token);
+      if (nodeId !== `node_direct_${agentId}` || !nodeName || !credential || credential.length > 4096) throw new RelaycastCallError(502, "", true);
+      return { nodeId, nodeName, token: credential };
+    },
+
     /** Up to 100 unacknowledged deliveries for an agent token. */
     async readHostedInbox(token: string, signal?: AbortSignal, afterSeq?: number, wake?: WakeConversations): Promise<HostedDelivery[]> {
-      const query = afterSeq === undefined ? "limit=100" : `limit=100&after_seq=${afterSeq}`;
+      const query = afterSeq === undefined ? `limit=${HOSTED_INBOX_PAGE_SIZE}` : `limit=${HOSTED_INBOX_PAGE_SIZE}&after_seq=${afterSeq}`;
       const data = await labeled("read_inbox", () => call("GET", `/v1/deliveries?${query}`, token, undefined, undefined, false, signal));
       if (!Array.isArray(data)) throw new RelaycastCallError(200, "", true);
       return data.flatMap((item) => {

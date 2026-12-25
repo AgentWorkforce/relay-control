@@ -1,9 +1,14 @@
 import { ChatEvents } from "../src/mcp/chatgpt-events/service.js";
 import { McpOAuthAccessRefused } from "../src/mcp/oauth/admission.js";
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { before, after } from "node:test";
 import { MAX_CHAT_NAMES } from "../src/mcp/chatgpt-events/identities.js";
+import { MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES } from "../src/mcp/claude-chat-policy.js";
 import { fixture, DEFAULT_AGENT, KEYRING, ORIGIN } from "./chatgpt-events.fixture.js";
+
+const priorClaudeFlag = process.env.CLAUDE_CHAT_IDENTITIES_ENABLED;
+before(() => { process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = "true"; });
+after(() => { if (priorClaudeFlag === undefined) delete process.env.CLAUDE_CHAT_IDENTITIES_ENABLED; else process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = priorClaudeFlag; });
 
 test("ordinary Claude MCP separates chats, preserves reconnect identity, and never adopts a native sender", async t => {
   const f = await fixture(t, undefined, undefined, undefined, true, undefined, true);
@@ -30,6 +35,11 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
     assert.equal(out.payload.error, undefined, JSON.stringify(out.payload));
     return out.result;
   };
+  process.env.CLAUDE_CHAT_IDENTITIES_ENABLED="false";
+  const legacyBeforeRollout=await call("join_relay",{},"legacy-before-rollout");
+  assert.equal(legacyBeforeRollout.isError,undefined,JSON.stringify(legacyBeforeRollout));
+  assert.equal(legacyBeforeRollout.structuredContent.name,DEFAULT_AGENT);
+  process.env.CLAUDE_CHAT_IDENTITIES_ENABLED="true";
   for (let i = 0; i <= MAX_CHAT_NAMES; i++) {
     const read = await call("check_relay_inbox", {}, `read-only-chat-${i}`);
     assert.equal(read.isError, true);
@@ -38,16 +48,33 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   for (const tool of ["list_relay_tasks", "list_relay_spawn_targets"]) {
     assert.match(JSON.stringify(await call(tool, {}, "read-only-other-tools")), /Call join_relay first/);
   }
+  for (const [name,args] of [
+    ["release_relay_agent",{spawn_id:"00000000-0000-4000-8000-000000000001"}],
+    ["update_relay_task",{task_id:"00000000-0000-4000-8000-000000000001",revision:1,title:"Must not allocate"}],
+    ["unsubscribe_relay_channel",{channel:"unjoined-fixture"}],
+  ] as const) {
+    const result=await call(name,args,"unjoined-existing-mutation");
+    assert.equal(result.isError,true);
+    assert.match(JSON.stringify(result),/Call join_relay first/);
+  }
   assert.equal(Number((await f.database.query<{ count: string }>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1", [connector.grantId])).rows[0]!.count), 0,
     "reading more than the active name limit never consumes a slot");
   const first = await call("join_relay", { description: "Claude Chat custom objective" }, "chat-one");
   assert.equal(first.isError, undefined, JSON.stringify(first));
   const a = first.structuredContent;
   assert.match(a.name, /^claude-chat-[a-f0-9]{16}$/);
+  assert.equal((await call("use_relay_identity", { name: a.name }, "chat-one")).isError, undefined);
   assert.equal(f.world.agents.get(a.name)?.metadata.objective, "Claude Chat custom objective");
   assert.equal((await call("relay_status", {}, "chat-one", "new-transport")).structuredContent.name, a.name);
   const b = (await call("join_relay", {}, "chat-two")).structuredContent;
   assert.notEqual(a.name, b.name);
+  const rowsBeforeRollback=Number((await f.database.query<{count:string}>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1",[connector.grantId])).rows[0]!.count);
+  process.env.CLAUDE_CHAT_IDENTITIES_ENABLED="false";
+  try{
+    assert.equal((await call("relay_status",{},"chat-one")).structuredContent.name,DEFAULT_AGENT);
+    assert.equal((await call("check_relay_inbox",{},"unjoined-legacy-chat")).isError,undefined);
+    assert.equal(Number((await f.database.query<{count:string}>("SELECT count(*) FROM mcp_chat_identities WHERE grant_id=$1",[connector.grantId])).rows[0]!.count),rowsBeforeRollback);
+  }finally{process.env.CLAUDE_CHAT_IDENTITIES_ENABLED="true";}
   assert.equal((await call("join_relay", {}, "chat-one")).structuredContent.name, a.name);
   const sharedBeforeLeave = f.world.agents.get(DEFAULT_AGENT)?.id;
   assert.equal((await call("leave_relay", {}, "never-joined-leave")).structuredContent.connector_agent_unchanged, true);
@@ -175,26 +202,61 @@ test("ordinary Claude MCP separates chats, preserves reconnect identity, and nev
   assert.equal(afterReleaseSend.isError, undefined, JSON.stringify(afterReleaseSend));
   assert.equal((await call("join_relay", {}, "chat-one")).structuredContent.name, DEFAULT_AGENT);
   assert.ok([...f.world.messages.values()].some(message => message.text === "release keeps original inbox" && message.agent_name === DEFAULT_AGENT));
-  const countNames = async () => Number((await f.database.query<{ count: string }>("SELECT count(DISTINCT p.agent_name) FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id=i.participant_id AND p.chat_grant_id=i.grant_id WHERE i.grant_id=$1", [connector.grantId])).rows[0]!.count);
-  let freeName = "";
-  for (let i = await countNames(); i < MAX_CHAT_NAMES; i++) {
-    const joined = await call("join_relay", {}, `cap-${i}`);
-    assert.equal(joined.isError, undefined, JSON.stringify(joined));
-    freeName ||= joined.structuredContent.name;
-  }
+  const countNames = async () => Number((await f.database.query<{ count: string }>("SELECT count(DISTINCT p.agent_name) FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id=i.participant_id AND p.chat_grant_id=i.grant_id WHERE i.grant_id=$1 AND p.agent_name ~ '^claude-chat-[0-9a-f]{16}$'", [connector.grantId])).rows[0]!.count);
+  const beforeReserved = await countNames();
+  const reserved = await call("use_relay_identity", { name: "claude-chat-0000000000000001" }, "reserved-pattern-attempt");
+  assert.equal(reserved.isError, true);
+  assert.match(reserved.content[0].text, /reserved for automatic/);
+  assert.equal(await countNames(), beforeReserved);
+  const template=(await f.database.query<{ value: Record<string, unknown> }>("SELECT to_jsonb(p) AS value FROM hosted_relay_participants p WHERE p.chat_grant_id=$1 AND p.agent_name ~ '^claude-chat-[0-9a-f]{16}$' LIMIT 1",[connector.grantId])).rows[0]!.value;
+  let seeded=0;
+  const fillTo=async(target:number)=>{
+    const missing=target-await countNames();if(missing<=0)return;
+    const from=seeded+1;seeded+=missing;
+    await f.database.query(`WITH seeded AS (
+      INSERT INTO hosted_relay_participants SELECT (jsonb_populate_record(NULL::hosted_relay_participants,
+        $1::jsonb || jsonb_build_object('id',gen_random_uuid(),'agent_name','claude-chat-'||lpad(to_hex(n),16,'0'),'agent_remote_id','quota-fixture-'||n))).*
+        FROM generate_series($2::int,$3::int) AS n RETURNING id
+      ) INSERT INTO mcp_chat_identities(id,grant_id,session_hash,participant_id,created_at,last_seen_at)
+        SELECT gen_random_uuid(),$4,'quota-fixture-'||id,id,now(),now() FROM seeded`,[JSON.stringify(template),from,seeded,connector.grantId]);
+  };
+  await fillTo(MAX_CHAT_NAMES);
+  const beyondOldCap=await call("join_relay",{},"after-100-automatic-chats");
+  assert.equal(beyondOldCap.isError,undefined,JSON.stringify(beyondOldCap));
+  const freeName=beyondOldCap.structuredContent.name;
+  assert.equal(await countNames(),MAX_CHAT_NAMES+1);
+  await fillTo(MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES);
   const sentBeforeCap = f.world.messages.size;
   for (const tool of ["join_relay", "send_relay_message"]) {
     const capped = await call(tool, tool === "send_relay_message" ? { to: b.name, text: "overflow must not send" } : {}, "cap-overflow");
     assert.equal(capped.isError, true);
-    assert.match(capped.content[0].text, /chat identities.*release_relay_identity/);
+    const message = capped.content[0].text;
+    assert.match(message, /1000 automatic chat identities/);
+    assert.match(message, /list_relay_identities.*release_relay_identity/);
+    assert.match(message, /use_relay_identity/);
+    assert.ok(message.includes(JSON.stringify(DEFAULT_AGENT)));
+    assert.doesNotMatch(message, /reuse one|claude-chat-[0-9a-f]{16}/i);
   }
-  assert.equal(await countNames(), MAX_CHAT_NAMES);
+  assert.equal(await countNames(), MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES);
   assert.equal(f.world.messages.size, sentBeforeCap);
+  const otherChat = await call("use_relay_identity", { name: freeName }, "cap-overflow");
+  assert.match(otherChat.content[0].text, /reserved for automatic/);
+  const original = await call("use_relay_identity", { name: DEFAULT_AGENT }, "cap-original");
+  assert.equal(original.structuredContent.agent, DEFAULT_AGENT);
+  const named = await call("use_relay_identity", { name: "cap-named-chat" }, "cap-named");
+  assert.equal(named.structuredContent.agent, "cap-named-chat");
+  assert.equal(await countNames(), MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES);
   assert.equal((await call("release_relay_identity", { name: freeName }, "cap-manager")).isError, undefined);
   const afterRelease = await call("join_relay", {}, "cap-overflow");
   assert.equal(afterRelease.isError, undefined, JSON.stringify(afterRelease));
   assert.notEqual(afterRelease.structuredContent.name, DEFAULT_AGENT);
-  assert.equal(await countNames(), MAX_CHAT_NAMES);
+  assert.equal(await countNames(), MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES);
+  const maxName = "c".repeat(64);
+  const allowed = await call("use_relay_identity", { name: maxName }, "chat-limit");
+  assert.equal(allowed.structuredContent.agent, maxName);
+  const tooLong = await call("use_relay_identity", { name: maxName + "x" }, "chat-limit");
+  assert.equal(tooLong.isError, true);
+  assert.equal((await call("relay_status", {}, "chat-limit")).structuredContent.name, maxName);
   const longDefault = "claude-" + "x".repeat(90);
   await f.database.query("UPDATE mcp_oauth_grants SET agent_name=$2, agent_remote_id=NULL WHERE id=$1", [connector.grantId, longDefault]);
   const reset = await call("use_relay_identity", { name: longDefault }, "chat-two");

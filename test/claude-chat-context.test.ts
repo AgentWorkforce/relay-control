@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { before, after } from "node:test";
 import { admissionConnectorKind, connectorKind } from "../src/mcp/oauth/connector-kind.js";
 import { chatSessionHash } from "../src/mcp/chatgpt-events/protocol.js";
+
+const priorClaudeFlag = process.env.CLAUDE_CHAT_IDENTITIES_ENABLED;
+before(() => { process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = "true"; });
+after(() => { if (priorClaudeFlag === undefined) delete process.env.CLAUDE_CHAT_IDENTITIES_ENABLED; else process.env.CLAUDE_CHAT_IDENTITIES_ENABLED = priorClaudeFlag; });
 
 const callback = "https://claude.ai/api/mcp/auth_callback";
 const params = { _meta: { "com.anthropic/session": "claude-session-fixture" } };
@@ -49,4 +53,14 @@ test("Claude classification follows actual OAuth code delivery and refuses mixed
   for (const uri of ["http://claude.ai/cb", "https://claude.ai.evil.test/cb", "https://evilclaude.ai/cb", "https://claude.ai:8443/cb", "https://user@claude.ai/cb", "https://api.anthropic.com/cb", "claude://claude.ai/cb", "bad"]) {
     assert.equal(admissionConnectorKind({ clientName: "Claude Chat", redirectUris: [uri] }), "mcp");
   }
+});
+
+test("Claude actor selection rejects a new 65-character name before allocation", async () => {
+  const { selectClaudeChatIdentity } = await import("../src/mcp/claude-chat.js");
+  const context = {
+    oauth: { access: { agentName: "original" } },
+    workspace: { relaycastWorkspaceId: "workspace" },
+    claudeChat: { sessionHash: "chat", service: { resolveSession: async () => null } },
+  } as unknown as import("../src/mcp/context.js").McpContext;
+  await assert.rejects(selectClaudeChatIdentity(context, "n".repeat(65)), /at most 64 characters/);
 });
