@@ -76,15 +76,28 @@ export async function verifyDeliveryAttempts(t: test.TestContext, postgresUrl?: 
   const boundedClaim=(await restarted.claim(bounded,"desktop","bounded-ack"))!;
   await restarted.begin(bounded,"desktop",boundedClaim.attemptId);
   await restarted.settle(bounded,"desktop",boundedClaim.attemptId,"delivered");
-  for(const [prior,seconds] of [[0,30],[1,60],[7,3600],[10,3600]]){
-    await f.database.query("UPDATE claude_chat_delivery_attempts SET ack_attempts=$1,next_ack_at=clock_timestamp()-interval '1 second' WHERE message_id=$2",[prior,bounded.messageId]);
-    assert.equal((await restarted.pendingAcknowledgements(bounded)).length,1);
-    const delay=Number((await f.database.query<{seconds:string}>("SELECT extract(epoch FROM next_ack_at-clock_timestamp()) AS seconds FROM claude_chat_delivery_attempts WHERE message_id=$1",[bounded.messageId])).rows[0]!.seconds);
-    assert.ok(delay>seconds!-2 && delay<=seconds!);
+  // Advance only the clock condition so the real reservation count drives backoff.
+  const makeDue = () => f.database.query(
+    "UPDATE claude_chat_delivery_attempts SET next_ack_at=clock_timestamp()-interval '1 second' WHERE message_id=$1",
+    [bounded.messageId]);
+  for (let attempt = 1; attempt <= 12; attempt++) {
+    await makeDue();
+    const rows = await restarted.pendingAcknowledgements(bounded);
+    assert.deepEqual(rows.map(row => row.message_id), [bounded.messageId]);
+    const row = (await f.database.query<{ count: number; stopped: boolean; seconds: string | null }>(
+      `SELECT ack_attempts AS count, next_ack_at='infinity'::timestamptz AS stopped,
+        CASE WHEN isfinite(next_ack_at) THEN extract(epoch FROM next_ack_at-clock_timestamp()) END AS seconds
+       FROM claude_chat_delivery_attempts WHERE message_id=$1`, [bounded.messageId])).rows[0]!;
+    assert.equal(row.count, attempt);
+    assert.equal(row.stopped, attempt === 12, "only the last reservation sets infinity");
+    if (attempt < 12) {
+      const expected = Math.min(3600, 30 * 2 ** (attempt - 1));
+      assert.ok(Number(row.seconds) > expected - 2 && Number(row.seconds) <= expected);
+    }
   }
-  await f.database.query("UPDATE claude_chat_delivery_attempts SET ack_attempts=11,next_ack_at=clock_timestamp()-interval '1 second' WHERE message_id=$1",[bounded.messageId]);
-  assert.equal((await restarted.pendingAcknowledgements(bounded)).length,1);
-  assert.deepEqual(await restarted.pendingAcknowledgements(bounded),[]);
+  // Exercise the count guard independently of the infinity timestamp.
+  await makeDue();
+  assert.deepEqual(await restarted.pendingAcknowledgements(bounded), [], "no thirteenth automatic ACK");
   const summary=await restarted.acknowledgementSummary(bounded);
   assert.ok(summary.pending>=1);assert.ok(summary.retry_exhausted>=1);
   assert.equal((await restarted.acknowledgement(bounded))?.outcome,"pending");
