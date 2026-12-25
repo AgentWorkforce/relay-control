@@ -7,6 +7,57 @@ import { openDirectWake } from "../src/messaging/claude-chat-direct-wake.js";
 import { listen, close } from "./support/harness.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
 
+async function heartbeatFixture(reply=true){
+  const sent:Record<string,unknown>[]=[];let message:(text:unknown)=>void=()=>{},closed=false;
+  let ready!:()=>void;const registration=new Promise<void>(resolve=>{ready=resolve;});
+  const receive=(frame:Record<string,unknown>)=>message(JSON.stringify(frame));
+  const node={nodeId:"node_direct_fixture",nodeName:"direct",token:"nt_fixture"};
+  const opening=openDirectWake({node,agentId:"fixture",instanceId:"fixture",socket:async()=>({
+    send(text){const frame=JSON.parse(text);sent.push(frame);
+      if(frame.type==="node.register")ready();
+      if(frame.type==="node.heartbeat"&&reply)receive({v:1,type:"reply",id:frame.id,ok:true,data:{agent_presence:true,agent_id:"fixture"}});
+    },close(){closed=true;},onMessage(callback){message=callback;},onClose(){},onError(){},
+  })});
+  await registration;receive({type:"reply",id:`register-${node.nodeId}`,ok:true});
+  return {source:await opening,sent,receive,closed:()=>closed};
+}
+
+test("correlated bound-agent heartbeat replies maintain an idle socket without HTTP reads",async t=>{
+  t.mock.timers.enable({apis:["setInterval","setTimeout"]});
+  const fetch=t.mock.method(globalThis,"fetch",async()=>{throw new Error("No idle HTTP requests allowed");});
+  const f=await heartbeatFixture();t.after(()=>f.source.close());
+  t.mock.timers.tick(60_000);
+  const beats=f.sent.filter(frame=>frame.type==="node.heartbeat");
+  assert.equal(beats.length,4);assert.equal(new Set(beats.map(frame=>frame.id)).size,4);
+  assert.equal(f.closed(),false);assert.equal(fetch.mock.callCount(),0);
+});
+
+test("a silent upstream closes after its outstanding beat deadline",{timeout:10_000},async t=>{
+  t.mock.timers.enable({apis:["setInterval","setTimeout"]});
+  const f=await heartbeatFixture(false);t.after(()=>f.source.close());
+  const ended=assert.rejects(f.source.events[Symbol.asyncIterator]().next(),/heartbeat timed out/);
+  t.mock.timers.tick(15_000);t.mock.timers.tick(30_000);await ended;
+  assert.equal(f.closed(),true);assert.equal(f.sent.filter(frame=>frame.type==="node.heartbeat").length,1);
+});
+
+test("heartbeat replies require exact version, success and bound agent; stale replies do not extend liveness",async t=>{
+  t.mock.timers.enable({apis:["setInterval","setTimeout"]});
+  for(const patch of [{v:2},{type:"error"},{ok:false},{data:{agent_presence:false,agent_id:"fixture"}},{data:{agent_presence:true,agent_id:"foreign"}}]){
+    const f=await heartbeatFixture(false);
+    const ended=assert.rejects(f.source.events[Symbol.asyncIterator]().next());
+    t.mock.timers.tick(15_000);
+    f.receive({v:1,type:"reply",id:f.sent.at(-1)!.id,ok:true,data:{agent_presence:true,agent_id:"fixture"},...patch});
+    await ended;assert.equal(f.closed(),true);
+  }
+  const f=await heartbeatFixture(false);t.after(()=>f.source.close());
+  const ended=assert.rejects(f.source.events[Symbol.asyncIterator]().next(),/heartbeat timed out/);
+  t.mock.timers.tick(15_000);const first=f.sent.at(-1)!;
+  const reply={v:1,type:"reply",id:first.id,ok:true,data:{agent_presence:true,agent_id:"fixture"}};
+  f.receive(reply);t.mock.timers.tick(15_000);assert.notEqual(f.sent.at(-1)!.id,first.id);
+  f.receive(reply);f.receive({...reply,id:"unrelated"});t.mock.timers.tick(30_000);
+  await ended;assert.equal(f.closed(),true);
+});
+
 test("native socket error events reject with Error during registration and after ready",async()=>{
   for(const registered of [false,true]){
     let message:(text:unknown)=>void=()=>{},failed:()=>void=()=>{},closed=false;

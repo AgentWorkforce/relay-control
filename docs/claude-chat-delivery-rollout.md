@@ -1,15 +1,24 @@
 # Claude Chat delivery rollout notes
 
-## Upstream liveness hold
+## Upstream liveness contract
 
-Canonical Relaycast node heartbeats do not currently return a positive reply.
-SSE keepalives prove downstream reader progress, not upstream liveness. A
-half-open upstream can remain dark until the ten-minute stream lifetime;
-the sixty-second lease-expiry bound applies only after a detected disconnect.
-Positive node-level ping/pong or an equivalent confirmed contract, with a
-silent-socket regression, remains a pre-enablement gate. Closing every quiet
-socket would reconnect healthy idle streams and trigger periodic catch-up
-reads, so it is not a polling-free fix.
+Each node heartbeat carries a fresh ID. At most one is outstanding and must
+receive a matching `v:1,type:reply,ok:true` with
+`data:{agent_presence:true,agent_id:<bound recipient>}` within thirty seconds.
+Stale/unrelated frames and SSE keepalives cannot extend that deadline. Silence
+closes the source and SSE stream, releases the lease and allows reconnection;
+no idle heartbeat reads an inbox. The first beat is sent at fifteen seconds,
+so initial silence is detected within forty-five seconds, subject to runtime
+scheduling.
+
+The positive bound-agent reply exists in Relaycast engine v15.0.0 at
+`a70d4d68014ba4d37d21d370ee5ebc67b96a49d7`, `engine/node.ts` and
+`conformance/nodePresence.test.ts`; the owning lane also identifies gateway
+`57b17b18` coalesced replies. Verify the actual target's support before enabling
+the feature. An older/no-reply target times out; source evidence is not proof
+of a deployed revision. This is socket round-trip evidence, not database
+authorization or a delivery ACK. Existing authorization and receipt checks stay
+in force; there is no generic ping or polling fallback.
 
 ## Dormant identity switch
 

@@ -6,20 +6,23 @@ export type DirectSocket = {
   onClose(callback: () => void): void; onError(callback: () => void): void;
 };
 export class DirectWakeCredentialRefused extends Error { constructor(){super("Claude Chat push unavailable");} }
+export class DirectWakeHeartbeatTimeout extends Error { override name="TimeoutError"; constructor(){super("Claude Chat push heartbeat timed out");} }
 export type DirectWake = { events: AsyncIterable<void>; close(): void };
 /** Delivery notifications only: no delivery.ack, action, registration or message send. */
 export async function openDirectWake(input: { node: DirectNodeCredential; agentId: string; instanceId: string;
-  socket(): Promise<DirectSocket>; heartbeatMs?: number; handshakeMs?: number }): Promise<DirectWake> {
+  socket(): Promise<DirectSocket>; heartbeatMs?: number; handshakeMs?: number; heartbeatTimeoutMs?: number }): Promise<DirectWake> {
   const socket = await input.socket();
   let closed=false, dirty=false, wake: (()=>void)|null=null, failure: Error|null=null;
   let heartbeat: ReturnType<typeof setInterval>|undefined;
+  let heartbeatDeadline: ReturnType<typeof setTimeout>|undefined;
+  let pendingHeartbeat:string|null=null, heartbeatSequence=0;
   const readyId=`register-${input.node.nodeId}`;
   let accepted!:()=>void, rejected!:(error:Error)=>void;
   const ready=new Promise<void>((resolve,reject)=>{accepted=resolve;rejected=reject;});
   // A synchronous register send failure can close before `await ready` runs.
   void ready.catch(()=>{});
   const notify=()=>{wake?.();wake=null;};
-  const close=()=>{if(closed)return;closed=true;if(heartbeat)clearInterval(heartbeat);socket.close();notify();};
+  const close=()=>{if(closed)return;closed=true;if(heartbeat)clearInterval(heartbeat);if(heartbeatDeadline)clearTimeout(heartbeatDeadline);socket.close();notify();};
   const fail=(reason:Error=new Error("Claude Chat push unavailable"))=>{failure=reason;rejected(failure);close();};
   const timeout=setTimeout(fail,input.handshakeMs??10_000);
   socket.onClose(()=>{rejected(new Error("Claude Chat push closed"));close();});
@@ -31,6 +34,12 @@ export async function openDirectWake(input: { node: DirectNodeCredential; agentI
     let value:Record<string,unknown>;
     try{value=JSON.parse(raw);}catch{fail();return;}
     if(!value||typeof value!=="object"||Array.isArray(value)){fail();return;}
+    if(pendingHeartbeat!==null&&value.id===pendingHeartbeat){
+      const data=value.data&&typeof value.data==="object"&&!Array.isArray(value.data)?value.data as Record<string,unknown>:{};
+      if(value.v!==1||value.type!=="reply"||value.ok!==true||data.agent_presence!==true||data.agent_id!==input.agentId){fail();return;}
+      if(heartbeatDeadline)clearTimeout(heartbeatDeadline);
+      heartbeatDeadline=undefined;pendingHeartbeat=null;return;
+    }
     if(value.id===readyId&&(value.type==="reply"||value.type==="error")){
       if(value.ok!==true){
         const detail=value.error && typeof value.error==="object" ? value.error as Record<string,unknown> : {};
@@ -51,8 +60,13 @@ export async function openDirectWake(input: { node: DirectNodeCredential; agentI
       provider:{name:"default",instance_id:input.instanceId}}));
     await ready;
     heartbeat=setInterval(()=>{
-      if(closed)return;
-      try{socket.send(JSON.stringify({v:1,type:"node.heartbeat",node_id:input.node.nodeId,active_agents:1,handlers_live:false,load:null}));}catch{fail();}
+      if(closed||pendingHeartbeat!==null)return;
+      const id=`heartbeat-${input.instanceId}-${++heartbeatSequence}`;
+      pendingHeartbeat=id;
+      // Only this connection's correlated bound-agent reply proves a round trip.
+      // Neither downstream pulls nor unrelated frames extend this deadline.
+      heartbeatDeadline=setTimeout(()=>fail(new DirectWakeHeartbeatTimeout()),input.heartbeatTimeoutMs??30_000);
+      try{socket.send(JSON.stringify({v:1,id,type:"node.heartbeat",node_id:input.node.nodeId,active_agents:1,handlers_live:false,load:null}));}catch{fail();}
     },input.heartbeatMs??15_000);
   } catch(error){close();throw error;} finally {clearTimeout(timeout);}
   return {close,events:{[Symbol.asyncIterator](){return {
