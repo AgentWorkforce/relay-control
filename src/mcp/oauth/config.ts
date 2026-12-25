@@ -84,6 +84,7 @@ export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|u
   if (flag(env, "SELFHOST_SHEPHERD_EVENT_TRIAGE", false) && stagingCiIntake) {
     for (const b of shepherds ?? []) if (b.workspaceId === stagingCiIntake) {
       b.stagingEventTriageWorkspace = stagingCiIntake;
+      if (flag(env, "SELFHOST_SHEPHERD_REPLY_REMINDER", false)) b.stagingReplyReminder = true;
       if (flag(env, "SELFHOST_SHEPHERD_WAKE_EVIDENCE", false)) b.stagingWakeEvidence = true;
     }
   }

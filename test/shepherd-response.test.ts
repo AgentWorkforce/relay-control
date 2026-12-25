@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { rotatingWakeFixture, eventEnvelope } from "./chatgpt-events.fixture.js";
+import { loadMcpOAuthConfig } from "../src/mcp/oauth/config.js";
 import { parseShepherds } from "../src/shepherd/bindings.js";
 
 test("read without reply is visible at 90s, alerts once and never resends", async t => {
@@ -94,6 +95,7 @@ test("revoked reply consent prevents both ledger disclosure and reply alarms", a
   const event=await f.get(alias,"pool");
   assert.equal(event.ledgerSummary,undefined);
   assert.equal(event.replyMode,"notes-only");
+  assert.equal(event.replyRoute,undefined);
   assert.equal((await f.database.query("SELECT 1 FROM shepherd_reply_watch")).rows.length,0);
 });
 
@@ -170,10 +172,10 @@ test("a PR burst cannot consume the DM retry slot or create new proofs", async t
   await f.worker.deliver();
   const originals = f.activity().map(c => c.eventId);
   assert.equal(originals.length, 9);
-  f.advance(29_000); // deliver advances another second
+  f.advance(59_000); // deliver advances another second
   const dm = await f.deliver("urgent");
   const sent = f.callbacks.length;
-  f.advance(89_999);
+  f.advance(59_999);
   await f.worker.recoverUnreadWakes();
   assert.equal(f.callbacks.length, sent);
   f.advance(1);
@@ -192,7 +194,7 @@ test("a PR burst cannot consume the DM retry slot or create new proofs", async t
 test("the running pump recovers a missed first DM before the next minute sweep", async t => {
   const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
   const { alias } = await f.deliver("missed");
-  f.advance(75_000);
+  f.advance(45_000);
   await f.worker.deliver();
   assert.equal(f.callbacks.length, 1);
   f.advance(15_000);
@@ -240,4 +242,153 @@ test("a failed diagnostic waits a minute without delaying unread DM recovery", a
   f.advance(30_000);
   await assert.rejects(f.worker.deliver(), /diagnostic unavailable/);
   assert.equal(scans, 2);
+});
+
+async function reminderFixture(t: test.TestContext) {
+  const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL, "gpt-repo-relay-control-shepherd");
+  const raw = JSON.stringify([{...f.binding, repo:"AgentWorkforce/relay-control",repoId:"1450141592",workflow:"pulls"}]);
+  const config = (environment: string, enabled?: string) => loadMcpOAuthConfig({
+    SELFHOST_ENVIRONMENT: environment, SELFHOST_MCP_EVENTS: "on", SELFHOST_SHEPHERD_EVENT_TRIAGE: "on",
+    SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE: f.binding.workspaceId, SELFHOST_REPO_SHEPHERDS: raw,
+    SELFHOST_SHEPHERD_REPLY_REMINDER: enabled,
+  }, () => undefined).shepherds![0]!;
+  assert.equal(config("production","on").stagingReplyReminder,undefined);
+  assert.equal(config("staging").stagingReplyReminder,undefined);
+  Object.assign(f.binding, config("staging","on"));
+  return f;
+}
+
+test("an opted-in observer can resume one missed reply only in its original session", async t => {
+  const f = await reminderFixture(t);
+  const {alias,reply} = await f.deliver("private reply fixture");
+  const first = await f.get(alias,"pool");
+  f.advance(44_999);
+  await f.worker.recoverUnreadWakes(false);
+  assert.equal(f.callbacks.length,1);
+  f.advance(1);
+  await Promise.all([f.worker.recoverUnreadWakes(false),f.worker.recoverUnreadWakes(false)]);
+  assert.equal(f.callbacks.length,2);
+  const callback = f.callbacks[1]!;
+  assert.equal(callback.eventId,alias);
+  assert.match(JSON.stringify(callback.data),/Previously read DM/);
+  assert.doesNotMatch(JSON.stringify(callback.data),/private reply fixture/);
+  await f.deny("other","get_event",{eventId:alias});
+  const resumed = await f.get(alias,"pool");
+  assert.equal(resumed.eventId,first.eventId);
+  assert.deepEqual(resumed.replyRoute,first.replyRoute);
+  const args = {...resumed.replyRoute,text:reply.text};
+  assert.deepEqual(args,{...reply,automatic_event_id:resumed.eventId});
+  await f.tool("send_relay_message",args,"pool");
+  await f.deny("pool","send_relay_message",args);
+  const timing = (await f.tool("shepherd_status", {}, "work")).wakeHealth.subscriptions[0].timingMs;
+  assert.equal(timing.sendToRead.samples,1);
+  assert.equal(timing.readToReservation.samples,0);
+  f.advance(60_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length,2);
+});
+
+test("reminders never follow a reservation, revoked consent, or an unread recovery", async t => {
+  const f = await reminderFixture(t);
+  const a = await f.deliver("reserved");
+  await f.get(a.alias,"pool");
+  await f.database.query("UPDATE mcp_chat_events SET wake_reply_reserved_at=$2 WHERE id=$1",[a.canonical,f.clock()]);
+  const b = await f.deliver("late read");
+  f.advance(60_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length,3);
+  assert.equal(f.callbacks[2]!.eventId,b.alias);
+  await f.get(b.alias,"pool");
+  f.advance(46_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length,3);
+  const c = await f.deliver("withdrawn");
+  await f.get(c.alias,"pool");
+  await f.consent(false);
+  f.advance(46_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length,4);
+});
+
+test("a full page of no-longer-trusted senders cannot consume the eligible reminder budget", async t => {
+  const f = await reminderFixture(t);
+  const roots = [];
+  for (let n = 0; n < 36; n++) {
+    const dm = await f.deliver("pending " + n);
+    await f.get(dm.alias, "pool");
+    roots.push(dm);
+  }
+  // Simulate the first 30 watches now pointing at senders without membership.
+  for (const dm of roots.slice(0,30)) {
+    await f.database.query(`UPDATE mcp_chat_events SET payload=jsonb_set(payload,
+      '{data,senderAgentId}', '"former-member"'::jsonb) WHERE id=$1`,[dm.canonical]);
+  }
+  f.advance(45_000);
+  await f.worker.recoverUnreadWakes(false);
+  assert.equal(f.callbacks.length,41);
+  const valid = roots.slice(30).map(dm => dm.alias);
+  assert.ok(f.callbacks.slice(36).every(c => valid.includes(c.eventId)));
+  await f.worker.recoverUnreadWakes(false);
+  assert.deepEqual(f.callbacks.slice(36).map(c => c.eventId).sort(),valid.sort());
+});
+
+test("reminders require a current audience and an active reply watch", async t => {
+  const f = await reminderFixture(t);
+  // A pre-triage proof remains readable after opt-in but cannot prompt a reminder.
+  delete f.binding.stagingEventTriageWorkspace;
+  const legacy = await f.deliver("before opt-in");
+  await f.get(legacy.alias, "pool");
+  f.binding.stagingEventTriageWorkspace = f.binding.workspaceId;
+  const unwatched = await f.deliver("watch removed");
+  await f.get(unwatched.alias, "pool");
+  const current = await f.deliver("current");
+  await f.get(current.alias, "pool");
+  const watches = await f.database.query("SELECT event_id FROM shepherd_reply_watch");
+  assert.deepEqual(watches.rows.map(row => row.event_id).sort(),
+    [legacy.canonical, unwatched.canonical, current.canonical].sort());
+  await f.database.query("DELETE FROM shepherd_reply_watch WHERE event_id=$1", [unwatched.canonical]);
+  f.advance(46_000);
+  await f.worker.recoverUnreadWakes(false);
+  assert.deepEqual(f.callbacks.slice(3).map(c => c.eventId), [current.alias]);
+});
+
+test("narrowing consent to own agents before reservation suppresses a workspace reminder", async t => {
+  const f = await reminderFixture(t);
+  const dm = await f.deliver("workspace sender");
+  await f.get(dm.alias, "pool");
+  const query = f.database.query.bind(f.database);
+  await query(`INSERT INTO person_identities (id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
+    SELECT gen_random_uuid(),id,$2,relaycast_workspace_id,'member','member-id','unused'
+    FROM workspaces WHERE id=$1`, [f.binding.workspaceId, f.binding.userId]);
+  await query(`UPDATE mcp_chat_events SET payload=jsonb_set(payload,
+    '{data,senderAgentId}', '"member-id"'::jsonb) WHERE id=$1`, [dm.canonical]);
+  let narrowed = false;
+  t.mock.method(f.database, "query", async (sql: string, params: unknown[] = []) => {
+    if (!narrowed && sql.includes("UPDATE shepherd_wake_claims claim SET recovery_attempted_at")) {
+      narrowed = true;
+      await query("UPDATE mcp_chat_reply_preferences SET workspace_senders=false WHERE participant_id=$1",
+        [f.binding.participantId]);
+    }
+    return query(sql, params);
+  });
+  f.advance(46_000);
+  await f.worker.recoverUnreadWakes(false);
+  assert.equal(narrowed, true);
+  assert.equal(f.callbacks.length, 1);
+  await f.consent(true);
+  await f.worker.recoverUnreadWakes(false);
+  assert.equal(f.callbacks.length, 2);
+  assert.equal(f.callbacks[1]!.eventId, dm.alias);
+});
+
+test("own consent still permits a reminder for a verified owned agent", async t => {
+  const f = await reminderFixture(t);
+  await f.tool("answer_reply_question", {
+    inboxId: f.binding.participantId, reply: true, audience: "own",
+  }, "work");
+  const dm = await f.deliver("own agent");
+  await f.get(dm.alias, "pool");
+  f.advance(45_000);
+  await f.worker.recoverUnreadWakes(false);
+  assert.deepEqual(f.callbacks.map(c => c.eventId), [dm.alias, dm.alias]);
 });

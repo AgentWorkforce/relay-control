@@ -148,7 +148,9 @@ not poll GitHub, contact agents or update tasks.
   cannot be attributed to one subscription. Each gets a read count and
   a `sharedReadTimes` count, and that timestamp is excluded from `lastReadAt`.
   Each active group reports `timingMs` for accepted first attempts without
-  recovery. Each stage has its own sample count and discrete p50 and p95
+  recovery before the measured stage ends. A reminder after a read preserves
+  the dispatch and read measurements but excludes the subsequent reply.
+  Each stage has its own sample count and discrete p50 and p95
   in milliseconds. Null percentiles mean no eligible observations.
   `journalToSend` measures journal creation to callback send start.
   After a subscription handoff, a queued message retains its original
@@ -487,6 +489,8 @@ Check read progress separately and compare callback counts with retained
 journal entries before attributing any reduction to the filter.
 
 ## Diagnosing slow or missing observer answers
+
+For an eligible trusted root DM, authenticated `get_event` returns `replyRoute`. Copy those four fields into `send_relay_message` and add only `text` when a reply is appropriate. The callback token and journal ID are invalid for this send. Never retry a refused or uncertain send manually. See [wake recovery](work-wake-recovery.md) for the optional staging reminder and its session restrictions.
 
 A delivery ACK confirms inbox consumption. Use the one-hour `shepherd_status`
 wake health for the active pin to separate dispatch, authenticated read and
