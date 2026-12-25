@@ -186,7 +186,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     const parsed = cursor.safeParse(params.has("after_seq") ? Number(params.get("after_seq")) : 0);
     if (!parsed.success || params.getAll("after_seq").length > 1) throw new MessagingHttpError(400, "invalid_request", "Invalid Claude inbox cursor.");
     const routeScope = claudeRouteScope(route, "1");
-    const after = Math.max(parsed.data, await inboxPages.cursor(routeScope));
+    const after = parsed.data;
     const current = await pending(after);
     let page;
     try { page = await inboxPages.page(routeScope, after, current.messages.map(item => ({ ...item, seq: item.seq ?? NaN }))); }
@@ -240,7 +240,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     deps.json(response, 200, { claim: null, existing_state: previous.state, retry_at: null }, true);
     return true;
   }
-  const inbox = await pending(Math.max(input.after_seq ?? 0, await inboxPages.cursor(scope)));
+  const inbox = await pending(input.after_seq ?? 0);
   const delivery = inbox.messages.find(item => item.message_id === messageId);
   if (!delivery) throw new MessagingHttpError(409, "claude_delivery_not_pending", "This message is no longer pending for this Claude identity.");
   if (action === "claim") {

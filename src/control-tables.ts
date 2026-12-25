@@ -27,7 +27,6 @@ export const CONTROL_TABLES: readonly string[] = [
   "cli_credential_refs",
   "claude_chat_delivery_attempts",
   "claude_chat_push_credentials",
-  "claude_chat_inbox_offsets",
   "claude_chat_routes",
   "cloud_bridge_assertions",
   "cloud_bridge_organizations",

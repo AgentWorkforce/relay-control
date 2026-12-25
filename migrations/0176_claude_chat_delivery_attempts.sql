@@ -30,19 +30,6 @@ CREATE INDEX claude_chat_delivery_attempts_ack_idx ON claude_chat_delivery_attem
   (participant_id,relay_workspace_id,relay_agent_id,next_ack_at,created_at,message_id)
   WHERE acknowledged_at IS NULL AND state IN ('delivered','refused');
 
--- Optimization only: skip a contiguous prefix with durable terminal receipts.
--- No offset acknowledges a message or grants permission to dispatch.
-CREATE TABLE claude_chat_inbox_offsets (
-  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-  grant_id uuid REFERENCES mcp_oauth_grants(id) ON DELETE SET NULL,
-  participant_id uuid NOT NULL REFERENCES hosted_relay_participants(id) ON DELETE CASCADE,
-  relay_workspace_id text NOT NULL,
-  relay_agent_id text NOT NULL,
-  terminal_after_seq bigint NOT NULL DEFAULT 0 CHECK (terminal_after_seq BETWEEN 0 AND 9007199254740991),
-  PRIMARY KEY (participant_id,relay_workspace_id,relay_agent_id)
-);
-
 -- A person explicitly selects this destination in Desktop. Neither provider
 -- tool IDs nor partial history scans create a row. The generation is never
 -- reused; receipt history is deliberately not a child of this table.

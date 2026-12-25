@@ -175,7 +175,7 @@ test("a retained first inbox page cannot hide later Claude deliveries", async t 
   assert.equal(f.world.pending("claude-delivery-test").length, 101, "pagination does not acknowledge skipped or uncertain messages");
 });
 
-test("terminal prefixes do not hide fresh messages and begin/settle do not reread the inbox", async t => {
+test("finite rescans filter terminal messages and begin/settle do not reread the inbox", async t => {
   const f = await routesFixture(t);
   const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
   const route = await f.routes.bind(f.owner, f.native);
@@ -205,9 +205,10 @@ test("terminal prefixes do not hide fresh messages and begin/settle do not rerea
   assert.equal(fresh.body.deliveries.length, 1);
   assert.equal(fresh.body.deliveries[0].message_id, messages[200]!.message.id);
   const restarted = await request();
-  assert.equal(restarted.body.deliveries.length, 1, "a new ready starts after the durable terminal prefix");
+  assert.deepEqual(restarted.body.deliveries, [], "a new pushed scan starts from zero and filters terminal IDs");
+  assert.equal(restarted.body.next_after_seq, first.body.next_after_seq);
   const messageId = messages[200]!.message.id;
-  const claim = await request(`/${messageId}/claim`, { source_id: "desktop" });
+  const claim = await request(`/${messageId}/claim`, { source_id: "desktop", after_seq: second.body.next_after_seq });
   assert.equal(claim.status, 200, JSON.stringify(claim.body));
   const attempt = { source_id: "desktop", attempt_id: claim.body.claim.attemptId };
   f.world.failNext("GET", "/v1/deliveries", 503, { code: "inbox_read_forbidden_in_this_phase" });
@@ -302,4 +303,32 @@ test("malformed ordered-page contracts return a sanitized 503",async t=>{
   };
   const response=await f.request("GET",`/${f.route.id}/deliveries`);
   assert.equal(response.status,503);assert.equal(response.body.error,"claude_inbox_unavailable");
+});
+
+test("a pushed rescan finds an older reactivated delivery after terminal newer messages", async t => {
+  const f = await routesFixture(t);
+  const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
+  const route = await f.routes.bind(f.owner, f.native);
+  const old = await f.dm("claude-delivery-test", "older temporarily unavailable delivery");
+  const hidden = f.world.pending("claude-delivery-test").find(row => row.message.id === old.message.id)!;
+  hidden.acked = true; // Simulate a failed row outside the active inbox, preserving its sequence.
+  const newer = await f.dm("claude-delivery-test", "newer terminal delivery");
+  const path = `${f.base}/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes/${route.id}/deliveries`;
+  const request = async (suffix = "", body?: unknown) => {
+    const response = await fetch(path + suffix, { method: body ? "POST" : "GET", headers: {
+      authorization: `Bearer ${personal.accessToken}`, "content-type": "application/json" },
+      ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: response.status, body: await response.json() };
+  };
+  const claim = (await request(`/${newer.message.id}/claim`, { source_id: "desktop" })).body.claim;
+  const attempt = { source_id: "desktop", attempt_id: claim.attemptId };
+  await request(`/${newer.message.id}/begin`, attempt);
+  await request(`/${newer.message.id}/settle`, { ...attempt, outcome: "uncertain" });
+  const first = await request();
+  assert.deepEqual(first.body.deliveries, []);
+  assert.ok(first.body.next_after_seq > 0);
+  hidden.acked = false; // Reactivation does not allocate a new upstream sequence.
+  const rescan = await request();
+  assert.deepEqual(rescan.body.deliveries.map((item: {message_id: string}) => item.message_id), [old.message.id]);
+  assert.ok((await request(`/${old.message.id}/claim`, { source_id: "desktop" })).body.claim);
 });
