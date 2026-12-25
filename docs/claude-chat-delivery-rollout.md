@@ -31,10 +31,16 @@ re-enabling it resolves the same grant/session identity again. Other connector
 types retain their existing behavior.
 
 Automatic `claude-chat-<16 hex digits>` names have a separate limit of 1,000 per
-grant. Person-chosen names retain their 100-name budget. At either limit, reuse
-or explicitly release a name; automatic selection fails closed rather than
-silently moving a conversation into the shared inbox. The exact original
-connector name can be selected explicitly without consuming another slot.
+grant. Person-chosen names retain their 100-name budget. At the automatic
+limit, a new chat cannot take another chat's automatic name. The failed
+request leaves the shared inbox untouched. Use `list_relay_identities` to
+review names. Only at the person's explicit request, release an unused
+automatic identity with `release_relay_identity` and retry. Releasing a
+person-chosen name frees only a person-chosen slot.
+
+With `use_relay_identity`, the person can choose a name within the separate
+budget, reuse a person-chosen name, or select the exact original connector
+name to use the shared inbox without consuming a slot.
 Identity creation accepts new names of at most 64 characters, including an
 exception for that exact original name; existing longer names remain releasable.
 
@@ -63,7 +69,9 @@ page starts at zero. A missing or wrong page-start cursor can return 409; rescan
 from zero to recover it. The consumer carries each page-start cursor through
 claim/begin/settle. Later pages do no ACK repair.
 
-Migration 0176 sets a transaction-local one-second metadata lock timeout. A
+Migration 0176 caps metadata lock waits at one second, preserves a stricter
+existing timeout and restores the prior setting before later migrations
+and runtime grants. A
 contended lock fails the migration, rolls back its transaction and must not promote a
 new service revision; retry through the approved migration path after the
 contention is resolved. Do not loop an unattended retry against live writers.

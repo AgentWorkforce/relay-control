@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { deliveryFixture, verifyDeliveryAttempts, verifyDeliveryRebinding, verifyParticipantReprovision } from "./claude-chat-delivery-attempts.fixture.js";
 
@@ -13,8 +15,34 @@ test("PostgreSQL Claude delivery fences survive participant deletion and same-ac
 test("PostgreSQL retains every Claude route invalidation trigger and limits updates to authority columns",
   { skip: !postgresUrl ? "TEST_DATABASE_URL is not set" : false }, async t => {
     const f = await deliveryFixture(t, postgresUrl);
+    await t.test("0176 restores the caller's lock timeout before subsequent migrations and grants", async () => {
+      const sql = await readFile(new URL("../migrations/0176_claude_chat_delivery_attempts.sql", import.meta.url), "utf8");
+      await f.database.transaction(async tx => {
+        // Replay only 0176 against empty copies of its dependencies, without touching the fixture's routes.
+        const schema = "claude_replay_" + randomUUID().replaceAll("-", "");
+        await tx.exec("SAVEPOINT replay");
+        await tx.exec(`CREATE SCHEMA ${schema}`);
+        for (const table of ["users", "workspaces", "hosted_relay_participants", "mcp_oauth_grants",
+          "mcp_chat_identities", "organization_memberships"]) {
+          await tx.exec(`CREATE TABLE ${schema}.${table} (LIKE ${table} INCLUDING INDEXES)`);
+        }
+        await tx.exec(`SET LOCAL search_path TO ${schema}`);
+        await tx.exec("SAVEPOINT before_0176");
+        for (const prior of ["0", "735ms", "30s"]) {
+          await tx.query("SELECT set_config('lock_timeout', $1, true)", [prior]);
+          await tx.exec(sql);
+          assert.equal((await tx.query("SHOW lock_timeout")).rows[0]!.lock_timeout, prior);
+          await tx.exec("ROLLBACK TO SAVEPOINT before_0176");
+        }
+        await tx.exec("ROLLBACK TO SAVEPOINT replay");
+      });
+    });
     const rows = (await f.database.query<{ tgname: string; definition: string }>(
-      "SELECT tgname,pg_get_triggerdef(oid) AS definition FROM pg_trigger WHERE NOT tgisinternal AND tgname LIKE 'claude_route_%' ORDER BY tgname")).rows;
+      `SELECT t.tgname, pg_get_triggerdef(t.oid) AS definition
+         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+        WHERE c.relnamespace = current_schema()::regnamespace
+          AND NOT t.tgisinternal AND starts_with(t.tgname, 'claude_route_')
+        ORDER BY t.tgname`)).rows;
     assert.deepEqual(rows.map(row => row.tgname), ["claude_route_clear_push_secret", "claude_route_grant_change",
       "claude_route_identity_change", "claude_route_membership_change", "claude_route_participant_change", "claude_route_workspace_change"]);
     for (const row of rows.filter(row => row.tgname !== "claude_route_clear_push_secret")) {

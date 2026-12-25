@@ -1,3 +1,4 @@
+import { RelaycastCallError } from "./relaycast.js";
 import { type ClaudeChatDeliveryAttempts, type ClaudeDeliveryScope } from "./claude-chat-delivery-attempts.js";
 import { observeClaudeChat, type ClaudeChatObserver } from "./claude-chat-observation.js";
 
@@ -23,8 +24,9 @@ export async function acknowledgeClaudeDelivery(input: {
     const work = (async () => {
       try { await input.send(abort.signal); }
       catch (error) {
-        const status = error && typeof error === "object" && "status" in error ? error.status : null;
-        if (status !== 404 && status !== 410) return false;
+        // A proxy or a missing endpoint can also return 404. Keep those receipts pending.
+        if (!(error instanceof RelaycastCallError) || error.operation !== "ack_delivery" ||
+            error.status !== 404 || error.code !== "delivery_not_found" || error.outcomeUnknown) return false;
       }
       if (abort.signal.aborted) return false;
       return true;

@@ -1,3 +1,4 @@
+import { createRelaycastClient } from "../src/messaging/relaycast.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -18,11 +19,40 @@ test("the ACK network deadline does not time out a subsequent durable receipt wr
   assert.equal(marked, true);
 });
 
-test("ACK absence is terminal, transient errors stay pending, and a hung sender cannot hold the caller", async () => {
-  for (const status of [404,410,401,403,409,500,503]) {
-    let marks=0;
-    const result=await acknowledgeClaudeDelivery({send:async()=>{throw Object.assign(new Error("fixture"),{status});},mark:async()=>{marks++;}});
-    assert.equal(result,status===404||status===410);assert.equal(marks,result?1:0);
+function missingDelivery(status: number, code: string) {
+  return createRelaycastClient({
+    internalOrigin: "https://relay.test",
+    fetchImpl: async () => Response.json({ ok: false, error: { code } }, { status }),
+  });
+}
+
+test("only a Relaycast delivery_not_found ACK confirms absence", async () => {
+  for (const [status, code, expected] of [
+    [404, "delivery_not_found", true],
+    [404, "route_not_found", false],
+    [410, "delivery_not_found", false],
+    [503, "delivery_not_found", false],
+  ] as const) {
+    let marks = 0;
+    const client = missingDelivery(status, code);
+    const result = await acknowledgeClaudeDelivery({
+      send: signal => client.acknowledgeDelivery("fixture", "123", signal),
+      mark: async () => { marks++; },
+    });
+    assert.equal(result, expected, String(status) + " " + code);
+    assert.equal(marks, expected ? 1 : 0);
+  }
+});
+
+test("unclassified failures stay pending and a hung sender cannot hold the caller", async () => {
+  for (const status of [404, 410, 401, 403, 409, 500, 503]) {
+    let marks = 0;
+    const result = await acknowledgeClaudeDelivery({
+      send: async () => { throw Object.assign(new Error("fixture"), { status }); },
+      mark: async () => { marks++; },
+    });
+    assert.equal(result, false);
+    assert.equal(marks, 0);
   }
   let signal:AbortSignal|undefined;
   const started=Date.now();
@@ -46,6 +76,6 @@ test("ACK repair records each completed receipt and observations cannot fail it"
   await repairClaudeAcknowledgements({scope:{} as ClaudeDeliveryScope,observe:()=>{throw new Error("sink");},attempts:{
     pendingAcknowledgements:async()=>[{message_id:"1",delivery_id:"gone"},{message_id:"2",delivery_id:"ok"},{message_id:"3",delivery_id:"retry"}],
     acknowledged:async(s,id)=>{marked.push(s.messageId+":"+id);},
-  },send:async id=>{if(id==="gone")throw Object.assign(new Error("absent"),{status:404});if(id==="retry")throw new Error("temporary");}});
+  },send:async id=>{if(id==="gone")return missingDelivery(404, "delivery_not_found").acknowledgeDelivery("fixture", id);if(id==="retry")throw new Error("temporary");}});
   assert.deepEqual(marked,["1:gone","2:ok"]);
 });

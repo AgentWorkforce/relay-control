@@ -54,3 +54,13 @@ test("Claude classification follows actual OAuth code delivery and refuses mixed
     assert.equal(admissionConnectorKind({ clientName: "Claude Chat", redirectUris: [uri] }), "mcp");
   }
 });
+
+test("Claude actor selection rejects a new 65-character name before allocation", async () => {
+  const { selectClaudeChatIdentity } = await import("../src/mcp/claude-chat.js");
+  const context = {
+    oauth: { access: { agentName: "original" } },
+    workspace: { relaycastWorkspaceId: "workspace" },
+    claudeChat: { sessionHash: "chat", service: { resolveSession: async () => null } },
+  } as unknown as import("../src/mcp/context.js").McpContext;
+  await assert.rejects(selectClaudeChatIdentity(context, "n".repeat(65)), /at most 64 characters/);
+});
