@@ -1,4 +1,4 @@
-import { acknowledgeClaudeDelivery, repairClaudeAcknowledgements } from "./claude-chat-acknowledgements.js";
+import { acknowledgeClaudeDelivery, CLAUDE_ACK_INLINE_TIMEOUT_MS, repairClaudeAcknowledgements } from "./claude-chat-acknowledgements.js";
 import { serveClaudeChatPush } from "./claude-chat-push.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
@@ -224,6 +224,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     // network-only deadline. Never leave setup work racing an ACK timeout.
     const deliveryId = id;
     const acknowledged = await acknowledgeClaudeDelivery({
+      timeoutMs: CLAUDE_ACK_INLINE_TIMEOUT_MS,
       send: signal => current.client.acknowledgeDelivery(current.token, deliveryId, signal),
       mark: () => attempts.acknowledged(scope, deliveryId),
     });

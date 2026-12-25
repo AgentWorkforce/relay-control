@@ -31,6 +31,7 @@ test("inline ACK succeeds after slow credential and route authorization setup", 
       return tx.query(sql, params);
     }) as typeof tx.query,
   }), signal);
+  f.messaging.onRequest = async path => { if (/\/deliveries\/[^/]+\/ack$/.test(path)) await delay(650); };
   assert.deepEqual(await post("settle", { ...attempt, outcome: "delivered" }), { settled: true, acknowledged: true });
   assert.ok(credentials > 0 && authorizations > 0);
   assert.equal(f.world.pending("claude-delivery-test").length, 0);
@@ -317,6 +318,24 @@ test("bounded ACK repair passes 100 absent receipts without starving a newer ACK
   assert.equal(byId.get('/v1/deliveries/gone-1/ack'),1);
   assert.ok(!f.world.pending("claude-delivery-test").some(x=>x.id===id));
   assert.equal((await f.database.query<{count:number}>("SELECT count(*)::int AS count FROM claude_chat_delivery_attempts WHERE acknowledged_at IS NOT NULL")).rows[0]!.count,100);
+});
+
+test("revocation during ACK repair refuses the already-read fresh page",async t=>{
+  const f=await ackHttpFixture(t), old=await f.dm("claude-delivery-test","terminal before revocation");
+  const prefix=`/${f.route.id}/deliveries/${old.message.id}`;
+  const claimed=(await f.request("POST",prefix+"/claim",{source_id:"desktop"})).body.claim;
+  const attempt={source_id:"desktop",attempt_id:claimed.attemptId};
+  await f.request("POST",prefix+"/begin",attempt);
+  const id=f.world.pending("claude-delivery-test")[0]!.id;
+  f.world.failNext("POST",`/v1/deliveries/${id}/ack`,503);
+  await f.request("POST",prefix+"/settle",{...attempt,outcome:"delivered"});
+  await f.dm("claude-delivery-test","fresh page must stay private");
+  f.messaging.onRequest=async path=>{
+    if(path===`/v1/deliveries/${id}/ack`) await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now() WHERE id=$1",[f.scope.grantId]);
+  };
+  const result=await f.request("GET",`/${f.route.id}/deliveries`);
+  assert.equal(result.status,403);
+  assert.equal(result.body.deliveries,undefined);
 });
 
 test("a rotated current grant sees the original uncertain fence even after the old grant is deleted",async t=>{

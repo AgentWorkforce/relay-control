@@ -1,7 +1,8 @@
 import { type ClaudeChatDeliveryAttempts, type ClaudeDeliveryScope } from "./claude-chat-delivery-attempts.js";
 import { observeClaudeChat, type ClaudeChatObserver } from "./claude-chat-observation.js";
 
-export const CLAUDE_ACK_TIMEOUT_MS = 150;
+export const CLAUDE_ACK_TIMEOUT_MS = 500;
+export const CLAUDE_ACK_INLINE_TIMEOUT_MS = 2_000;
 export const CLAUDE_ACK_REPAIR_BUDGET_MS = 600;
 
 /** A missing delivery cannot become pending again. The exact owned actor and

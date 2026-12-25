@@ -29,6 +29,10 @@ The durable receipt write follows that deadline. `ack_inline_failed`,
 `ack_repair_failed` and `ack_repaired` distinguish those paths using fixed
 aggregate counters. No message or identity labels are logged.
 
+Inline transition ACKs allow 2s of network time. Repair allows 500ms per ACK
+inside an unchanged 600ms total scan budget. These bounded defaults accommodate
+the review's 200ms regression case without claiming production latency figures.
+
 A transition's `after_seq` is the exact page-start cursor used to read the page
 containing that message. It is not that response's `next_after_seq`. The first
 page starts at zero. A missing or wrong page-start cursor can return 409; rescan

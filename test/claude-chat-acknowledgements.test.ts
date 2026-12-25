@@ -4,6 +4,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { acknowledgeClaudeDelivery, repairClaudeAcknowledgements } from "../src/messaging/claude-chat-acknowledgements.js";
 import type { ClaudeDeliveryScope } from "../src/messaging/claude-chat-delivery-attempts.js";
 
+test("an ordinary 200ms ACK completes within the repair network budget", async () => {
+  let marked = false;
+  assert.equal(await acknowledgeClaudeDelivery({ send: async () => { await delay(200); },
+    mark: async () => { marked = true; } }), true);
+  assert.equal(marked, true);
+});
+
 test("the ACK network deadline does not time out a subsequent durable receipt write", async () => {
   let marked = false;
   assert.equal(await acknowledgeClaudeDelivery({ timeoutMs: 20, send: async () => {},
