@@ -209,6 +209,30 @@ test("listing repairs failed delivered and refused ACKs independently of the ter
     await request("POST",prefix+"/claim",{source_id:"desktop"});
     assert.equal(f.world.bodies.length,calls,"terminal duplicates must not call upstream again");
   }
+  {
+    const msg = await f.dm("claude-delivery-test", "exhausted automatic ACK");
+    const prefix = `/${route.id}/deliveries/${msg.message.id}`;
+    const claim = await request("POST", prefix + "/claim", { source_id: "desktop" });
+    const attempt = { source_id: "desktop", attempt_id: claim.body.claim.attemptId };
+    await request("POST", prefix + "/begin", attempt);
+    const id = f.world.pending("claude-delivery-test")[0]!.id;
+    f.world.failNext("POST", `/v1/deliveries/${id}/ack`, 503, { code: "internal_error" });
+    const settle = () => request("POST", prefix + "/settle", { ...attempt, outcome: "delivered" });
+    assert.equal((await settle()).body.acknowledgement, "pending");
+    await f.database.query(
+      "UPDATE claude_chat_delivery_attempts SET ack_attempts=12,next_ack_at='infinity' WHERE message_id=$1",
+      [msg.message.id]);
+    const backlog = async () => (await request("GET", `/${route.id}/deliveries`)).body.acknowledgements;
+    const exhausted = await backlog();
+    assert.equal(exhausted.pending, 1);
+    assert.equal(exhausted.retry_exhausted, 1);
+    assert.equal(f.world.pending("claude-delivery-test").length, 1);
+    assert.deepEqual((await settle()).body, { settled: true, acknowledged: true, acknowledgement: "acknowledged" });
+    assert.equal(f.world.pending("claude-delivery-test").length, 0);
+    const cleared = await backlog();
+    assert.equal(cleared.pending, 0);
+    assert.equal(cleared.retry_exhausted, 0);
+  }
   const msg=await f.dm("claude-delivery-test","unavailable ACK is not success"),prefix=`/${route.id}/deliveries/${msg.message.id}`;
   const claim=await request("POST",prefix+"/claim",{source_id:"desktop"}),attempt={source_id:"desktop",attempt_id:claim.body.claim.attemptId};
   await request("POST",prefix+"/begin",attempt);
