@@ -4,13 +4,15 @@
 CREATE TABLE claude_chat_delivery_attempts (
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  grant_id uuid NOT NULL REFERENCES mcp_oauth_grants(id) ON DELETE CASCADE,
+  grant_id uuid REFERENCES mcp_oauth_grants(id) ON DELETE SET NULL,
   participant_id uuid NOT NULL REFERENCES hosted_relay_participants(id) ON DELETE CASCADE,
   relay_workspace_id text NOT NULL,
   relay_agent_id text NOT NULL,
   message_id text NOT NULL CHECK (message_id ~ '^[1-9][0-9]{0,29}$'),
   delivery_id text,
   acknowledged_at timestamptz,
+  ack_attempts integer NOT NULL DEFAULT 0,
+  next_ack_at timestamptz NOT NULL DEFAULT now(),
   native_organization_id uuid NOT NULL,
   native_session_id text NOT NULL CHECK (native_session_id ~ '^cse_[A-Za-z0-9]{10,128}$'),
   association_id uuid NOT NULL,
@@ -25,7 +27,7 @@ CREATE TABLE claude_chat_delivery_attempts (
 CREATE INDEX claude_chat_delivery_attempts_grant_idx ON claude_chat_delivery_attempts(grant_id);
 
 CREATE INDEX claude_chat_delivery_attempts_ack_idx ON claude_chat_delivery_attempts
-  (participant_id,relay_workspace_id,relay_agent_id)
+  (participant_id,relay_workspace_id,relay_agent_id,next_ack_at,created_at,message_id)
   WHERE acknowledged_at IS NULL AND state IN ('delivered','refused');
 
 -- Optimization only: skip a contiguous prefix with durable terminal receipts.
@@ -33,7 +35,7 @@ CREATE INDEX claude_chat_delivery_attempts_ack_idx ON claude_chat_delivery_attem
 CREATE TABLE claude_chat_inbox_offsets (
   user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-  grant_id uuid NOT NULL REFERENCES mcp_oauth_grants(id) ON DELETE CASCADE,
+  grant_id uuid REFERENCES mcp_oauth_grants(id) ON DELETE SET NULL,
   participant_id uuid NOT NULL REFERENCES hosted_relay_participants(id) ON DELETE CASCADE,
   relay_workspace_id text NOT NULL,
   relay_agent_id text NOT NULL,

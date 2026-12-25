@@ -121,7 +121,7 @@ export async function verifyGateDelivery(t: TestContext, postgresUrl?: string) {
   const attempt = { source_id: "desktop", attempt_id: claim.body.claim.attemptId };
   assert.equal((await invoke("POST", `/deliveries/${messageId}/begin`, attempt)).body.dispatch, true);
   gateUnavailable = true;
-  await assert.rejects(invoke("POST", `/deliveries/${messageId}/settle`, { ...attempt, outcome: "delivered" }));
+  assert.deepEqual((await invoke("POST", `/deliveries/${messageId}/settle`, { ...attempt, outcome: "delivered" })).body, { settled: true, acknowledged: false });
   assert.equal((await f.database.query<{ state: string }>("SELECT state FROM claude_chat_delivery_attempts WHERE message_id=$1", [messageId])).rows[0]!.state,
     "delivered", "a gate outage cannot prevent recording native success");
   gateUnavailable = false;

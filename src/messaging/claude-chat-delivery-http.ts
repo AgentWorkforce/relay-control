@@ -1,3 +1,4 @@
+import { acknowledgeClaudeDelivery, repairClaudeAcknowledgements } from "./claude-chat-acknowledgements.js";
 import { serveClaudeChatPush } from "./claude-chat-push.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
@@ -185,47 +186,46 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     const parsed = cursor.safeParse(params.has("after_seq") ? Number(params.get("after_seq")) : 0);
     if (!parsed.success || params.getAll("after_seq").length > 1) throw new MessagingHttpError(400, "invalid_request", "Invalid Claude inbox cursor.");
     const routeScope = claudeRouteScope(route, "1");
-    // ACK repair is independent of the terminal cursor and never dispatches.
-    const repairs = await attempts.pendingAcknowledgements(routeScope);
-    if (repairs.length) {
-      const current = await credential();
-      for (const item of repairs) try {
-        await current.client.acknowledgeDelivery(current.token, item.delivery_id);
-        await attempts.acknowledged({ ...routeScope, messageId: item.message_id }, item.delivery_id);
-      } catch { observeClaudeChat("ack_failed"); }
-    }
     const after = Math.max(parsed.data, await inboxPages.cursor(routeScope));
-    const messages = (await pending(after)).messages;
-    try {
-      deps.json(response, 200, { route, ...await inboxPages.page(routeScope, after,
-        messages.map(item => ({ ...item, seq: item.seq ?? NaN }))) }, true);
-    } catch (error) {
+    const current = await pending(after);
+    let page;
+    try { page = await inboxPages.page(routeScope, after, current.messages.map(item => ({ ...item, seq: item.seq ?? NaN }))); }
+    catch (error) {
       if (error instanceof ClaudeChatInboxPageError) throw new MessagingHttpError(503, "claude_inbox_unavailable", "Claude Chat inbox is unavailable.");
       throw error;
     }
+    await repairClaudeAcknowledgements({ scope: routeScope, attempts,
+      send: (id, signal) => current.client.acknowledgeDelivery(current.token, id, signal) });
+    await routes.read(owner, routeId);
+    deps.json(response, 200, { route, ...page }, true);
     return true;
   }
   const scope = claudeRouteScope(route, messageId!);
-  const acknowledge = async (afterSeq?: number) => {
-    try {
-    const id = await attempts.acknowledgement(scope);
-    if (id) {
-      const current = await credential();
-      await current.client.acknowledgeDelivery(current.token, id);
-      await attempts.acknowledged(scope, id);
-    } else {
-      // Compatibility for a receipt created before delivery IDs were saved.
-      const inbox = await pending(afterSeq);
-      const delivery = inbox.messages.find(item => item.message_id === messageId);
-      if (delivery) await inbox.client.acknowledgeDelivery(inbox.token, delivery.delivery_id);
-    }
-    } catch (error) { observeClaudeChat("ack_failed"); throw error; }
+  const acknowledge = async (afterSeq?: number): Promise<boolean> => {
+    let id = await attempts.acknowledgement(scope);
+    const acknowledged = await acknowledgeClaudeDelivery({
+      send: async signal => {
+        if (id) {
+          const current = await credential();
+          if (signal.aborted) throw new Error("ACK deadline");
+          await current.client.acknowledgeDelivery(current.token, id, signal);
+        } else {
+          const current = await pending(afterSeq);
+          id = current.messages.find(item => item.message_id === messageId)?.delivery_id ?? null;
+          if (!id || signal.aborted) throw new Error("ACK unavailable");
+          await current.client.acknowledgeDelivery(current.token, id, signal);
+        }
+      },
+      mark: () => id ? attempts.acknowledged(scope, id) : Promise.resolve(),
+    });
+    if (!acknowledged) observeClaudeChat("ack_failed");
+    return acknowledged;
   };
   if (action === "settle") {
     const input = await body(settleBody);
     const settled = await attempts.settle(scope, input.source_id, input.attempt_id, input.outcome);
-    if (settled && input.outcome !== "uncertain") await acknowledge(input.after_seq);
-    deps.json(response, 200, { settled }, true);
+    const acknowledged = settled && input.outcome !== "uncertain" ? await acknowledge(input.after_seq) : false;
+    deps.json(response, 200, { settled, acknowledged }, true);
     return true;
   }
   const input = await body(action === "claim" ? claimBody : beginBody);

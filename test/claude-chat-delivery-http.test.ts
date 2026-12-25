@@ -50,6 +50,7 @@ test("personal Desktop HTTP routing reads only its hosted inbox and fences compe
   assert.equal((await request("POST", item + "/begin", start)).body.dispatch, false);
   assert.equal((await request("POST", item + "/settle", { ...start, outcome: "uncertain" })).body.settled, true);
   assert.equal((await request("POST", item + "/claim", { source_id: "desktop-b" })).body.existing_state, "uncertain");
+  await request("GET", prefix);
   assert.equal(f.world.pending("claude-delivery-test").length, 1, "uncertain dispatch does not acknowledge or retry");
   assert.equal((await request("POST", item + "/settle", { ...start, outcome: "delivered" })).body.settled, true);
   assert.equal(f.world.pending("claude-delivery-test").length, 0);
@@ -101,7 +102,7 @@ test("relink recovers a lost delivered acknowledgement without granting another 
   assert.equal((await request("POST", prefix + "/begin", attempt)).body.dispatch, true);
   const pending = f.world.pending("claude-delivery-test");
   f.world.failNext("POST", `/v1/deliveries/${pending[0]!.id}/ack`, 503, { code: "internal_error" });
-  assert.notEqual((await request("POST", prefix + "/settle", { ...attempt, outcome: "delivered" })).status, 200);
+  assert.deepEqual((await request("POST", prefix + "/settle", { ...attempt, outcome: "delivered" })).body, { settled: true, acknowledged: false });
   assert.equal(f.world.pending("claude-delivery-test").length, 1);
   assert.equal((await request("DELETE", `/${route.id}`)).status, 200);
   const rebound = await f.routes.bind(f.owner, f.native);
@@ -132,12 +133,14 @@ test("listing repairs failed delivered and refused ACKs independently of the ter
     await request("POST", prefix + "/begin", attempt);
     const id = f.world.pending("claude-delivery-test")[0]!.id;
     f.world.failNext("POST", `/v1/deliveries/${id}/ack`, 503, { code: "internal_error" });
-    assert.notEqual((await request("POST", prefix + "/settle", { ...attempt, outcome })).status, 200);
+    assert.deepEqual((await request("POST", prefix + "/settle", { ...attempt, outcome })).body, { settled: true, acknowledged: false });
     f.world.failNext("POST", `/v1/deliveries/${id}/ack`, 503, { code: "internal_error" });
     assert.deepEqual((await request("GET", `/${route.id}/deliveries`)).body.deliveries, []);
     assert.equal(f.world.pending("claude-delivery-test").length, 1);
+    await f.database.query("UPDATE claude_chat_delivery_attempts SET next_ack_at=clock_timestamp()-interval '1 second'");
     assert.deepEqual((await request("GET", `/${route.id}/deliveries`)).body.deliveries, []);
     assert.equal(f.world.pending("claude-delivery-test").length, 0);
+    assert.equal((await f.database.query<{done:boolean}>("SELECT acknowledged_at IS NOT NULL AS done FROM claude_chat_delivery_attempts WHERE message_id=$1",[msg.message.id])).rows[0]!.done,true);
   }
 });
 
@@ -161,6 +164,7 @@ test("a retained first inbox page cannot hide later Claude deliveries", async t 
   assert.equal(next.body.deliveries.length, 1);
   assert.equal(next.body.deliveries[0].text, "paged message 100");
   const message = next.body.deliveries[0].message_id;
+  assert.equal((await request(`/${message}/claim`, { source_id: "desktop" })).status, 409);
   const claim = await request(`/${message}/claim`, { source_id: "desktop", after_seq: cursor });
   assert.equal(claim.status, 200, JSON.stringify(claim.body));
   assert.ok(claim.body.claim);
@@ -212,4 +216,90 @@ test("terminal prefixes do not hide fresh messages and begin/settle do not rerea
     "the saved upstream delivery ID acknowledges a later-page message without after_seq");
   assert.equal(f.world.pending("claude-delivery-test").length, 200, "uncertain messages remain retained");
   assert.notEqual((await request()).status, 200, "the forced read failure was not consumed by begin or settle");
+});
+
+async function ackHttpFixture(t: test.TestContext) {
+  const f=await routesFixture(t);
+  const personal=await f.controlStore.issueDesktopSession({...f.controlOwner,tokenFamilyId:randomUUID()});
+  const route=await f.routes.bind(f.owner,f.native);
+  const base=`/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes`;
+  const request=async(method:string,suffix:string,body?:unknown)=>{
+    const response=await fetch(f.base+base+suffix,{method,headers:{authorization:`Bearer ${personal.accessToken}`,"content-type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})});
+    return{status:response.status,body:await response.json()};
+  };
+  return{...f,route,request};
+}
+
+test("a hung old ACK cannot hold a fresh inbox page",async t=>{
+  const f=await ackHttpFixture(t), old=await f.dm("claude-delivery-test","old terminal"), fresh=await f.dm("claude-delivery-test","fresh");
+  const prefix=`/${f.route.id}/deliveries/${old.message.id}`;
+  const claimed=(await f.request("POST",prefix+"/claim",{source_id:"desktop"})).body.claim;
+  const attempt={source_id:"desktop",attempt_id:claimed.attemptId};
+  await f.request("POST",prefix+"/begin",attempt);
+  const id=f.world.pending("claude-delivery-test")[0]!.id;
+  f.messaging.onRequest=async path=>{if(path===`/v1/deliveries/${id}/ack`)await new Promise<void>(()=>{});};
+  assert.deepEqual((await f.request("POST",prefix+"/settle",{...attempt,outcome:"delivered"})).body,{settled:true,acknowledged:false});
+  const start=Date.now();const page=await f.request("GET",`/${f.route.id}/deliveries`);
+  assert.ok(Date.now()-start<1500);assert.equal(page.status,200);
+  assert.deepEqual(page.body.deliveries.map((x:{message_id:string})=>x.message_id),[fresh.message.id]);
+});
+
+test("bounded ACK repair passes 100 absent receipts without starving a newer ACK",async t=>{
+  const f=await ackHttpFixture(t), s=f.scope;
+  await f.database.query(`INSERT INTO claude_chat_delivery_attempts
+    (user_id,workspace_id,grant_id,participant_id,relay_workspace_id,relay_agent_id,message_id,delivery_id,
+     native_organization_id,native_session_id,association_id,desktop_source_id,attempt_id,state,lease_expires_at,created_at,updated_at)
+    SELECT $1,$2,$3,$4,$5,$6,value::text,'gone-'||value::text,$7,$8,$9,'seed',gen_random_uuid(),'refused',now(),now(),now()
+    FROM generate_series(1,100) AS value`,[s.userId,s.workspaceId,s.grantId,s.participantId,s.relayWorkspaceId,s.relayAgentId,s.nativeOrganizationId,s.nativeSessionId,f.route.id]);
+  const old=await f.dm("claude-delivery-test","repair after prefix"), fresh=await f.dm("claude-delivery-test","fresh while repair runs");
+  const prefix=`/${f.route.id}/deliveries/${old.message.id}`;
+  const claimed=(await f.request("POST",prefix+"/claim",{source_id:"desktop"})).body.claim;
+  const attempt={source_id:"desktop",attempt_id:claimed.attemptId};await f.request("POST",prefix+"/begin",attempt);
+  const id=f.world.pending("claude-delivery-test")[0]!.id;
+  f.world.failNext("POST",`/v1/deliveries/${id}/ack`,503);
+  assert.equal((await f.request("POST",prefix+"/settle",{...attempt,outcome:"delivered"})).body.acknowledged,false);
+  let calls=0;const byId=new Map<string,number>();
+  f.messaging.onRequest=async path=>{if(/\/deliveries\/[^/]+\/ack$/.test(path)){calls++;byId.set(path,(byId.get(path)??0)+1);}};
+  f.world.failNext("POST","/v1/deliveries/gone-1/ack",503);
+  for(let round=0;round<26;round++){
+    const before=calls;const page=await f.request("GET",`/${f.route.id}/deliveries`);
+    assert.equal(page.status,200);assert.ok(calls-before<=4);
+    assert.deepEqual(page.body.deliveries.map((x:{message_id:string})=>x.message_id),[fresh.message.id]);
+  }
+  assert.equal(byId.get('/v1/deliveries/gone-1/ack'),1);
+  assert.ok(!f.world.pending("claude-delivery-test").some(x=>x.id===id));
+  assert.equal((await f.database.query<{count:number}>("SELECT count(*)::int AS count FROM claude_chat_delivery_attempts WHERE acknowledged_at IS NOT NULL")).rows[0]!.count,100);
+});
+
+test("a rotated current grant sees the original uncertain fence even after the old grant is deleted",async t=>{
+  const f=await ackHttpFixture(t), msg=await f.dm("claude-delivery-test","uncertain across authorization");
+  const prefix=`/${f.route.id}/deliveries/${msg.message.id}`;
+  const claimed=(await f.request("POST",prefix+"/claim",{source_id:"desktop"})).body.claim;
+  const attempt={source_id:"desktop",attempt_id:claimed.attemptId};await f.request("POST",prefix+"/begin",attempt);
+  await f.request("POST",prefix+"/settle",{...attempt,outcome:"uncertain"});
+  await f.request("GET",`/${f.route.id}/deliveries`);
+  const next=await f.anotherConnection();
+  await f.database.query("UPDATE hosted_relay_participants SET chat_grant_id=$1 WHERE id=$2",[next.grantId,f.scope.participantId]);
+  await f.database.query("UPDATE mcp_chat_identities SET grant_id=$1 WHERE id=$2",[next.grantId,f.native.identityId]);
+  const route=await f.routes.bind(f.owner,f.native);
+  await f.database.query("DELETE FROM mcp_oauth_grants WHERE id=$1",[f.controlOwner.grantId]);
+  const result=await f.request("POST",`/${route.id}/deliveries/${msg.message.id}/claim`,{source_id:"other-desktop"});
+  assert.equal(result.status,200,JSON.stringify(result.body));
+  assert.deepEqual(result.body,{claim:null,existing_state:"uncertain",retry_at:null});
+  assert.deepEqual((await f.request("GET",`/${route.id}/deliveries`)).body.deliveries,[]);
+  assert.equal(f.world.pending("claude-delivery-test").length,1);
+});
+
+test("malformed ordered-page contracts return a sanitized 503",async t=>{
+  const f=await ackHttpFixture(t);await f.dm("claude-delivery-test","one");await f.dm("claude-delivery-test","two");
+  const handle=f.world.handle;
+  f.world.handle=async(...args:Parameters<typeof handle>)=>{
+    const response=await handle(...args);
+    if(args[0]==="GET"&&args[1]==="/v1/deliveries"&&response?.status===200){
+      const data=(response.body as {data:Array<{seq:number}>}).data;data[0]!.seq=2;data[1]!.seq=1;
+    }
+    return response;
+  };
+  const response=await f.request("GET",`/${f.route.id}/deliveries`);
+  assert.equal(response.status,503);assert.equal(response.body.error,"claude_inbox_unavailable");
 });

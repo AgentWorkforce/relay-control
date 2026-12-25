@@ -162,8 +162,13 @@ that exact unexpired lease. Tests force database-clock expiry between mint and
 publication and refuse the stale result without replacing a later holder.
 
 A terminal delivery's upstream identifier and successful ACK time are durable.
-Each finite, push-triggered catch-up repairs up to 100 pending delivered/refused
-ACKs independently of the saved terminal prefix. Failed repairs stay queued;
+Each finite, push-triggered catch-up repairs at most four pending delivered/refused
+ACKs after reading the page, independently of the saved terminal prefix. Each ACK
+has a 150ms deadline and the entire repair has a 600ms budget, including a sender
+that ignores cancellation. A reserved row increments ack_attempts and receives
+a database-clock next_ack_at 30s later. Ordering by that deadline gives later
+rows a turn instead of repeating the oldest failures. Confirmed absence (404/410)
+finishes ACK repair; transient errors stay queued;
 they cannot authorize another injection and never acknowledge uncertain work.
 A partial index bounds this recovery lookup. Idle streams do no ACK repair or
 inbox reads. Lifecycle observations emit immediately so short-lived Worker
@@ -188,3 +193,24 @@ redelivery/backoff, node health/eviction, inbox retention bounds, and monotonic
 sequence visibility. Once sequence N is visible, a previously invisible lower
 sequence must not appear later behind the saved prefix. The bounded Hellerud
 observation does not establish those long-lived or hosted-policy properties.
+
+Grant authorization and receipt identity are separate: each operation validates
+the current grant, while receipts and offsets match the same owned immutable
+actor (person, workspace, participant, realm and agent). Reauthorization does
+not create a new dedupe domain. The optional stored grant is provenance; deleting
+an old grant sets it null rather than deleting a fence. An uncertain/terminal
+receipt remains actionable and filtered after rotation. Actor cursor continuity
+is preserved under the same owner, subject to the unconfirmed monotonic
+visibility contract.
+
+Settlement returns durable settled separately from acknowledged. A successful
+settle with an unavailable ACK is HTTP 200 with settled=true, acknowledged=false;
+this means ACK confirmation is pending, not that native dispatch should repeat.
+Claim without after_seq checks only the first page after the saved actor cursor;
+callers claiming later-page messages must carry that page's cursor. A missing
+cursor can return 409 even if the message exists on a later page.
+
+Unlink/revocation closes a live stream on its next authorization heartbeat,
+within 20 seconds; it does not confer permission during that interval. Current
+uncertain outcomes still lack a person-facing resolution UI, an explicit known
+limitation. This implementation does not claim full installed acceptance.
