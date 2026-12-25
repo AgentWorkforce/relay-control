@@ -83,7 +83,7 @@ export function registerClaudeChatTools(server: McpServer, context: McpContext):
   const chooseName = z.union([name.max(64), z.literal(oauth.access.agentName)])
     .describe("A new identity name has at most 64 characters; the connector's exact original name is also accepted.");
   server.registerTool("use_relay_identity", {
-    description: "Give this Claude Chat a Relay agent name when the person asks for it. Pass this connector's original agent name to return just this chat to it. This never adopts a Desktop sender.",
+    description: "Give this Claude Chat a Relay agent name when the person asks for it. Pass this connector's original agent name to return just this chat to it. Active or unknown launches block every selected chat sharing their owner actor from switching away; release those launches first. This never adopts a Desktop sender.",
     inputSchema: { name: chooseName }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, ({ name }) => run(async () => {
     await selectClaudeChatIdentity(context, name);
@@ -95,7 +95,7 @@ export function registerClaudeChatTools(server: McpServer, context: McpContext):
   }, () => run(async () => ({ ...await chat.service.listIdentities(oauth, context.workspace.relaycastWorkspaceId),
     automatic_limit: MAX_AUTOMATIC_CLAUDE_CHAT_IDENTITIES, original_agent: oauth.access.agentName })));
   server.registerTool("release_relay_identity", {
-    description: "Remove this connector's named chat identity only when the person explicitly requests it. All chats sharing that name return to the connector's original agent.",
+    description: "Remove this connector's named chat identity only when the person explicitly requests it. All chats sharing that name return to the connector's original agent. Active or unknown launches owned by the shared actor must be released first.",
     inputSchema: { name }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, ({ name }) => run(async () => {
     const { ChatEventsWorker } = await import("./chatgpt-events/worker.js");
