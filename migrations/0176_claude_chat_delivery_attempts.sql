@@ -10,6 +10,7 @@ CREATE TABLE claude_chat_delivery_attempts (
   relay_agent_id text NOT NULL,
   message_id text NOT NULL CHECK (message_id ~ '^[1-9][0-9]{0,29}$'),
   delivery_id text,
+  acknowledged_at timestamptz,
   native_organization_id uuid NOT NULL,
   native_session_id text NOT NULL CHECK (native_session_id ~ '^cse_[A-Za-z0-9]{10,128}$'),
   association_id uuid NOT NULL,
@@ -22,6 +23,10 @@ CREATE TABLE claude_chat_delivery_attempts (
   PRIMARY KEY (participant_id, relay_workspace_id, relay_agent_id, message_id)
 );
 CREATE INDEX claude_chat_delivery_attempts_grant_idx ON claude_chat_delivery_attempts(grant_id);
+
+CREATE INDEX claude_chat_delivery_attempts_ack_idx ON claude_chat_delivery_attempts
+  (participant_id,relay_workspace_id,relay_agent_id)
+  WHERE acknowledged_at IS NULL AND state IN ('delivered','refused');
 
 -- Optimization only: skip a contiguous prefix with durable terminal receipts.
 -- No offset acknowledges a message or grants permission to dispatch.

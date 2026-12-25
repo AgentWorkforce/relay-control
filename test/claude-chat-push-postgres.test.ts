@@ -31,8 +31,20 @@ test("PostgreSQL push servers share an encrypted credential and one revocable st
   assert.equal((await cache().get(f.scope,lease,"agent-test",mint,"nt_test_1")).token,"nt_test_2");
   assert.equal((await cache().get(f.scope,lease,"agent-test",mint,"nt_test_1")).token,"nt_test_2");
   assert.equal(mints,2);
+  await f.database.query("UPDATE claude_chat_push_credentials SET credential_ciphertext=NULL WHERE participant_id=$1", [f.scope.participantId]);
+  await assert.rejects(cache().get(f.scope, lease, "agent-test", async () => {
+    const node = await mint();
+    // Simulate the database clock passing the TTL during an upstream call.
+    await f.database.query("UPDATE claude_chat_push_credentials SET stream_until=clock_timestamp()-interval '1 second' WHERE participant_id=$1", [f.scope.participantId]);
+    return node;
+  }), /lease changed/);
+  assert.equal((await f.database.query<{ credential_ciphertext: string | null }>(
+    "SELECT credential_ciphertext FROM claude_chat_push_credentials WHERE participant_id=$1", [f.scope.participantId])).rows[0]!.credential_ciphertext, null);
+  const replacement = await cache().acquire(f.scope);
+  assert.ok(replacement);
+  assert.equal((await cache().get(f.scope, replacement, "agent-test", mint)).token, "nt_test_4");
   f.revokeAssociation();
-  await assert.rejects(cache().renew(f.scope, lease), /refused/);
-  await assert.rejects(cache().get(f.scope, lease, "agent-test", mint), /refused/);
-  await cache().release(f.scope, lease);
+  await assert.rejects(cache().renew(f.scope, replacement), /refused/);
+  await assert.rejects(cache().get(f.scope, replacement, "agent-test", mint), /refused/);
+  await cache().release(f.scope, replacement);
 });

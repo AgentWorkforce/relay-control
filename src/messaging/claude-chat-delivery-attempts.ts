@@ -130,4 +130,20 @@ export class ClaudeChatDeliveryAttempts {
       `SELECT delivery_id FROM claude_chat_delivery_attempts WHERE ${RECEIPT_KEY} AND state IN ('delivered','refused')`,
       fields(scope).slice(0, 7))).rows[0]?.delivery_id ?? null);
   }
+  async pendingAcknowledgements(scope: ClaudeDeliveryScope): Promise<{ message_id: string; delivery_id: string }[]> {
+    return this.withScope(scope, async tx => (await tx.query<{ message_id: string; delivery_id: string }>(
+      `SELECT message_id,delivery_id FROM claude_chat_delivery_attempts
+       WHERE user_id=$1 AND workspace_id=$2 AND grant_id=$3 AND participant_id=$4
+         AND relay_workspace_id=$5 AND relay_agent_id=$6 AND state IN ('delivered','refused')
+         AND delivery_id IS NOT NULL AND acknowledged_at IS NULL ORDER BY created_at,message_id LIMIT 100`,
+      fields(scope).slice(0,6))).rows);
+  }
+
+  async acknowledged(scope: ClaudeDeliveryScope, deliveryId: string): Promise<void> {
+    await this.withScope(scope, async tx => { await tx.query(
+      `UPDATE claude_chat_delivery_attempts SET acknowledged_at=clock_timestamp()
+       WHERE ${RECEIPT_KEY} AND delivery_id=$8 AND state IN ('delivered','refused')`,
+      [...fields(scope).slice(0,7), deliveryId]); });
+  }
+
 }

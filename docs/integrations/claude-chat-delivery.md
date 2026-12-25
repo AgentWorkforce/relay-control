@@ -152,3 +152,39 @@ and read the same message from HTTP while the socket remained attached.
 one live native-actor retention/cursor observation; hosted admission, long-lived
 redelivery/backoff and the deployed service revision still require the owning
 service's confirmation. It does not prove native Chat injection or history sync.
+
+## Recovery and known contract limits
+
+Setup renews and reauthorizes the same opaque lease immediately before each
+mint and each socket open, including the single explicit-refusal retry. A lease
+lost during setup prevents further mint/open work; publication still checks
+that exact unexpired lease. Tests force database-clock expiry between mint and
+publication and refuse the stale result without replacing a later holder.
+
+A terminal delivery's upstream identifier and successful ACK time are durable.
+Each finite, push-triggered catch-up repairs up to 100 pending delivered/refused
+ACKs independently of the saved terminal prefix. Failed repairs stay queued;
+they cannot authorize another injection and never acknowledge uncertain work.
+A partial index bounds this recovery lookup. Idle streams do no ACK repair or
+inbox reads. Lifecycle observations emit immediately so short-lived Worker
+isolates do not lose their counts.
+
+Refused means a definitive terminal refusal, not a transient wait for native
+input authority. A refusal commits its receipt before ACK deliberately removes
+that pending delivery. It is not automatically retried. Begin honors an owned,
+unexpired claim for at most 30 seconds even if another reader acknowledges the
+upstream delivery in that interval; it does not perform another page read.
+
+There is currently no supported person/operator resolution surface for an
+uncertain native outcome. It remains fenced and unacknowledged; upstream
+retention/size limits still apply and are not yet confirmed. Do not infer
+indefinite retention or bypass the fence with direct database changes. Clearing
+cached ciphertext on unlink leaves only lease/actor metadata until participant
+cascade removes the cache row.
+
+The current service contract remains UNCONFIRMED in paired
+[Control #716](https://github.com/AgentWorkforce/relay-control/pull/716): no-node-ACK
+redelivery/backoff, node health/eviction, inbox retention bounds, and monotonic
+sequence visibility. Once sequence N is visible, a previously invisible lower
+sequence must not appear later behind the saved prefix. The bounded Hellerud
+observation does not establish those long-lived or hosted-policy properties.

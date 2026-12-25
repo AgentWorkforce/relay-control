@@ -5,7 +5,7 @@ import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from
 import type { Database } from "../database.js";
 import type { Principal } from "../store.js";
 import { ClaudeChatDeliveryAttempts } from "./claude-chat-delivery-attempts.js";
-import { ClaudeChatInbox } from "./claude-chat-inbox.js";
+import { ClaudeChatInbox, ClaudeChatInboxPageError } from "./claude-chat-inbox.js";
 import { observeClaudeChat } from "./claude-chat-observation.js";
 import { ClaudeChatRoutes, claudeRouteScope, type ClaudeChatRoute } from "./claude-chat-routes.js";
 import { MessagingHttpError } from "./http.js";
@@ -171,7 +171,12 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
   }
   const pending = async (afterSeq = 0): Promise<Credential & { messages: HostedDelivery[] }> => {
     const { client, token } = await credential();
-    const messages = await client.readHostedInbox(token, AbortSignal.timeout(10_000), afterSeq);
+    let messages: HostedDelivery[];
+    try { messages = await client.readHostedInbox(token, AbortSignal.timeout(10_000), afterSeq); }
+    catch (error) {
+      if (error instanceof RelaycastCallError && error.status === 200) throw new MessagingHttpError(503, "claude_inbox_unavailable", "Claude Chat inbox is unavailable.");
+      throw error;
+    }
     await routes.read(owner, routeId); // Recheck after the upstream read, before returning content.
     return { client, token, messages };
   };
@@ -180,10 +185,24 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     const parsed = cursor.safeParse(params.has("after_seq") ? Number(params.get("after_seq")) : 0);
     if (!parsed.success || params.getAll("after_seq").length > 1) throw new MessagingHttpError(400, "invalid_request", "Invalid Claude inbox cursor.");
     const routeScope = claudeRouteScope(route, "1");
+    // ACK repair is independent of the terminal cursor and never dispatches.
+    const repairs = await attempts.pendingAcknowledgements(routeScope);
+    if (repairs.length) {
+      const current = await credential();
+      for (const item of repairs) try {
+        await current.client.acknowledgeDelivery(current.token, item.delivery_id);
+        await attempts.acknowledged({ ...routeScope, messageId: item.message_id }, item.delivery_id);
+      } catch { observeClaudeChat("ack_failed"); }
+    }
     const after = Math.max(parsed.data, await inboxPages.cursor(routeScope));
     const messages = (await pending(after)).messages;
-    deps.json(response, 200, { route, ...await inboxPages.page(routeScope, after,
-      messages.map(item => ({ ...item, seq: item.seq ?? NaN }))) }, true);
+    try {
+      deps.json(response, 200, { route, ...await inboxPages.page(routeScope, after,
+        messages.map(item => ({ ...item, seq: item.seq ?? NaN }))) }, true);
+    } catch (error) {
+      if (error instanceof ClaudeChatInboxPageError) throw new MessagingHttpError(503, "claude_inbox_unavailable", "Claude Chat inbox is unavailable.");
+      throw error;
+    }
     return true;
   }
   const scope = claudeRouteScope(route, messageId!);
@@ -193,6 +212,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     if (id) {
       const current = await credential();
       await current.client.acknowledgeDelivery(current.token, id);
+      await attempts.acknowledged(scope, id);
     } else {
       // Compatibility for a receipt created before delivery IDs were saved.
       const inbox = await pending(afterSeq);

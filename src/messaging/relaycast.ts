@@ -1,4 +1,5 @@
 import { parseSentDmDelivery, type SentDmDelivery, parseMessageDeliveries, type MessageDelivery } from "./delivery-status.js";
+export const HOSTED_INBOX_PAGE_SIZE = 100;
 
 export class RelaycastCallError extends Error {
   readonly code: string | null;
@@ -1058,7 +1059,7 @@ export function createRelaycastClient(input: {
 
     /** Up to 100 unacknowledged deliveries for an agent token. */
     async readHostedInbox(token: string, signal?: AbortSignal, afterSeq?: number, wake?: WakeConversations): Promise<HostedDelivery[]> {
-      const query = afterSeq === undefined ? "limit=100" : `limit=100&after_seq=${afterSeq}`;
+      const query = afterSeq === undefined ? `limit=${HOSTED_INBOX_PAGE_SIZE}` : `limit=${HOSTED_INBOX_PAGE_SIZE}&after_seq=${afterSeq}`;
       const data = await labeled("read_inbox", () => call("GET", `/v1/deliveries?${query}`, token, undefined, undefined, false, signal));
       if (!Array.isArray(data)) throw new RelaycastCallError(200, "", true);
       return data.flatMap((item) => {

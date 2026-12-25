@@ -1,6 +1,9 @@
+import { HOSTED_INBOX_PAGE_SIZE } from "./relaycast.js";
 import type { Database, SqlExecutor } from "../database.js";
 import type { ClaudeDeliveryScope } from "./claude-chat-delivery-attempts.js";
 import { observeClaudeChat } from "./claude-chat-observation.js";
+
+export class ClaudeChatInboxPageError extends Error { constructor() { super("Claude Chat inbox is unavailable."); } }
 
 type Item = { message_id: string; seq: number };
 const terminal = new Set(["delivered", "refused", "uncertain"]);
@@ -22,9 +25,9 @@ export class ClaudeChatInbox {
   }
 
   async page<T extends Item>(scope: ClaudeDeliveryScope, after: number, items: T[]) {
-    if (!Number.isSafeInteger(after) || after < 0 || items.length > 100
+    if (!Number.isSafeInteger(after) || after < 0 || items.length > HOSTED_INBOX_PAGE_SIZE
       || items.some((item, index) => !Number.isSafeInteger(item.seq) || item.seq <= (items[index - 1]?.seq ?? after)))
-      throw new Error("Invalid Claude inbox page");
+      throw new ClaudeChatInboxPageError();
     return this.options.database.transaction(async tx => {
       await this.options.authorize(tx, scope);
       await tx.query(`INSERT INTO claude_chat_inbox_offsets

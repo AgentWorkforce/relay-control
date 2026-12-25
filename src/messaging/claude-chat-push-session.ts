@@ -32,19 +32,25 @@ export async function claudeChatPushSession(input: {
     live();
     const credential = await input.credential();
     live();
+    const renew = async () => {
+      live();
+      if (!await input.store.renew(lease)) throw new Error("Claude Chat push route changed");
+      live();
+    };
     const mint = async () => {
-      live(); observe("mint_started");
+      await renew(); observe("mint_started");
       const node = await credential.mint(); observe("mint_succeeded"); return node;
     };
+    const open = async (node: DirectNodeCredential) => { await renew(); return credential.open(node); };
     let node = await input.store.get(lease, credential.token, mint);
     live();
-    try { source = await credential.open(node); }
+    try { source = await open(node); }
     catch (error) {
       if (!(error instanceof DirectWakeCredentialRefused)) throw error;
       observe("credential_refused"); live();
       node = await input.store.get(lease, credential.token, mint, node.token);
       observe("credential_renewed"); live();
-      source = await credential.open(node); // A second refusal is final.
+      source = await open(node); // A second refusal is final.
     }
     live();
     if (!await input.store.renew(lease)) throw new Error("Claude Chat push route changed");

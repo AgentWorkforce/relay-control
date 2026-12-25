@@ -114,6 +114,33 @@ test("relink recovers a lost delivered acknowledgement without granting another 
   assert.equal((await request("POST", prefix + "/begin", attempt)).status, 403);
 });
 
+test("listing repairs failed delivered and refused ACKs independently of the terminal cursor", async t => {
+  const f = await routesFixture(t);
+  const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
+  const path = `/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes`;
+  const request = async (method: string, suffix: string, body?: unknown) => {
+    const response = await fetch(f.base + path + suffix, { method, headers: { authorization: `Bearer ${personal.accessToken}`, "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: response.status, body: await response.json() };
+  };
+  const route = await f.routes.bind(f.owner, f.native);
+  for (const outcome of ["delivered", "refused"]) {
+    const msg = await f.dm("claude-delivery-test", "terminal ACK restart recovery");
+    const prefix = `/${route.id}/deliveries/${msg.message.id}`;
+    const a = await request("POST", prefix + "/claim", { source_id: "desktop" });
+    const attempt = { source_id: "desktop", attempt_id: a.body.claim.attemptId };
+    await request("POST", prefix + "/begin", attempt);
+    const id = f.world.pending("claude-delivery-test")[0]!.id;
+    f.world.failNext("POST", `/v1/deliveries/${id}/ack`, 503, { code: "internal_error" });
+    assert.notEqual((await request("POST", prefix + "/settle", { ...attempt, outcome })).status, 200);
+    f.world.failNext("POST", `/v1/deliveries/${id}/ack`, 503, { code: "internal_error" });
+    assert.deepEqual((await request("GET", `/${route.id}/deliveries`)).body.deliveries, []);
+    assert.equal(f.world.pending("claude-delivery-test").length, 1);
+    assert.deepEqual((await request("GET", `/${route.id}/deliveries`)).body.deliveries, []);
+    assert.equal(f.world.pending("claude-delivery-test").length, 0);
+  }
+});
+
 test("a retained first inbox page cannot hide later Claude deliveries", async t => {
   const f = await routesFixture(t);
   const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
