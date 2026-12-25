@@ -21,6 +21,7 @@ CREATE TABLE claude_chat_delivery_attempts (
   message_id text NOT NULL CHECK (message_id ~ '^[1-9][0-9]{0,29}$'),
   delivery_id text,
   acknowledged_at timestamptz,
+  ack_unavailable_at timestamptz,
   ack_attempts integer NOT NULL DEFAULT 0,
   next_ack_at timestamptz NOT NULL DEFAULT now(),
   native_organization_id uuid NOT NULL,
@@ -41,7 +42,7 @@ CREATE INDEX claude_chat_delivery_attempts_participant_idx ON claude_chat_delive
 
 CREATE INDEX claude_chat_delivery_attempts_ack_idx ON claude_chat_delivery_attempts
   (user_id,workspace_id,relay_workspace_id,relay_agent_id,next_ack_at,created_at,message_id)
-  WHERE acknowledged_at IS NULL AND state IN ('delivered','refused');
+  WHERE acknowledged_at IS NULL AND ack_unavailable_at IS NULL AND state IN ('delivered','refused');
 
 -- A person explicitly selects this destination in Desktop. Neither provider
 -- tool IDs nor partial history scans create a row. The generation is never

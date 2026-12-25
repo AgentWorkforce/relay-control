@@ -30,13 +30,17 @@ test("PostgreSQL retains every Claude route invalidation trigger and limits upda
         await tx.exec("SAVEPOINT before_0176");
         for (const prior of ["0", "735ms", "30s"]) {
           await tx.query("SELECT set_config('lock_timeout', $1, true)", [prior]);
-          await tx.exec(sql);
+          const expected=prior==="0"||prior==="30s"?"1s":prior;
+          await tx.exec(sql.replace("CREATE TABLE claude_chat_delivery_attempts",`IF current_setting('lock_timeout') <> '${expected}' THEN
+            RAISE EXCEPTION '0176 effective lock timeout was not capped correctly'; END IF;
+            CREATE TABLE claude_chat_delivery_attempts`));
           assert.equal((await tx.query("SHOW lock_timeout")).rows[0]!.lock_timeout, prior);
           await tx.exec("ROLLBACK TO SAVEPOINT before_0176");
         }
         await tx.exec("ROLLBACK TO SAVEPOINT replay");
       });
     });
+    assert.equal((await f.database.query("SELECT 1 FROM pg_indexes WHERE schemaname=current_schema() AND indexname='claude_chat_delivery_attempts_participant_idx'")).rows.length,1);
     const rows = (await f.database.query<{ tgname: string; definition: string }>(
       `SELECT t.tgname, pg_get_triggerdef(t.oid) AS definition
          FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid

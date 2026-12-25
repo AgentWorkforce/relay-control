@@ -50,6 +50,25 @@ export async function verifyDeliveryAttempts(t: test.TestContext, postgresUrl?: 
   assert.equal(await restarted.settle(f.scope, other, reclaimed.attemptId, "uncertain"), false, "success cannot regress");
   assert.equal(await restarted.claim(f.scope, source), null);
   assert.equal((await restarted.status(f.scope))?.state, "delivered");
+  await f.database.query("UPDATE claude_chat_delivery_attempts SET delivery_id='unavailable-fixture' WHERE message_id=$1",[f.scope.messageId]);
+  await restarted.unavailable(f.scope,"wrong-delivery");
+  assert.equal((await f.database.query<{missing:boolean}>("SELECT ack_unavailable_at IS NULL AS missing FROM claude_chat_delivery_attempts WHERE message_id=$1",[f.scope.messageId])).rows[0]!.missing,true);
+  await restarted.unavailable(f.scope,"unavailable-fixture");
+  assert.deepEqual((await f.database.query<{acknowledged:boolean;unavailable:boolean}>(
+    "SELECT acknowledged_at IS NOT NULL AS acknowledged,ack_unavailable_at IS NOT NULL AS unavailable FROM claude_chat_delivery_attempts WHERE message_id=$1",[f.scope.messageId])).rows[0],
+    {acknowledged:false,unavailable:true});
+  assert.deepEqual(await restarted.pendingAcknowledgements(f.scope),[]);
+  assert.equal(await restarted.claim(f.scope,"new-desktop"),null,"unavailable ACK does not reopen the dispatch fence");
+  const race={...f.scope,messageId:"987654321"};
+  const next=(await restarted.claim(race,"desktop","ack-race"))!;
+  await restarted.begin(race,"desktop",next.attemptId);
+  await restarted.settle(race,"desktop",next.attemptId,"delivered");
+  const writes=await Promise.all([restarted.acknowledged(race,"ack-race"),second.unavailable(race,"ack-race")]);
+  assert.equal(writes.filter(Boolean).length,1,"opposite acknowledgement writers have one winner");
+  const winner=(await restarted.acknowledgement(race))!;
+  assert.equal(winner.outcome,writes[0]?"acknowledged":"unavailable");
+  assert.equal(await restarted.acknowledged(race,"ack-race"),false);
+  assert.equal(await second.unavailable(race,"ack-race"),false);
 }
 
 export async function verifyDeliveryRebinding(t: test.TestContext, postgresUrl?: string) {

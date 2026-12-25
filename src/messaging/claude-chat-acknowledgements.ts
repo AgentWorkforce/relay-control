@@ -6,31 +6,34 @@ export const CLAUDE_ACK_TIMEOUT_MS = 500;
 export const CLAUDE_ACK_INLINE_TIMEOUT_MS = 2_000;
 export const CLAUDE_ACK_REPAIR_BUDGET_MS = 600;
 
-/** A missing delivery cannot become pending again. The exact owned actor and
- * receipt are checked separately; no uncertain receipt can reach this helper. */
+export type ClaudeAcknowledgementOutcome = "acknowledged" | "unavailable";
+export type ClaudeAcknowledgementResult = ClaudeAcknowledgementOutcome | "pending" | "unchanged";
+/** An exact scoped lookup miss is unavailable, not a successful ACK. */
 export async function acknowledgeClaudeDelivery(input: {
-  send(signal: AbortSignal): Promise<void>; mark(): Promise<void>;
+  send(signal: AbortSignal): Promise<void>; mark(outcome: ClaudeAcknowledgementOutcome): Promise<boolean>;
   signal?: AbortSignal; timeoutMs?: number;
-}): Promise<boolean> {
+}): Promise<ClaudeAcknowledgementResult> {
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stop!: () => void;
-  const stopped = new Promise<boolean>(resolve => { stop = () => { abort.abort(); resolve(false); }; });
+  const stopped = new Promise<ClaudeAcknowledgementOutcome|"pending">(resolve => { stop = () => { abort.abort(); resolve("pending"); }; });
   input.signal?.addEventListener("abort", stop, { once: true });
-  let accepted = false;
+  let accepted:ClaudeAcknowledgementOutcome|"pending" = "pending";
   try {
-    if (input.signal?.aborted) return false;
+    if (input.signal?.aborted) return "pending";
     timer = setTimeout(stop, input.timeoutMs ?? CLAUDE_ACK_TIMEOUT_MS);
-    const work = (async () => {
+    const work = (async ():Promise<ClaudeAcknowledgementOutcome|"pending"> => {
+      let outcome:ClaudeAcknowledgementOutcome="acknowledged";
       try { await input.send(abort.signal); }
       catch (error) {
         // A proxy or a missing endpoint can also return 404. Keep those receipts pending.
         if (!(error instanceof RelaycastCallError) || error.operation !== "ack_delivery" ||
-            error.status !== 404 || error.code !== "delivery_not_found" || error.outcomeUnknown) return false;
+            error.status !== 404 || error.code !== "delivery_not_found" || error.outcomeUnknown) return "pending";
+        outcome="unavailable";
       }
-      if (abort.signal.aborted) return false;
-      return true;
-    })().catch(() => false);
+      if (abort.signal.aborted) return "pending";
+      return outcome;
+    })().catch(() => "pending" as const);
     accepted = await Promise.race([work, stopped]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
@@ -39,21 +42,21 @@ export async function acknowledgeClaudeDelivery(input: {
   }
   // The network deadline must not include a second authorization transaction.
   // Repair still has its independent total budget around this whole helper.
-  if (!accepted || input.signal?.aborted) return false;
-  try { await input.mark(); return !input.signal?.aborted; }
-  catch { return false; }
+  if (accepted==="pending" || input.signal?.aborted) return "pending";
+  try { const changed=await input.mark(accepted); return input.signal?.aborted?"pending":changed===false?"unchanged":accepted; }
+  catch { return "pending"; }
 }
 
 /** Four reserved rows, a hard total budget, no idle retries. Reservation moves
  * failures into durable backoff so later rows get a turn on the next catch-up. */
 export async function repairClaudeAcknowledgements(input: {
   scope: ClaudeDeliveryScope;
-  attempts: Pick<ClaudeChatDeliveryAttempts, "pendingAcknowledgements" | "acknowledged">;
+  attempts: Pick<ClaudeChatDeliveryAttempts, "pendingAcknowledgements" | "acknowledged" | "unavailable">;
   send(id: string, signal: AbortSignal): Promise<void>;
   observe?: ClaudeChatObserver;
 }): Promise<void> {
   const abort = new AbortController();
-  let failed = 0, repaired = 0, reported = false, timer: ReturnType<typeof setTimeout> | undefined;
+  let failed = 0, repaired = 0, unavailable = 0, reported = false, timer: ReturnType<typeof setTimeout> | undefined;
   const report = () => {
     if (reported) return;
     reported = true;
@@ -61,6 +64,7 @@ export async function repairClaudeAcknowledgements(input: {
       const observe = input.observe ?? observeClaudeChat;
       if (failed) observe("ack_repair_failed", failed);
       if (repaired) observe("ack_repaired", repaired);
+      if (unavailable) observe("ack_unavailable", unavailable);
     } catch { /* Diagnostic only. */ }
   };
   const budget = new Promise<void>(resolve => {
@@ -70,11 +74,13 @@ export async function repairClaudeAcknowledgements(input: {
     const rows = await input.attempts.pendingAcknowledgements(input.scope);
     for (const row of rows.slice(0, 4)) {
       if (abort.signal.aborted) break;
-      if (!await acknowledgeClaudeDelivery({ signal: abort.signal,
+      const outcome=await acknowledgeClaudeDelivery({ signal: abort.signal,
         send: signal => input.send(row.delivery_id, signal),
-        mark: () => input.attempts.acknowledged({ ...input.scope, messageId: row.message_id }, row.delivery_id),
-      })) failed++;
-      else repaired++;
+        mark: result => input.attempts[result==="acknowledged"?"acknowledged":"unavailable"]({ ...input.scope, messageId: row.message_id }, row.delivery_id),
+      });
+      if(outcome==="pending")failed++;
+      else if(outcome==="unavailable")unavailable++;
+      else if(outcome==="acknowledged")repaired++;
     }
   })().catch(() => { failed++; }).finally(report);
   try { await Promise.race([work, budget]); }

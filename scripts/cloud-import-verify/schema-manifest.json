@@ -168,7 +168,7 @@
     {"name":"0169_wag_spawn_enrollment.sql","sha256":"49a4ff609a1dfce5d92cc5dedfc36a5eed7cc127afe17ded28ffce0ce2bf6750"},
     {"name":"0174_approval_request_subscribers.sql","sha256":"272254595d179f28cdabf443952134241e2d97465049b4047fc661b79f2178e9"},
     {"name":"0175_shepherd_response.sql","sha256":"4e1af20d54621c8f6bc24e4409eb9042542c8e51278a872dabbf6e3fd0cf2150"},
-    {"name":"0176_claude_chat_delivery_attempts.sql","sha256":"c419a5c2c40bc0d6cab524642be4a8c80b6e49968ca7a52366c707bf4b496ee5"}
+    {"name":"0176_claude_chat_delivery_attempts.sql","sha256":"b3a308ad54b1a81494cc7ca8d09a1559b8a51beefb1010b05649bc986b14273c"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -379,24 +379,25 @@
     {"kind":"column","name":"public.capy_grant_permits.revoked_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.capy_grant_permits.user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"uuid"}},
     {"kind":"column","name":"public.capy_grant_permits.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
-    {"kind":"column","name":"public.claude_chat_delivery_attempts.ack_attempts","definition":{"collation":null,"default":"0","generated":"","identity":"","not_null":true,"position":10,"type":"integer"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.ack_attempts","definition":{"collation":null,"default":"0","generated":"","identity":"","not_null":true,"position":11,"type":"integer"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.ack_unavailable_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":10,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.claude_chat_delivery_attempts.acknowledged_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":9,"type":"timestamp with time zone"}},
-    {"kind":"column","name":"public.claude_chat_delivery_attempts.association_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":14,"type":"uuid"}},
-    {"kind":"column","name":"public.claude_chat_delivery_attempts.attempt_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":16,"type":"uuid"}},
-    {"kind":"column","name":"public.claude_chat_delivery_attempts.created_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":19,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.association_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":15,"type":"uuid"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.attempt_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":17,"type":"uuid"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.created_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":20,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.claude_chat_delivery_attempts.delivery_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":8,"type":"text"}},
-    {"kind":"column","name":"public.claude_chat_delivery_attempts.desktop_source_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":15,"type":"text"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.desktop_source_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":16,"type":"text"}},
     {"kind":"column","name":"public.claude_chat_delivery_attempts.grant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":3,"type":"uuid"}},
-    {"kind":"column","name":"public.claude_chat_delivery_attempts.lease_expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":18,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.lease_expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":19,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.claude_chat_delivery_attempts.message_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"text"}},
-    {"kind":"column","name":"public.claude_chat_delivery_attempts.native_organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":12,"type":"uuid"}},
-    {"kind":"column","name":"public.claude_chat_delivery_attempts.native_session_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":13,"type":"text"}},
-    {"kind":"column","name":"public.claude_chat_delivery_attempts.next_ack_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":11,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.native_organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":13,"type":"uuid"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.native_session_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":14,"type":"text"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.next_ack_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":12,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.claude_chat_delivery_attempts.participant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":4,"type":"uuid"}},
     {"kind":"column","name":"public.claude_chat_delivery_attempts.relay_agent_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
     {"kind":"column","name":"public.claude_chat_delivery_attempts.relay_workspace_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"text"}},
-    {"kind":"column","name":"public.claude_chat_delivery_attempts.state","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":17,"type":"text"}},
-    {"kind":"column","name":"public.claude_chat_delivery_attempts.updated_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":20,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.state","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":18,"type":"text"}},
+    {"kind":"column","name":"public.claude_chat_delivery_attempts.updated_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":21,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.claude_chat_delivery_attempts.user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.claude_chat_delivery_attempts.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.claude_chat_push_credentials.agent_credential_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
@@ -3622,7 +3623,7 @@
     {"kind":"index","name":"public.capy_bindings.capy_bindings_pkey","definition":{"definition":"CREATE UNIQUE INDEX capy_bindings_pkey ON public.capy_bindings USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.capy_grant_permits.capy_grant_permits_live","definition":{"definition":"CREATE UNIQUE INDEX capy_grant_permits_live ON public.capy_grant_permits USING btree (grant_id, binding_id) WHERE (revoked_at IS NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.capy_grant_permits.capy_grant_permits_pkey","definition":{"definition":"CREATE UNIQUE INDEX capy_grant_permits_pkey ON public.capy_grant_permits USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
-    {"kind":"index","name":"public.claude_chat_delivery_attempts.claude_chat_delivery_attempts_ack_idx","definition":{"definition":"CREATE INDEX claude_chat_delivery_attempts_ack_idx ON public.claude_chat_delivery_attempts USING btree (user_id, workspace_id, relay_workspace_id, relay_agent_id, next_ack_at, created_at, message_id) WHERE ((acknowledged_at IS NULL) AND (state = ANY (ARRAY['delivered'::text, 'refused'::text])))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
+    {"kind":"index","name":"public.claude_chat_delivery_attempts.claude_chat_delivery_attempts_ack_idx","definition":{"definition":"CREATE INDEX claude_chat_delivery_attempts_ack_idx ON public.claude_chat_delivery_attempts USING btree (user_id, workspace_id, relay_workspace_id, relay_agent_id, next_ack_at, created_at, message_id) WHERE ((acknowledged_at IS NULL) AND (ack_unavailable_at IS NULL) AND (state = ANY (ARRAY['delivered'::text, 'refused'::text])))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.claude_chat_delivery_attempts.claude_chat_delivery_attempts_grant_idx","definition":{"definition":"CREATE INDEX claude_chat_delivery_attempts_grant_idx ON public.claude_chat_delivery_attempts USING btree (grant_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.claude_chat_delivery_attempts.claude_chat_delivery_attempts_participant_idx","definition":{"definition":"CREATE INDEX claude_chat_delivery_attempts_participant_idx ON public.claude_chat_delivery_attempts USING btree (participant_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.claude_chat_delivery_attempts.claude_chat_delivery_attempts_pkey","definition":{"definition":"CREATE UNIQUE INDEX claude_chat_delivery_attempts_pkey ON public.claude_chat_delivery_attempts USING btree (user_id, workspace_id, relay_workspace_id, relay_agent_id, message_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
@@ -4423,5 +4424,5 @@
   "optional":{
 
   },
-  "sha256":"eebb33e254ee5f94a4851a4a7193bdf552271b9a5a13eb44e2fb7a76128e9c6f"
+  "sha256":"bec9bc9cb13cca0b28a7ca874a9e68130591082574ecb7defbfe5f1edc178573"
 }

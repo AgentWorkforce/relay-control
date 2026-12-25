@@ -149,7 +149,7 @@ no `delivery.ack` leaves messages readable through the hosted HTTP inbox until
 explicit acknowledgement. This is a required contract, not a claim about the
 currently deployed service. The paired branches remain held until confirmed.
 
-A bounded Hellerud Windows QA check at 2026-12-24T23:29:35Z opened a
+A bounded isolated Windows QA check at 2026-12-24T23:29:35Z opened a
 header-authenticated direct socket for its own isolated native actor, received
 registration acknowledgement and a matching `deliver`, sent no delivery ACK,
 and read the same message from HTTP while the socket remained attached.
@@ -176,9 +176,12 @@ access before returning the page.
 
 Each reservation increments `ack_attempts` and sets `next_ack_at` to
 30 seconds after the database time. Ordering by that deadline gives later
-rows a turn. Only a Relaycast ACK response with HTTP 404 and code
-`delivery_not_found` confirms absence for the verified actor. A generic
-404 or 410 leaves the ACK pending.
+rows a turn. Only the typed ACK operation's structured HTTP404
+`delivery_not_found`, without an unknown outcome, records unavailable to the
+bound caller. It sets `ack_unavailable_at`, leaves `acknowledged_at` NULL,
+excludes future repair and emits `ack_unavailable`, never `ack_repaired`.
+It proves neither prior ownership, successful ACK nor expiry. A generic
+404 or410 leaves the ACK pending.
 Transient failures stay queued. Repair never acknowledges uncertain work
 or authorizes another injection.
 
@@ -211,9 +214,15 @@ Previously delivered, refused or uncertain messages remain filtered.
 
 Settlement reports the durable outcome separately from the upstream ACK.
 HTTP 200 with `settled=true` and `acknowledged=false` means confirmation
-is pending. Do not repeat native dispatch. Without `after_seq`, a fresh
+has no successful ACK (pending or definitively unavailable). Do not repeat
+native dispatch. Without `after_seq`, a fresh
 claim searches only the first 100 pending messages. A missing or incorrect
 page-start cursor can return 409. Rescan from zero to recover the cursor.
+The response's explicit `acknowledgement` is `acknowledged`, `unavailable`,
+`pending` or `not_attempted` (uncertain/unsuccessful settlement). Duplicate
+settle and terminal claims return the stored outcome without another upstream
+ACK. Opposite concurrent outcomes have one durable winner; losing writers
+reread it, cannot overwrite it and cannot count a successful repair.
 
 Unlink/revocation closes a live stream on its next authorization heartbeat,
 within 20 seconds; it does not confer permission during that interval. Current

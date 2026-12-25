@@ -205,8 +205,11 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     return true;
   }
   const scope = claudeRouteScope(route, messageId!);
-  const acknowledge = async (afterSeq?: number): Promise<boolean> => {
-    let id = await attempts.acknowledgement(scope);
+  const acknowledge = async (afterSeq?: number): Promise<"acknowledged"|"unavailable"|"pending"> => {
+    const stored = await attempts.acknowledgement(scope);
+      if(stored?.outcome==="acknowledged")return "acknowledged";
+      if(stored?.outcome==="unavailable")return "unavailable";
+      let id = stored?.deliveryId??null;
     let current: Credential;
     try {
       if (id) current = await credential();
@@ -218,24 +221,26 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
       if (!id) throw new Error("ACK unavailable");
     } catch {
       observeClaudeChat("ack_inline_failed");
-      return false;
+      return "pending";
     }
     // Resolve credentials, authorization and legacy lookup before starting the
     // network-only deadline. Never leave setup work racing an ACK timeout.
     const deliveryId = id;
-    const acknowledged = await acknowledgeClaudeDelivery({
+    const outcome = await acknowledgeClaudeDelivery({
       timeoutMs: CLAUDE_ACK_INLINE_TIMEOUT_MS,
       send: signal => current.client.acknowledgeDelivery(current.token, deliveryId, signal),
-      mark: () => attempts.acknowledged(scope, deliveryId),
+      mark: result => attempts[result==="acknowledged"?"acknowledged":"unavailable"](scope, deliveryId),
     });
-    if (!acknowledged) observeClaudeChat("ack_inline_failed");
-    return acknowledged;
+    if(outcome==="unchanged")return (await attempts.acknowledgement(scope))?.outcome??"pending";
+      if (outcome==="pending") observeClaudeChat("ack_inline_failed");
+    else if(outcome==="unavailable") observeClaudeChat("ack_unavailable");
+    return outcome;
   };
   if (action === "settle") {
     const input = await body(settleBody);
     const settled = await attempts.settle(scope, input.source_id, input.attempt_id, input.outcome);
-    const acknowledged = settled && input.outcome !== "uncertain" ? await acknowledge(input.after_seq) : false;
-    deps.json(response, 200, { settled, acknowledged }, true);
+    const acknowledgement = settled && input.outcome !== "uncertain" ? await acknowledge(input.after_seq) : "not_attempted";
+    deps.json(response, 200, { settled, acknowledged:acknowledgement==="acknowledged", acknowledgement }, true);
     return true;
   }
   const input = await body(action === "claim" ? claimBody : beginBody);

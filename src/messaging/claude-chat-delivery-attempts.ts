@@ -128,10 +128,13 @@ export class ClaudeChatDeliveryAttempts {
     });
   }
 
-  async acknowledgement(scope: ClaudeDeliveryScope): Promise<string | null> {
-    return this.withScope(scope, async tx => (await tx.query<{ delivery_id: string | null }>(
-      `SELECT delivery_id FROM claude_chat_delivery_attempts WHERE ${RECEIPT_KEY} AND state IN ('delivered','refused')`,
-      receiptFields(scope).slice(0,5))).rows[0]?.delivery_id ?? null);
+  async acknowledgement(scope: ClaudeDeliveryScope): Promise<{deliveryId:string|null;outcome:"acknowledged"|"unavailable"|"pending"}|null> {
+    return this.withScope(scope, async tx => {
+      const row=(await tx.query<{delivery_id:string|null;acknowledged_at:unknown;ack_unavailable_at:unknown}>(
+        `SELECT delivery_id,acknowledged_at,ack_unavailable_at FROM claude_chat_delivery_attempts
+         WHERE ${RECEIPT_KEY} AND state IN ('delivered','refused')`,receiptFields(scope).slice(0,5))).rows[0];
+      return row?{deliveryId:row.delivery_id,outcome:row.acknowledged_at!==null?"acknowledged":row.ack_unavailable_at!==null?"unavailable":"pending"}:null;
+    });
   }
 
   /** Reserve a small, fair batch. Failed rows wait 30s instead of monopolizing
@@ -141,7 +144,7 @@ export class ClaudeChatDeliveryAttempts {
       `WITH pending AS (
         SELECT user_id,workspace_id,relay_workspace_id,relay_agent_id,message_id FROM claude_chat_delivery_attempts
         WHERE ${CLAUDE_RECEIPT_OWNER_KEY} AND state IN ('delivered','refused') AND delivery_id IS NOT NULL
-          AND acknowledged_at IS NULL AND next_ack_at<=clock_timestamp()
+          AND acknowledged_at IS NULL AND ack_unavailable_at IS NULL AND next_ack_at<=clock_timestamp()
         ORDER BY next_ack_at,created_at,message_id LIMIT 4 FOR UPDATE SKIP LOCKED
       ) UPDATE claude_chat_delivery_attempts a SET ack_attempts=a.ack_attempts+1,
           next_ack_at=clock_timestamp()+interval '30 seconds'
@@ -150,10 +153,19 @@ export class ClaudeChatDeliveryAttempts {
         RETURNING a.message_id,a.delivery_id`, claudeReceiptOwner(scope))).rows);
   }
 
-  async acknowledged(scope: ClaudeDeliveryScope, deliveryId: string): Promise<void> {
-    await this.withScope(scope, async tx => { await tx.query(
-      `UPDATE claude_chat_delivery_attempts SET acknowledged_at=clock_timestamp(),delivery_id=COALESCE(delivery_id,$6)
-       WHERE ${RECEIPT_KEY} AND (delivery_id=$6 OR delivery_id IS NULL) AND state IN ('delivered','refused')`,
-      [...receiptFields(scope).slice(0,5), deliveryId]); });
+  async acknowledged(scope: ClaudeDeliveryScope, deliveryId: string): Promise<boolean> {
+    return this.recordAcknowledgement(scope,deliveryId,"acknowledged_at");
+  }
+
+  async unavailable(scope: ClaudeDeliveryScope, deliveryId: string): Promise<boolean> {
+    return this.recordAcknowledgement(scope,deliveryId,"ack_unavailable_at");
+  }
+
+  private async recordAcknowledgement(scope:ClaudeDeliveryScope,deliveryId:string,column:"acknowledged_at"|"ack_unavailable_at"):Promise<boolean>{
+    return this.withScope(scope,async tx=>(await tx.query(
+      `UPDATE claude_chat_delivery_attempts SET ${column}=clock_timestamp(),delivery_id=COALESCE(delivery_id,$6)
+       WHERE ${RECEIPT_KEY} AND (delivery_id=$6 OR delivery_id IS NULL)
+         AND acknowledged_at IS NULL AND ack_unavailable_at IS NULL AND state IN ('delivered','refused') RETURNING message_id`,
+      [...receiptFields(scope).slice(0,5),deliveryId])).rows.length>0);
   }
 }
