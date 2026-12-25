@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { deliveryFixture, verifyDeliveryAttempts, verifyDeliveryRebinding, verifyParticipantReprovision } from "./claude-chat-delivery-attempts.fixture.js";
+import { deliveryFixture, verifyDeliveryAttempts, verifyDeliveryDeferral, verifyDeliveryRebinding, verifyParticipantReprovision } from "./claude-chat-delivery-attempts.fixture.js";
 
 const postgresUrl = process.env.TEST_DATABASE_URL;
+test("PostgreSQL certain non-delivery backs off without ACK and fences the old attempt",
+  {skip:!postgresUrl?"TEST_DATABASE_URL is not set":false},t=>verifyDeliveryDeferral(t,postgresUrl));
 test("PostgreSQL Claude delivery concurrent claims and restart never repeat an uncertain dispatch",
   { skip: !postgresUrl ? "TEST_DATABASE_URL is not set" : false }, t => verifyDeliveryAttempts(t, postgresUrl));
 test("PostgreSQL Claude delivery receipts remain fenced across association generations",

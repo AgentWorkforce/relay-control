@@ -22,6 +22,14 @@ async function heartbeatFixture(reply=true){
   return {source:await opening,sent,receive,closed:()=>closed};
 }
 
+test("register-reply deadlines are classified as timeouts",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});let registered!:()=>void;
+  const registration=new Promise<void>(resolve=>{registered=resolve;});let closed=false;
+  const opening=openDirectWake({node:{nodeId:"fixture",nodeName:"fixture",token:"nt_fixture"},agentId:"fixture",instanceId:"fixture",handshakeMs:50,
+    socket:async()=>({send(){registered();},close(){closed=true;},onMessage(){},onClose(){},onError(){}})});
+  const rejected=assert.rejects(opening,{name:"TimeoutError"});await registration;t.mock.timers.tick(50);await rejected;assert.equal(closed,true);
+});
+
 test("correlated bound-agent heartbeat replies maintain an idle socket without HTTP reads",{timeout:10_000},async t=>{
   t.mock.timers.enable({apis:["setInterval","setTimeout"]});
   const fetch=t.mock.method(globalThis,"fetch",async()=>{throw new Error("No idle HTTP requests allowed");});

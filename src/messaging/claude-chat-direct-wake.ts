@@ -7,6 +7,7 @@ export type DirectSocket = {
 };
 export class DirectWakeCredentialRefused extends Error { constructor(){super("Claude Chat push unavailable");} }
 export class DirectWakeHeartbeatTimeout extends Error { override name="TimeoutError"; constructor(){super("Claude Chat push heartbeat timed out");} }
+export class DirectWakeHandshakeTimeout extends Error { override name="TimeoutError"; constructor(){super("Claude Chat push registration timed out");} }
 export type DirectWake = { events: AsyncIterable<void>; close(): void };
 /** Delivery notifications only: no delivery.ack, action, registration or message send. */
 export async function openDirectWake(input: { node: DirectNodeCredential; agentId: string; instanceId: string;
@@ -24,7 +25,7 @@ export async function openDirectWake(input: { node: DirectNodeCredential; agentI
   const notify=()=>{wake?.();wake=null;};
   const close=()=>{if(closed)return;closed=true;if(heartbeat)clearInterval(heartbeat);if(heartbeatDeadline)clearTimeout(heartbeatDeadline);socket.close();notify();};
   const fail=(reason:Error=new Error("Claude Chat push unavailable"))=>{failure=reason;rejected(failure);close();};
-  const timeout=setTimeout(fail,input.handshakeMs??10_000);
+  const timeout=setTimeout(()=>fail(new DirectWakeHandshakeTimeout()),input.handshakeMs??10_000);
   socket.onClose(()=>{rejected(new Error("Claude Chat push closed"));close();});
   // Native WebSocket listeners receive an Event, not an Error reason.
   socket.onError(()=>fail());

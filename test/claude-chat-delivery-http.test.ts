@@ -4,6 +4,36 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { routesFixture } from "./claude-chat-routes.fixture.js";
 
+test("certain non-delivery retries the original quiet inbox message without ACK or stale dispatch authority",async t=>{
+  const f=await routesFixture(t),personal=await f.controlStore.issueDesktopSession({...f.controlOwner,tokenFamilyId:randomUUID()});
+  const route=await f.routes.bind(f.owner,f.native),message=await f.dm("claude-delivery-test","disposable deferred fixture");
+  const prefix=`${f.base}/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes/${route.id}/deliveries`;
+  const headers={authorization:`Bearer ${personal.accessToken}`,"content-type":"application/json"};
+  const post=async(action:string,body:unknown)=>{const r=await fetch(`${prefix}/${message.message.id}/${action}`,{method:"POST",headers,body:JSON.stringify(body)});assert.equal(r.status,200);return r.json();};
+  const claim=await post("claim",{source_id:"desktop"}),old={source_id:"desktop",attempt_id:claim.claim.attemptId};
+  assert.equal((await post("begin",old)).dispatch,true);
+  const deferred=await post("settle",{...old,outcome:"deferred"});
+  assert.deepEqual(Object.keys(deferred).sort(),["acknowledged","acknowledgement","retry_at","settled"].sort());
+  assert.equal(deferred.settled,true);assert.equal(deferred.acknowledged,false);assert.equal(deferred.acknowledgement,"not_attempted");
+  assert.ok(Date.parse(deferred.retry_at)-Date.now()>28_000);
+  assert.equal(f.world.pending("claude-delivery-test").length,1);
+  assert.equal((await post("begin",old)).dispatch,false);
+  assert.equal((await post("settle",{...old,outcome:"delivered"})).settled,false);
+  assert.equal((await post("settle",{...old,outcome:"deferred"})).settled,false);
+  assert.equal((await post("claim",{source_id:"other"})).claim,null);
+  await f.database.query("UPDATE claude_chat_delivery_attempts SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE message_id=$1",[message.message.id]);
+  // No new message/wake was added. A finite known-receipt rescan still sees it.
+  const page=await fetch(prefix,{headers});assert.equal(page.status,200);
+  assert.equal((await page.json()).deliveries[0].message_id,message.message.id);
+  const next=await post("claim",{source_id:"other"});assert.notEqual(next.claim.attemptId,old.attempt_id);
+  const current={source_id:"other",attempt_id:next.claim.attemptId};assert.equal((await post("begin",current)).dispatch,true);
+  assert.equal((await post("settle",{...current,outcome:"uncertain"})).settled,true);
+  for(const outcome of ["refused","deferred"])assert.equal((await post("settle",{...current,outcome})).settled,false);
+  assert.equal(f.world.pending("claude-delivery-test").length,1);
+  assert.equal((await post("settle",{...current,outcome:"delivered"})).acknowledged,true);
+  assert.equal(f.world.pending("claude-delivery-test").length,0);
+});
+
 test("delivery can be disabled while retaining identities and routes",async t=>{
   const f=await routesFixture(t),personal=await f.controlStore.issueDesktopSession({...f.controlOwner,tokenFamilyId:randomUUID()});
   await f.routes.bind(f.owner,f.native);

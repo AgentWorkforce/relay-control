@@ -8,7 +8,9 @@ export const CLAUDE_ACK_REPAIR_BUDGET_MS = 600;
 
 export type ClaudeAcknowledgementOutcome = "acknowledged" | "unavailable";
 export type ClaudeAcknowledgementResult = ClaudeAcknowledgementOutcome | "pending" | "unchanged";
-/** An exact scoped lookup miss is unavailable, not a successful ACK. */
+/** An exact scoped lookup miss is unavailable, not a confirmed ACK. This can
+ * include a prior successful ACK whose local mark was lost. Never infer that
+ * the message was not previously ACKed or that its dispatch may be retried. */
 export async function acknowledgeClaudeDelivery(input: {
   send(signal: AbortSignal): Promise<void>; mark(outcome: ClaudeAcknowledgementOutcome): Promise<boolean>;
   signal?: AbortSignal; timeoutMs?: number;

@@ -5,7 +5,8 @@ receipts for the Desktop consumer. The paired macOS/GTK destination picker
 and push consumer are developed in relay-app; Cloud parity is tracked in cloud#7343.
 This server change alone does not provide installed end-to-end delivery.
 
-Enable this path only with `CLAUDE_CHAT_IDENTITIES_ENABLED=true`. See the
+Enable this path only with both `CLAUDE_CHAT_IDENTITIES_ENABLED=true` and
+`CLAUDE_CHAT_DELIVERY_ENABLED=true`. See the
 [rollout notes](../claude-chat-delivery-rollout.md) for defaults and limits.
 
 Each receipt identifies a message by user, workspace, Relay realm, immutable
@@ -30,8 +31,8 @@ stateDiagram-v2
     dispatching --> delivered: confirmed success
     dispatching --> refused: confirmed refusal
     dispatching --> uncertain: timeout or unknown result
+    dispatching --> claimed: certainly not sent or queued, rotate attempt, 30s backoff
     uncertain --> delivered: late confirmation for same attempt
-    uncertain --> refused: late refusal for same attempt
 ```
 
 An uncertain attempt is never automatically retried. This prevents duplicate
@@ -39,6 +40,17 @@ injection after a process restart or lost acknowledgement; it does not promise
 that every uncertain attempt actually reached Claude. Successful acknowledgements
 are idempotent and cannot be downgraded to uncertain. Stale attempts, other
 installations and changed native destinations cannot settle the receipt.
+
+`settle` also accepts `outcome: "deferred"` only from a current, unexpired
+dispatch, for the same source and attempt. It asserts that nothing arrived or
+entered a provider queue. It never ACKs. The server rotates the attempt ID,
+returns `retry_at` after a 30-second backoff and exposes no replacement ID.
+Old begin/settle calls fail, including after a lost settlement response. A new
+claim after the deadline mints a fresh attempt. Expired or uncertain dispatches
+cannot be deferred or settled as refused; only a late delivered confirmation
+can resolve uncertainty. Generic native refusal and possibly queued sends must
+not be represented as deferred. Account-generation changes still block using
+an old account to settle; retaining its fence is preferable to crossing identity.
 
 An association must come from an explicit action by the person in Desktop,
 with fresh personal authentication and current local consent. Storage enforces
@@ -74,7 +86,7 @@ The API lives under `/api/v1/workspaces/:workspace/messaging/claude-chat-routes`
 | GET `/:route/deliveries?after_seq=N` | Up to 100 pending deliveries for that exact hosted participant; returns `next_after_seq` |
 | POST `/:route/deliveries/:message/claim` | One source holds an undispatched lease; an earlier durable success can recover acknowledgement |
 | POST `/:route/deliveries/:message/begin` | Current durable claim and opaque attempt begin dispatch once; no upstream inbox read |
-| POST `/:route/deliveries/:message/settle` | Record delivered/uncertain/refused; acknowledge delivered or refused only after that durable terminal state |
+| POST `/:route/deliveries/:message/settle` | Record delivered/uncertain/permanent refused, or defer certain non-delivery with a fresh-attempt backoff; ACK only durable delivered/permanent refused |
 
 Start every push or reconnect at `after_seq=0` (the default). Each request
 reads up to 100 pending messages. The server filters delivered, refused and

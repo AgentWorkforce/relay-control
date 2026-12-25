@@ -111,11 +111,26 @@ export class ClaudeChatDeliveryAttempts {
     return this.withScope(scope, async (tx, now) => {
       const changed = await tx.query(`UPDATE claude_chat_delivery_attempts SET state=$11,updated_at=$12
         WHERE ${KEY} AND desktop_source_id=$9 AND attempt_id=$10
-          AND (state='dispatching' OR state='uncertain') AND state<>$11 RETURNING attempt_id`,
+          AND ((state='dispatching' AND ($11<>'refused' OR lease_expires_at>$12))
+            OR (state='uncertain' AND $11='delivered')) AND state<>$11 RETURNING attempt_id`,
       [...receiptFields(scope), source, attemptId, outcome, now]);
       if (changed.rows.length) { if (outcome === "uncertain") observeClaudeChat("uncertain"); return true; }
       return (await tx.query(`SELECT 1 FROM claude_chat_delivery_attempts WHERE ${KEY}
         AND desktop_source_id=$9 AND attempt_id=$10 AND state=$11`, [...receiptFields(scope), source, attemptId, outcome])).rows.length > 0;
+    });
+  }
+
+  /** Only explicit certainty that nothing arrived or entered a provider queue may release
+   * a live dispatch. Rotate the attempt ID before retry: stale begin/settle
+   * calls from the previous dispatch must never regain permission to send. */
+  async defer(scope: ClaudeDeliveryScope, source: string, attemptId: string): Promise<Date | null> {
+    return this.withScope(scope, async (tx, now) => {
+      const row = (await tx.query<{ lease_expires_at: Date | string }>(`UPDATE claude_chat_delivery_attempts
+        SET state='claimed',attempt_id=$11,lease_expires_at=$13,updated_at=$12
+        WHERE ${KEY} AND desktop_source_id=$9 AND attempt_id=$10
+          AND state='dispatching' AND lease_expires_at>$12 RETURNING lease_expires_at`,
+      [...receiptFields(scope), source, attemptId, randomUUID(), now, new Date(now.getTime() + 30_000)])).rows[0];
+      return row ? new Date(row.lease_expires_at) : null;
     });
   }
 

@@ -27,6 +27,31 @@ export async function deliveryFixture(t: test.TestContext, postgresUrl?: string)
   return { ...f, controlStore: f.store, scope, store, options, revokeAssociation: () => { allowed = false; }, authorizations: () => authorizations };
 }
 
+export async function verifyDeliveryDeferral(t: test.TestContext, postgresUrl?: string) {
+  const f=await deliveryFixture(t,postgresUrl);
+  const claim=(await f.store.claim(f.scope,"desktop","defer-fixture"))!;
+  assert.equal(await f.store.begin(f.scope,"desktop",claim.attemptId),true);
+  assert.equal(await f.store.defer(f.scope,"other",claim.attemptId),null);
+  assert.equal(await f.store.defer(f.scope,"desktop",randomUUID()),null);
+  assert.ok(await f.store.defer(f.scope,"desktop",claim.attemptId));
+  assert.equal(await f.store.begin(f.scope,"desktop",claim.attemptId),false);
+  assert.equal(await f.store.settle(f.scope,"desktop",claim.attemptId,"delivered"),false);
+  assert.equal(await f.store.acknowledgement(f.scope),null);
+  assert.equal(await f.store.claim(f.scope,"other"),null);
+  f.advance(30_000);
+  const next=(await f.store.claim(f.scope,"other"))!;
+  assert.notEqual(next.attemptId,claim.attemptId);
+  assert.equal(await f.store.begin(f.scope,"other",next.attemptId),true);
+  f.advance(120_001);
+  assert.equal(await f.store.defer(f.scope,"other",next.attemptId),null);
+  assert.equal(await f.store.settle(f.scope,"other",next.attemptId,"refused"),false);
+  assert.equal((await f.store.status(f.scope))?.state,"uncertain");
+  assert.equal(await f.store.defer(f.scope,"other",next.attemptId),null);
+  assert.equal(await f.store.settle(f.scope,"other",next.attemptId,"refused"),false);
+  assert.equal(await f.store.acknowledgement(f.scope),null);
+  assert.equal(await f.store.settle(f.scope,"other",next.attemptId,"delivered"),true);
+}
+
 export async function verifyDeliveryAttempts(t: test.TestContext, postgresUrl?: string) {
   const f = await deliveryFixture(t, postgresUrl);
   const second = new ClaudeChatDeliveryAttempts(f.options);

@@ -136,8 +136,31 @@ receipt fences. All content, bind, transition and stream operations still refuse
 Credential/inbox setup is reused only within a finite HTTP request, with fresh
 route authorization; long-lived stream retries still refresh credentials.
 
-The generic Desktop `InjectOutcome::Refused` includes temporary consent, runtime
-and account changes. It does not satisfy permanent-discard semantics. The private
-consumer fix maps those post-begin results to uncertain, preserving the upstream
-message and dispatch fence. Its independent Desktop review/release and live proof
-remain separate gates; do not claim the installed consumer already has this fix.
+Known native preflight non-delivery and Core Retry/Waiting may settle deferred:
+nothing arrived or entered a provider queue. The server accepts this only from a
+live dispatch with the same source/attempt, rotates the attempt ID and returns a
+30-second retry deadline without ACK or replacement ID. A fresh claim after the
+deadline mints another ID; stale begin/settle calls cannot send again. The
+Desktop resumes this pushed catch-up at its deadline. Local unavailability
+retains the pending catch-up, reading routing metadata only until readiness
+returns; a completed/empty pass ends retry. There is no idle inbox polling.
+Generic refusal, accepted/queued and possibly sent outcomes stay
+uncertain. Expired/uncertain dispatches cannot defer/refuse; only late delivered
+confirmation resolves uncertainty. Account-generation changes still prevent
+using another sign-in to settle the old receipt. Installed behavior/live quiet
+retry remain separate acceptance gates.
+
+The actor ACK summary is now computed/returned only on first pages. page()
+already reauthorizes after the upstream read; first-page summary reauthorizes
+after repair, reducing redundant route/token transactions. Representative
+personal-token lock/MultiXact/backlog capacity and safe fence compaction remain
+real-target holds, with no automatic receipt TTL.
+
+A mark already in flight may outlive the600ms hard budget and be lost at process
+termination. A later exact scoped miss can therefore mean a successful ACK lost
+its local mark. Unavailable is not proof of non-ACK, ACK success or permission
+to retry dispatch; it is not counted as repaired. Preserving the request bound
+instead of waiting indefinitely for that mark is an explicit review tradeoff.
+Trigger caller privileges remain a BEFORE-real-migration gate, regardless of
+flag state. Route unlink clears ciphertext; its metadata stream lease may last
+until the next fresh authorization check. No operation authority is inferred.

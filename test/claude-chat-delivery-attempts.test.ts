@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { deliveryFixture, verifyDeliveryAttempts, verifyDeliveryRebinding, verifyParticipantReprovision } from "./claude-chat-delivery-attempts.fixture.js";
+import { deliveryFixture, verifyDeliveryAttempts, verifyDeliveryDeferral, verifyDeliveryRebinding, verifyParticipantReprovision } from "./claude-chat-delivery-attempts.fixture.js";
 
 test("Claude delivery claim takeover stops at dispatch and survives an uncertain Desktop restart", t => verifyDeliveryAttempts(t));
+test("Claude certain non-delivery backs off without ACK and fences the old attempt",t=>verifyDeliveryDeferral(t));
 test("Claude delivery receipts survive association changes without repeating dispatch", t => verifyDeliveryRebinding(t));
 test("Claude delivery fences survive participant deletion and same-actor reprovision", t => verifyParticipantReprovision(t));
 

@@ -23,7 +23,7 @@ const cursor = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
   .describe("Page-start after_seq used to read the page containing this message; use 0 for its first page, never that page's next_after_seq.");
 const claimBody = z.object({ source_id: source, after_seq: cursor.optional() }).strict();
 const beginBody = claimBody.extend({ attempt_id: z.uuid() }).strict();
-const settleBody = beginBody.extend({ outcome: z.enum(["delivered", "uncertain", "refused"]) }).strict();
+const settleBody = beginBody.extend({ outcome: z.enum(["delivered", "uncertain", "refused", "deferred"]) }).strict();
 const bindBody = z.object({ identity_id: z.uuid(), native_organization_id: z.uuid(),
   native_session_id: z.string().regex(/^cse_[A-Za-z0-9]{10,128}$/), confirmed: z.literal(true) }).strict();
 
@@ -181,7 +181,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
       } });
     return true;
   }
-  const pending = async (afterSeq = 0): Promise<Credential & { messages: HostedDelivery[] }> => {
+  const pending = async (afterSeq = 0, reauthorize = true): Promise<Credential & { messages: HostedDelivery[] }> => {
     const { client, token } = await credential();
     let messages: HostedDelivery[];
     try { messages = await client.readHostedInbox(token, AbortSignal.timeout(10_000), afterSeq); }
@@ -189,7 +189,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
       if (error instanceof RelaycastCallError && error.status === 200) throw new MessagingHttpError(503, "claude_inbox_unavailable", "Claude Chat inbox is unavailable.");
       throw error;
     }
-    await routes.read(owner, routeId); // Recheck after the upstream read, before returning content.
+    if (reauthorize) await routes.read(owner, routeId);
     return { client, token, messages };
   };
   if (deliveriesPath) {
@@ -198,7 +198,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     if (!parsed.success || params.getAll("after_seq").length > 1 || (params.has("after_seq") && !/^\d+$/.test(params.get("after_seq")!))) throw new MessagingHttpError(400, "invalid_request", "Invalid Claude inbox cursor.");
     const routeScope = claudeRouteScope(route, "1");
     const after = parsed.data;
-    const current = await pending(after);
+    const current = await pending(after, false);
     let page;
     try { page = await inboxPages.page(routeScope, after, current.messages.map(item => ({ ...item, seq: item.seq ?? NaN }))); }
     catch (error) {
@@ -208,10 +208,11 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     // One bounded repair per pushed scan, rather than once on every page.
     if (after === 0) await repairClaudeAcknowledgements({ scope: routeScope, attempts,
       send: (id, signal) => current.client.acknowledgeDelivery(current.token, id, signal) });
-    await routes.read(owner, routeId);
-    const acknowledgements=await attempts.acknowledgementSummary(routeScope);
-    if(after===0)observeClaudeChatBacklog(acknowledgements);
-    deps.json(response, 200, { route, ...page, acknowledgements }, true);
+    // page() reauthorized after the upstream read. The first-page summary
+    // reauthorizes after repair; continuations do not scan the ACK backlog.
+    const acknowledgements=after===0?await attempts.acknowledgementSummary(routeScope):undefined;
+    if(acknowledgements)observeClaudeChatBacklog(acknowledgements);
+    deps.json(response, 200, { route, ...page, ...(acknowledgements?{acknowledgements}:{}) }, true);
     return true;
   }
   const scope = claudeRouteScope(route, messageId!);
@@ -248,8 +249,13 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
   };
   if (action === "settle") {
     const input = await body(settleBody);
+    if(input.outcome==="deferred"){
+      const retry=await attempts.defer(scope,input.source_id,input.attempt_id);
+      deps.json(response,200,{settled:retry!==null,acknowledged:false,acknowledgement:"not_attempted",retry_at:retry?.toISOString()??null},true);
+      return true;
+    }
     const settled = await attempts.settle(scope, input.source_id, input.attempt_id, input.outcome);
-    const acknowledgement = settled && input.outcome !== "uncertain" ? await acknowledge(input.after_seq) : "not_attempted";
+    const acknowledgement = settled && (input.outcome === "delivered" || input.outcome === "refused") ? await acknowledge(input.after_seq) : "not_attempted";
     deps.json(response, 200, { settled, acknowledged:acknowledgement==="acknowledged", acknowledgement }, true);
     return true;
   }
