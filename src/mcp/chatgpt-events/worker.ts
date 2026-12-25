@@ -115,6 +115,28 @@ function pinnedWakeData(name: string, data: Record<string, unknown>) {
   return { ...data, summary: "Direct message. Call get_event now with this eventId before any other tool. Follow its nextSteps." };
 }
 
+// Mirror verifiedMember and ownedSenders for the current event and preference.
+// This predicate runs before LIMIT and again in the atomic reservation. Keep
+// messageSteps as the final application-level check (including draft handling).
+const REMINDER_SENDER_ALLOWED = `EXISTS (
+  SELECT 1 FROM mcp_chat_reply_preferences pref
+  JOIN (
+    SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, false AS agent FROM person_identities
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM hosted_relay_participants
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM desktop_relay_identities
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM amp_bindings WHERE state='bound'
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM capy_bindings WHERE state='bound'
+  ) sender ON true
+  WHERE pref.grant_id=e.grant_id AND pref.participant_id=e.participant_id AND pref.reply
+    AND sender.workspace_id=p.workspace_id AND sender.relaycast_workspace_id=p.relaycast_workspace_id
+    AND sender.agent_remote_id=nullif(e.payload#>>'{data,senderAgentId}', '')
+    AND jsonb_typeof(e.payload#>'{data,senderAgentId}')='string'
+    AND CASE WHEN pref.workspace_senders THEN EXISTS (
+      SELECT 1 FROM organization_memberships member
+      WHERE member.organization_id=g.organization_id AND member.user_id=sender.user_id AND member.role <> 'guest'
+    ) ELSE sender.agent AND sender.user_id=p.user_id END
+)`;
+
 const PAGE = 30;
 const RECOVERY_SCAN_MS = 15_000;
 const EARLY_PR_LIMIT = 5;
@@ -1014,8 +1036,7 @@ export class ChatEventsWorker {
         AND e.wake_read_at <= $1::timestamptz - interval '45 seconds'
         AND e.wake_reply_message_id IS NULL
         AND e.participant_id=ANY($3::uuid[])
-        AND EXISTS (SELECT 1 FROM mcp_chat_reply_preferences pref
-          WHERE pref.grant_id=e.grant_id AND pref.participant_id=e.participant_id AND pref.reply)
+        AND ${REMINDER_SENDER_ALLOWED}
         AND ($4::jsonb -> s.id::text -> 'audience' ->> 0)=c.audience_hash
         AND EXISTS (SELECT 1 FROM shepherd_reply_watch w
           WHERE w.event_id=e.id AND w.subscription_id=s.id)`

@@ -310,24 +310,85 @@ test("reminders never follow a reservation, revoked consent, or an unread recove
   assert.equal(f.callbacks.length,4);
 });
 
-test("five no-longer-trusted senders cannot consume the eligible reminder budget", async t => {
+test("a full page of no-longer-trusted senders cannot consume the eligible reminder budget", async t => {
   const f = await reminderFixture(t);
   const roots = [];
-  for (let n = 0; n < 11; n++) {
+  for (let n = 0; n < 36; n++) {
     const dm = await f.deliver("pending " + n);
     await f.get(dm.alias, "pool");
     roots.push(dm);
   }
-  // Simulate the first five watches now pointing at senders without membership.
-  for (const dm of roots.slice(0,5)) {
+  // Simulate the first 30 watches now pointing at senders without membership.
+  for (const dm of roots.slice(0,30)) {
     await f.database.query(`UPDATE mcp_chat_events SET payload=jsonb_set(payload,
       '{data,senderAgentId}', '"former-member"'::jsonb) WHERE id=$1`,[dm.canonical]);
   }
   f.advance(45_000);
   await f.worker.recoverUnreadWakes(false);
-  assert.equal(f.callbacks.length,16);
-  const valid = roots.slice(5).map(dm => dm.alias);
-  assert.ok(f.callbacks.slice(11).every(c => valid.includes(c.eventId)));
+  assert.equal(f.callbacks.length,41);
+  const valid = roots.slice(30).map(dm => dm.alias);
+  assert.ok(f.callbacks.slice(36).every(c => valid.includes(c.eventId)));
   await f.worker.recoverUnreadWakes(false);
-  assert.deepEqual(f.callbacks.slice(11).map(c => c.eventId).sort(),valid.sort());
+  assert.deepEqual(f.callbacks.slice(36).map(c => c.eventId).sort(),valid.sort());
+});
+
+test("reminders require a current audience and an active reply watch", async t => {
+  const f = await reminderFixture(t);
+  // A pre-triage proof remains readable after opt-in but cannot prompt a reminder.
+  delete f.binding.stagingEventTriageWorkspace;
+  const legacy = await f.deliver("before opt-in");
+  await f.get(legacy.alias, "pool");
+  f.binding.stagingEventTriageWorkspace = f.binding.workspaceId;
+  const unwatched = await f.deliver("watch removed");
+  await f.get(unwatched.alias, "pool");
+  const current = await f.deliver("current");
+  await f.get(current.alias, "pool");
+  const watches = await f.database.query("SELECT event_id FROM shepherd_reply_watch");
+  assert.deepEqual(watches.rows.map(row => row.event_id).sort(),
+    [legacy.canonical, unwatched.canonical, current.canonical].sort());
+  await f.database.query("DELETE FROM shepherd_reply_watch WHERE event_id=$1", [unwatched.canonical]);
+  f.advance(46_000);
+  await f.worker.recoverUnreadWakes(false);
+  assert.deepEqual(f.callbacks.slice(3).map(c => c.eventId), [current.alias]);
+});
+
+test("narrowing consent to own agents before reservation suppresses a workspace reminder", async t => {
+  const f = await reminderFixture(t);
+  const dm = await f.deliver("workspace sender");
+  await f.get(dm.alias, "pool");
+  const query = f.database.query.bind(f.database);
+  await query(`INSERT INTO person_identities (id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
+    SELECT gen_random_uuid(),id,$2,relaycast_workspace_id,'member','member-id','unused'
+    FROM workspaces WHERE id=$1`, [f.binding.workspaceId, f.binding.userId]);
+  await query(`UPDATE mcp_chat_events SET payload=jsonb_set(payload,
+    '{data,senderAgentId}', '"member-id"'::jsonb) WHERE id=$1`, [dm.canonical]);
+  let narrowed = false;
+  t.mock.method(f.database, "query", async (sql: string, params: unknown[] = []) => {
+    if (!narrowed && sql.includes("UPDATE shepherd_wake_claims claim SET recovery_attempted_at")) {
+      narrowed = true;
+      await query("UPDATE mcp_chat_reply_preferences SET workspace_senders=false WHERE participant_id=$1",
+        [f.binding.participantId]);
+    }
+    return query(sql, params);
+  });
+  f.advance(46_000);
+  await f.worker.recoverUnreadWakes(false);
+  assert.equal(narrowed, true);
+  assert.equal(f.callbacks.length, 1);
+  await f.consent(true);
+  await f.worker.recoverUnreadWakes(false);
+  assert.equal(f.callbacks.length, 2);
+  assert.equal(f.callbacks[1]!.eventId, dm.alias);
+});
+
+test("own consent still permits a reminder for a verified owned agent", async t => {
+  const f = await reminderFixture(t);
+  await f.tool("answer_reply_question", {
+    inboxId: f.binding.participantId, reply: true, audience: "own",
+  }, "work");
+  const dm = await f.deliver("own agent");
+  await f.get(dm.alias, "pool");
+  f.advance(45_000);
+  await f.worker.recoverUnreadWakes(false);
+  assert.deepEqual(f.callbacks.map(c => c.eventId), [dm.alias, dm.alias]);
 });
