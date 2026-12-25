@@ -1020,7 +1020,11 @@ export function relaySpawnDeps(context: McpContext, afterReserve?: (tx: SqlExecu
       return new Map(result.rows.map(row => [String(row.node_id), { userId: String(row.user_id),
         name: typeof row.name === "string" ? row.name : null }]));
     },
-    withActor: fn => relayService(context).withSpawnActor(fn),
+    withActor: async fn => {
+      const { ensureClaudeChatActor } = await import("./claude-chat.js");
+      await ensureClaudeChatActor(context);
+      return relayService(context).withSpawnActor(fn);
+    },
     ...(context.relay.relaygatePublicUrl ? { launchCredentials: relayLaunchCredentials(database, context.relay.keyring) } : {}),
     ...(context.relay.launchCheck ? { launchCheck: context.relay.launchCheck } : {}),
     ...(context.relay.spawnMemoryPolicy ? { memoryPolicy: context.relay.spawnMemoryPolicy } : {}),
@@ -1047,6 +1051,9 @@ const RELEASE_HINT = "Agent launch operation failed. Keep the same idempotency_k
 export function registerRelaySpawnTools(server: McpServer, context: McpContext, deps: RelaySpawnDeps = relaySpawnDeps(context)): void {
   const run = async (fn: (service: ReturnType<typeof relaySpawnService>) => Promise<unknown>) => {
     try {
+      if (context.claudeChat && !["owner", "admin"].includes(context.principal.role)) throw new RelayToolError(LAUNCH_ROLE_REFUSAL);
+      const { ensureClaudeChatActor } = await import("./claude-chat.js");
+      await ensureClaudeChatActor(context);
       const data = await fn(relaySpawnService(context, deps));
       const failed = typeof data === "object" && data !== null && "status" in data && (data as { status: unknown }).status === "failed";
       return { ...(failed ? { isError: true as const } : {}), structuredContent: data as Record<string, unknown>,
@@ -1070,11 +1077,11 @@ export function registerRelaySpawnTools(server: McpServer, context: McpContext, 
     inputSchema: spawnInput.shape, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, (input, extra) => run(service => service.spawn(input, extra.requestId)));
   server.registerTool("get_relay_spawn_status", {
-    description: "Refresh and return a launch you started, including readiness, structured terminal errors and any unconfirmed initial-task warning. A launch stays reachable from a later session of the same person in the same workspace; on an OAuth connection it must be the same approved connection. Unknown outcomes remain attached to the original spawn_id.",
+    description: "Refresh and return a launch you started, including readiness, structured terminal errors and any unconfirmed initial-task warning. A launch stays reachable from a later session of the same person in the same workspace; on an OAuth connection it must be the same approved connection and Relay identity. Select original_agent to manage launches from the old shared inbox. Unknown outcomes remain attached to the original spawn_id.",
     inputSchema: { spawn_id: z.string().uuid() }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, input => run(service => service.status(input.spawn_id)));
   server.registerTool("release_relay_agent", {
-    description: "Stop and remove only a verified agent you launched. A launch stays reachable from a later session of the same person in the same workspace; on an OAuth connection it must be the same approved connection. Release uses the immutable worker identity and is repeat-safe. It does not delete or provision machines.",
+    description: "Stop and remove only a verified agent you launched. A launch stays reachable from a later session of the same person in the same workspace; on an OAuth connection it must be the same approved connection and Relay identity. Select original_agent to manage launches from the old shared inbox. Release uses the immutable worker identity and is repeat-safe. It does not delete or provision machines.",
     inputSchema: { spawn_id: z.string().uuid() }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   }, input => run(service => service.release(input.spawn_id)));
 }

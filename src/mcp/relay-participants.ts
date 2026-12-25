@@ -831,8 +831,8 @@ function createRelayService(context: McpContext) {
         `SELECT c.client_name, c.redirect_uris, ${usedRedirectUrisSql("$2::uuid", "c.client_id")} AS used
            FROM mcp_oauth_clients c WHERE c.client_id = $1`, [oauth.access.clientId, oauth.access.grantId])).rows[0];
       const kind = row ? admissionConnectorKind({ clientName: row.client_name, redirectUris: row.redirect_uris ?? [] }, row.used ?? []) : "mcp" as const;
-      // relaygate's policy has no Slashy client: it enrols as the generic MCP client it was before.
-      return kind === "slashy" ? "mcp" as const : kind;
+      // These presentation kinds have no separate relaygate policy: retain the generic MCP ceiling.
+      return kind === "slashy" || kind === "claude-chat" ? "mcp" as const : kind;
     })();
     return clientKind;
   }
@@ -1066,7 +1066,9 @@ function createRelayService(context: McpContext) {
     const remote = released && tokenUsable ? null : proof;
     if (((!remote || (released && options.leadership)) && !allowGone) || identityChanged) {
       const reason = released && !identityChanged ? "released" : "identity_changed";
-      throw new RelayRefusalError(reason === "released" && options.leadership ? leaderReleasedGuidance(false) : "The hosted participant is no longer available. Its relay identity changed.",
+      const guidance = context.claudeChat && oauth?.chatIdentity
+        ? ` To recover, explicitly release_relay_identity with name ${JSON.stringify(row.agentName)}, then call join_relay again. Releasing affects every chat sharing that name.` : "";
+      throw new RelayRefusalError(reason === "released" && options.leadership ? leaderReleasedGuidance(false) : "The hosted participant is no longer available. Its relay identity changed." + guidance,
         reason, { id: row.agentRemoteId, name: row.agentName });
     }
     let name = row.agentName;
@@ -2318,10 +2320,10 @@ function createRelayService(context: McpContext) {
 
   async function nameChat(sessionHash: string, name: string, now: Date,
     moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>,
-    wakeOnlyIds: readonly string[] = []) {
+    wakeOnlyIds: readonly string[] = [], description?: string) {
     if (!oauth || oauth.chatIdentity) throw new RelayToolError("This connection cannot name a chat.");
     const grant = oauth.access.grantId;
-    const objective = "Hosted ChatGPT inbox";
+    const objective = description ?? (context.claudeChat ? "Hosted Claude Chat inbox" : "Hosted ChatGPT inbox");
     let enrolled: GateEnrolment | undefined;
     const needsDefaultInbox = Symbol();
     let defaultInbox: Awaited<ReturnType<typeof chatInbox>> | undefined;
@@ -2335,10 +2337,17 @@ function createRelayService(context: McpContext) {
           if (gate && enrolled && freshAtGate(enrolled)) await gate.releaseOwnAgent(enrolled.token).catch(() => {});
           throw new RelayToolError("The workspace Relaycast binding changed. Retry the request.");
         }
-        const previous = (await tx.query<{ id: string; agent_name: string }>(`SELECT i.id, p.agent_name FROM mcp_chat_identities i
+        const previous = (await tx.query<{ id: string; agent_name: string; agent_remote_id: string }>(`SELECT i.id, p.agent_name, p.agent_remote_id FROM mcp_chat_identities i
           JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1 AND i.session_hash = $2`,
           [grant, sessionHash])).rows[0];
+        const priorName = previous?.agent_name;
+        const priorId = previous?.agent_remote_id;
+        if (context.claudeChat && previous && priorName !== name && priorId
+          && await hasActiveLaunches(tx, workspaceId, priorId)) {
+          throw new RelayToolError(`Relay identity ${JSON.stringify(priorName)} still owns active launches. Keep or select that identity and use get_relay_spawn_status and release_relay_agent before changing it.`);
+        }
         if (name === oauth.access.agentName) {
+          if (context.claudeChat && !defaultInbox) return needsDefaultInbox;
           if (previous) {
             if (!defaultInbox) return needsDefaultInbox;
             const current = await tx.query(`SELECT 1 FROM hosted_relay_participants
@@ -2348,7 +2357,14 @@ function createRelayService(context: McpContext) {
             if (!current.rows.length) throw new RelayToolError("The connection inbox changed. Retry the request.");
             await moveSubscriptions(tx, grant, previous.id, defaultInbox, now, true);
           }
-          await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, sessionHash]);
+          if (context.claudeChat) {
+            // This default-actor row is excluded from named identity resolution
+            // and authority checks by chat_grant_id. It only persists the choice.
+            await tx.query(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
+              VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (grant_id, session_hash) DO UPDATE SET
+              participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at`,
+            [randomUUID(), grant, sessionHash, defaultInbox!.id, now]);
+          } else await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, sessionHash]);
           return { name, previous: previous?.agent_name, own: false };
         }
         const rows = (await tx.query<{ id: string; agent_name: string; agent_remote_id: string; token_ciphertext: string; chat_ensured_at: Date | string | null }>(
@@ -2360,7 +2376,7 @@ function createRelayService(context: McpContext) {
           WHERE i.grant_id = $1 AND i.session_hash <> $2 AND p.relaycast_workspace_id = $3`,
         [grant, sessionHash, relayWorkspaceId])).rows.map(row => row.agent_name).sort();
         if (!names.includes(name) && names.length >= MAX_CHAT_NAMES) {
-          throw new RelayToolError(`This connection already has ${MAX_CHAT_NAMES} chat identities. Reuse one of them or free a name with release_relay_identity: ${names.join(", ")}.`);
+          throw new RelayToolError(`This connection already has ${MAX_CHAT_NAMES} chat identities. Reuse one of them or free a name with release_relay_identity: ${names.join(", ")}.${context.claudeChat ? ` To use the original inbox without another slot, select ${JSON.stringify(oauth.access.agentName)} with use_relay_identity.` : ""}`);
         }
         let participantId = holder?.id;
         if (!participantId) {
@@ -2718,6 +2734,12 @@ function createRelayService(context: McpContext) {
     },
 
     async leave(as?: string) {
+      if (context.claudeChat) {
+        if (oauth?.chatIdentity || (as && as !== oauth?.access.agentName)) {
+          throw new RelayToolError("For a Claude Chat identity, select original_agent with use_relay_identity or explicitly remove the name with release_relay_identity. The connector's shared inbox is kept.");
+        }
+        return { joined: false, already_left: true, connector_agent_unchanged: true };
+      }
       if (oauth?.chatIdentity) throw new RelayToolError("Use use_relay_identity with the connection's name to release this chat's identity.");
       if (managed) {
         await managedActorOnly(as);

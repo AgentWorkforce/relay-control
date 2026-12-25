@@ -918,9 +918,14 @@ export function taskFailure(error: unknown) {
 }
 export function registerTaskTools(server: McpServer, context: McpContext) {
   const service = taskService(context);
-  async function run(fn: () => Promise<Record<string, unknown>>) {
+  async function run(fn: () => Promise<Record<string, unknown>>, launch = false) {
     let value: Record<string, unknown>;
     try {
+      if (launch && context.claudeChat && !["owner", "admin"].includes(context.principal.role)) {
+        throw new RelayTaskError(403, "forbidden");
+      }
+      const { ensureClaudeChatActor } = await import("./claude-chat.js");
+      await ensureClaudeChatActor(context);
       value = await fn();
     } catch (error) {
       value = { error: taskFailure(error).error };
@@ -955,6 +960,6 @@ export function registerTaskTools(server: McpServer, context: McpContext) {
       description: "Launch one agent for an unfinished unassigned task",
       inputSchema: { task_id: taskId, ...spawnTaskInput.shape },
     },
-    ({ task_id, ...args }) => run(() => service.spawn(task_id, args)),
+    ({ task_id, ...args }) => run(() => service.spawn(task_id, args), true),
   );
 }

@@ -134,6 +134,17 @@ export class ChatEvents {
     return this.withGrant(oauth, (tx, grant, now) => chatIdentityForSession(tx, grant, session, relay, now));
   }
 
+  /** A Claude chat's explicit return to the grant actor is not a named identity. */
+  async usesOriginalSession(oauth: McpOAuthConnection, session: string, relay: string) {
+    return this.withGrant(oauth, async (tx, grant) => (await tx.query(`SELECT 1 FROM mcp_chat_identities i
+      JOIN hosted_relay_participants p ON p.id = i.participant_id
+      WHERE i.grant_id = $1 AND i.session_hash = $2 AND p.chat_grant_id IS NULL
+        AND p.workspace_id = $3 AND p.user_id = $4 AND p.relaycast_workspace_id = $5
+        AND p.agent_name = $6 AND p.agent_remote_id = $7`,
+    [grant, session, oauth.access.principal.workspaceId, oauth.access.principal.userId, relay,
+      oauth.access.agentName, oauth.access.agentRemoteId])).rows.length > 0);
+  }
+
   async listIdentities(oauth: McpOAuthConnection, relay: string) {
     return this.withGrant(oauth, async (tx, grant) => {
       const rows = await tx.query<{ name: string; active: boolean }>(`SELECT p.agent_name AS name,
@@ -148,7 +159,7 @@ export class ChatEvents {
     });
   }
 
-  async releaseIdentity(oauth: McpOAuthConnection, relay: string, name: string, release: (participantId: string) => Promise<void>) {
+  async releaseIdentity(oauth: McpOAuthConnection, relay: string, name: string, release: (participantId: string) => Promise<void>, original?: ChatInbox) {
     const id = await this.withGrant(oauth, async (tx, grant) => {
       const baseAgent = "The connection's own agent cannot be removed with this tool.";
       if (name === oauth.access.agentName) throw new ChatEventsError(baseAgent, -32003);
@@ -158,12 +169,28 @@ export class ChatEvents {
       [grant, oauth.access.principal.workspaceId, oauth.access.principal.userId, relay, name])).rows[0];
       if (!participant) throw new ChatEventsError("This connection has no chat identity with that name.", -32004);
       if (participant.agent_remote_id === oauth.access.agentRemoteId) throw new ChatEventsError(baseAgent, -32003);
+      if (original && (await tx.query(`SELECT 1 FROM relay_spawns WHERE workspace_id=$1 AND actor_id=$2
+        AND state NOT IN ('failed','released') LIMIT 1`, [oauth.access.principal.workspaceId, participant.agent_remote_id])).rows.length) {
+        throw new ChatEventsError(`Relay identity ${JSON.stringify(name)} still owns active launches. Select it with use_relay_identity and use get_relay_spawn_status and release_relay_agent before removing it.`, -32003);
+      }
       await retireChatCallbacks(tx, grant, participant.id);
-      await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND participant_id = $2", [grant, participant.id]);
+      if (original) {
+        const own = await tx.query(`SELECT 1 FROM hosted_relay_participants WHERE id=$1 AND chat_grant_id IS NULL
+          AND workspace_id=$2 AND user_id=$3 AND relaycast_workspace_id=$4 AND agent_name=$5 AND agent_remote_id=$6`,
+        [original.id, oauth.access.principal.workspaceId, oauth.access.principal.userId, relay, oauth.access.agentName, oauth.access.agentRemoteId]);
+        if (!own.rows.length) throw new ChatEventsError("The connection inbox changed. Retry the request.", -32003);
+        await tx.query("UPDATE mcp_chat_identities SET participant_id=$3 WHERE grant_id=$1 AND participant_id=$2", [grant, participant.id, original.id]);
+      } else await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND participant_id = $2", [grant, participant.id]);
       return participant.id;
     });
     try {
       await release(id);
+      if (original) {
+        const rebound = await this.withGrant(oauth, async (tx, grant) => (await tx.query(`SELECT 1
+          FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id=i.participant_id AND p.chat_grant_id=i.grant_id
+          WHERE i.grant_id=$1 AND p.id=$2`, [grant, id])).rows.length > 0);
+        if (rebound) return { name, status: "detached" };
+      }
       return { name, status: "removed" };
     } catch {
       return { name, status: "release_pending" };
