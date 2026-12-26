@@ -7019,6 +7019,56 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnsupportedByBackend"
+  /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: sessionId
+        in: path
+        required: true
+        schema: { type: string, minLength: 1, maxLength: 512 }
+    delete:
+      operationId: removeOwnUploadedSessionCopy
+      summary: Remove the signed-in member's uploaded History copy
+      security:
+        - cookieAuth: []
+      description: |
+        Default off until the sessions pipeline's member-owned removal fence
+        is qualified. This never invokes permanent session erasure. A browser
+        cookie with rth:sync, same-origin provenance and confirmation are
+        required. X-Confirm-Removal-User-Id must match the authenticated user.id
+        shown by the confirmation preflight; Control forwards its member-bound
+        token only server-side.
+        Imported History origins require a separate qualified-origin allowlist.
+      parameters:
+        - name: source
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 512 }
+        - name: X-Confirm-Removal
+          in: header
+          required: true
+          schema: { type: string, enum: [remove-cloud-copy] }
+        - name: X-Confirm-Removal-User-Id
+          in: header
+          required: true
+          description: User id from the confirmed browser session preflight; mismatches are refused before contacting History.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The member-owned copy was removed, already removed, absent or not owned; no ownership oracle.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated]
+                additionalProperties: false
+                properties:
+                  updated: { type: boolean, const: true }
+        "400": { description: Invalid identity or missing confirmation }
+        "403": { description: Browser origin or scope refused }
+        "404": { description: Workspace outside the authenticated tenant }
+        "409": { description: Confirmation belongs to a different signed-in member }
+        "503": { description: Removal is disabled or the pipeline did not attest a completed removal }
   /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/events:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -17101,7 +17151,7 @@ components:
         message: { type: string }
     FeatureCapabilities:
       type: object
-      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, connect, session_delete, session_delete_own, session_access, session_shares, session_share_link_origins, session_share_preview, enrollment_keys, enrollment_self_mint]
+      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, connect, session_delete, session_delete_own, session_upload_remove_own, session_access, session_shares, session_share_link_origins, session_share_preview, enrollment_keys, enrollment_self_mint]
       additionalProperties: false
       description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe; session_access comes from session-read configuration, and session_shares from SESSION_SHARES_ENABLED plus the authoritative check backend.
       properties:
@@ -17120,6 +17170,9 @@ components:
         session_delete_own:
           type: boolean
           description: True when the erase API is configured, operator controls permit writes, and a cached probe of the pipeline's GET /internal/v1/session-erase/capabilities answers 200 with features.session_delete_own true. Members may then DELETE sessions they own; the pipeline proves ownership on every request. Any other answer, or an unreachable pipeline, is false. Not a per-session grant.
+        session_upload_remove_own:
+          type: boolean
+          description: True only when SELFHOST_OWN_UPLOAD_REMOVAL_ENABLED=true. Keep off until the sessions pipeline's member-owned removal fence is qualified. Not a per-session ownership verdict.
         session_access:
           type: boolean
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.
