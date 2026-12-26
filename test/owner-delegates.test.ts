@@ -3264,3 +3264,37 @@ test("openapi: DelegationReason lists every reason code the service answers", ()
     { components: { schemas: { DelegationReason: { enum: string[] } } } };
   assert.deepEqual([...spec.components.schemas.DelegationReason.enum].sort(), [...REASON_CODES].sort());
 });
+
+test("only a literal delegated operational target yields a dispatch receipt", async t => {
+  const { env, recipient, bot, grantId } = await ready(t);
+  const sha = "a".repeat(40);
+  const action = { class: "release", target: `AgentWorkforce/relay:stable:v1.2.3:${sha}:42` };
+  const redeem = async () => {
+    const attested = await env.attest(recipient, send(env, bot, recipient, env.approval([action])));
+    assert.equal(attested.body.verdict, "delegate", attested.raw);
+    return (await env.redeem(recipient, attested.body.claims.approval_id, action)).body;
+  };
+  const wildcard = await redeem();
+  assert.equal(wildcard.ok, true);
+  assert.equal(wildcard.operational_approval, undefined);
+  await env.bearer("/delegates/revoke-all", "POST", {});
+  const exact = await env.grant(bot.id, [{ class: "release", targets: [action.target] }]);
+  assert.notEqual(exact.grant_id, grantId);
+  assert.deepEqual((await redeem()).operational_approval, { source: "delegate", grant_id: exact.grant_id,
+    delegate_agent_id: bot.id, workspace_id: env.workspaceId, source_sha: sha, action });
+});
+
+test("an exact delegated deployment binds its target environment, not the issuing plane", async t => {
+  const { env, recipient, bot } = await ready(t);
+  const action = { class: "deploy", target: `acme/web:deploy.yml:staging:${"a".repeat(40)}` };
+  await env.bearer("/delegates/revoke-all", "POST", {});
+  await env.grant(bot.id, [{ class: "deploy", targets: [action.target] }]);
+  const attested = await env.attest(recipient, send(env, bot, recipient, env.approval([action])));
+  assert.equal(attested.body.verdict, "delegate", attested.raw);
+  const id = attested.body.claims.approval_id;
+  assert.equal((await env.redeem(recipient, id, action)).body.reason, "wrong_environment");
+  const result = (await env.redeem(recipient, id, action, env.desktop.accessToken, "staging")).body;
+  assert.equal(result.environment, "staging");
+  assert.equal(result.operational_approval.source, "delegate");
+  assert.deepEqual(result.operational_approval.action, action);
+});

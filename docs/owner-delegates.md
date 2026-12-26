@@ -638,6 +638,29 @@ delegates/approvals` would. The requester never mints anything.
    legacy label `code_owner`. Neither case verifies GitHub CODEOWNERS
    for a repository release. Refusals omit standing.
 
+   For a release or deployment, look for `operational_approval` on the
+   successful single-use receipt. Relay checks the grant owner's current
+   organization membership under the same lock as redemption. Only owners
+   and admins qualify, as for registered release gates. An approved human
+   request returns `source: owner` and `request_id`. An attested delegate
+   needs an explicit grant naming the literal action and target and returns
+   `source: delegate`, `grant_id` and `delegate_agent_id`. Trust rules,
+   wildcard-only grants and legacy approvers do not qualify.
+
+   Require `ok` and `consumed`, match the outer `environment`, and compare
+   the inner `workspace_id`, `action.class`, `action.target`, `source_sha`
+   and source identifiers with the intended operation and trusted workspace.
+   Deploy targets are `owner/repo:workflow.yml:environment:sha`. File
+   delegated deploys separately for each environment. Only a batch of
+   literal deploy grants for a single environment can select a different
+   environment from the issuing plane. Release
+   candidates use the existing channel, version, SHA and run ID format.
+   Bind each release channel to one workflow before dispatch. Unpinned
+   targets, manual promotions and generic standing do not authorize it.
+   A missing receipt means stop, including on older clients or servers.
+   Verify CI and the immutable revision again and never replay a receipt.
+   GitHub PR review is independent of this permission.
+
 An approval is scoped to the environment of the control plane that minted it.
 `SELFHOST_ENVIRONMENT` sets that environment (for example `staging` or
 `production`; default `production`). A requester may explicitly select another

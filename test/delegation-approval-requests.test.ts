@@ -1046,3 +1046,35 @@ test("within one request, a recipient that keeps failing does not starve the nex
   await notifier.notify(owed!);
   assert.deepEqual(order, [watcher.id, requester.id], "the never-tried subscriber goes first");
 });
+
+test("operational approvals require a live Relay owner or admin and bind the exact operation at redemption", async t => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "deploy-requester" }));
+  const deploy = { class: "deploy", target: `acme/web:deploy.yml:staging:${HEAD}` };
+  const release = { class: "release", target: `acme/web:stable:v1.2.3:${HEAD}:123` };
+  const actions = [deploy, release, { class: "deploy", target: "web:staging" },
+    { class: "deploy", target: `acme/web:deploy.yml:production:${HEAD}` }];
+  const asked = await f.ask({ actions, environment: "staging", single_use: true });
+  const approved = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(approved.status, 200, approved.raw);
+  const redeem = async (action: unknown) => structured(await f.call("redeem_owner_approval", {
+    request_id: asked.request_id, action, target_environment: "staging",
+  }));
+  assert.equal((await redeem({ ...deploy, target: deploy.target.replace("deploy.yml", "other.yml") })).reason, "out_of_scope");
+  for (const action of [deploy, release]) {
+    const receipt = await redeem(action);
+    assert.deepEqual(receipt.operational_approval, { workspace_id: f.env.workspaceId, source: "owner",
+      request_id: asked.request_id, action, source_sha: HEAD });
+    assert.equal(receipt.consumed, true);
+    assert.equal((await redeem(action)).reason, "consumed");
+  }
+  for (const action of actions.slice(2)) assert.equal((await redeem(action)).operational_approval, undefined);
+  const next = await f.ask({ actions: [deploy], environment: "staging" });
+  assert.equal((await f.browser(`/delegates/approval-requests/${next.request_id}`, "POST", { decision: "approve" })).status, 200);
+  await f.env.database.query("UPDATE organization_memberships SET role='member' WHERE organization_id=$1 AND user_id=$2",
+    [f.env.orgId, f.env.ownerId]);
+  const demoted = structured(await f.call("redeem_owner_approval", { request_id: next.request_id,
+    action: deploy, target_environment: "staging" }));
+  assert.equal(demoted.standing, "own_owner");
+  assert.equal(demoted.operational_approval, undefined);
+});

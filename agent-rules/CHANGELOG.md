@@ -4,6 +4,11 @@ Each version is immutable. Bump `version` in `manifest.json` (CalVer
 `YYYY.MM.N`) and add an entry here in the same PR as any section change;
 `test/agent-rules.test.ts` fails otherwise.
 
+## 2026.12.2
+
+- Explains how to verify one-time Relay receipts where the repository
+  accepts operational approvals for deployments and releases.
+
 ## 2026.12.1
 
 - Explains that a joined requester redeems its approved action with
