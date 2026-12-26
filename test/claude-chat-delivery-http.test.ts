@@ -406,6 +406,11 @@ test("bounded ACK repair passes 100 absent receipts without starving a newer ACK
   let calls=0;const byId=new Map<string,number>();
   f.messaging.onRequest=async path=>{if(/\/deliveries\/[^/]+\/ack$/.test(path)){calls++;byId.set(path,(byId.get(path)??0)+1);}};
   f.world.failNext("POST","/v1/deliveries/gone-1/ack",503);
+  // This checks fairness over 26 pages. A busy runner can otherwise
+  // spend the 100 ms start window before the fourth ACK. The deadline tests
+  // in claude-chat-acknowledgements.test.ts use the real monotonic clock.
+  const start = performance.now();
+  t.mock.method(performance, "now", () => start);
   for(let round=0;round<26;round++){
     const before=calls;const page=await f.request("GET",`/${f.route.id}/deliveries`);
     assert.equal(page.status,200);assert.ok(calls-before<=4);
