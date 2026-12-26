@@ -71,6 +71,8 @@ import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
 import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_HUNG_MS, DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewalQueue, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
 import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
 import { directoryRenewalWorkspaceIds, syncTeamDirectory } from "./teams/directory-sync.js";
+import { DefaultAwsCredentialProvider, StaticAwsCredentialProvider } from "./aws/sigv4.js";
+import { OrgFenceAuthorityProvisioner, S3FenceAuthorityStore } from "./history-upload/fence-authority.js";
 import { teamSyncBackfill } from "./teams/team-sync-backfill.js";
 import { createMessagingPolicySync, relaycastMessagingPolicyEngine } from "./messaging/messaging-policy-sync.js";
 import { loadWorkloadRuntime } from "./wag/runtime.js";
@@ -93,10 +95,31 @@ const provisioner = identityConfig.relaycastInternalSecret
 // access: elsewhere nothing reads team groups, and a direct Reader refuses a
 // team-scoped workspace's work groups (docs/team-scoped-sessions.md).
 const newWorkspace = { teamSync: sessionAccessConfigured(config) };
+// SELFHOST_HISTORY_UPLOAD_ORG_FENCE_AUTHORITY=on (default off): a new
+// organization's fence-authority marker is written in the Locker bucket
+// before its creating transaction commits (relayhistory-pipeline#627), with
+// the credentials Control reads privacy journals with.
+const historyUpload = config.historyUpload ?? null;
+const orgFenceAuthority = historyUpload?.orgFenceAuthority
+  ? new OrgFenceAuthorityProvisioner({
+    keyRoot: historyUpload.keyRoot,
+    rearm: historyUpload.orgFenceAuthority.rearm,
+    store: new S3FenceAuthorityStore({
+      bucket: historyUpload.bucket,
+      region: historyUpload.region,
+      kmsKeyArn: historyUpload.kmsKeyArn,
+      credentials: historyUpload.storeCredentials
+        ? new StaticAwsCredentialProvider(historyUpload.storeCredentials)
+        : new DefaultAwsCredentialProvider(),
+      ...(historyUpload.internalEndpoint ? { endpoint: historyUpload.internalEndpoint } : {}),
+    }),
+  })
+  : null;
 const store = new ControlPlaneStore(database, config.encryptionKeyring, undefined, {
   tenancy: identityConfig.tenancy.mode,
   relaycastProvisioner: provisioner,
   newWorkspace,
+  orgFenceAuthority,
 });
 const identityStore = new IdentityStore(database, config.encryptionKeyring, {
   inviteTtlMs: identityConfig.inviteTtlMs,
@@ -105,6 +128,7 @@ const identityStore = new IdentityStore(database, config.encryptionKeyring, {
   ...(provisioner ? { provisioner } : {}),
   issueSession: (tx, session) => store.issueBrowserSession(tx, session),
   newWorkspace,
+  orgFenceAuthority,
   // SELFHOST_ADMIN_EMAILS; the SELFHOST_BOOTSTRAP_ADMIN_EMAIL alias is the boot-time owner.
   adminEmails: identityConfig.bootstrap?.adminEmails.filter((email) => email !== identityConfig.bootstrap?.adminEmail) ?? [],
 });

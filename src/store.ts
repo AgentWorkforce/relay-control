@@ -23,6 +23,7 @@ import { lockRelaycastWorkspace } from "./relaycast-workspace-lock.js";
 import { insertWorkspace, type NewWorkspaceOptions } from "./workspace-create.js";
 import { retireWorkspaceIdentitiesInTx } from "./replicas/service.js";
 import { DASHBOARD_DEVICE_CLIENT, isDeviceReservedClientName } from "./reserved-client-names.js";
+import { provisionBeforeCommit, type OrgFenceAuthorityHook } from "./history-upload/fence-authority.js";
 import {
   lockIdentity,
   lockOrganization,
@@ -327,9 +328,12 @@ export class ControlPlaneStore {
       originNow?: () => number;
       /** How a workspace this store creates starts (src/workspace-create.ts). */
       newWorkspace?: NewWorkspaceOptions;
+      /** Writes a new organization's fence-authority marker before COMMIT (src/history-upload/fence-authority.ts). */
+      orgFenceAuthority?: OrgFenceAuthorityHook | null;
     } = {},
   ) {
     this.tenancy = options.tenancy ?? "single";
+    this.orgFenceAuthority = options.orgFenceAuthority ?? null;
     this.relaycastProvisioner = options.relaycastProvisioner ?? null;
     this.newWorkspace = options.newWorkspace ?? {};
     this.originNow = options.originNow ?? Date.now;
@@ -339,6 +343,7 @@ export class ControlPlaneStore {
   readonly tenancy: TenancyMode;
   private readonly relaycastProvisioner: RelaycastProvisioner | null;
   private readonly newWorkspace: NewWorkspaceOptions;
+  private readonly orgFenceAuthority: OrgFenceAuthorityHook | null;
   private readonly originNow: () => number;
   private sharePersonalOriginRequired = false;
   private originColumnsPresent = false;
@@ -483,6 +488,8 @@ export class ControlPlaneStore {
           (organization_id, user_id, role) VALUES ($1, $2, 'owner')`,
         [id, owner.id],
       );
+      // Before COMMIT: nothing outside this transaction knows the id yet.
+      await provisionBeforeCommit(this.orgFenceAuthority, id);
       return { id, name, owner };
     });
   }

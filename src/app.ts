@@ -108,6 +108,7 @@ import {
   UploadCredentialsError,
   type PrivacyJournalReader,
 } from "./history-upload/credentials.js";
+import { OrgFenceAuthorityUncertainError } from "./history-upload/fence-authority.js";
 import {
   ACCOUNT_SCOPE,
   DASHBOARD_DEVICE_CLIENT,
@@ -5512,6 +5513,10 @@ finally {button.disabled=false}
           error: "organization_already_configured",
           message: error.message,
         }, true);
+        return;
+      }
+      if (error instanceof OrgFenceAuthorityUncertainError) {
+        json(response, 503, { error: error.code, message: error.message }, true);
         return;
       }
       if (error instanceof OrganizationBoundaryError) {

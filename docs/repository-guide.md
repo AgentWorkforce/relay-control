@@ -307,6 +307,7 @@ is explicit. History is served only by the sessions pipeline: see
 | `SELFHOST_HISTORY_UPLOAD_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY` (or `_FILE`) | Static keys of the S3-compatible store's dedicated issuer user, required with `SELFHOST_HISTORY_UPLOAD_PUBLIC_ENDPOINT` and unset otherwise. Used only by the upload issuer; the process-wide AWS credential chain is untouched |
 | `SELFHOST_HISTORY_UPLOAD_WITNESS_KEY` (or `_FILE`) | Privacy witness HMAC key: base64url of 32 random bytes (must decode to at least 32 bytes), shared with the pipeline consumer |
 | `SELFHOST_HISTORY_UPLOAD_MAX_OBJECT_BYTES` | Per-object cap reported to clients, default 2097152 (1024 to 104857600) |
+| `SELFHOST_HISTORY_UPLOAD_ORG_FENCE_AUTHORITY` | `off` (default) or `on`: Control writes a new organization's fence-authority marker before its creating transaction commits, once a fresh pass of the sweeper named by `SELFHOST_HISTORY_UPLOAD_REARM_NAMESPACE` / `_CRONJOB` / `_IMAGE_DIGESTS` / `_GIT_SHAS` / `_LEDGER_BUCKET` / `_MAX_AGE_SECONDS` covers it. See [docs/sessions-read-api.md](sessions-read-api.md#new-organization-fence-authority) |
 | `SELFHOST_TELEMETRY_LEVEL` | Telemetry: `off` (default when unset), `errors`, or `full`. See [docs/telemetry.md](telemetry.md) for this and the other `SELFHOST_TELEMETRY_*` settings |
 | `PORT` | Listener port, default `3000` |
 | `SELFHOST_AMP_ENABLED` | Optional `true` turns on Amp control (default `false`). Off: every Amp route answers 404 `{"error":"Not found"}` before authentication and no outbox worker runs. See [docs/amp.md](amp.md) |
