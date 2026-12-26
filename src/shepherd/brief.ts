@@ -8,6 +8,8 @@ export async function ledgerCounts(tx: SqlExecutor, b: ShepherdBinding, now: Dat
   const [counts] = (await tx.query(`
     SELECT count(*)::int AS open,
       count(*) FILTER (WHERE s.state='blocked')::int AS blocked,
+      count(*) FILTER (WHERE s.details->'dispatch'->>'state'='sending')::int AS sending,
+      count(*) FILTER (WHERE s.details->'dispatch'->>'state'='uncertain')::int AS uncertain,
       count(*) FILTER (WHERE s.next_check_at <= $5)::int AS "checkpointsDue",
       count(*) FILTER (WHERE t.owner_agent_id IS NULL OR t.session_id IS NOT NULL OR EXISTS (
         SELECT 1 FROM relay_spawns sp JOIN desktop_relay_identities d
@@ -89,6 +91,15 @@ async function githubCounts(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
             heldPRs: row.held, unknownHold: refs - row.held - row.unheld,
             stalePRs: stale, unknownStaleness: refs - stale - fresh, unresolvedPRs: unresolved, unknownResolution: refs - unresolved - resolved }),
     },
+  };
+}
+
+// Fixed metadata only. Never include ref names, private evidence or stale totals.
+export async function wakeScanSummary(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
+  const scan = await githubCounts(tx, b, now);
+  return {
+    workflow: scan.workflow, coverage: scan.coverage, lastComplete: scan.lastComplete,
+    refs: scan.verified?.refs ?? null,
   };
 }
 

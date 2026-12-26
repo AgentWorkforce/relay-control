@@ -29,6 +29,7 @@ const binding = z.strictObject({
   slackChannelIds: z.array(z.string().regex(/^C[A-Z0-9]{8,}$/)).max(50).default([]),
   historySync: z.enum(["activity","messages"]).optional(),
   wakeLedgerCounts: z.literal(true).optional(),
+  wakeStatusBrief: z.literal(true).optional(),
   coalescePrEdits: z.literal(true).optional(),
   workflow: z.enum(["pulls","branches"]).optional(),
   workerPilot: workerPilot.optional(),
@@ -70,6 +71,7 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
         }
       }
       if (row.wakeLedgerCounts && (row.mode !== "observe" || !row.wakeSubscriptionIds?.length)) throw Error();
+      if (row.wakeStatusBrief && (!row.wakeLedgerCounts || !row.workflow || row.workerPilot)) throw Error();
       if (row.coalescePrEdits && (row.mode !== "observe" || row.workflow !== "pulls" || !row.wakeSubscriptionIds?.length)) throw Error();
       if (row.workerPilot) {
         const pilot = row.repo==="AgentWorkforce/relay-control" ? ["relay-control","pulls"] :
