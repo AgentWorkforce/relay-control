@@ -36,30 +36,57 @@ const issue = (reason, key) => issues.push({ reason, key });
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
 const identity = row => row.category + '/' + row.key;
 
+const present = v => typeof v === 'string' && v.trim().length > 0;
+const managedRow = row => row.tracking_version === 1 && present(row.activity_id);
+const verified = v => present(v) || (Array.isArray(v) && v.length > 0 && v.every(present));
+const closedStatuses = new Set(['done', 'dropped', 'failed', 'closed', 'merged', 'superseded']);
+
+// Same fields and states as kit/ledger-reconcile.py. A completed native
+// turn is a receipt, never acceptance of the work.
+function checkNative(slot, receipt, expected, key) {
+  if (!expected || receipt?.task_id !== expected) issue('native-task-mismatch', key);
+  if (!present(receipt?.sender) || (slot === 'followup' && receipt.sender !== 'ledger-reconcile') ||
+      !Number.isFinite(receipt?.updated) || !['queued', 'running', 'completed', 'failed', 'in_doubt'].includes(receipt.state) ||
+      receipt.review_required !== ['completed', 'failed', 'in_doubt'].includes(receipt.state)) {
+    issue('invalid-native-receipt', key);
+  }
+  if (receipt?.state === 'in_doubt') issue('reconcile-native-receipt', key);
+}
+
 function inventory(rows) {
   const archived = [], items = [];
   const seen = new Set(), resources = new Set();
-  const knownClosed = new Set(['done', 'dropped', 'failed', 'closed', 'merged', 'superseded']);
-  const present = v => typeof v === 'string' && v.trim().length > 0;
   for (const [i, row] of ledger.parse(rows).entries()) {
-    const managed = row.tracking_version === 1 && present(row.activity_id);
+    const managed = managedRow(row);
     const key = digest(managed ? row.activity_id : ['legacy', i, row]);
     const state = digest(row);
     if (seen.has(key)) issue('duplicate-activity', key);
     seen.add(key);
+    if (managed) {
+      if (!Number.isSafeInteger(row.delegation) || row.delegation < 1 ||
+          row.dispatch_task_id !== row.activity_id + '-d' + row.delegation) issue('dispatch-generation-mismatch', key);
+      const native = row.native_receipts;
+      if (native !== undefined && (!native || typeof native !== 'object' || Array.isArray(native))) {
+        issue('invalid-native-receipts', key);
+      } else for (const [slot, receipt] of Object.entries(native ?? {})) {
+        const expected = slot === 'dispatch' ? row.dispatch_task_id :
+          slot === 'followup' && present(row.checkpoint) ? 'ledger-' + row.activity_id + '-' + row.checkpoint.replace(/[:-]/g, '') : null;
+        checkNative(slot, receipt, expected, key);
+      }
+    }
     const dispatch = row.dispatch?.state;
     const uncertain = ['sending', 'uncertain'].includes(dispatch);
     const settled = ['none', 'not-sent'].includes(dispatch)
       || (dispatch === 'sent' && present(row.dispatch.message_id));
-    if (knownClosed.has(row.status) && !uncertain) {
+    if (closedStatuses.has(row.status) && !uncertain) {
       // Preserve the archive digest even when the row still needs investigation.
       if (!settled && (managed || row.dispatch !== undefined)) issue('unverified-dispatch', key);
       if (managed) {
         const evidence = row.closure?.evidence;
-        const verified = present(evidence) || (Array.isArray(evidence) && evidence.length > 0 && evidence.every(present));
+        const hasEvidence = verified(evidence);
         // Layered permits an explicit disposition note for failed or dropped work.
         const noted = ['failed', 'dropped'].includes(row.status) && present(row.closure?.note);
-        if (row.closure?.outcome !== row.status || !(verified || noted)) issue('unverified-closure', key);
+        if (row.closure?.outcome !== row.status || !(hasEvidence || noted)) issue('unverified-closure', key);
       }
       archived.push({ key, state, managed });
       continue;
@@ -125,7 +152,96 @@ function inspect(s, writer) {
   return layered;
 }
 
+// Replay only the new bookkeeping entries. No transport or task operations.
+// A reassignment snapshots dispatch before resetting its attempt counter.
+function dispatchMatches(original, added, current) {
+  let state = original?.state, attempt = original?.attempt, betweenOwners = false;
+  const matches = d => d?.state === state && d?.attempt === attempt;
+  for (const h of added) {
+    if (!present(h?.action)) return false;
+    if (h.action === 'previous-owner') {
+      if (betweenOwners || !matches(h.dispatch)) return false;
+      betweenOwners = true;
+    } else if (h.action === 'reassign') {
+      if (!betweenOwners) return false;
+      betweenOwners = false;
+      state = 'none';
+      attempt = 0;
+    } else if (h.action.startsWith('dispatch:')) {
+      if (betweenOwners) return false;
+      const action = h.action.slice('dispatch:'.length);
+      if (action === 'begin') {
+        if (!['none', 'not-sent'].includes(state) || !Number.isSafeInteger(attempt) || attempt < 0) return false;
+        state = 'sending';
+        attempt++;
+      } else {
+        if (!['sending', 'uncertain'].includes(state) || !['sent', 'not-sent', 'uncertain'].includes(action) ||
+            (state === 'uncertain' && !verified(h.evidence)) || (action !== 'sent' && !present(h.note))) return false;
+        state = action;
+      }
+    }
+  }
+  return !betweenOwners && matches(current);
+}
+
+// Both reports can match a damaged second ledger. Compare the source rows
+// themselves, including activities closed during the handoff window.
+function continuity(before, after) {
+  const current = new Map(after.filter(managedRow).map(r => [r.activity_id, r]));
+  for (const old of before.filter(managedRow)) {
+    const key = digest(old.activity_id);
+    const row = current.get(old.activity_id);
+    if (!row) { issue('missing-activity', key); continue; }
+    if (closedStatuses.has(old.status)) {
+      if (!isDeepStrictEqual(old, row)) issue('archive-changed', key);
+      continue;
+    }
+    if (old.work_key !== row.work_key) issue('work-key-changed', key);
+    const prior = old.history ?? [], history = row.history ?? [];
+    if (!Array.isArray(prior) || !Array.isArray(history) ||
+        !isDeepStrictEqual(prior, history.slice(0, prior.length))) {
+      issue('history-rewritten', key);
+      continue;
+    }
+    const added = history.slice(prior.length);
+    if (!dispatchMatches(old.dispatch, added, row.dispatch)) issue('dispatch-history-mismatch', key);
+    for (const [slot, receipt] of Object.entries(old.native_receipts ?? {})) {
+      const live = row.native_receipts?.[slot];
+      // Native status may have advanced since the previous observation.
+      const retirement = added.find(h => h?.action === 'native-receipt-retired' &&
+        h.slot === slot && h.task_id === receipt?.task_id);
+      const retained = live?.task_id === receipt?.task_id ? live : retirement?.receipt;
+      if (!retained || !receipt) { issue('lost-native-receipt', key); continue; }
+      if (retained !== live) checkNative(slot, retained, receipt.task_id, key);
+      if (retained.sender !== receipt.sender || retained.updated < receipt.updated) {
+        issue('native-receipt-drift', key);
+      }
+    }
+    if (!Number.isSafeInteger(row.delegation) || row.delegation < old.delegation) {
+      issue('generation-regressed', key);
+      continue;
+    }
+    const changes = added.filter(h => ['previous-owner', 'reassign'].includes(h?.action));
+    const count = row.delegation - old.delegation;
+    if (count === 0 && old.agent !== row.agent) issue('owner-without-reassignment', key);
+    if (changes.length !== count * 2) { issue('missing-handoff', key); continue; }
+    if (old.dispatch?.state === 'sent' && !isDeepStrictEqual(old.dispatch,
+        count ? changes[0].dispatch : row.dispatch)) issue('lost-sent-receipt', key);
+    for (let i = 0; i < changes.length; i += 2) {
+      const previous = changes[i], change = changes[i + 1];
+      const nextOwner = i + 2 < changes.length ? changes[i + 2].owner : row.agent;
+      const sent = previous.dispatch?.state === 'sent';
+      if (previous.action !== 'previous-owner' || previous.delegation !== old.delegation + i / 2 ||
+          (i === 0 && previous.owner !== old.agent) || !present(previous.owner) ||
+          !present(nextOwner) || previous.owner === nextOwner || change.action !== 'reassign' ||
+          (sent ? !present(previous.dispatch.message_id) || !verified(change.evidence)
+            : !['none', 'not-sent'].includes(previous.dispatch?.state))) issue('invalid-handoff', key);
+    }
+  }
+}
+
 function check(before, after, rollback) {
+  continuity(before.ledger, after.ledger);
   const a = inspect(before, rollback ? 'thread' : 'layered');
   const b = inspect(after, rollback ? null : 'layered');
   for (const field of ['workspace', 'repository', 'incumbent', 'shepherd']) {

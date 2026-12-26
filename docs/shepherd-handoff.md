@@ -113,6 +113,21 @@ exactly once per side with identical state and disposition.
    writer enabled. Every disappearance needs a second-sweep `closed` entry
    with the original `category`, `key` and an `evidence` receipt ID. Review
    all changes between sweeps for valid transitions. Repeat after any discrepancy.
+   Both comparison modes require each managed activity to remain in the
+   second full ledger. A closed activity keeps its archive row even when its
+   task no longer appears in the open assessment. Managed archive rows must
+   remain unchanged. Existing history stays a prefix of the new history.
+   A change of owner requires the original previous-owner and reassign events
+   for each successive delegation. Preserve any sent dispatch and its handoff
+   evidence. The checker follows new dispatch history through each generation
+   and compares the resulting state and attempt count with the recorded dispatch.
+   An uncertain attempt requires evidence before resolution. Native receipts
+   marked `in_doubt` require reconciliation. Preserve the sender, update time,
+   state and review marker. When a native task ID rotates, keep its retirement entry. Native
+   status can advance between observations, so inspect the original receipts
+   independently. The checker validates identity continuity, not the truth of
+   a reported outcome. A changed work key or missing receipt requires manual
+   reconciliation before retrying the comparison.
 2. Rehearse rollback in isolation. Compare equivalent monthly totals from
    measured host compute, storage and network against incremental thread,
    event delivery, worker, CI and retained host costs. Record region, period,

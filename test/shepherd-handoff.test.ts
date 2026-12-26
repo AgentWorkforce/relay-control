@@ -96,7 +96,7 @@ test('rollback requires drained writers and evidence for disappearing work', () 
 });
 
 test('working remains managed and unkeyed waiting stays held even alongside a verified closure', () => {
-  const closed = { ...activity, activity_id: 'b', status: 'done', dispatch: { state: 'none' },
+  const closed = { ...activity, activity_id: 'b', dispatch_task_id: 'b-d3', status: 'done', dispatch: { state: 'none' },
     closure: { outcome: 'done', evidence: ['private-note'] } };
   const inv = run('inventory', 1, [activity, { status: 'waiting' }, closed]);
   assert.deepEqual(inv.items.map((r: { disposition: string }) => r.disposition), ['tracked', 'held']);
@@ -125,4 +125,105 @@ test('independent receipts cannot be recycled across categories, sides or sweep 
   const d = sweep(2);
   d.thread.sources.routes = d.thread.sources.workers!;
   run('compare', 0, a, d);
+});
+
+function withActivity(n: number, row: Record<string, unknown>, writer = 'layered') {
+  const s = sweep(n, writer);
+  const item = run('inventory', 0, [row]).items[0];
+  s.ledger.push(row);
+  if (item) for (const side of [s.layered, s.thread]) side.items.push(item);
+  return s;
+}
+
+test('matching reports cannot conceal a lost sent receipt, ownership change or rewritten history', () => {
+  const first = { ...activity, history: [{ action: 'checked', note: 'private-note' }] };
+  const a = withActivity(1, first);
+  for (const [reason, row] of [
+    ['owner-without-reassignment', { ...first, agent: 'other' }],
+    ['work-key-changed', { ...first, work_key: 'other' }],
+    ['generation-regressed', { ...first, delegation: 2, dispatch_task_id: 'a-d2' }],
+    ['lost-sent-receipt', { ...first, dispatch: { state: 'sent', message_id: 'different' } }],
+    ['history-rewritten', { ...first, history: [] }],
+    ['missing-handoff', { ...first, agent: 'other', delegation: 4, dispatch_task_id: 'a-d4' }],
+  ] as const) {
+    const result = run('compare', 1, a, withActivity(2, row));
+    assert.ok(result.issues.some((i: { reason: string }) => i.reason === reason), reason);
+  }
+});
+
+test('rollback preserves the previous owner, dispatch and native receipt through reassignment', () => {
+  const receipt = { task_id: 'a-d3', state: 'completed', sender: 'lead', updated: 1, review_required: true };
+  const first = { ...activity, native_receipts: { dispatch: receipt }, history: [] };
+  const a = withActivity(1, first, 'thread');
+  const previous = { action: 'previous-owner', owner: activity.agent, delegation: 3, dispatch: activity.dispatch };
+  const retired = { action: 'native-receipt-retired', slot: 'dispatch', task_id: 'a-d3', receipt };
+  const change = { action: 'reassign', evidence: ['private-note'] };
+  const next = { ...activity, agent: 'other', delegation: 4, dispatch_task_id: 'a-d4',
+    dispatch: { state: 'none', attempt: 0 }, history: [previous, retired, change] };
+  const after = (history: unknown[]) => withActivity(2, { ...next, history }, 'none');
+  run('rollback', 0, a, after(next.history));
+  for (const history of [
+    [previous, change], [previous, retired, { ...change, evidence: [] }],
+    [{ ...previous, owner: 'other' }, retired, change],
+    [{ ...previous, dispatch: { state: 'none' } }, retired, change],
+    [previous, { ...retired, receipt: { task_id: 'other' } }, change],
+  ]) run('rollback', 1, a, after(history));
+});
+
+test('native tasks must match the current generation and literal checkpoint', () => {
+  const receipt = { sender: 'lead', state: 'running', updated: 1, review_required: false };
+  const native = { dispatch: { ...receipt, task_id: 'a-d3' },
+    followup: { ...receipt, sender: 'ledger-reconcile', task_id: 'ledger-a-20260101T120000Z' } };
+  run('inventory', 0, [{ ...activity, native_receipts: native }]);
+  for (const row of [
+    { ...activity, delegation: 4 },
+    { ...activity, native_receipts: { dispatch: { ...receipt, task_id: 'a-d2' } } },
+    { ...activity, native_receipts: native, checkpoint: '2026-01-02T12:00:00Z' },
+    { ...activity, native_receipts: { unknown: {} } },
+  ]) run('inventory', 1, [row]);
+});
+
+test('a closure requires the managed archive row and keeps it immutable', () => {
+  const first = withActivity(1, activity);
+  const closed = { ...activity, status: 'done', closure: { outcome: 'done', evidence: ['private-note'] } };
+  const second = withActivity(2, closed);
+  const evidence = [{ category: 'tasks', key: first.layered.items.at(-1)!.key, evidence: 'receipt' }];
+  run('compare', 0, first, { ...second, closed: evidence });
+  run('compare', 1, first, { ...second, ledger: [], closed: evidence });
+  run('compare', 1, second, withActivity(3, { ...closed, agent: 'different' }));
+  run('compare', 0, second, withActivity(3, closed));
+});
+
+test('native receipt uncertainty or metadata loss cannot pass as an unchanged task ID', () => {
+  const receipt = { task_id: 'a-d3', sender: 'lead', state: 'running', updated: 20, review_required: false };
+  const withReceipt = (dispatch: unknown) => ({ ...activity, native_receipts: { dispatch } });
+  const a = withActivity(1, withReceipt(receipt));
+  run('inventory', 1, [withReceipt({ ...receipt, state: 'in_doubt', review_required: true })]);
+  run('inventory', 1, [withReceipt({ task_id: 'a-d3' })]);
+  run('compare', 1, a, withActivity(2, withReceipt({ ...receipt, updated: 19 })));
+  run('compare', 1, a, withActivity(2, withReceipt({ ...receipt, sender: 'other' })));
+  run('compare', 0, a, withActivity(2, withReceipt({ ...receipt, state: 'completed', updated: 21, review_required: true })));
+});
+
+test('each generation accounts for sends made between snapshots, including reconciled uncertainty', () => {
+  const empty = { state: 'none', attempt: 0 };
+  const first = { ...activity, history: [], dispatch: empty };
+  const begin = { action: 'dispatch:begin' };
+  const sent = { action: 'dispatch:sent' };
+  const uncertain = { action: 'dispatch:uncertain', note: 'timeout' };
+  const closedAttempt = { action: 'dispatch:not-sent', note: 'refused', evidence: ['receipt'] };
+  const dispatched = { ...activity.dispatch, attempt: 1 };
+  const prior = { action: 'previous-owner', owner: activity.agent, delegation: 3, dispatch: dispatched };
+  const change = { action: 'reassign', evidence: ['handoff'] };
+  const a = withActivity(1, first);
+  const b = (history: unknown[], dispatch: object = empty) => withActivity(2, { ...first, history, dispatch });
+  run('compare', 1, a, b([begin, sent]));
+  run('rollback', 1, withActivity(1, first, 'thread'),
+    withActivity(2, { ...first, history: [begin, uncertain] }, 'none'));
+  run('compare', 1, a, b([begin, uncertain, sent], dispatched));
+  run('compare', 0, a, b([begin, uncertain, closedAttempt, begin, sent], { ...dispatched, attempt: 2 }));
+  run('compare', 1, a, b([begin, sent], { ...dispatched, attempt: 2 }));
+  const moved = { ...first, delegation: 4, dispatch_task_id: 'a-d4', agent: 'second' };
+  run('compare', 0, a, withActivity(2, { ...moved, history: [begin, sent, prior, change] }));
+  run('compare', 1, a, withActivity(2, { ...moved, history: [begin, sent, { ...prior, dispatch: empty }, change] }));
 });
