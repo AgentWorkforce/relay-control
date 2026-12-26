@@ -2210,8 +2210,18 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
   }
 }
 
+// Attestation's legacy "code_owner" means a workspace target-owner rule here.
+// A release caller reserves "code_owner" for verified GitHub CODEOWNERS.
+// Keep that value out of both the redemption receipt and its audit record.
+type RedemptionStanding = "own_owner" | "target_owner";
+function redemptionStanding(standing: Standing | null): RedemptionStanding {
+  if (standing === "own_owner") return standing;
+  if (standing === "code_owner") return "target_owner";
+  return refuse("recipient_policy");
+}
+
 export type RedeemResult =
-  | { ok: true; consumed: boolean; standing: Standing; environment: ApprovalEnvironment; approver?: ApproverClaim;
+  | { ok: true; consumed: boolean; standing: RedemptionStanding; environment: ApprovalEnvironment; approver?: ApproverClaim;
       /** The PR head the GitHub conditions were judged on, when there were any. */
       checked?: { head_sha: string } }
   | { ok: false; reason: ReasonCode; environment?: ApprovalEnvironment; target_environment?: ApprovalEnvironment;
@@ -2350,7 +2360,7 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
         }
         if (input.stillAuthorized && !await input.stillAuthorized(tx)) refuse("not_pending");
         if (!await recipientStillBound(tx)) refuse("not_pending");
-        const lockedStanding = await standingFor(tx, workspace.id, standingInput) ?? refuse("recipient_policy");
+        const lockedStanding = redemptionStanding(await standingFor(tx, workspace.id, standingInput));
         const late = freshRefusal(state, { actions: [action!], tier: "O", policy,
           recipientAgentId: input.recipientAgentId, nowMs: deps.now().getTime(), noGrant: !grant });
         if (late) refuse(late);
@@ -2503,7 +2513,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
         actingAgentId: input.recipientAgentId, grant: grant!, tier: approval!.tier, actions: [action!], now: deps.now() });
       if (actingNow) refuse(actingNow);
       if (input.stillAuthorized && !await input.stillAuthorized(tx)) refuse("not_pending", "locked_session");
-      const lockedStanding = await standingFor(tx, workspace.id, standingInput) ?? refuse("recipient_policy");
+      const lockedStanding = redemptionStanding(await standingFor(tx, workspace.id, standingInput));
       // The bearer check can itself wait on a session lock (cloud#6603
       // 0592d777c): read the clock again and re-check expiry (and the rest of
       // the locked state) right before consuming.

@@ -633,8 +633,9 @@ delegates/approvals` would. The requester never mints anything.
    standing applies. All scope, standing, condition, expiry and single-use
    checks run at redeem. Success returns the final transaction’s `standing`
    alongside `consumed` and `environment`. Requester self-redemption returns
-   `own_owner`. Attested redemption can return `code_owner` for a named
-   non-repository target owner. Neither case verifies GitHub CODEOWNERS
+   `own_owner`. Attested redemption returns `target_owner` for a named
+   non-repository target owner, even when the prior attestation used the
+   legacy label `code_owner`. Neither case verifies GitHub CODEOWNERS
    for a repository release. Refusals omit standing.
 
 An approval is scoped to the environment of the control plane that minted it.

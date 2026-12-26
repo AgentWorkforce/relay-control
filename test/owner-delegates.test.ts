@@ -1392,7 +1392,11 @@ test("standing: code_owners accepts another person's delegate only through targe
   assert.equal(accepted.body.verdict, "delegate", accepted.raw);
   assert.equal(accepted.body.claims.standing, "code_owner");
   const redeemed = await env.redeem(bobsAgent, accepted.body.claims.approval_id, staging, bobDesktop.accessToken);
-  assert.deepEqual(redeemed.body, { ok: true, consumed: true, standing: "code_owner", environment: "production" });
+  assert.deepEqual(redeemed.body, { ok: true, consumed: true, standing: "target_owner", environment: "production" });
+  const audit = await env.database.query<{ data: { standing: string } }>(
+    "SELECT data FROM delegation_audit_events WHERE event = 'approval.redeemed' AND approval_id = $1",
+    [accepted.body.claims.approval_id]);
+  assert.equal(audit.rows[0]?.data.standing, "target_owner");
   // own_owner does not.
   assert.equal((await env.attest(bobsAgent, forBob, "own_owner", bobDesktop.accessToken)).body.reason, "recipient_policy");
   // A repo target needs CODEOWNERS through a verified GitHub link, which relay-control lacks: fail closed.
