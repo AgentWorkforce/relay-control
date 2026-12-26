@@ -2,6 +2,11 @@ name: Agent Deploy
 
 on:
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact approved full commit SHA on main
+        required: true
+        type: string
   pull_request:
     paths:
       - agent/**
@@ -14,6 +19,15 @@ jobs:
   validate:
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
+      - name: Check approved deployment revision
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_SHA" == "$GITHUB_SHA" ]] || {
+            echo "::error::Dispatch commit differs from the approved source SHA."
+            exit 1
+          }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false

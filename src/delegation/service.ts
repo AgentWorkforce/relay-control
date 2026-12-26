@@ -1,4 +1,4 @@
-import { operationalReceipt, type OperationalApproval } from "./operational.js";
+import { delegatedDeployEnvironment, operationalReceipt, type OperationalApproval } from "./operational.js";
 import { createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { RelaycastCallError, type RelaycastClient } from "../messaging/relaycast.js";
@@ -2086,7 +2086,8 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
          VALUES ($1, $2, $3, 'D', $4, $5, $6::jsonb, $7, $8, $9)
          ON CONFLICT (id) DO NOTHING`,
         [context.approvalId, workspace.id, approval.owner_id, grant.id, input.messageId,
-          JSON.stringify(actions), singleUse, new Date(expiresAt), issuingApprovalEnvironment()],
+          JSON.stringify(actions), singleUse, new Date(expiresAt),
+          delegatedDeployEnvironment(grant, actions) ?? issuingApprovalEnvironment()],
       );
       const stored = (await deps.database.query<ApprovalRow>(
         "SELECT * FROM delegation_approvals WHERE id = $1 AND workspace_id = $2",
@@ -2530,13 +2531,18 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
       const actingLate = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
         actingAgentId: input.recipientAgentId, grant: grant!, tier: approval!.tier, actions: [action!], now: deps.now() });
       if (actingLate) refuse(actingLate);
+      const receipt = { standing: lockedStanding,
+        ...(lockedStanding === "own_owner" ? operationalReceipt(state, action!) : {}) };
+      // A delegated action outside the issuing plane must retain its exact
+      // grant and live authority through the final decision.
+      if (approval!.tier === "D" && context.environment !== issuingApprovalEnvironment() &&
+          !receipt.operational_approval) refuse("recipient_policy");
       // Single use is per action (§5.1): one atomic insert per action.
       if (singleUse && !await consumeAction(tx, { approvalId: input.approvalId, workspaceId: workspace.id, action: action!,
         consumedBy: input.recipientAgentId })) refuse("consumed");
       // Every redeem is audited, multi-use ones included (§6.3), in the
       // transaction that consumes: a failed audit write rolls the consumption
       // back and the answer is `unavailable`, so no use goes unrecorded.
-      const receipt = { standing: lockedStanding, ...(lockedStanding === "own_owner" ? operationalReceipt(state, action!) : {}) };
       await recordDelegationAudit(tx, {
         workspaceId: workspace.id, event: "approval.redeemed", actorUserId: input.callerUserId,
         authMethod: input.authMethod, ownerUserId: approval!.owner_user_id, grantId: grant!.id,

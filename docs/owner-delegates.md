@@ -650,7 +650,10 @@ delegates/approvals` would. The requester never mints anything.
    Require `ok` and `consumed`, match the outer `environment`, and compare
    the inner `workspace_id`, `action.class`, `action.target`, `source_sha`
    and source identifiers with the intended operation and trusted workspace.
-   Deploy targets are `owner/repo:workflow.yml:environment:sha`. Release
+   Deploy targets are `owner/repo:workflow.yml:environment:sha`. File
+   delegated deploys separately for each environment. Only a batch of
+   literal deploy grants for a single environment can select a different
+   environment from the issuing plane. Release
    candidates use the existing channel, version, SHA and run ID format.
    Bind each release channel to one workflow before dispatch. Unpinned
    targets, manual promotions and generic standing do not authorize it.
