@@ -77,7 +77,7 @@ test("reconciliation validates subscription, commits a bounded wake atomically, 
   const event = events.rows[0]!.payload;
   assert.equal(event.name,"relay.message");
   assert.deepEqual(event.data,{messageId:event.eventId,agent:b.agentName,from:null,shepherdWake:true,count:1,
-    summary:"Repository reconciliation alert. Call get_event and check the ledger. Do not reply."});
+    summary:"Repository reconciliation alert. Call get_event and follow its nextSteps. Do not reply."});
   assert.equal(event.detail.items.length,1);
   assert.doesNotMatch(JSON.stringify(event),/private/);
   await db.query("UPDATE mcp_chat_event_deliveries SET status='failed'");

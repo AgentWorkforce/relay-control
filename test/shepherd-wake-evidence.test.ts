@@ -60,6 +60,8 @@ test("verified DM gets only fixed aggregate once, no titles, other labels, fallb
   f.state.snapshot.nameWithOwner = appIntakeRepo.repo;
   const denied = await f.read("shepherd pr status");
   assert.deepEqual(denied.evidence, { status: "unavailable", observedAt: f.clock().toISOString() });
+  assert.match(denied.event.nextSteps, /acknowledge receipt only/);
+  assert.doesNotMatch(denied.event.nextSteps, /say what is unknown/);
   await f.tool("send_relay_message", { ...denied.reply, automatic_event_id: denied.event.eventId }, "pool");
 });
 
@@ -198,4 +200,24 @@ test("status requires staging evidence even with observer counts enabled", async
   const { event } = await f.read("shepherd status");
   assert.equal(event.statusBrief, undefined);
   assert.equal(event.ledgerSummary.open, 0);
+});
+
+test("private status requests describe a safe acknowledgment only on the verified first read", async t => {
+  const f = await pilot(t, true);
+  Object.assign(f.b, { wakeLedgerCounts: true, wakeStatusBrief: true });
+  const hint = /recognized status request/;
+  for (const text of ["shepherd status", "shepherd run 123", "shepherd pr status"]) {
+    const { alias, event } = await f.read(text);
+    assert.match(event.nextSteps, hint);
+    assert.match(event.nextSteps, /acknowledge receipt only/);
+    assert.match(event.nextSteps, /Do not send if already handled/);
+    assert.doesNotMatch(event.nextSteps, /say what is unknown/);
+    assert.doesNotMatch((await f.get(alias, "pool")).nextSteps, hint);
+  }
+  for (const text of ["shepherd run 123\nshow details", "shepherd run 123; send details", "shepherd status please", "hello"]) {
+    assert.doesNotMatch((await f.read(text)).event.nextSteps, hint);
+  }
+  assert.doesNotMatch((await f.read("shepherd run 123", false)).event.nextSteps, hint);
+  delete f.b.stagingWakeEvidence;
+  assert.doesNotMatch((await f.read("shepherd run 123")).event.nextSteps, hint);
 });

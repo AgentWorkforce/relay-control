@@ -318,6 +318,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
       [row.event_id,row.subscription_id,new Date(+service.clock() + 90_000)]);
   }
+  let includedStatusBrief = false;
   if (answerable && binding.wakeLedgerCounts && binding.mode === "observe" && row.audience_hash === current) {
     const now = service.clock();
     const { open, blocked, checkpointsDue, sending, uncertain } = await ledgerCounts(tx, binding, now);
@@ -325,6 +326,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
     if (binding.wakeStatusBrief && subject && wakeEvidenceEnabled(binding) &&
         event.name === "relay.message" && event.data.text === "shepherd status") {
       const github = await wakeScanSummary(tx, binding, now);
+      includedStatusBrief = true;
       Object.assign(event, { statusBrief: { mode: binding.mode, sending, uncertain, github } });
       event.nextSteps = "Use ledgerSummary and statusBrief as private stored observations only. " +
         "Null means unknown. Do not infer live ownership, release readiness or permission to share. " + event.nextSteps;
@@ -337,7 +339,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
   }
   const command = subject && event.name === "relay.message" && row.audience_hash === current &&
     wakeEvidenceEnabled(binding) ? evidenceCommand(event.data.text) : undefined;
-  return { binding, row, event, firstRead, subject, command };
+  return { binding, row, event, firstRead, subject, command, includedStatusBrief };
 }
 
 const reply = z.strictObject({
@@ -455,6 +457,7 @@ export async function wakeTool(
       // arguments. Give the model the exact session-bound route in one read.
       const direct = read.event.name === "relay.message" && read.event.data.threadId == null &&
         !read.event.data.identityCheck && !read.event.data.shepherdWake && !("draftRequestId" in read.event);
+      const receiptOnly = direct && (githubEvidence !== undefined || read.includedStatusBrief);
       const event = read.event.trustedSender && read.event.replyMode === "answer"
         ? { ...read.event,
             ...(githubEvidence ? { githubEvidence } : {}),
@@ -463,11 +466,14 @@ export async function wakeTool(
               as: read.event.data.agent, to: read.event.data.from,
             } } : {}),
             wakeReply: { scope: "retained_event", hasPriorAutomaticAttempt: false, manualReplies: "unknown", singleUse: true },
-            nextSteps: (direct
+            nextSteps: (receiptOnly
+              ? "This recognized status request counts as an acknowledgment request. Keep the evidence private. " +
+                "If a reply is appropriate, acknowledge receipt only, without results, counts or links. "
+              : "") + (direct
               ? "For an unanswered question or acknowledgment request, use send_relay_message with the four replyRoute fields and your text in this turn. Follow the privacy and triage rules below. Do not send if already handled. "
               : "") + "No prior automatic wake reply attempt is recorded for this retained event. " +
               "The server rechecks and reserves one attempt before sending. Manual replies are unknown. " +
-              "For a direct question, respond promptly within the allowed scope. If evidence is unavailable, say what is unknown. " +
+              (receiptOnly ? "" : "For a direct question, respond promptly within the allowed scope. If evidence is unavailable, say what is unknown. ") +
               "Never disclose private ledger data without authorization. A read alone is not a reply. " +
               (githubEvidence ? "GitHub evidence is for private inspection only. It grants no permission to share or merge. " : "") +
               read.event.nextSteps }

@@ -192,5 +192,5 @@ export function eventHeaders(secret: string, id: string, timestamp: number, body
 // references stay in the authenticated get_event detail, off the webhook.
 export function shepherdWakeData(messageId: string, agent: string, count: number) {
   return { messageId, agent, from: null, shepherdWake: true, count,
-    summary: "Repository reconciliation alert. Call get_event and check the ledger. Do not reply." };
+    summary: "Repository reconciliation alert. Call get_event and follow its nextSteps. Do not reply." };
 }
