@@ -1050,7 +1050,7 @@ test("redeem: a not_pending refusal logs the check that refused it, never ids or
     assert.ok(!lines.join("\n").includes(secret), `the log must not carry ${secret}`);
   }
   // The approval was not spent by the refused redeem.
-  assert.deepEqual((await env.redeem(recipient, approvalId, prod)).body, { ok: true, consumed: true, environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, prod)).body, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
 });
 
 test("attestation: expired grant, relay outage, wrong credentials and a released delegate fail closed", async (t) => {
@@ -1292,8 +1292,8 @@ test("redeem: multi-use tier D approvals re-check without consuming; expiry is e
   const merge = { class: "merge", target: "AgentWorkforce/relay#7" };
   const attested = await env.attest(recipient, send(env, bot, recipient, env.approval([merge])));
   const approvalId = attested.body.claims.approval_id as string;
-  assert.deepEqual((await env.redeem(recipient, approvalId, merge)).body, { ok: true, consumed: false, environment: "production" });
-  assert.deepEqual((await env.redeem(recipient, approvalId, merge)).body, { ok: true, consumed: false, environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, merge)).body, { ok: true, consumed: false, standing: "own_owner", environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, merge)).body, { ok: true, consumed: false, standing: "own_owner", environment: "production" });
   await env.database.query("UPDATE delegation_approvals SET expires_at = now() - interval '1 second' WHERE id = $1", [approvalId]);
   assert.deepEqual((await env.redeem(recipient, approvalId, merge)).body, { ok: false, reason: "expired" });
   // The redeem route is the same Desktop-bearer route.
@@ -1330,7 +1330,7 @@ test("tier O: owner-minted approvals carry the delegate's message and are single
   assert.equal(attested.body.claims.approval_id, ref);
   // Minted without an explicit single_use: the secret_change is still single use per action.
   assert.equal(attested.body.claims.single_use, false);
-  assert.deepEqual((await env.redeem(recipient, ref, secret)).body, { ok: true, consumed: true, environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, ref, secret)).body, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
   assert.deepEqual((await env.redeem(recipient, ref, secret)).body, { ok: false, reason: "consumed" });
   assert.equal((await env.attest(recipient, messageId)).body.reason, "consumed");
   // An unknown reference is no approval.
@@ -1391,6 +1391,8 @@ test("standing: code_owners accepts another person's delegate only through targe
   const accepted = await env.attest(bobsAgent, forBob, "code_owners", bobDesktop.accessToken);
   assert.equal(accepted.body.verdict, "delegate", accepted.raw);
   assert.equal(accepted.body.claims.standing, "code_owner");
+  const redeemed = await env.redeem(bobsAgent, accepted.body.claims.approval_id, staging, bobDesktop.accessToken);
+  assert.deepEqual(redeemed.body, { ok: true, consumed: true, standing: "code_owner", environment: "production" });
   // own_owner does not.
   assert.equal((await env.attest(bobsAgent, forBob, "own_owner", bobDesktop.accessToken)).body.reason, "recipient_policy");
   // A repo target needs CODEOWNERS through a verified GitHub link, which relay-control lacks: fail closed.
@@ -1486,7 +1488,7 @@ test("conditions: not_before is checked at redeem without consuming; GitHub cond
   // Not consumed: once the time has come (the clock moves, the approval is
   // unchanged and not yet expired), the same approval redeems once.
   env.clock.offsetMs = 21 * 60_000;
-  assert.deepEqual((await env.redeem(recipient, approvalId, action)).body, { ok: true, consumed: true, environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, action)).body, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
   assert.deepEqual((await env.redeem(recipient, approvalId, action)).body, { ok: false, reason: "consumed" });
 
   // GitHub cannot be read (it is down here): fail closed, not consumed.
@@ -1639,7 +1641,7 @@ test("push: opening a PR redeems, a branch push fails closed without GitHub, sha
   const open = { class: "push", target: "acme/web:pr-open:feat/#12->main" };
   const opened = await attest(open.target);
   assert.equal(opened.body.verdict, "delegate", opened.raw);
-  assert.deepEqual((await env.redeem(session, opened.body.claims.approval_id, open)).body, { ok: true, consumed: false, environment: "production" });
+  assert.deepEqual((await env.redeem(session, opened.body.claims.approval_id, open)).body, { ok: true, consumed: false, standing: "own_owner", environment: "production" });
 
   const push = { class: "push", target: `acme/web:feat/x@${sha}` };
   const pushed = await attest(push.target);
@@ -1706,7 +1708,7 @@ test("config_change: one exact setting of the recipient's own session, single-us
   assert.equal(ok.body.claims.single_use, false); // approval-wide flag only by explicit choice; the action is single use per action
   assert.equal(ok.body.claims.standing, "own_owner");
   const action = { class: "config_change", target: `${session.id}:sandbox=workspace-write` };
-  assert.deepEqual((await env.redeem(session, ok.body.claims.approval_id, action)).body, { ok: true, consumed: true, environment: "production" });
+  assert.deepEqual((await env.redeem(session, ok.body.claims.approval_id, action)).body, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
   assert.deepEqual((await env.redeem(session, ok.body.claims.approval_id, action)).body, { ok: false, reason: "consumed" });
 
   // The recipient's own delegation settings are never delegable.
@@ -1924,9 +1926,9 @@ test("single use is per action; every redeem is audited", async (t) => {
   assert.equal(attested.body.verdict, "delegate", attested.raw);
   const approvalId = attested.body.claims.approval_id as string;
   // Each action redeems once; redeeming one never consumes the other.
-  assert.deepEqual((await env.redeem(recipient, approvalId, release)).body, { ok: true, consumed: true, environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, release)).body, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
   assert.deepEqual((await env.redeem(recipient, approvalId, release)).body, { ok: false, reason: "consumed" });
-  assert.deepEqual((await env.redeem(recipient, approvalId, deploy)).body, { ok: true, consumed: true, environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, deploy)).body, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
   assert.deepEqual((await env.redeem(recipient, approvalId, deploy)).body, { ok: false, reason: "consumed" });
   // With every action used, the same message attests as consumed.
   assert.equal((await env.attest(recipient, messageId)).body.reason, "consumed");
@@ -1934,7 +1936,7 @@ test("single use is per action; every redeem is audited", async (t) => {
   const merge = { class: "merge", target: "AgentWorkforce/relay#99" };
   const multi = await env.attest(recipient, send(env, bot, recipient, env.approval([merge])));
   for (let index = 0; index < 3; index += 1) {
-    assert.deepEqual((await env.redeem(recipient, multi.body.claims.approval_id, merge)).body, { ok: true, consumed: false, environment: "production" });
+    assert.deepEqual((await env.redeem(recipient, multi.body.claims.approval_id, merge)).body, { ok: true, consumed: false, standing: "own_owner", environment: "production" });
   }
   const redeemed = (await env.database.query<{ approval_id: string }>(
     "SELECT approval_id FROM delegation_audit_events WHERE event = 'approval.redeemed'")).rows;
@@ -2393,7 +2395,7 @@ test("review: approval.redeemed commits with the consumption; swallowed failures
   for (const secret of [recipient.token, env.desktop.accessToken, "yes merge 2250", "insert failed"]) assert.ok(!text.includes(secret));
   await env.database.query("DROP TRIGGER refuse_redeemed ON delegation_audit_events");
   // Now it redeems, consumes and logs the redeem in one go; consumed_at is stamped once every single-use action is spent.
-  assert.deepEqual((await env.redeem(recipient, approvalId, deploy)).body, { ok: true, consumed: true, environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, deploy)).body, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
   const row = (await env.database.query<{ consumed_at: Date | null }>("SELECT consumed_at FROM delegation_approvals WHERE id = $1",
     [approvalId])).rows[0]!;
   assert.ok(row.consumed_at);
@@ -2628,10 +2630,10 @@ test("review: single use is per action; a high-risk action never makes the whole
   assert.equal(attested.body.claims.single_use, false);
   const approvalId = attested.body.claims.approval_id as string;
   // The release (high risk) is consumed once; the merge redeems again and again.
-  assert.deepEqual((await env.redeem(recipient, approvalId, release)).body, { ok: true, consumed: true, environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, release)).body, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
   assert.deepEqual((await env.redeem(recipient, approvalId, release)).body, { ok: false, reason: "consumed" });
-  assert.deepEqual((await env.redeem(recipient, approvalId, merge)).body, { ok: true, consumed: false, environment: "production" });
-  assert.deepEqual((await env.redeem(recipient, approvalId, merge)).body, { ok: true, consumed: false, environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, merge)).body, { ok: true, consumed: false, standing: "own_owner", environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, merge)).body, { ok: true, consumed: false, standing: "own_owner", environment: "production" });
   const stored = (await env.database.query<{ single_use: boolean }>("SELECT single_use FROM delegation_approvals WHERE id = $1",
     [approvalId])).rows[0]!;
   assert.equal(stored.single_use, false);
@@ -2760,7 +2762,7 @@ test("review: a mixed approval stamped spent by the earlier rule is refused as r
   const approvalId = minted.body.approval_id as string;
   const messageId = send(env, bot, recipient, env.approval([merge, release], { approval_ref: approvalId }));
   assert.equal((await env.attest(recipient, messageId)).body.verdict, "delegate");
-  assert.deepEqual((await env.redeem(recipient, approvalId, release)).body, { ok: true, consumed: true, environment: "production" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, release)).body, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
   // The current rule never stamps a mixed approval spent.
   const row = async () => (await env.database.query<{ consumed_at: Date | null; invalidated_at: Date | null }>(
     "SELECT consumed_at, invalidated_at FROM delegation_approvals WHERE id = $1", [approvalId])).rows[0]!;
@@ -2795,7 +2797,7 @@ test("a bot with its own grant may approve its own requests (#owner-decisions 25
   assert.equal(self.body.claims.delegate_agent_id, bot.id);
   assert.equal(self.body.claims.recipient_agent_id, bot.id);
   assert.equal(self.body.claims.grant_id, grantId);
-  assert.deepEqual((await env.redeem(bot, self.body.claims.approval_id, merge[0])).body, { ok: true, consumed: false, environment: "production" });
+  assert.deepEqual((await env.redeem(bot, self.body.claims.approval_id, merge[0])).body, { ok: true, consumed: false, standing: "own_owner", environment: "production" });
 });
 
 // ---------------------------------------------------------------------------
@@ -2896,6 +2898,7 @@ test("role bindings: the redeem audit names who minted a delegated approval", as
   assert.equal(redeemed.body.ok, true, redeemed.raw);
   const [row] = (await env.database.query<{ data: Record<string, any> }>(
     "SELECT data FROM delegation_audit_events WHERE event = 'approval.redeemed' ORDER BY id DESC LIMIT 1")).rows;
+  assert.equal(row!.data.standing, redeemed.body.standing);
   assert.equal(row!.data.tier, "D");
   assert.deepEqual(row!.data.minter, { grant_id: grantId, delegate_agent_id: bot.id, owner_id: env.ownerId });
 });

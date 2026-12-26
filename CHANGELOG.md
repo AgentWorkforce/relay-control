@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Successful owner and delegated approval redemptions now return the standing checked at consumption and record it in the audit event. Repository ownership requirements are unchanged.
 - Certain non-delivery to a Claude Chat can defer without acknowledging the message, then retry after a short backoff with a fresh attempt. Uncertain sends stay fenced and can only resolve as delivered. Claude delivery backlog summaries are limited to first pages.
 - Claude Chat can use separate Relay identities when `CLAUDE_CHAT_IDENTITIES_ENABLED=true`; native push delivery additionally requires `CLAUDE_CHAT_DELIVERY_ENABLED=true`. Both switches default off. Disabling identity routing restores the connector's original inbox while preserving chat identity rows. Automatic identities have a separate 1,000-name budget from the 100 person-chosen names.
 - Pinned shepherds can recover unread first-attempt root DMs after 60 seconds. Authenticated answerable root DMs include the exact reply route. The two staging observer pilots can opt into one same-session reminder for a read without a reply attempt. Both paths share one callback retry.
