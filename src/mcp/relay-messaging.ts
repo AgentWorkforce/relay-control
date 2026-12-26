@@ -336,7 +336,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
     }, input => run(service => service.ownerApprovalRequest(input.request_id, input.as)));
 
     server.registerTool("redeem_owner_approval", {
-      description: "Redeem one exact action from your own approved request as the same joined Relay identity. Pass request_id, action {class, target}, and target_environment for a different environment. An omitted target_environment means this control plane. A single-use action redeems once; success includes the checked standing (own_owner for self-redemption); refusal returns a machine-readable reason. Pass as for the named hosted participant that filed the request, including after reconnecting.",
+      description: "Redeem one exact action from your own approved request as the same joined Relay identity. Pass request_id, action {class, target}, and target_environment for a different environment. An omitted target_environment means this control plane. A single-use action redeems once; success includes the checked standing (own_owner for self-redemption). For a deployment or release, verify operational_approval against the trusted workspace, request, environment, exact target and SHA. Generic standing alone does not authorize dispatch. A refusal returns a machine-readable reason. Pass as for the named hosted participant that filed the request, including after reconnecting.",
       inputSchema: { request_id: z.string().regex(/^apq_[A-Za-z0-9]{8,64}$/u),
         action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
         target_environment: approvalEnvironmentSchema.optional(),

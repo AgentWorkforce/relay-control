@@ -3264,3 +3264,22 @@ test("openapi: DelegationReason lists every reason code the service answers", ()
     { components: { schemas: { DelegationReason: { enum: string[] } } } };
   assert.deepEqual([...spec.components.schemas.DelegationReason.enum].sort(), [...REASON_CODES].sort());
 });
+
+test("only a literal delegated operational target yields a dispatch receipt", async t => {
+  const { env, recipient, bot, grantId } = await ready(t);
+  const sha = "a".repeat(40);
+  const action = { class: "release", target: `AgentWorkforce/relay:stable:v1.2.3:${sha}:42` };
+  const redeem = async () => {
+    const attested = await env.attest(recipient, send(env, bot, recipient, env.approval([action])));
+    assert.equal(attested.body.verdict, "delegate", attested.raw);
+    return (await env.redeem(recipient, attested.body.claims.approval_id, action)).body;
+  };
+  const wildcard = await redeem();
+  assert.equal(wildcard.ok, true);
+  assert.equal(wildcard.operational_approval, undefined);
+  await env.bearer("/delegates/revoke-all", "POST", {});
+  const exact = await env.grant(bot.id, [{ class: "release", targets: [action.target] }]);
+  assert.notEqual(exact.grant_id, grantId);
+  assert.deepEqual((await redeem()).operational_approval, { source: "delegate", grant_id: exact.grant_id,
+    delegate_agent_id: bot.id, workspace_id: env.workspaceId, source_sha: sha, action });
+});

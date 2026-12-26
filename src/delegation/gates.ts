@@ -1,3 +1,4 @@
+import { qualifiedGateOwner } from "./operational.js";
 import { evaluateConditions } from "./conditions.js";
 import { drainBody } from "../drain-body.js";
 import type { SqlExecutor } from "../database.js";
@@ -722,14 +723,7 @@ export function gateAuditData(row: Pick<GateRow, "id" | "repo" | "repository_id"
     event: row.event, target_prefix: row.target_prefix };
 }
 
-/**
- * D5 (#owner-decisions 250887862744305664): who may own a release gate. relay-control has
- * no CODEOWNERS reads, so only an org owner or admin qualifies, at
- * registration and at every redeem.
- */
-export function qualifiedGateOwner(role: string | null): boolean {
-  return role === "owner" || role === "admin";
-}
+export { qualifiedGateOwner };
 
 /**
  * At most this many live gates per (workspace, lower(repo), workflow file),

@@ -1,3 +1,4 @@
+import { operationalReceipt, type OperationalApproval } from "./operational.js";
 import { createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { RelaycastCallError, type RelaycastClient } from "../messaging/relaycast.js";
@@ -1701,7 +1702,7 @@ export type DecisionState = { member: boolean; policy: DelegationPolicy; grant: 
   /** Why the delegate's ownership chain, re-read under share locks, no longer stands; null when it does. */
   chainRefusal?: ReasonCode | null;
   /** Whether the grant's owner is still a member (share-locked); absent when not asked. */
-  ownerMember?: boolean };
+  ownerMember?: boolean; grantOwnerRole?: string | null };
 
 /**
  * The final re-check's transaction, as Cloud's decideUnderLocks: it share-
@@ -1764,9 +1765,12 @@ export async function decideUnderLocks<T>(database: Database, input: { workspace
       [input.workspaceId, input.requestId]);
     let member = true;
     let ownerMember: boolean | undefined;
+    let grantOwnerRole: string | null = null;
     const members = new Set(input.memberUserIds);
     for (const userId of [...new Set([...input.memberUserIds, ...(input.grantOwnerUserId ? [input.grantOwnerUserId] : [])])].sort()) {
-      const present = Boolean(await memberRole(tx, input.workspaceId, userId, true));
+      const role = await memberRole(tx, input.workspaceId, userId, true);
+      const present = Boolean(role);
+      if (userId === input.grantOwnerUserId) grantOwnerRole = role;
       if (userId === input.grantOwnerUserId) ownerMember = present;
       if (!present && members.has(userId)) member = false;
     }
@@ -1792,7 +1796,7 @@ export async function decideUnderLocks<T>(database: Database, input: { workspace
       [input.workspaceId, input.approvalId],
     )).rows[0] ?? null;
     return decide({ member, policy, grant, approval, ...(trustRule !== undefined ? { trustRule } : {}),
-      ...(chainRefusal !== undefined ? { chainRefusal } : {}), ...(ownerMember === undefined ? {} : { ownerMember }) }, tx);
+      ...(chainRefusal !== undefined ? { chainRefusal } : {}), ...(ownerMember === undefined ? {} : { ownerMember, grantOwnerRole }) }, tx);
   });
 }
 
@@ -2211,7 +2215,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
 }
 
 // Attestation's legacy "code_owner" means a workspace target-owner rule here.
-// A release caller reserves "code_owner" for verified GitHub CODEOWNERS.
+// Operational authority is a separate receipt from the locked decision.
 // Keep that value out of both the redemption receipt and its audit record.
 type RedemptionStanding = "own_owner" | "target_owner";
 function redemptionStanding(standing: Standing | null): RedemptionStanding {
@@ -2221,7 +2225,7 @@ function redemptionStanding(standing: Standing | null): RedemptionStanding {
 }
 
 export type RedeemResult =
-  | { ok: true; consumed: boolean; standing: RedemptionStanding; environment: ApprovalEnvironment; approver?: ApproverClaim;
+  | { ok: true; consumed: boolean; standing: RedemptionStanding; operational_approval?: OperationalApproval; environment: ApprovalEnvironment; approver?: ApproverClaim;
       /** The PR head the GitHub conditions were judged on, when there were any. */
       checked?: { head_sha: string } }
   | { ok: false; reason: ReasonCode; environment?: ApprovalEnvironment; target_environment?: ApprovalEnvironment;
@@ -2324,7 +2328,7 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
     if (!await memberRole(deps.database, workspace.id, input.callerUserId) ||
         (input.stillAuthorized && !await input.stillAuthorized())) refuse("not_pending");
     const proof = grant ? await reliedProof(prove, grant) : null;
-    const standing = await decideUnderLocks(deps.database, { workspaceId: workspace.id, memberUserIds: [input.callerUserId],
+    const receipt = await decideUnderLocks(deps.database, { workspaceId: workspace.id, memberUserIds: [input.callerUserId],
       grantId: grant?.id ?? null, approvalId: approval.id, requestId: request!.id, consuming: true,
       grantOwnerUserId: approval.owner_user_id,
       trustRuleId: grant?.trust_rule_id ?? null, chain: grant ? chainUnderLock(workspace, grant, proof) : undefined },
@@ -2377,14 +2381,15 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
           actorUserId: input.callerUserId, actorAgentId: input.recipientAgentId, authMethod: input.authMethod,
           ownerUserId: approval.owner_user_id, grantId: grant?.id ?? null, approvalId: approval.id,
           recipientAgentId: input.recipientAgentId, data: { request_id: request!.id, accept: "own_owner" } });
+        const receipt = { standing: lockedStanding, ...operationalReceipt(state, action!, request!.id) };
         await recordDelegationAudit(tx, { workspaceId: workspace.id, event: "approval.redeemed",
           actorUserId: input.callerUserId, authMethod: input.authMethod, ownerUserId: approval.owner_user_id,
           grantId: grant?.id ?? null, approvalId: approval.id, recipientAgentId: input.recipientAgentId,
-          data: { action: input.action, consumed: singleUse, standing: lockedStanding, conditions: checkedConditions, ...checked, tier: "O",
+          data: { action: input.action, consumed: singleUse, ...receipt, conditions: checkedConditions, ...checked, tier: "O",
             path: "requester_self", request_id: request!.id, environment } });
-        return lockedStanding;
+        return receipt;
       });
-    return { ok: true, consumed: singleUse, standing, environment, ...checked };
+    return { ok: true, consumed: singleUse, ...receipt, environment, ...checked };
   } catch (error) {
     const reason: ReasonCode = error instanceof ConditionUnmet ? "condition_unmet"
       : error instanceof Refusal ? error.reason : "unavailable";
@@ -2501,7 +2506,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
     // The lookups above take time: the membership, policy, grant and approval
     // are re-checked under locks, and a single-use action is consumed in the
     // same transaction.
-    const standing = await decideUnderLocks(deps.database, { workspaceId: workspace.id, memberUserIds: [input.callerUserId],
+    const receipt = await decideUnderLocks(deps.database, { workspaceId: workspace.id, memberUserIds: [input.callerUserId],
       grantId: grant!.id, approvalId: input.approvalId, consuming: true, trustRuleId: grant!.trust_rule_id ?? null,
       grantOwnerUserId: grant!.owner_user_id, chain: chainUnderLock(workspace, grant!, proof),
       actingGrants: actingGrantsLock(input.callerUserId, input.recipientAgentId, grant!, approval!.tier) },
@@ -2531,21 +2536,22 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
       // Every redeem is audited, multi-use ones included (§6.3), in the
       // transaction that consumes: a failed audit write rolls the consumption
       // back and the answer is `unavailable`, so no use goes unrecorded.
+      const receipt = { standing: lockedStanding, ...(lockedStanding === "own_owner" ? operationalReceipt(state, action!) : {}) };
       await recordDelegationAudit(tx, {
         workspaceId: workspace.id, event: "approval.redeemed", actorUserId: input.callerUserId,
         authMethod: input.authMethod, ownerUserId: approval!.owner_user_id, grantId: grant!.id,
         approvalId: input.approvalId, recipientAgentId: input.recipientAgentId,
-        data: { action: input.action, consumed: singleUse, standing: lockedStanding, conditions: checkedConditions, ...checked,
+        data: { action: input.action, consumed: singleUse, ...receipt, conditions: checkedConditions, ...checked,
           environment: approvalEnvironment(approval!.environment),
           // Who minted the approval: a delegated (Tier D) approval is traceable to its grant and delegate.
           tier: approval!.tier, minter: { grant_id: grant!.id, delegate_agent_id: grant!.delegate_agent_id,
             owner_id: grant!.owner_user_id, ...(grant!.trust_rule_id ? { binding_id: grant!.trust_rule_id } : {}) },
           ...(approverClaim(grant!) ? { approver: approverClaim(grant!) } : {}) },
       });
-      return lockedStanding;
+      return receipt;
     });
     const approver = approverClaim(grant!);
-    return { ok: true, consumed: singleUse, standing, environment: approvalEnvironment(approval!.environment),
+    return { ok: true, consumed: singleUse, ...receipt, environment: approvalEnvironment(approval!.environment),
       ...(approver ? { approver } : {}), ...checked };
   } catch (error) {
     const reason: ReasonCode = error instanceof ConditionUnmet ? "condition_unmet"
