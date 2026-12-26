@@ -53,6 +53,32 @@ function checkNative(slot, receipt, expected, key) {
   if (receipt?.state === 'in_doubt') issue('reconcile-native-receipt', key);
 }
 
+function checkReceipts(row, key) {
+  const native = row.native_receipts;
+  if (native !== undefined && (!native || typeof native !== 'object' || Array.isArray(native))) {
+    issue('invalid-native-receipts', key);
+  } else for (const [slot, receipt] of Object.entries(native ?? {})) {
+    const expected = slot === 'dispatch' ? row.dispatch_task_id :
+      slot === 'followup' && present(row.checkpoint) ? 'ledger-' + row.activity_id + '-' + row.checkpoint.replace(/[:-]/g, '') : null;
+    checkNative(slot, receipt, expected, key);
+  }
+  if (row.history !== undefined && !Array.isArray(row.history)) {
+    issue('invalid-history', key);
+    return;
+  }
+  // A whole receipt lifetime can fall between observations.
+  for (const entry of row.history ?? []) {
+    if (entry?.action !== 'native-receipt-retired') continue;
+    const context = entry.context;
+    const expected = entry.slot === 'dispatch' && Number.isSafeInteger(context?.delegation) && context.delegation > 0
+      ? row.activity_id + '-d' + context.delegation
+      : entry.slot === 'followup' && present(context?.checkpoint)
+        ? 'ledger-' + row.activity_id + '-' + context.checkpoint.replace(/[:-]/g, '') : null;
+    if (!expected || entry.task_id !== expected) issue('native-task-mismatch', key);
+    checkNative(entry.slot, entry.receipt, entry.task_id, key);
+  }
+}
+
 function inventory(rows) {
   const archived = [], items = [];
   const seen = new Set(), resources = new Set();
@@ -65,14 +91,7 @@ function inventory(rows) {
     if (managed) {
       if (!Number.isSafeInteger(row.delegation) || row.delegation < 1 ||
           row.dispatch_task_id !== row.activity_id + '-d' + row.delegation) issue('dispatch-generation-mismatch', key);
-      const native = row.native_receipts;
-      if (native !== undefined && (!native || typeof native !== 'object' || Array.isArray(native))) {
-        issue('invalid-native-receipts', key);
-      } else for (const [slot, receipt] of Object.entries(native ?? {})) {
-        const expected = slot === 'dispatch' ? row.dispatch_task_id :
-          slot === 'followup' && present(row.checkpoint) ? 'ledger-' + row.activity_id + '-' + row.checkpoint.replace(/[:-]/g, '') : null;
-        checkNative(slot, receipt, expected, key);
-      }
+      checkReceipts(row, key);
     }
     const dispatch = row.dispatch?.state;
     const uncertain = ['sending', 'uncertain'].includes(dispatch);
@@ -188,7 +207,15 @@ function dispatchMatches(original, added, current) {
 // themselves, including activities closed during the handoff window.
 function continuity(before, after) {
   const current = new Map(after.filter(managedRow).map(r => [r.activity_id, r]));
-  for (const old of before.filter(managedRow)) {
+  const baseline = new Map(before.filter(managedRow).map(r => [r.activity_id, r]));
+  for (const [id, row] of current) {
+    if (baseline.has(id)) continue;
+    // Layered starts each new or adopted activity unsent at generation one.
+    const initial = Array.isArray(row.history) && row.history.find(h => h?.action === 'previous-owner');
+    baseline.set(id, { activity_id: id, work_key: row.work_key, agent: initial ? initial.owner : row.agent,
+      delegation: 1, dispatch: { state: 'none', attempt: 0 } });
+  }
+  for (const old of baseline.values()) {
     const key = digest(old.activity_id);
     const row = current.get(old.activity_id);
     if (!row) { issue('missing-activity', key); continue; }
@@ -212,8 +239,8 @@ function continuity(before, after) {
         h.slot === slot && h.task_id === receipt?.task_id);
       const retained = live?.task_id === receipt?.task_id ? live : retirement?.receipt;
       if (!retained || !receipt) { issue('lost-native-receipt', key); continue; }
-      if (retained !== live) checkNative(slot, retained, receipt.task_id, key);
-      if (retained.sender !== receipt.sender || retained.updated < receipt.updated) {
+      if (retained.sender !== receipt.sender || retained.updated < receipt.updated ||
+          (retained.state !== receipt.state && (receipt.review_required || retained.updated === receipt.updated))) {
         issue('native-receipt-drift', key);
       }
     }

@@ -127,9 +127,9 @@ test('independent receipts cannot be recycled across categories, sides or sweep 
   run('compare', 0, a, d);
 });
 
-function withActivity(n: number, row: Record<string, unknown>, writer = 'layered') {
+function withActivity(n: number, row: Record<string, unknown>, writer = 'layered', inventoryExit = 0) {
   const s = sweep(n, writer);
-  const item = run('inventory', 0, [row]).items[0];
+  const item = run('inventory', inventoryExit, [row]).items[0];
   s.ledger.push(row);
   if (item) for (const side of [s.layered, s.thread]) side.items.push(item);
   return s;
@@ -156,7 +156,7 @@ test('rollback preserves the previous owner, dispatch and native receipt through
   const first = { ...activity, native_receipts: { dispatch: receipt }, history: [] };
   const a = withActivity(1, first, 'thread');
   const previous = { action: 'previous-owner', owner: activity.agent, delegation: 3, dispatch: activity.dispatch };
-  const retired = { action: 'native-receipt-retired', slot: 'dispatch', task_id: 'a-d3', receipt };
+  const retired = { action: 'native-receipt-retired', slot: 'dispatch', context: { delegation: 3 }, task_id: 'a-d3', receipt };
   const change = { action: 'reassign', evidence: ['private-note'] };
   const next = { ...activity, agent: 'other', delegation: 4, dispatch_task_id: 'a-d4',
     dispatch: { state: 'none', attempt: 0 }, history: [previous, retired, change] };
@@ -166,8 +166,9 @@ test('rollback preserves the previous owner, dispatch and native receipt through
     [previous, change], [previous, retired, { ...change, evidence: [] }],
     [{ ...previous, owner: 'other' }, retired, change],
     [{ ...previous, dispatch: { state: 'none' } }, retired, change],
-    [previous, { ...retired, receipt: { task_id: 'other' } }, change],
+
   ]) run('rollback', 1, a, after(history));
+  run('inventory', 1, [{ ...next, history: [previous, { ...retired, receipt: { ...receipt, task_id: 'other' } }, change] }]);
 });
 
 test('native tasks must match the current generation and literal checkpoint', () => {
@@ -226,4 +227,33 @@ test('each generation accounts for sends made between snapshots, including recon
   const moved = { ...first, delegation: 4, dispatch_task_id: 'a-d4', agent: 'second' };
   run('compare', 0, a, withActivity(2, { ...moved, history: [begin, sent, prior, change] }));
   run('compare', 1, a, withActivity(2, { ...moved, history: [begin, sent, { ...prior, dispatch: empty }, change] }));
+});
+
+test('a new activity cannot lose a send made after the first sweep', () => {
+  const added = { ...activity, delegation: 1, dispatch_task_id: 'a-d1',
+    history: [{ action: 'dispatch:begin' }, { action: 'dispatch:sent' }] };
+  const lost = { ...added, dispatch: { state: 'none', attempt: 0 } };
+  run('compare', 1, sweep(1), withActivity(2, lost));
+  run('rollback', 1, sweep(1, 'thread'), withActivity(2, lost, 'none'));
+  run('compare', 0, sweep(1), withActivity(2, { ...added, dispatch: { ...activity.dispatch, attempt: 1 } }));
+});
+
+test('a receipt created and retired entirely between sweeps still needs reconciliation', () => {
+  const task_id = 'ledger-a-20260101T120000Z';
+  const retired = { action: 'native-receipt-retired', slot: 'followup', context: { checkpoint: activity.checkpoint }, task_id,
+    receipt: { task_id, sender: 'ledger-reconcile', state: 'in_doubt', updated: 1, review_required: true } };
+  const a = withActivity(1, activity);
+  const b = (state: string) => withActivity(2, { ...activity, checkpoint: '2026-01-02T12:00:00Z',
+    history: [{ ...retired, receipt: { ...retired.receipt, state } }] }, 'layered', state === 'in_doubt' ? 1 : 0);
+  run('compare', 1, a, b('in_doubt'));
+  run('compare', 0, a, b('completed'));
+});
+
+test('a previously terminal receipt cannot revert to running, even at a newer timestamp', () => {
+  const receipt = { task_id: 'a-d3', sender: 'lead', state: 'completed', updated: 20, review_required: true };
+  const a = withActivity(1, { ...activity, native_receipts: { dispatch: receipt } });
+  for (const updated of [20, 21]) {
+    const dispatch = { ...receipt, state: 'running', updated, review_required: false };
+    run('compare', 1, a, withActivity(2, { ...activity, native_receipts: { dispatch } }));
+  }
 });
