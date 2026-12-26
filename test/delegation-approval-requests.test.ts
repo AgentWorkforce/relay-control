@@ -236,7 +236,7 @@ test("a requester redeems its own approved request once, with environment and au
   assert.deepEqual((await redeem(foreign, PLAIN_MERGE)).body, { ok: false, reason: "no_approval" });
 
   const first = await redeem(agent, PLAIN_MERGE);
-  assert.deepEqual(first.body, { ok: true, consumed: true, environment: "staging" });
+  assert.deepEqual(first.body, { ok: true, consumed: true, standing: "own_owner", environment: "staging" });
   assert.equal((await redeem(agent, PLAIN_MERGE)).body.reason, "consumed");
   const audits = (await f.env.database.query<{ event: string; data: Record<string, unknown> }>(
     `SELECT event, data FROM delegation_audit_events
@@ -285,7 +285,7 @@ test("Owner Inbox confirmation mints the environment the requester and owner rev
       recipient_token: agent.token, approval_id: polled.approval_id, action: PLAIN_MERGE,
       target_environment: "staging" },
   });
-  assert.deepEqual(redeemed.body, { ok: true, consumed: true, environment: "staging" });
+  assert.deepEqual(redeemed.body, { ok: true, consumed: true, standing: "own_owner", environment: "staging" });
 });
 
 test("a joined hosted requester redeems through MCP with exact identity and environment", async (t) => {
@@ -300,7 +300,7 @@ test("a joined hosted requester redeems through MCP with exact identity and envi
   assert.deepEqual(structured(await redeem()), { ok: false, reason: "wrong_environment",
     environment: "staging", target_environment: "production" });
   assert.deepEqual(structured(await redeem({ target_environment: "staging", as: "hosted-redeemer" })),
-    { ok: true, consumed: true, environment: "staging" });
+    { ok: true, consumed: true, standing: "own_owner", environment: "staging" });
   assert.equal(structured(await redeem({ target_environment: "staging" })).reason, "consumed");
   const audit = (await f.env.database.query<{ data: Record<string, unknown> }>(
     "SELECT data FROM delegation_audit_events WHERE event = 'approval.redeemed' AND approval_id = $1",
@@ -349,7 +349,7 @@ test("an approved merge with every PR condition redeems once GitHub reports them
     return { viaMcp, approvalId: decided.body.approval_id as string };
   };
   const refused = (reason: string, extra: object = {}) => ({ ok: false, reason, environment: "staging", ...extra });
-  const redeemed = { ok: true, consumed: true, environment: "staging", checked: { head_sha: HEAD } };
+  const redeemed = { ok: true, consumed: true, standing: "own_owner", environment: "staging", checked: { head_sha: HEAD } };
 
   const first = await approve();
   // A private repository this workspace has no connection for, then an outage: neither consumes the approval.
@@ -458,7 +458,7 @@ test("pre-environment request and approval rows resolve to this control plane", 
     body: { recipient_agent_id: agent.id, recipient_token: agent.token, approval_id: approved.body.approval_id,
       action: PLAIN_MERGE, target_environment: "production" },
   });
-  assert.deepEqual(redeemed.body, { ok: true, consumed: true, environment: "production" });
+  assert.deepEqual(redeemed.body, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
 });
 
 test("requests are validated field by field and against the policy before anything is recorded", async (t) => {
