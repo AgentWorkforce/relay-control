@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import test from "node:test";
+import type pg from "pg";
+import { PostgresDatabase } from "../src/database.js";
 import { createApp } from "../src/app.js";
 import { INTROSPECT_PATH } from "../src/auth/introspect.js";
 import type { SelfhostConfig } from "../src/config.js";
@@ -15,6 +17,7 @@ import {
 import { WagAuthority } from "../src/wag/authority.js";
 import { createWagIntrospectionCredentials } from "../src/wag/introspection-credentials.js";
 import { createWagOAuth } from "../src/wag/oauth.js";
+import { createWagOwnerLookup, WORKLOAD_OWNER_LOOKUP_PATH } from "../src/wag/owner-lookup.js";
 import { PostgresWagStore } from "../src/wag/store.js";
 import { createWagSpawnBroker, WORKLOAD_GRANT_PATH } from "../src/wag/spawn-broker.js";
 import { ApiTokenStore } from "../src/admin/api-tokens.js";
@@ -182,6 +185,17 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   });
   const workloadOAuth = createWagOAuth({ authorizationServer: audience, authority, issuers: [issuer] });
   let ceiling = admit.scopes;
+  const lookupToken = opaqueToken("relay_wol_");
+  const anotherPairToken = opaqueToken("relay_wol_");
+  const lookupPair = { registration_id: randomUUID(), registration_revision: 3, relaycast_workspace: "relay-workspace" };
+  const lookupRegistration = { ...lookupPair, resource, issuer: issuerUrl, workspaceId: workspace, credential_sha256: hashSecret(lookupToken) };
+  const anotherLookupRegistration = {
+    ...lookupRegistration, registration_id: randomUUID(), workspaceId: randomUUID(), credential_sha256: hashSecret(anotherPairToken),
+  };
+  assert.throws(() => createWagOwnerLookup([lookupRegistration, {
+    ...anotherLookupRegistration, credential_sha256: lookupRegistration.credential_sha256,
+  }], authority), /registrations and credentials must be unique/);
+  const workloadOwnerLookup = createWagOwnerLookup([lookupRegistration, anotherLookupRegistration], authority);
   const broker = createWagSpawnBroker({
     store, authority, audience,
     policyFor: async check => check.workspaceId === workspace && permittedSpawns.has(check.spawnId) && check.resource === resource
@@ -217,7 +231,7 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
     host: "127.0.0.1",
   };
   const server = createServer(createApp({
-    config, store: new ControlPlaneStore(db, keyring), workloadOAuth, workloadSpawnBroker: broker,
+    config, store: new ControlPlaneStore(db, keyring), workloadOAuth, workloadOwnerLookup, workloadSpawnBroker: broker,
     revokeWorkloadSpawn: input => store.revokeSpawn({
       ...input, issuer: issuerUrl, permissionTier: admit.permissionTier, scopes: admit.scopes,
     }),
@@ -315,12 +329,78 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   assert.equal(active.body.owner_id, owner);
   assert.deepEqual(active.body.scopes, live);
 
+  const sender = { ...lookupPair, iss: issuerUrl, sub: subject, relaycast_agent: admit.workerId };
+  const lookup = (overrides: Record<string, unknown> = {}, token = lookupToken, path = WORKLOAD_OWNER_LOOKUP_PATH) =>
+    request(local, path, { method: "POST", token, body: { ...sender, ...overrides } });
+  for (const credential of ["", secret, currentCaller, node.accessToken, success.body.access_token, opaqueToken("relay_wol_")]) {
+    assert.equal((await lookup({}, credential)).status, 401);
+  }
+  assert.equal((await introspect({}, lookupToken)).status, 401);
+  assert.equal((await lookup({}, lookupToken, "/cloud" + WORKLOAD_OWNER_LOOKUP_PATH)).status, 404);
+  assert.equal((await lookup({ owner_id: owner })).status, 400);
+  for (const change of [{ registration_id: randomUUID() }, { registration_revision: 2 },
+    { iss: issuerUrl + "-other" }, { sub: randomUUID() }, { relaycast_workspace: "other-workspace" }, { relaycast_agent: "same-name-new-agent" }]) {
+    assert.deepEqual((await lookup(change)).body, { active: false });
+  }
+  assert.deepEqual((await lookup({}, anotherPairToken)).body, { active: false });
+  assert.deepEqual((await lookup({ registration_id: anotherLookupRegistration.registration_id }, anotherPairToken)).body, { active: false });
+  const verified = await lookup();
+  assert.equal(verified.status, 200);
+  assert.match(verified.headers.get("cache-control") ?? "", /no-store/);
+  const { checked_at, expires_at, ...binding } = verified.body;
+  assert(Number.isInteger(checked_at));
+  assert.equal(expires_at, checked_at + 30);
+  assert.deepEqual(binding, { active: true, ...sender, workspace, owner_id: owner });
+  available = false;
+  assert.equal((await lookup()).status, 503);
+  available = true;
+  // A checked-out client can stall even after PostgreSQL accepted the query.
+  // The lookup must reject in time for Cloud and discard that connection.
+  const statements: string[] = [];
+  const releases: boolean[] = [];
+  let disconnect!: (error: Error) => void;
+  const stall = () => new Promise<never>((_, reject) => {
+    const watchdog = setTimeout(() => reject(new Error("test watchdog")), 5_000);
+    disconnect = error => {
+      clearTimeout(watchdog);
+      reject(error);
+    };
+  });
+  const stalled = new PostgresWagStore(new PostgresDatabase({
+    query: stall,
+    connect: async () => ({
+      async query(sql: string) {
+        statements.push(sql);
+        if (sql.includes("FROM relay_workloads")) return stall();
+        return { rows: [] };
+      },
+      release(destroy: boolean) {
+        releases.push(destroy);
+        disconnect?.(new Error("disconnected"));
+      },
+    }),
+  } as unknown as pg.Pool));
+  const loadActive = store.loadActive;
+  try {
+    store.loadActive = stalled.loadActive.bind(stalled);
+    const outage = await lookup();
+    assert.equal(outage.status, 503);
+    assert.deepEqual(outage.body, { error: "temporarily_unavailable" });
+    assert.deepEqual(releases, [true]);
+    assert.equal(statements[0], "BEGIN");
+    assert.match(statements[1]!, /SET LOCAL statement_timeout/);
+    assert.match(statements[2]!, /FROM relay_workloads/);
+  } finally {
+    store.loadActive = loadActive;
+  }
+  assert.equal((await lookup()).body.active, true);
   // A live spawn and a valid supervisor do not confer membership on the owner.
   const pendingGrant = await issue();
   assert(pendingGrant);
   await db.query("UPDATE organization_memberships SET role = 'guest' WHERE organization_id = $1 AND user_id = $2", [organization, owner]);
   assert.equal((await introspect()).body.active, false);
   assert.equal((await obtainGrant(mint)).status, 403);
+  assert.deepEqual((await lookup()).body, { active: false });
   assert.equal((await exchange(changed({ assertion: pendingGrant }))).body.error, "invalid_grant");
   assert.equal(await store.admitReadySpawn(admit), null);
   assert.equal(await issue(), null);
@@ -329,6 +409,7 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
 
   live = ["relay:agent:read"];
   assert.deepEqual((await introspect()).body.scopes, live);
+  assert.deepEqual((await lookup()).body, { active: false });
   const accessRows = await db.query<{ jti: string; expires_at: Date }>(
     "SELECT jti, expires_at FROM relay_workload_access WHERE audience = $1", [resource]);
   const firstAccess = accessRows.rows[0]!;
@@ -386,6 +467,14 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   assert(untouchedGrant);
   const untouchedAccess = await exchange(changed({ assertion: untouchedGrant }));
   assert.equal(untouchedAccess.status, 200);
+  live = ["relay:message:send", "relay:agent:read"];
+  const untouchedSender = { sub: untouchedSubject, relaycast_agent: "other-verified-agent" };
+  assert.equal((await lookup(untouchedSender)).body.active, true);
+
+  await db.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [workspace, "new-binding"]);
+  assert.deepEqual((await lookup(untouchedSender)).body, { active: false });
+  await db.query("UPDATE workspaces SET relaycast_workspace_id = $2 WHERE id = $1", [workspace, lookupPair.relaycast_workspace]);
+
   const revocations = await Promise.all([revokeSpawn(spawnId, ownerToken), revokeSpawn(spawnId, ownerToken)]);
   assert.deepEqual(revocations.map(result => result.status), [204, 204]);
   const audit = await db.query<{ actor_id: string }>(
@@ -395,6 +484,8 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   assert.equal(await store.loadActive(secondaryIssuer, subject).then(record => record?.issuer), secondaryIssuer);
   assert.equal((await introspect()).body.active, false);
   assert.equal((await introspect({ token: untouchedAccess.body.access_token })).body.active, true);
+  assert.deepEqual((await lookup()).body, { active: false });
+  assert.equal((await lookup(untouchedSender)).body.active, true);
   assert.equal((await exchange(changed({ assertion: fromInvocation.body.assertion }))).body.error, "invalid_grant");
   assert.equal(await issue(), null);
   assert.equal(await store.admitReadySpawn(admit), null);
@@ -414,6 +505,11 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   assert(await store.admitReadySpawn({ ...admit, issuer: changedIssuer, spawnId: untouchedSpawn, workerId: "other-verified-agent" }),
     "another live spawn can be admitted under the new issuer");
 
+  await db.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [organization, owner]);
+  assert.deepEqual((await lookup(untouchedSender)).body, { active: false });
+  await db.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'owner')", [organization, owner]);
+  assert.equal((await lookup(untouchedSender)).body.active, true);
+
   // Even when the node name and Relaycast ID survive, the next enrollment
   // must neither inherit a workload nor admit an old spawn for the first time.
   const untouched = randomUUID();
@@ -424,6 +520,7 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
     apiTokenId: unboundNode.id, token: "fixture-replacement-credential",
   });
   assert.equal(await store.loadActive(secondaryIssuer, subject), null);
+  assert.deepEqual((await lookup(untouchedSender)).body, { active: false });
   assert.equal((await obtainGrant({ ...mint, spawn_id: untouched }, unboundNode.accessToken)).status, 403);
   assert.equal((await obtainGrant({ invocation_id: untouched, worker_id: admit.workerId, resource }, unboundNode.accessToken)).status, 403);
   assert.equal(await store.admitReadySpawn({ ...admit, spawnId: untouched, nodeTokenId: unboundNode.id }), null);
@@ -455,7 +552,7 @@ test("explicit runtime file enables the normal discovery composition with isolat
   const privateKey = generated.privateKey.export({ type: "pkcs8", format: "pem" });
   const workspaceEntry = { workspace_id: workspace.toUpperCase(), signing_key_file: "fixture-key", kid: "current",
     permission_tier: "message", resources: { [resource]: ["relay:message:send"] } };
-  const config = { publicBaseUrl: origin, relaygatePublicUrl: "https://gate.example.test",
+  const config = { publicBaseUrl: origin, relaygatePublicUrl: "https://gate.example.test", relaycastPublicUrl: resource,
     introspectSecret: "fixture-introspection-secret-long-enough" };
   const unusedDb = new PGliteDatabase();
   try {
@@ -488,6 +585,34 @@ test("explicit runtime file enables the normal discovery composition with isolat
     await assert.rejects(loadScoped({ [resource]: [digest, digest] }), /separate and unique/);
     await assert.rejects(loadScoped({ [resource]: [digest], [siblingResource]: [digest] }), /separate and unique/);
     await assert.rejects(loadScoped({ [resource]: [hashSecret(config.introspectSecret)] }), /separate and unique/);
+
+    assert.equal(runtime?.workloadOwnerLookup, undefined);
+    assert(await loadWorkloadRuntime("fixture.json", { ...config, relaycastPublicUrl: "" }, unusedDb, readText([workspaceEntry])));
+    const lookupToken = opaqueToken("relay_wol_");
+    const ownerLookup = { registration_id: randomUUID(), registration_revision: 1, relaycast_workspace: "relay-workspace",
+      resource, credential_sha256: hashSecret(lookupToken) };
+    const paired = await loadWorkloadRuntime("fixture.json", config, unusedDb, readText([{ ...workspaceEntry, owner_lookup: ownerLookup }]));
+    assert.equal(paired?.workloadOwnerLookup?.(lookupToken)?.registrationId, ownerLookup.registration_id);
+    await assert.rejects(loadWorkloadRuntime("fixture.json", { ...config, introspectSecret: lookupToken }, unusedDb,
+      readText([{ ...workspaceEntry, owner_lookup: ownerLookup }])), /separate from introspection/);
+    await assert.rejects(loadWorkloadRuntime("fixture.json", config, unusedDb, readText({
+      issuers: [{ ...workspaceEntry, owner_lookup: ownerLookup }],
+      introspection_credentials: { [resource]: [ownerLookup.credential_sha256] },
+    })), /separate from introspection/);
+    const pairedScoped = await loadWorkloadRuntime("fixture.json", config, unusedDb, readText({
+      issuers: [{ ...workspaceEntry, owner_lookup: ownerLookup }],
+      introspection_credentials: { [resource]: [digest] },
+    }));
+    assert.equal(pairedScoped?.workloadOwnerLookup?.(lookupToken)?.registrationId, ownerLookup.registration_id);
+    assert.equal(pairedScoped?.workloadIntrospectionCredentials.requiredFor(resource), true);
+    assert.equal(pairedScoped?.workloadOwnerLookup?.(resourceCredential), null);
+    for (const [disallowedResource, scopes] of [[siblingResource, ["relay:agent:read"]],
+      ["https://unrelated.example.test/v1", ["relay:message:send"]]] as const) {
+      await assert.rejects(loadWorkloadRuntime("fixture.json", config, unusedDb, readText([{
+        ...workspaceEntry, resources: { [resource]: ["relay:message:send"], [disallowedResource]: scopes },
+        owner_lookup: { ...ownerLookup, resource: disallowedResource },
+      }])), /registered RelayCast message-send resource/);
+    }
     await assert.rejects(loadWorkloadRuntime("fixture.json", config, unusedDb,
       readText([workspaceEntry, { ...workspaceEntry, workspace_id: randomUUID() }])), /unique to their issuer/);
     await assert.rejects(loadWorkloadRuntime("fixture.json", { ...config, publicBaseUrl: "http://fixture.test" },

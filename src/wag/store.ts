@@ -111,8 +111,16 @@ export class PostgresWagStore implements WagStore {
     });
   }
 
-  async loadActive(issuer: string, subject: string): Promise<Workload | null> {
-    const row = (await this.db.query<WorkloadRow>(`
+  async loadActive(issuer: string, subject: string, signal?: AbortSignal): Promise<Workload | null> {
+    if (!signal) return this.readActive(this.db, issuer, subject);
+    return this.db.transaction(async tx => {
+      await tx.exec("SET LOCAL statement_timeout = '1s'");
+      return this.readActive(tx, issuer, subject);
+    }, signal);
+  }
+
+  private async readActive(executor: SqlExecutor, issuer: string, subject: string): Promise<Workload | null> {
+    const row = (await executor.query<WorkloadRow>(`
       SELECT a.issuer, a.subject, a.spawn_id, s.workspace_id, s.user_id,
              s.relaycast_workspace_id, a.worker_id, a.permission_tier, a.scopes
       ${ACTIVE_WORKLOAD}
