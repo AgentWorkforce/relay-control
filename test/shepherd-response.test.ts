@@ -31,6 +31,10 @@ test("read without reply is visible at 90s, alerts once and never resends", asyn
 
 test("ledger summary requires an opted-in observer and a fresh authorized root DM", async t => {
   const f = await rotatingWakeFixture(t, process.env.TEST_DATABASE_URL);
+  const opted = { ...f.binding, wakeStatusBrief: true, workflow: "branches" };
+  assert.throws(() => parseShepherds(JSON.stringify([opted])));
+  assert.throws(() => parseShepherds(JSON.stringify([{ ...opted, wakeLedgerCounts: true, workflow: undefined }])));
+  assert.equal(parseShepherds(JSON.stringify([{ ...opted, wakeLedgerCounts: true }]))[0]?.wakeStatusBrief, true);
   f.binding.wakeLedgerCounts = true;
   assert.throws(() => parseShepherds(JSON.stringify([{ ...f.binding, mode: "lead" }])));
   const {alias} = await f.deliver("ledger status");

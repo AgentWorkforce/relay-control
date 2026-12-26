@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Staging observer chats can opt into a private stored scan summary for the exact `shepherd status` message. Interactive status also counts sending and uncertain dispatches.
 - The offline shepherd handoff check flags missing managed closure evidence and reused assessment receipts across observers and sweeps.
 - Certain non-delivery to a Claude Chat can defer without acknowledging the message, then retry after a short backoff with a fresh attempt. Uncertain sends stay fenced and can only resolve as delivered. Claude delivery backlog summaries are limited to first pages.
 - Claude Chat can use separate Relay identities when `CLAUDE_CHAT_IDENTITIES_ENABLED=true`; native push delivery additionally requires `CLAUDE_CHAT_DELIVERY_ENABLED=true`. Both switches default off. Disabling identity routing restores the connector's original inbox while preserving chat identity rows. Automatic identities have a separate 1,000-name budget from the 100 person-chosen names.

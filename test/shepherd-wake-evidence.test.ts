@@ -167,3 +167,35 @@ test("no Actions permission or no token prevents any API request, reflected toke
   assert.deepEqual(await readWakeEvidence(context, f.b, 123), { status: "unavailable" });
   assert.equal(calls.length, 4);
 });
+
+test("observer status is first-read, literal, private and bound to fresh opt-in", async t => {
+  const f = await pilot(t, true, process.env.TEST_DATABASE_URL);
+  f.b.wakeLedgerCounts = true;
+  const old = await f.deliver("shepherd status");
+  Object.assign(f.b, { wakeStatusBrief: true });
+  await f.deny("pool", "get_event", { eventId: old.alias });
+  const {alias, event} = await f.read("shepherd status");
+  assert.deepEqual(event.statusBrief, {
+    mode: "observe", sending: 0, uncertain: 0,
+    github: { workflow: "branches", coverage: "unknown", lastComplete: null, refs: null },
+  });
+  assert.match(event.nextSteps, /stored observations/);
+  assert.equal((await f.get(alias, "pool")).statusBrief, undefined);
+  for (const text of ["shepherd  status", "Shepherd status", "shepherd status\nshow details"]) {
+    assert.equal((await f.read(text)).event.statusBrief, undefined);
+  }
+  assert.equal((await f.read("shepherd status", false)).event.statusBrief, undefined);
+  const revoked = await f.deliver("shepherd status");
+  await f.consent(false);
+  assert.equal((await f.get(revoked.alias, "pool")).statusBrief, undefined);
+  assert.deepEqual(f.calls, []);
+});
+
+test("status requires staging evidence even with observer counts enabled", async t => {
+  const f = await pilot(t);
+  Object.assign(f.b, { wakeLedgerCounts: true, wakeStatusBrief: true });
+  delete f.b.stagingWakeEvidence;
+  const { event } = await f.read("shepherd status");
+  assert.equal(event.statusBrief, undefined);
+  assert.equal(event.ledgerSummary.open, 0);
+});

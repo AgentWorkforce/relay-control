@@ -133,7 +133,8 @@ not poll GitHub, contact agents or update tasks.
 - `ledger.open` counts tasks with a checkpoint in this workspace, user,
   repository and orchestrator's ledger. The subsets overlap. `blocked`
   counts explicit blocked states and `checkpointsDue` includes checkpoints
-  due now. `withoutVisibleAssignee` includes hidden assignments, so verify
+  due now. `sending` and `uncertain` count open tasks by current dispatch
+  state. Neither proves delivery or permits retry. `withoutVisibleAssignee` includes hidden assignments, so verify
   ownership before assigning work. A due checkpoint says nothing about
   whether a worker has replied.
 - `wakeHealth.subscriptions` follows the configured pin order, starting at 1.
@@ -523,6 +524,19 @@ pins, destinations, scope and observer roles. No role transfer is required.
   and due checkpoint counts and an observation time for that observer.
   No titles, messages, worker identities or authority are included. Keep it
   private unless disclosure is independently authorized.
+
+- `wakeStatusBrief: true` additionally requires `wakeLedgerCounts`, a workflow
+  and no worker pilot. Only the staging pilots with event triage and wake
+  evidence enabled can receive this brief. After upgrading all replicas,
+  drain outstanding proofs before changing the pin or its workflow. Remove
+  this key before rolling back to a version whose binding parser predates it.
+  On the first eligible read of the exact verified root DM `shepherd status`,
+  `get_event` adds a private `statusBrief` with observer mode, sending and
+  uncertain dispatch counts and stored GitHub scan coverage. Its `github.refs`
+  counts verified refs only for a complete scan. Null means unknown. Check
+  `lastComplete` before relying on the observation. No live GitHub read,
+  worker, grant or reply is triggered by the summary. The brief covers the
+  bound shepherd ledger only. Reconcile incumbent records independently.
 
 Verify that direct messages are dispatched under PR load and that each PR
 keeps its own delivery. On rollback keep the additive table and queued rows.

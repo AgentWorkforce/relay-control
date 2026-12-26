@@ -1,4 +1,4 @@
-import { ledgerCounts } from "../../shepherd/brief.js";
+import { ledgerCounts, wakeScanSummary } from "../../shepherd/brief.js";
 import { McpOAuthAccessRefused, McpOAuthActorRefused, McpOAuthAgentRetiring } from "../oauth/admission.js";
 import { wakeEvidenceEnabled, evidenceCommand, readWakeEvidence } from "../../shepherd/wake-evidence.js";
 import { wakeReplyDigest } from "../../shepherd/wake-receipt.js";
@@ -40,6 +40,7 @@ export function wakeAudience(b: ShepherdBinding, relay: string, destination: str
       relay,
       destination,
       ...(b.wakeLedgerCounts ? ["wake-ledger-counts:v1"] : []),
+      ...(b.wakeStatusBrief ? ["wake-status-brief:v1", b.workflow] : []),
       // Opt-in changes the audience. Never broaden previously issued proofs.
       ...(b.writerEpoch !== undefined ? ["writer:v1", b.writerEpoch] : []),
       ...(b.stagingWriterReplies ? ["verified-wake-reply:v1"] : []),
@@ -319,8 +320,15 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
   }
   if (answerable && binding.wakeLedgerCounts && binding.mode === "observe" && row.audience_hash === current) {
     const now = service.clock();
-    const { open, blocked, checkpointsDue } = await ledgerCounts(tx, binding, now);
+    const { open, blocked, checkpointsDue, sending, uncertain } = await ledgerCounts(tx, binding, now);
     Object.assign(event, { ledgerSummary: { open, blocked, checkpointsDue, observedAt: now.toISOString() } });
+    if (binding.wakeStatusBrief && subject && wakeEvidenceEnabled(binding) &&
+        event.name === "relay.message" && event.data.text === "shepherd status") {
+      const github = await wakeScanSummary(tx, binding, now);
+      Object.assign(event, { statusBrief: { mode: binding.mode, sending, uncertain, github } });
+      event.nextSteps = "Use ledgerSummary and statusBrief as private stored observations only. " +
+        "Null means unknown. Do not infer live ownership, release readiness or permission to share. " + event.nextSteps;
+    }
   }
   if (subject) {
     const instruction = "If this needs follow-up, call triage_shepherd_event with only the returned eventId before replying. " +

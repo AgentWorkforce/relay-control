@@ -1,6 +1,6 @@
 import { advanceWriter, freezeWriter, reserveEffect } from "../src/shepherd/effect-fence.js";
 import { installTestWriter } from "./support/shepherd-writer-functions.js";
-import { readinessBrief } from "../src/shepherd/brief.js";
+import { readinessBrief, wakeScanSummary } from "../src/shepherd/brief.js";
 import { runLedger, sweepLedger } from "../src/shepherd/ledger.js";
 import type { PullProof } from "../src/shepherd/github.js";
 import { scanGithub, type WatchScan, type WatchItem } from "../src/shepherd/watch.js";
@@ -260,7 +260,7 @@ test("readiness counts only this orchestrator's open ledger with projected assig
   const { db, b } = await setup(t);
   const now = new Date();
   const read = (scope = b) => readinessBrief(db, scope, now);
-  const empty = { open: 0, blocked: 0, withoutVisibleAssignee: 0, checkpointsDue: 0 };
+  const empty = { open: 0, blocked: 0, withoutVisibleAssignee: 0, checkpointsDue: 0, sending: 0, uncertain: 0 };
   assert.deepEqual((await read()).ledger, empty);
   const create = async (workKey: string, assigned = false) => {
     const result = await db.transaction(tx => runLedger(tx, b, {
@@ -276,8 +276,12 @@ test("readiness counts only this orchestrator's open ledger with projected assig
   await db.query("UPDATE relay_tasks SET session_id='private-session' WHERE id=$1", [hidden]);
   await db.query("UPDATE shepherd_tasks SET state='blocked',next_check_at=$2 WHERE task_id=$1", [due, now]);
   await db.query("UPDATE shepherd_tasks SET state='done',next_check_at=NULL WHERE task_id=$1", [closed]);
+  await db.query(`UPDATE shepherd_tasks SET details=details || '{"dispatch":{"state":"uncertain"}}'::jsonb
+    WHERE task_id IN ($1,$2)`, [due, closed]);
+  await db.query(`UPDATE shepherd_tasks SET details=details || '{"dispatch":{"state":"sending"}}'::jsonb
+    WHERE task_id=$1`, [hidden]);
   const result = await read();
-  assert.deepEqual(result.ledger, { open: 3, blocked: 1, withoutVisibleAssignee: 2, checkpointsDue: 1 });
+  assert.deepEqual(result.ledger, { open: 3, blocked: 1, withoutVisibleAssignee: 2, checkpointsDue: 1, sending: 1, uncertain: 1 });
   assert.doesNotMatch(JSON.stringify(result), /private/);
   for (const patch of [{ workspaceId: randomUUID() }, { userId: randomUUID() }, { repoId: "99" }, { agentId: "other" }])
     assert.deepEqual((await read({ ...b, ...patch })).ledger, empty);
@@ -303,10 +307,13 @@ test("readiness distinguishes incomplete scans, prior observations, empty scans 
   assert.equal(partial.coverage, "partial");
   assert.equal(partial.verified, null);
   assert.deepEqual(partial.lastComplete, new Date(now));
+  const summary = () => wakeScanSummary(db, b, new Date(now + 90_000));
+  assert.deepEqual(await summary(), { workflow: "pulls", coverage: "partial", lastComplete: new Date(now), refs: null });
   await batch(2, [{ ...item(3), isDraft: true, mergeHold: true, ci: "failing", ready: false, unresolved: 5 },
     { ...item(4), ci: "pending", ready: false, unresolved: null }, { ...item(5), ci: "unknown", ready: false }]);
   const result = await read();
   assert.equal(result.coverage, "complete");
+  assert.deepEqual(await summary(), { workflow: "pulls", coverage: "complete", lastComplete: new Date(now + 2), refs: 4 });
   assert.equal(result.historicalRefs, 1);
   assert.equal(result.ageSeconds, 89);
   assert.deepEqual(result.verified, { refs: 4, ci: { passing: 1, failing: 1, pending: 1, unknown: 1 },
