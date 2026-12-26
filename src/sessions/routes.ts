@@ -8,6 +8,7 @@ import { handleSessionAccessRoutes } from "./access-routes.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
 import { AGENT_VALUE, agentPrefixTooShort, MAX_AGENT_LENGTH, selectAgent } from "./agent-query.js";
 import {
+  HistoryRefused,
   isRecord,
   nonEmptyString,
   openWorkspaceStream,
@@ -66,6 +67,8 @@ const PREFIX = /^\/api\/v1\/workspaces\/([^/]+)\/sessions(?:\/(.*))?$/;
 const REFLEX_EVENTS = /^\/api\/v1\/workspaces\/([^/]+)\/reflex\/sessions\/([^/]+)\/events$/;
 /** The same session's live stream, for Desktop and iPad. */
 const REFLEX_LIVE = /^\/api\/v1\/workspaces\/([^/]+)\/reflex\/sessions\/([^/]+)\/live$/;
+/** The same session's stored records, which Desktop continues it from on another computer. */
+const REFLEX_RECORDS = /^\/api\/v1\/workspaces\/([^/]+)\/reflex\/sessions\/([^/]+)\/records$/;
 const CONTROL = /[\u0000-\u001f\u007f]/u;
 const DAY_MS = 86_400_000;
 /** Most UTC days RelayHistory serves in one activity or output read. */
@@ -295,6 +298,7 @@ const LIST_RULES: Record<string, Rule> = {
   ranking: { values: ["hybrid"] },
   limit: { pattern: /^\d{1,2}$/ },
   agent: { max: MAX_AGENT_LENGTH, pattern: AGENT_VALUE },
+  owner: { values: ["me"], trim: false },
 };
 
 const EVENTS_RULES: Record<string, Rule> = {
@@ -393,6 +397,55 @@ async function sessionLive(ctx: SessionRouteContext, workspaceId: string, sessio
   } finally {
     response.off("close", onClose);
   }
+}
+
+/** The read API gives itself 20 seconds for a page of up to 4 MiB of records; Desktop waits 30. */
+const RECORDS_TIMEOUT_MS = 25_000;
+
+/**
+ * `GET .../reflex/sessions/:sessionId/records?source=`: one page of the session's
+ * stored records, for continuing it on another computer. The read API answers only
+ * the person who uploaded the session, by the identity this read is made with.
+ */
+async function reflexSessionRecords(ctx: SessionRouteContext, match: RegExpExecArray): Promise<boolean> {
+  let workspaceId: string;
+  try {
+    workspaceId = decodeURIComponent(match[1]!);
+  } catch {
+    return false;
+  }
+  const sessionId = sessionPathId(ctx, match[2]!);
+  const url = new URL(ctx.url);
+  url.searchParams.delete("workspace");
+  const input = query({ ...ctx, url }, LIVE_RULES, ["source"]);
+  const access = await ctx.workspaceAccess(ctx.request, workspaceId);
+  const read = await readHistory(
+    ctx.config,
+    identityOf(access, ctx.request),
+    `/v1/sessions/${encodeURIComponent(sessionId)}/records`,
+    params({ source: input.source, cursor: input.cursor }),
+    // 429 passes through with its Retry-After, so Desktop backs off mid-download
+    // instead of retrying a hard failure (hosted Cloud does the same, cloud#7175).
+    { refusals: [403, 404, 409, 429, 501, 503], timeoutMs: RECORDS_TIMEOUT_MS },
+  ).catch((error: unknown) => {
+    if (error instanceof HistoryRefused) return error;
+    throw error;
+  });
+  if (read instanceof HistoryRefused) {
+    if (read.retryAfter) ctx.response.setHeader("Retry-After", read.retryAfter);
+    ctx.json(ctx.response, read.status, {
+      error: read.status === 501 ? UNSUPPORTED_BY_BACKEND : read.reason,
+      reason: read.reason,
+      message: "This session's records are not available.",
+    }, true);
+    return true;
+  }
+  const { records, nextCursor } = read.status === "ok" ? read.body : {};
+  if (!Array.isArray(records) || !(nextCursor === null || nonEmptyString(nextCursor))) {
+    throw new UpstreamError("read", 200, "RelayHistory returned invalid session records");
+  }
+  ctx.json(ctx.response, 200, { sessionId, records, nextCursor }, true);
+  return true;
 }
 
 async function reflexSessionLive(ctx: SessionRouteContext, match: RegExpExecArray): Promise<boolean> {
@@ -494,6 +547,8 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
   if (reflex && ctx.method === "GET") return reflexSessionEvents(ctx, reflex);
   const reflexLive = REFLEX_LIVE.exec(ctx.path);
   if (reflexLive && ctx.method === "GET") return reflexSessionLive(ctx, reflexLive);
+  const reflexRecords = REFLEX_RECORDS.exec(ctx.path);
+  if (reflexRecords && ctx.method === "GET") return reflexSessionRecords(ctx, reflexRecords);
   const match = PREFIX.exec(ctx.path);
   if (!match || ctx.method !== "GET") return false;
   let workspaceId: string;
@@ -553,6 +608,8 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
       lastTsAfter: since,
       lastTsBefore: until ? new Date(Date.parse(until) + 1).toISOString() : undefined,
       includeAgentName: input.includeAgentName,
+      // Always the signed-in person: a caller cannot name someone else.
+      user: input.owner ? access.principal.userId : undefined,
       ...(input.ranking ? { search: "hybrid" } : {}),
     }), { agentFilter: Boolean(agent) });
     // An older backend matches `foo*` literally, so its page is not a prefix result.
