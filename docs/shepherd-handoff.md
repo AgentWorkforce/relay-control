@@ -28,7 +28,9 @@ incumbent's canonical `~/state/ledger.json` and lane-specific trackers. Record
 their revisions and the common event watermark. Independently ask the read-only
 thread and the incumbent to reconcile to that watermark. Require a fresh
 assessment receipt for each side covering every category, even where zero
-items exist. Do not copy one side's answers into the other.
+items exist. A single assessment can cover multiple categories on one side.
+Never reuse its receipt on the other side or in a later sweep, even under a
+different category. Do not copy one side's answers into the other.
 
 The following JSON illustrates a **partial** snapshot. Fill both source maps
 and item lists. Empty maps fail validation. Routes, subscriptions and timers
@@ -84,6 +86,11 @@ exactly once per side with identical state and disposition.
   Reconstruct each observed row from the thread's ledger and compare independently.
   Keep additional open tasks and commitments from other trackers too. Archive
   digests retain exact closed statuses for audit. Inspect legacy closures manually.
+  A managed archive row still blocks comparison if its dispatch is unresolved,
+  a sent message lacks an ID, or its closure lacks a matching outcome and
+  evidence. Supply an evidence reference or a nonempty list of references.
+  A failed or dropped activity can instead carry an explicit disposition note.
+  Inspect the original records before relying on the disposition.
   Resolve holds with the incumbent, including vague statuses and conflicting
   claims. For sending or uncertain dispatches reconcile the original message ID
   and receipt before any retry. Never assign a new worker to clear uncertainty.
