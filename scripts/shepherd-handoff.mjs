@@ -49,7 +49,18 @@ function inventory(rows) {
     seen.add(key);
     const dispatch = row.dispatch?.state;
     const uncertain = ['sending', 'uncertain'].includes(dispatch);
+    const settled = ['none', 'not-sent'].includes(dispatch)
+      || (dispatch === 'sent' && present(row.dispatch.message_id));
     if (knownClosed.has(row.status) && !uncertain) {
+      // Preserve the archive digest even when the row still needs investigation.
+      if (!settled && (managed || row.dispatch !== undefined)) issue('unverified-dispatch', key);
+      if (managed) {
+        const evidence = row.closure?.evidence;
+        const verified = present(evidence) || (Array.isArray(evidence) && evidence.length > 0 && evidence.every(present));
+        // Layered permits an explicit disposition note for failed or dropped work.
+        const noted = ['failed', 'dropped'].includes(row.status) && present(row.closure?.note);
+        if (row.closure?.outcome !== row.status || !(verified || noted)) issue('unverified-closure', key);
+      }
       archived.push({ key, state, managed });
       continue;
     }
@@ -65,7 +76,7 @@ function inventory(rows) {
       && (present(row.branch) || present(row.pr) || present(row.non_code)) && [row.agent, row.work_key, row.done_when, row.checkpoint,
       row.dispatch_task_id].every(present) && Number.isSafeInteger(row.delegation) && row.delegation > 0
       && Array.isArray(row.claims) && row.claims.every(present)
-      && (['none', 'not-sent'].includes(dispatch) || (dispatch === 'sent' && present(row.dispatch.message_id)));
+      && settled;
     const disposition = uncertain ? 'uncertain' : complete ? 'tracked' : 'held';
     if (disposition !== 'tracked') issue(uncertain ? 'reconcile-original-dispatch' : 'retain-incumbent-hold', key);
     items.push({ category: managed ? 'tasks' : 'holds', key, state, disposition });
@@ -96,8 +107,9 @@ function inspect(s, writer) {
       issue(side + '-writer-fence');
     }
   }
+  const incumbentSources = new Set(Object.values(s.layered.sources));
   for (const category of categories) {
-    if (s.layered.sources[category] === s.thread.sources[category]) issue('shared-assessment-' + category);
+    if (incumbentSources.has(s.thread.sources[category])) issue('shared-assessment-' + category);
   }
   const layered = index(s.layered, 'layered');
   const thread = index(s.thread, 'thread');
@@ -122,10 +134,12 @@ function check(before, after, rollback) {
   const elapsed = Date.parse(after.capturedAt) - Date.parse(before.capturedAt);
   if (before.sweep + 1 !== after.sweep || elapsed <= 0 || elapsed > 15 * 60000 ||
       (!rollback && elapsed < 10 * 60000) || Date.parse(after.capturedAt) > Date.now()) issue('invalid-sweep-window');
-  if (before.fenceReceipt === after.fenceReceipt) issue('replayed-fence-receipt');
+  const priorSources = new Set([before.fenceReceipt, ...Object.values(before.layered.sources),
+    ...Object.values(before.thread.sources)]);
+  if (priorSources.has(after.fenceReceipt)) issue('replayed-fence-receipt');
   for (const side of ['layered', 'thread']) {
     for (const category of categories) {
-      if (before[side].sources[category] === after[side].sources[category]) issue('replayed-' + side + '-' + category);
+      if (priorSources.has(after[side].sources[category])) issue('replayed-' + side + '-' + category);
     }
   }
   const closed = new Set();

@@ -94,3 +94,35 @@ test('rollback requires drained writers and evidence for disappearing work', () 
   run('rollback', 1, a, b);
   run('rollback', 0, a, { ...b, closed: [{ category: 'approvals', key: 'a'.repeat(64), evidence: 'revocation' }] });
 });
+
+test('working remains managed and unkeyed waiting stays held even alongside a verified closure', () => {
+  const closed = { ...activity, activity_id: 'b', status: 'done', dispatch: { state: 'none' },
+    closure: { outcome: 'done', evidence: ['private-note'] } };
+  const inv = run('inventory', 1, [activity, { status: 'waiting' }, closed]);
+  assert.deepEqual(inv.items.map((r: { disposition: string }) => r.disposition), ['tracked', 'held']);
+  assert.equal(inv.archived.length, 1);
+  assert.deepEqual(inv.issues.map((r: { reason: string }) => r.reason), ['retain-incumbent-hold']);
+  run('inventory', 0, [closed]);
+  for (const status of ['failed', 'dropped']) {
+    run('inventory', 0, [{ ...closed, status, closure: { outcome: status, note: 'private-note', evidence: [] } }]);
+  }
+  run('inventory', 1, [{ ...closed, closure: { outcome: 'done', note: 'private-note', evidence: [] } }]);
+  for (const evidence of [[], ['  '], ['ok', null], undefined]) {
+    run('inventory', 1, [{ ...closed, closure: { outcome: 'done', evidence } }]);
+  }
+  run('inventory', 1, [{ ...closed, closure: { outcome: 'failed', evidence: ['ok'] } }]);
+  run('inventory', 1, [{ ...closed, dispatch: { state: 'sent' } }]);
+  run('inventory', 1, [{ ...closed, dispatch: { state: 'in_doubt' } }]);
+});
+
+test('independent receipts cannot be recycled across categories, sides or sweep numbers', () => {
+  const a = sweep(1), b = sweep(2);
+  b.thread.sources.routes = a.layered.sources.tasks!;
+  run('compare', 1, a, b);
+  const c = sweep(2);
+  c.thread.sources.routes = c.layered.sources.workers!;
+  run('compare', 1, a, c);
+  const d = sweep(2);
+  d.thread.sources.routes = d.thread.sources.workers!;
+  run('compare', 0, a, d);
+});
