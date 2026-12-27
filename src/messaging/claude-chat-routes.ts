@@ -73,8 +73,9 @@ export class ClaudeChatRoutes {
       throw new MessagingHttpError(400, "invalid_request", "Select a native Claude organization and cloud chat.");
     }
     return this.options.database.transaction(async tx => {
-      await this.options.authorizePerson(tx, owner);
+      // Session and membership revokers take the user lock before token rows.
       await lockUser(tx, owner.userId);
+      await this.options.authorizePerson(tx, owner);
       const target = (await tx.query<Target>(targetSql + " AND i.id::text=$3 FOR SHARE OF g,p,w,i,m", [owner.userId, owner.workspaceId, input.identityId])).rows[0];
       if (!target || !isClaude(target)) throw forbidden();
       // Never silently replace a destination. The person must unbind explicitly;
@@ -92,8 +93,8 @@ export class ClaudeChatRoutes {
 
   async unbind(owner: ClaudeDeliveryOwner, routeId: string) {
     return this.options.database.transaction(async tx => {
-      await this.options.authorizePerson(tx, owner);
       await lockUser(tx, owner.userId);
+      await this.options.authorizePerson(tx, owner);
       // Receipts deliberately survive unbinding. An uncertain send must not
       // become retryable merely because the same chat was linked again.
       await tx.query("DELETE FROM claude_chat_routes WHERE id::text=$1 AND user_id=$2 AND workspace_id=$3", [routeId, owner.userId, owner.workspaceId]);

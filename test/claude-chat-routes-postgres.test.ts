@@ -1,8 +1,55 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { lockUser } from "../src/tenancy.js";
 import { routesFixture } from "./claude-chat-routes.fixture.js";
 
 const postgresUrl = process.env.TEST_DATABASE_URL;
+for (const operation of ["bind", "unbind"] as const) {
+  test(`PostgreSQL personal revocation completes while HTTP ${operation} waits on the user lock`,
+    { skip: !postgresUrl ? "TEST_DATABASE_URL is not set" : false, timeout: 60_000 }, async t => {
+      const f = await routesFixture(t, postgresUrl);
+      const personal = await f.controlStore.issueDesktopSession({ ...f.controlOwner, tokenFamilyId: randomUUID() });
+      const route = operation === "unbind" ? await f.routes.bind(f.owner, f.native) : undefined;
+      let ready!: (pid: number) => void, release!: () => void;
+      const started = new Promise<number>(resolve => { ready = resolve; });
+      const finish = new Promise<void>(resolve => { release = resolve; });
+      const revoking = f.database.transaction(async tx => {
+        await tx.query("SET LOCAL statement_timeout='5s'");
+        await lockUser(tx, f.owner.userId);
+        ready((await tx.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid);
+        await finish;
+        return f.controlStore.revokeAllForUser(tx, f.owner.userId, "route-race-fixture");
+      });
+      let pending: Promise<{ status: number; body: { error?: string } }> | undefined;
+      try {
+        const pid = await started;
+        const root = `${f.base}/api/v1/workspaces/${f.owner.workspaceId}/messaging/claude-chat-routes`;
+        pending = fetch(route ? `${root}/${route.id}` : root, {
+          method: route ? "DELETE" : "PUT",
+          headers: { authorization: `Bearer ${personal.accessToken}`, "content-type": "application/json" },
+          ...(route ? {} : { body: JSON.stringify({ identity_id: f.native.identityId,
+            native_organization_id: f.native.nativeOrganizationId, native_session_id: f.native.nativeSessionId, confirmed: true }) }),
+        }).then(async response => ({ status: response.status, body: await response.json() }));
+        let waiting = false;
+        for (let n = 0; n < 100; n++) {
+          if ((await f.database.query("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1::int=ANY(pg_blocking_pids(pid))", [pid])).rows.length) { waiting = true; break; }
+          await delay(10);
+        }
+        assert.equal(waiting, true, "HTTP route management must wait for the revoking user");
+        release();
+        assert.ok((await revoking).sessions > 0);
+        const refused = await pending;
+        assert.equal(refused.status, 403);
+        assert.equal(refused.body.error, "claude_route_unavailable");
+        assert.deepEqual((await f.database.query("SELECT 1 FROM claude_chat_routes WHERE user_id=$1", [f.owner.userId])).rows, []);
+      } finally {
+        release();
+        await Promise.allSettled([revoking, pending]);
+      }
+    });
+}
 test("PostgreSQL competing native routes select one destination and retain an uncertain generation fence",
   { skip: !postgresUrl ? "TEST_DATABASE_URL is not set" : false }, async t => {
     const f = await routesFixture(t, postgresUrl);
