@@ -5340,7 +5340,7 @@ finally {button.disabled=false}
           }, historyPath, params);
           if (result.status !== "ok") throw new Error("History unavailable");
           return result.body;
-        }), true);
+        }, admin && (() => admin.codingAgents.readModelApiKey(workspace.id, { kind: "user", userId: principal.userId }))), true);
         else if (usageId) json(response, 200, await desktopSkip.report(principal, usageId, body), true);
         else json(response, 201, await desktopSkip.start(principal, body), true);
       } catch (error) {

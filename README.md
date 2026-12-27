@@ -25,10 +25,21 @@ terminal usage routes documented in `openapi.yaml`, including their Desktop
 dashboard session. Voice requires an interactive bearer. A provider failure
 never falls back to a hosted Cloud account.
 
-The server uses `SELFHOST_SKIP_CHAT_KEY` for Anthropic and
-`SELFHOST_SKIP_VOICE_KEY` for OpenAI GPT-Live. Each is optional and supports
-the corresponding `_FILE` setting. An absent key leaves that service
-unavailable. `SELFHOST_SKIP_CHAT_MODEL` overrides the chat model.
+Chat calls the workspace's own provider with the API key an owner or admin
+stored under Settings > Connections (`provider-credentials/byok`). It uses the
+key selected for model calls. If several providers have one, the first usable
+key wins in this order: Anthropic, OpenAI, OpenRouter, xAI, Google. Setup tokens
+and subscription logins cannot answer chat. Each use is audited as
+`coding_agent.model_call`.
+
+A workspace without such a key uses the server's optional Anthropic key,
+`SELFHOST_SKIP_CHAT_KEY`. With neither, chat answers 409 `provider_key_missing`.
+A workspace key that failed its last check, cannot be decrypted or is refused by
+the provider answers 409 `provider_key_rejected`. The server key never replaces
+it. `SELFHOST_SKIP_CHAT_MODEL` overrides the Anthropic chat model for both keys.
+
+Voice uses only the server's optional `SELFHOST_SKIP_VOICE_KEY` for OpenAI
+GPT-Live, and is unavailable without it. Both settings support `_FILE`.
 Configuring a provider sends that feature's inputs to it, including any
 workspace history read for the conversation. The person reviews proposed
 messages in Desktop before sending.

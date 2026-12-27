@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Database } from "../database.js";
+import type { ModelApiKey } from "../admin/coding-agents.js";
 import type { Principal } from "../store.js";
 
 const role = z.enum(["user", "assistant"]);
@@ -59,14 +60,22 @@ export const voiceSessionId = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$/;
 
 export type ReadSkipHistory = (path: string, params: URLSearchParams) => Promise<Record<string, unknown>>;
 type HistoryTool = (name: string, args: unknown) => Promise<unknown>;
+/** A workspace's own provider key. Never log it or put it in an error. */
+export type SkipChatKey = { provider: string; key: string };
 export interface SkipProvider {
-  chat?(input: z.infer<typeof chatInput>, tool: HistoryTool): Promise<unknown>;
+  /** Without a workspace key, uses the server's own key or refuses with `provider_key_missing`. */
+  chat?(input: z.infer<typeof chatInput>, tool: HistoryTool, workspaceKey?: SkipChatKey): Promise<unknown>;
   start?(input: VoiceStartInput): Promise<{ sessionId: string; sdp: string }>;
   close?(sessionId: string): Promise<boolean>;
 }
 export class SkipError extends Error {
   constructor(readonly status: number, readonly code: string, message: string, readonly sessionId?: string) { super(message); }
 }
+/** 409, not 5xx: retrying cannot help until someone changes the workspace's key. */
+export const providerKeyMissing = () => new SkipError(409, "provider_key_missing",
+  "No provider API key is configured for this workspace. An owner or admin can add one in Settings > Connections.");
+export const providerKeyRejected = () => new SkipError(409, "provider_key_rejected",
+  "This workspace's provider API key does not work. An owner or admin can replace it in Settings > Connections.");
 const unavailable = () => new SkipError(503, "voice_live_unavailable", "Voice calls are unavailable");
 function parse<T>(schema: z.ZodType<T>, body: unknown): T {
   const result = schema.safeParse(body);
@@ -80,9 +89,12 @@ const charge = "LEAST(1800, GREATEST(seconds, CEIL(EXTRACT(EPOCH FROM (COALESCE(
 export class DesktopSkip {
   constructor(private db: Database, private provider: SkipProvider) {}
 
-  async chat(body: unknown, read: ReadSkipHistory) {
+  async chat(body: unknown, read: ReadSkipHistory, readKey?: () => Promise<ModelApiKey>) {
     const input = parse(chatInput, body);
     if (!this.provider.chat) throw new SkipError(503, "skip_unavailable", "Skip chat is unavailable");
+    const key = await readKey?.();
+    // A broken workspace key is reported, never replaced by the server's key.
+    if (key?.status === "unusable") throw providerKeyRejected();
     const references: { sessionId: string; source: string }[] = [];
     const toolCalls: { name: string; status: "completed" | "failed" }[] = [];
     const tool: HistoryTool = async (name, args) => {
@@ -122,7 +134,7 @@ export class DesktopSkip {
         return "History evidence unavailable.";
       }
     };
-    const answer = chatAnswer.safeParse(await this.provider.chat(input, tool));
+    const answer = chatAnswer.safeParse(await this.provider.chat(input, tool, key?.status === "ready" ? { provider: key.provider, key: key.key } : undefined));
     if (!answer.success || answer.data.actions.some(a => !input.agents.some(agent => agent.id === a.agentId))) {
       throw new SkipError(502, "skip_invalid_response", "Skip returned an invalid response");
     }

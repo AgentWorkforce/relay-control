@@ -307,6 +307,14 @@ const PROBES: Record<string, (secret: string) => { url: string; headers: Record<
   }),
 };
 
+/** The API key a control-plane model call uses, or why there is none. */
+export type ModelApiKey =
+  | { status: "ready"; provider: string; key: string }
+  /** No API key is selected for model calls. */
+  | { status: "none" }
+  /** Keys are selected, but each failed its last check or cannot be decrypted. */
+  | { status: "unusable" };
+
 export class CodingAgentStore {
   constructor(
     private readonly database: Database,
@@ -689,6 +697,41 @@ export class CodingAgentStore {
       );
     }
     return result;
+  }
+
+  /**
+   * The workspace's API key for a model call Control makes itself (Skip chat).
+   * Only a provider's selected LLM-call credential counts, and only when it is
+   * an API key: setup tokens, login files and managed rows cannot call a model
+   * API. With several providers selected, the first usable one in
+   * CODING_AGENT_PROVIDERS order wins, so the choice is stable.
+   */
+  async readModelApiKey(workspaceId: string, actor: AuditActor): Promise<ModelApiKey> {
+    const { rows } = await this.database.query<{ id: string; model_provider: string; status: string }>(
+      `SELECT id, model_provider, status FROM coding_agent_credentials
+        WHERE workspace_id = $1 AND is_active AND auth_type = 'byo_api_key'`,
+      [workspaceId],
+    );
+    for (const provider of CODING_AGENT_PROVIDERS) {
+      const row = rows.find((candidate) => candidate.model_provider === provider.id);
+      if (row?.status !== "connected") continue;
+      let key: string;
+      try {
+        key = await this.secret(workspaceId, row.id);
+      } catch (error) {
+        if (!(error instanceof CodingAgentError)) throw error;
+        console.error("[selfhost-api] unusable coding agent credential", {
+          workspaceId, credentialId: row.id, code: error.code,
+        });
+        continue;
+      }
+      await this.database.query("UPDATE coding_agent_credentials SET last_used_at = now() WHERE id = $1", [row.id]);
+      await recordAudit(this.database, {
+        workspaceId, actor, action: "coding_agent.model_call", target: `${provider.id}:${row.id}`,
+      });
+      return { status: "ready", provider: provider.id, key };
+    }
+    return { status: rows.length ? "unusable" : "none" };
   }
 
   /**

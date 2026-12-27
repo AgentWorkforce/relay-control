@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Skip chat (`POST /api/v1/workspaces/{ws}/skip/chat`) now calls the workspace's own provider with its selected API key: Anthropic, OpenAI, OpenRouter, xAI or Google. `SELFHOST_SKIP_CHAT_KEY` remains the fallback for a workspace without one. With neither, chat answers 409 `provider_key_missing` instead of 503 `skip_unavailable`; a workspace key that does not work answers 409 `provider_key_rejected` and never falls back. No migration.
 - Staging observer chats can opt into a private stored scan summary for the exact `shepherd status` message. Interactive status also counts sending and uncertain dispatches.
 - The offline shepherd handoff check flags missing managed closure evidence and reused assessment receipts across observers and sweeps.
 - Pinned releases and deployments can use a single-use Relay operational approval from a current organization owner or admin, including a delegate with a literal grant. GitHub PR review is unchanged.
