@@ -423,3 +423,9 @@ hit. Regenerated on the disposable PostgreSQL 15 harness after 0174-0176, it
 adds 16 catalogue objects (one table, eight columns, six constraints and one
 index). All 4,251 prior definitions and 167 migration hashes are unchanged.
 The migration is additive; the new table starts empty.
+
+0178 adds the `human_inbox_dedupe_replays_created` index on
+`human_inbox_dedupe_replays (created_at)` for bounded replay retention (the
+twin of Cloud's index). The disposable PostgreSQL 15 harness adds one index.
+All 4,267 prior definitions and 168 migration hashes are unchanged. The
+migration is additive and touches only the table 0172 created.

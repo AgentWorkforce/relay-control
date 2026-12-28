@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { runOwnerInboxTaskLedgerContract } from "../contracts/owner-inbox/v1/suite.mjs";
 import { InboxKeyConflict } from "../src/human-inbox/questions.js";
+import { dedupeReplay, dedupeReplays, recordDedupeReplay } from "../src/human-inbox/task-ledger.js";
 import { taskLedgerFixture } from "./support/task-ledger-fixture.js";
 
 test("owner-inbox v1 Task Ledger contract, Control adapter and production stores", async t => {
@@ -196,4 +197,29 @@ test("a claim that is refused or fails leaves no lease behind", async t => {
   const claimed = await claimTaskEvents(f.service.deps, f.owner.workspaceId, actor(true));
   assert.deepEqual(claimed.deliveries.map(row => [row.delivery_id, row.attempt]), [[live.delivery, 1]]);
   assert.deepEqual(claimed.dead_lettered, [gone.delivery]);
+});
+
+test("dedupe replays across identities: an answered holder with the same terms outranks identity order (cloud#7172 518af498)", async t => {
+  const f = await taskLedgerFixture(t);
+  const task = (key: string) => ({ task_id: randomUUID(), dedupe_key: key });
+  const first = await f.ask("holder-1", { idempotency_key: randomUUID(), task: task(randomUUID()) });
+  const second = await f.ask("holder-2", { idempotency_key: randomUUID(), task: task(randomUUID()) });
+  const fingerprint = "a".repeat(64), other = "b".repeat(64);
+  await f.db.transaction(async tx => {
+    await recordDedupeReplay(tx, f.owner, { requesterAgentId: "registration", itemKind: "question", idempotencyRef: "retry",
+      fingerprint, requestId: second.request_id, now: f.clock() });
+    await recordDedupeReplay(tx, f.owner, { requesterAgentId: "alias", itemKind: "question", idempotencyRef: "retry",
+      fingerprint, requestId: first.request_id, now: f.clock() });
+  });
+  await f.decide(first.request_id, "answer", "main");
+  const input = { requesterAgentIds: ["registration", "alias"], itemKind: "question" as const, idempotencyRef: "retry", fingerprint };
+  const all = await f.db.transaction(tx => dedupeReplays(tx, f.owner, input));
+  assert.deepEqual(all.map(row => [row.requesterAgentId, row.answered, row.sameTerms]), [["registration", false, true], ["alias", true, true]]);
+  assert.equal((await f.db.transaction(tx => dedupeReplay(tx, f.owner, input)))!.requestId, first.request_id);
+  // Other terms never win on being answered: the caller's first identity decides, as a conflict.
+  const conflicting = await f.db.transaction(tx => dedupeReplay(tx, f.owner, { ...input, fingerprint: other }));
+  assert.deepEqual([conflicting!.requestId, conflicting!.sameTerms], [second.request_id, false]);
+  // One identity, as Control's callers pass: unchanged.
+  assert.equal((await f.db.transaction(tx => dedupeReplay(tx, f.owner, { ...input, requesterAgentIds: ["registration"] })))!.requestId,
+    second.request_id);
 });

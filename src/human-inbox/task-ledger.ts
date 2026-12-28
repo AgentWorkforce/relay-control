@@ -149,17 +149,43 @@ export function dedupeReplayFingerprint(terms: unknown): string {
   return createHash("sha256").update(JSON.stringify(["dedupe-replay-v1", terms])).digest("hex");
 }
 
-export async function dedupeReplay(tx: InboxSql, owner: InboxOwner, input: { requesterAgentIds: string[];
-  itemKind: "approval" | "question"; idempotencyRef: string; fingerprint: string }):
-  Promise<{ requestId: string; requesterAgentId: string; sameTerms: boolean } | null> {
-  const rows = (await tx.query<{ request_id: string; requester_agent_id: string; terms_fingerprint: string }>(`SELECT request_id,
-      requester_agent_id, terms_fingerprint FROM human_inbox_dedupe_replays
-    WHERE workspace_id=$1 AND owner_user_id=$2 AND item_kind=$3 AND idempotency_ref=$4
-      AND requester_agent_id IN (SELECT jsonb_array_elements_text($5::jsonb))`,
+/** One recorded dedupe replay of the caller's key, judged by its holder: its terms, and whether the owner already decided it. */
+export type DedupeReplayCandidate = { requestId: string; requesterAgentId: string; sameTerms: boolean; answered: boolean };
+
+/**
+ * Every identity's recorded dedupe replay for this key, in the caller's
+ * identity order, with whether its holder is already answered (a question)
+ * or decided (an approval). The caller judges them together with its direct
+ * rows, so an answered holder with matching terms outranks the identity
+ * order, as an answered direct row does.
+ */
+export async function dedupeReplays(tx: InboxSql, owner: InboxOwner, input: { requesterAgentIds: string[];
+  itemKind: "approval" | "question"; idempotencyRef: string; fingerprint: string }): Promise<DedupeReplayCandidate[]> {
+  const rows = (await tx.query<{ request_id: string; requester_agent_id: string; terms_fingerprint: string; answered: boolean }>(`SELECT
+      r.request_id, r.requester_agent_id, r.terms_fingerprint,
+      COALESCE((SELECT q.answer IS NOT NULL FROM human_inbox_questions q WHERE q.id=r.request_id AND q.workspace_id=r.workspace_id
+          AND q.owner_user_id=r.owner_user_id),
+        (SELECT a.status IN ('approved','denied') FROM delegation_approval_requests a WHERE a.id=r.request_id
+          AND a.workspace_id=r.workspace_id AND a.owner_user_id=r.owner_user_id), false) AS answered
+    FROM human_inbox_dedupe_replays r
+    WHERE r.workspace_id=$1 AND r.owner_user_id=$2 AND r.item_kind=$3 AND r.idempotency_ref=$4
+      AND r.requester_agent_id IN (SELECT jsonb_array_elements_text($5::jsonb))`,
   [owner.workspaceId, owner.ownerUserId, input.itemKind, input.idempotencyRef, JSON.stringify(input.requesterAgentIds)])).rows;
-  // The caller's identities in its own order, as its idempotent replay resolves them.
-  const row = input.requesterAgentIds.map(id => rows.find(candidate => candidate.requester_agent_id === id)).find(Boolean);
-  return row ? { requestId: row.request_id, requesterAgentId: row.requester_agent_id, sameTerms: row.terms_fingerprint === input.fingerprint } : null;
+  return input.requesterAgentIds.map(id => rows.find(candidate => candidate.requester_agent_id === id))
+    .filter((row): row is NonNullable<typeof row> => Boolean(row))
+    .map(row => ({ requestId: row.request_id, requesterAgentId: row.requester_agent_id,
+      sameTerms: row.terms_fingerprint === input.fingerprint, answered: row.answered === true }));
+}
+
+/**
+ * The recorded dedupe replay a retry follows: an answered holder with the
+ * same terms first, else the first in the caller's identity order (whose
+ * other terms are a conflict), as direct rows are chosen.
+ */
+export async function dedupeReplay(tx: InboxSql, owner: InboxOwner, input: { requesterAgentIds: string[];
+  itemKind: "approval" | "question"; idempotencyRef: string; fingerprint: string }): Promise<DedupeReplayCandidate | null> {
+  const all = await dedupeReplays(tx, owner, input);
+  return all.find(row => row.sameTerms && row.answered) ?? all[0] ?? null;
 }
 
 export async function recordDedupeReplay(tx: InboxSql, owner: InboxOwner, input: { requesterAgentId: string;
