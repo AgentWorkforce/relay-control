@@ -1,4 +1,3 @@
-import { pruneDeliveryTiming } from "../src/messaging/delivery-timing.js";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
@@ -89,6 +88,7 @@ async function fixture(t: TestContext) {
         const message = state.messages.get(messageId);
         return message ? { id: messageId, agentName: message.agentName, agentId: message.agentId, threadId: null, channelId: "ch" } : null;
       },
+      subscriptionTiming: async () => { throw new Error("Unexpected timing read"); },
       createSubscription: async (key, input) => {
         state.keys.add(key);
         created += 1;
@@ -250,32 +250,24 @@ test("a failed Relaycast subscription removes the webhook and the subscriptions 
   assert.equal((await database.query("SELECT 1 FROM agent_wake_webhooks")).rows.length, 0);
 });
 
-test("a stalled timing write cannot hold the acknowledgement of a delivered wake", async t => {
-  const { database, deps, owner } = await fixture(t);
-  const { id } = await createAgentWakeWebhook(deps, owner, { agent: AGENT, url: CALLBACK, secret: secret() });
-  const query = database.query.bind(database);
-  let release!: () => void;
-  const busy = new Promise<void>(resolve => { release = resolve; });
-  let recording = false;
-  database.query = async (sql, params) => {
-    if (sql.includes("INSERT INTO agent_wake_delivery_timing")) {
-      recording = true;
-      await busy;
-      return { rows: [] };
-    }
-    return query(sql, params);
+test("agent wake history uses authorized Relaycast subscription deliveries only on opt-in", async t => {
+  const { deps, owner, database } = await fixture(t);
+  await createAgentWakeWebhook(deps, owner, { agent: AGENT, url: CALLBACK, secret: secret() });
+  const timing = { transport: "webhook" as const, startedAt: NOW.toISOString(), acceptedAt: null, fetchedAt: null };
+  const seen: string[][] = [];
+  deps.relaycast.subscriptionTiming = async (_key, ids) => {
+    seen.push(ids);
+    return [{ eventId: "evt", subscriptionId: "sub_1", timing }, { eventId: "hidden", subscriptionId: "other", timing }];
   };
-  let timedOut = false;
-  const guard = setTimeout(() => { timedOut = true; release(); }, 2_000);
-  try {
-    const result = await deliver(deps, id, dm(AGENT));
-    assert.equal(recording, true);
-    assert.equal(timedOut, false);
-    assert.deepEqual(result, { status: 200, body: { ok: true, delivered: true } });
-  } finally {
-    clearTimeout(guard);
-    release();
-  }
+  assert.ok(!("deliveries" in (await listAgentWakeWebhooks(deps, owner)).webhooks[0]!));
+  assert.deepEqual(seen, []);
+  const [hook] = (await listAgentWakeWebhooks(deps, owner, true)).webhooks;
+  assert.deepEqual(hook?.deliveries, [{ eventId: "evt", timing }]);
+  assert.equal(hook?.timingIncomplete, false);
+  assert.deepEqual(seen, [["sub_1", "sub_2"]]);
+  await database.query("UPDATE agent_wake_webhooks SET relaycast_workspace_id='prior'");
+  assert.deepEqual((await listAgentWakeWebhooks(deps, owner, true)).webhooks[0]?.deliveries, []);
+  assert.equal(seen.length, 1);
 });
 
 test("a DM to the agent reaches the callback as a signed MCP Events relay.message, without the text", async (t) => {
@@ -287,16 +279,9 @@ test("a DM to the agent reaches the callback as a signed MCP Events relay.messag
   assert.equal(state.posted.length, 1);
   const [sent] = state.posted;
   assert.equal(sent!.url, CALLBACK);
-  assert.ok(!("deliveries" in (await listAgentWakeWebhooks(deps, owner)).webhooks[0]!));
-  const timed = (await listAgentWakeWebhooks(deps, owner, true)).webhooks[0]!;
-  assert.deepEqual(timed.deliveries, [{ eventId: sent!.headers["webhook-id"],
-    timing: { transport: "webhook", startedAt: NOW.toISOString(), acceptedAt: NOW.toISOString(), fetchedAt: null } }]);
   assert.ok(verifyWebhook(callbackSecret, { id: sent!.headers["webhook-id"]!, timestamp: sent!.headers["webhook-timestamp"]!,
     signature: sent!.headers["webhook-signature"]! }, sent!.body, Math.floor(NOW.getTime() / 1000)));
   const body = JSON.parse(sent!.body) as Record<string, unknown>;
-  await deps.database.query("UPDATE agent_wake_delivery_timing SET callback_started_at=now()-interval '31 days'");
-  await pruneDeliveryTiming(deps.database);
-  assert.deepEqual((await listAgentWakeWebhooks(deps, owner, true)).webhooks[0]!.deliveries, []);
   assert.equal(body.name, DM_EVENT);
   assert.equal(body.eventId, sent!.headers["webhook-id"]);
   assert.equal(body.cursor, body.eventId);

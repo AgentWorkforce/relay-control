@@ -1,3 +1,4 @@
+import { includeTiming } from "../messaging/delivery-timing.js";
 import { z } from "zod";
 import { hash, inboundDelivery, ReplicasError, type ReplicasDeps, type ResolvedBinding } from "./service.js";
 
@@ -19,11 +20,11 @@ export const outgoingInput = z.object({
   request_id: z.string().uuid(),
 }).strict().refine((value) => Boolean(value.to) !== Boolean(value.reply_to));
 
-const inboxInput = z.object({ acknowledge: z.array(z.string().min(1).max(256)).max(100).default([]) }).strict();
+const inboxInput = z.object({ includeTiming, acknowledge: z.array(z.string().min(1).max(256)).max(100).default([]) }).strict();
 
 const capabilityReadInput = z.discriminatedUnion("action", [
   z.object({ action: z.literal("list_relay_agents") }).strict(),
-  z.object({ action: z.literal("check_relay_inbox"), acknowledge: z.array(z.string().min(1).max(256)).max(100).default([]) }).strict(),
+  inboxInput.extend({ action: z.literal("check_relay_inbox") }),
 ]);
 
 export async function listRelayAgents(deps: ReplicasDeps, binding: ResolvedBinding) {
@@ -39,7 +40,7 @@ export async function checkRelayInbox(deps: ReplicasDeps, binding: ResolvedBindi
   const parsed = inboxInput.safeParse(raw ?? {});
   if (!parsed.success) throw new ReplicasError("Unsupported binding action or arguments.");
   for (const deliveryId of parsed.data.acknowledge) await deps.relaycast.acknowledgeDelivery(binding.token, deliveryId);
-  return { agent: binding.row.agent_name, messages: await deps.relaycast.readHostedInbox(binding.token),
+  return { agent: binding.row.agent_name, messages: await deps.relaycast.readHostedInbox(binding.token, { pickup: true, includeTiming: parsed.data.includeTiming }),
     inbound_delivery: inboundDelivery(binding.row) };
 }
 
@@ -77,7 +78,7 @@ export async function capabilityCall(deps: ReplicasDeps, binding: ResolvedBindin
     const read = capabilityReadInput.safeParse(body);
     if (!read.success) throw new ReplicasError("Unsupported binding action or arguments.");
     if (read.data.action === "list_relay_agents") return listRelayAgents(deps, binding);
-    return checkRelayInbox(deps, binding, { acknowledge: read.data.acknowledge });
+    return checkRelayInbox(deps, binding, { acknowledge: read.data.acknowledge, includeTiming: read.data.includeTiming });
   }
   return sendRelayMessage(deps, binding, body);
 }

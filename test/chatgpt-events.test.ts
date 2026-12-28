@@ -485,9 +485,9 @@ test("hosted inbox keeps envelope IDs while pinned wake evidence uses only unamb
   const relay = createRelaycastClient({ internalOrigin: "https://fixture.invalid", fetchImpl: async () =>
     Response.json({ ok: true, data }) });
   for (const cursor of [undefined, 0]) {
-    const ordinary = await relay.readHostedInbox("fixture", undefined, cursor);
+    const ordinary = await relay.readHostedInbox("fixture", { afterSeq: cursor });
     const wake: WakeConversations = new WeakMap();
-    const inbox = await relay.readHostedInbox("fixture", undefined, cursor, wake);
+    const inbox = await relay.readHostedInbox("fixture", { afterSeq: cursor, wake });
     assert.deepEqual(inbox, ordinary);
     assert.deepEqual(inbox.map(row => row.conversation_id), cases.map(([, envelope]) => envelope ?? null));
     assert.ok(!JSON.stringify(inbox).includes("nested"));
@@ -495,11 +495,25 @@ test("hosted inbox keeps envelope IDs while pinned wake evidence uses only unamb
   }
 });
 
+test("hosted scans peek, real pickups record without opt-in, and older Relaycast responses leave timing unknown", async () => {
+  const queries: string[] = [];
+  const relay = createRelaycastClient({ internalOrigin: "https://fixture.invalid", fetchImpl: async url => {
+    queries.push(new URL(String(url)).search);
+    return Response.json({ ok: true, data: [{ id: "d", message: { id: "m" } }] });
+  } });
+  await relay.readHostedInbox("fixture");
+  const [plain] = await relay.readHostedInbox("fixture", { pickup: true });
+  assert.ok(!("timing" in plain!));
+  const [timed] = await relay.readHostedInbox("fixture", { pickup: true, includeTiming: true });
+  assert.deepEqual(timed?.timing, { transport: "polling", startedAt: null, acceptedAt: null, fetchedAt: null });
+  assert.deepEqual(queries, ["?limit=100&peek=true", "?limit=100", "?limit=100&include_timing=true"]);
+});
+
 test("cursor inbox reads reject an invalid sequence rather than silently reread the page", async () => {
   const relay = createRelaycastClient({ internalOrigin: "https://fixture.invalid", fetchImpl: async () =>
     Response.json({ ok: true, data: [{ id: "delivery-1", message: { id: "message-1", text: "hello" } }] }) });
   assert.equal((await relay.readHostedInbox("fixture"))[0]?.message_id, "message-1");
-  await assert.rejects(relay.readHostedInbox("fixture", undefined, 0));
+  await assert.rejects(relay.readHostedInbox("fixture", { afterSeq: 0 }));
 });
 
 test("list and release manage the whole grant, retire callbacks and retry only the pinned actor", async t => {

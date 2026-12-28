@@ -1,5 +1,3 @@
-import { timingFields, type CallbackTimes } from "../messaging/delivery-timing.js";
-import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { signWebhook, verifyWebhook } from "../amp/webhook.js";
 import { decryptSecret, encryptSecret, type EncryptionKeyring } from "../crypto.js";
@@ -41,7 +39,7 @@ export type AgentWakeActor = { userId: string; workspaceId: string; organization
 export type AgentWakeDeps = {
   database: Database;
   keyring: EncryptionKeyring;
-  relaycast: Pick<RelaycastClient, "createSubscription" | "deleteSubscription" | "getAgent" | "getMessage">;
+  relaycast: Pick<RelaycastClient, "subscriptionTiming" | "createSubscription" | "deleteSubscription" | "getAgent" | "getMessage">;
   /** Control's public origin (and base path); Relaycast delivers to the receiver under it. */
   publicBaseUrl: string;
   /** Origins a callback may be on. Empty: the feature is off. */
@@ -170,19 +168,25 @@ function subscriptionsFor(agent: string, agentId: string, channels: readonly str
 }
 
 export async function listAgentWakeWebhooks(deps: AgentWakeDeps, actor: AgentWakeActor, includeTiming = false) {
-  await requireAdmin(deps.database, actor);
+  const relay = await requireAdmin(deps.database, actor);
   const rows = (await deps.database.query<Row>(
     "SELECT * FROM agent_wake_webhooks WHERE workspace_id = $1 AND organization_id = $2 ORDER BY created_at, id",
     [actor.workspaceId, actor.organizationId])).rows;
-  const recent = includeTiming && rows.length ? (await deps.database.query<CallbackTimes & { webhook_id: string; event_id: string }>(
-    `SELECT t.webhook_id,t.event_id,t.callback_started_at,t.callback_accepted_at
-       FROM agent_wake_webhooks w CROSS JOIN LATERAL (
-         SELECT * FROM agent_wake_delivery_timing WHERE webhook_id=w.id ORDER BY callback_started_at DESC LIMIT 50
-       ) t WHERE w.workspace_id=$1 AND w.organization_id=$2 ORDER BY t.callback_started_at DESC`,
-    [actor.workspaceId, actor.organizationId])).rows : [];
-  return { webhooks: rows.map(row => ({ ...view(deps, row),
-    ...(includeTiming && { deliveries: recent.filter(item => item.webhook_id === row.id).map(item => ({
-      eventId: item.event_id, ...timingFields(true, "webhook", item.callback_started_at, item.callback_accepted_at) })) }) })) };
+  // Bound admin reads to one page across the current realm. A workspace
+  // rebind must never send an old subscription ID with the new credential.
+  const current = (row: Row) => row.relaycast_workspace_id === relay.relaycastWorkspaceId;
+  const ids = includeTiming ? rows.filter(current).flatMap(row => row.relaycast_subscription_ids) : [];
+  const history = ids.length ? await deps.relaycast.subscriptionTiming(
+    decryptSecret(relay.key, deps.keyring), ids, AbortSignal.timeout(5_000),
+  ).catch(() => null) : [];
+  return { webhooks: rows.map(row => {
+    const subscriptions = current(row) ? row.relaycast_subscription_ids : [];
+    return { ...view(deps, row), ...(includeTiming && {
+      deliveries: (history ?? []).filter(item => subscriptions.includes(item.subscriptionId))
+        .map(({ eventId, timing }) => ({ eventId, timing })),
+      timingIncomplete: !subscriptions.length || history === null,
+    }) };
+  }) };
 }
 
 export async function createAgentWakeWebhook(deps: AgentWakeDeps, actor: AgentWakeActor, body: unknown) {
@@ -462,8 +466,6 @@ async function forward(deps: AgentWakeDeps, row: Row, wake: NonNullable<ReturnTy
   const callback = JSON.parse(decryptSecret(row.callback_ciphertext, deps.keyring)) as { url: string; secret: string };
   const body = JSON.stringify(wake);
   const timestamp = Math.floor(now.getTime() / 1000);
-  const startedAt = deps.now();
-  let acceptedAt: Date | null = null;
   try {
     const response = await (deps.fetchImpl ?? fetch)(callback.url, {
       method: "POST", redirect: "error", body, signal: AbortSignal.timeout(CALLBACK_TIMEOUT_MS),
@@ -474,7 +476,6 @@ async function forward(deps: AgentWakeDeps, row: Row, wake: NonNullable<ReturnTy
         "webhook-signature": signWebhook(callback.secret, wake.eventId, timestamp, body),
       },
     });
-    if (response.ok) acceptedAt = deps.now();
     await response.body?.cancel().catch(() => {});
     if (response.ok) return { status: 200, body: { ok: true, delivered: true } };
     // A callback that refuses for good is not retried; anything else is.
@@ -483,17 +484,6 @@ async function forward(deps: AgentWakeDeps, row: Row, wake: NonNullable<ReturnTy
     }
   } catch {
     // Timeout or network failure: retried below.
-  } finally {
-    // A duplicate or failed retry must never replace an accepted attempt.
-    // Give the normal write a chance to commit before returning. A slow
-    // insert can finish in the background without forcing another wake.
-    const recorded = deps.database.query(`INSERT INTO agent_wake_delivery_timing(webhook_id,event_id,callback_started_at,callback_accepted_at)
-      VALUES ($1,$2,$3,$4) ON CONFLICT (webhook_id,event_id) DO UPDATE SET
-        callback_started_at=excluded.callback_started_at,callback_accepted_at=excluded.callback_accepted_at
-      WHERE agent_wake_delivery_timing.callback_accepted_at IS NULL AND
-        (excluded.callback_accepted_at IS NOT NULL OR excluded.callback_started_at>agent_wake_delivery_timing.callback_started_at)`,
-    [row.id, wake.eventId, startedAt, acceptedAt]).catch(() => console.warn("[agent-wake] delivery timing unavailable"));
-    await Promise.race([recorded, delay(100, undefined, { ref: false })]);
   }
   return { status: 503, body: { ok: false, retry: true } };
 }

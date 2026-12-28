@@ -1,4 +1,4 @@
-import { hostedDeliveryKey, recordHostedPickup, includeTiming, timingFields, timingRequested } from "./delivery-timing.js";
+import { includeTiming, timingFields, timingRequested } from "./delivery-timing.js";
 import { acknowledgeClaudeDelivery, CLAUDE_ACK_INLINE_TIMEOUT_MS, repairClaudeAcknowledgements } from "./claude-chat-acknowledgements.js";
 import { serveClaudeChatPush } from "./claude-chat-push.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -182,15 +182,16 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
       } });
     return true;
   }
-  const pending = async (afterSeq = 0, reauthorize = true): Promise<Credential & { messages: HostedDelivery[] }> => {
+  const pending = async (afterSeq = 0, pickup?: { includeTiming: boolean }): Promise<Credential & { messages: HostedDelivery[] }> => {
     const { client, token } = await credential();
     let messages: HostedDelivery[];
-    try { messages = await client.readHostedInbox(token, AbortSignal.timeout(10_000), afterSeq); }
+    try { messages = await client.readHostedInbox(token, { signal: AbortSignal.timeout(10_000), afterSeq,
+      pickup: Boolean(pickup), includeTiming: pickup?.includeTiming }); }
     catch (error) {
       if (error instanceof RelaycastCallError && error.status === 200) throw new MessagingHttpError(503, "claude_inbox_unavailable", "Claude Chat inbox is unavailable.");
       throw error;
     }
-    if (reauthorize) await routes.read(owner, routeId);
+    if (!pickup) await routes.read(owner, routeId);
     return { client, token, messages };
   };
   if (deliveriesPath) {
@@ -199,17 +200,13 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     if (!parsed.success || params.getAll("after_seq").length > 1 || (params.has("after_seq") && !/^\d+$/.test(params.get("after_seq")!))) throw new MessagingHttpError(400, "invalid_request", "Invalid Claude inbox cursor.");
     const routeScope = claudeRouteScope(route, "1");
     const after = parsed.data;
-    const current = await pending(after, false);
+    const current = await pending(after, { includeTiming: timingRequested(request.url) });
     let page;
     try { page = await inboxPages.page(routeScope, after, current.messages.map(item => ({ ...item, seq: item.seq ?? NaN }))); }
     catch (error) {
       if (error instanceof ClaudeChatInboxPageError) throw new MessagingHttpError(503, "claude_inbox_unavailable", "Claude Chat inbox is unavailable.");
       throw error;
     }
-    const keys = page.deliveries.map(item => hostedDeliveryKey(routeScope.relayWorkspaceId, routeScope.relayAgentId, item.delivery_id));
-    const timed = timingRequested(request.url);
-    const times = await recordHostedPickup(deps.database, routeScope.participantId, keys, timed);
-    if (timed) page.deliveries = page.deliveries.map((item, i) => ({ ...item, ...times.get(keys[i]!) }));
     // One bounded repair per pushed scan, rather than once on every page.
     if (after === 0) await repairClaudeAcknowledgements({ scope: routeScope, attempts,
       send: (id, signal) => current.client.acknowledgeDelivery(current.token, id, signal) });

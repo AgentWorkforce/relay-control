@@ -247,10 +247,17 @@ test("failed webhooks persist a retry, keep the same event id, redact errors and
   const f = await fixture(t); await f.tool("connect_grok_bot_routine"); await f.save(); await f.message(); f.fail(503);
   await f.routines.tick(); assert.equal(f.calls.length, 1);
   const state = (await f.tool("grok_bot_routine_status")).structuredContent as any;
+  assert.ok(!("timing" in state));
+  const timing = async () => ((await f.tool("grok_bot_routine_status", { includeTiming: true })).structuredContent as any).timing;
+  const failed = await timing();
+  assert.ok(failed.startedAt);
+  assert.equal(failed.acceptedAt, null);
   assert.equal(state.webhook_accepted, false); assert.equal(state.last_error, "delivery_unavailable");
   assert.ok(!JSON.stringify(state).includes("PROVIDER_SECRET"));
   await f.routines.tick(); assert.equal(f.calls.length, 1, "backoff survives a new scan");
   f.fail(202); f.advance(); await f.routines.tick(); assert.equal(f.calls.length, 2);
+  const retry = await timing();
+  assert.ok(retry.startedAt > failed.startedAt && retry.acceptedAt >= retry.startedAt);
   assert.equal(f.calls[0]!.headers.get("webhook-id"), f.calls[1]!.headers.get("webhook-id"));
   assert.deepEqual((await f.tool("disconnect_grok_bot_routine")).structuredContent, { removed: 1 });
   assert.equal((await f.database.query("SELECT * FROM grok_bot_routines")).rows.length, 0);

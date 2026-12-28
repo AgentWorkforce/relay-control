@@ -1,3 +1,4 @@
+import { timingFields } from "./delivery-timing.js";
 import { parseSentDmDelivery, type SentDmDelivery, parseMessageDeliveries, type MessageDelivery } from "./delivery-status.js";
 export const HOSTED_INBOX_PAGE_SIZE = 100;
 
@@ -38,7 +39,7 @@ export type DeviceTokenDevice = { id: string; name: string; kind: "desktop" | "c
 /** `expiresAt` is the upstream ISO expiry, or null when it reported none. */
 export type IssuedDeviceToken = { token: string; agentId: string; device: DeviceTokenDevice; expiresAt: string | null };
 
-export type HostedDelivery = {
+export type HostedDelivery = ReturnType<typeof timingFields> & {
   seq?: number;
   delivery_id: string;
   message_id: string;
@@ -943,6 +944,22 @@ export function createRelaycastClient(input: {
       return id;
     },
 
+    /** Only the immediate subscriber is measured. Keep payloads and errors out of the admin projection. */
+    async subscriptionTiming(workspaceKey: string, ids: string[], signal: AbortSignal) {
+      const rows = await labeled("subscription_timing", () => call("GET",
+        `/v1/subscriptions/deliveries?subscription_ids=${ids.map(encodeURIComponent).join(",")}&include_timing=true`,
+        workspaceKey, undefined, undefined, false, signal));
+      if (!Array.isArray(rows)) throw new RelaycastCallError(200, "", true);
+      return rows.slice(0, 50).flatMap(item => {
+        const row = record(item);
+        const eventId = text(row?.event_id);
+        const timing = record(row?.timing);
+        const subscriptionId = text(row?.subscription_id);
+        return eventId && subscriptionId ? [{ eventId, subscriptionId,
+          ...timingFields(true, "webhook", text(timing?.started_at), text(timing?.accepted_at)) }] : [];
+      });
+    },
+
     /** Deletes an outbound subscription; an already-deleted one (404) is fine. */
     async deleteSubscription(workspaceKey: string, id: string): Promise<void> {
       await labeled("delete_subscription", () =>
@@ -1057,10 +1074,14 @@ export function createRelaycastClient(input: {
       return { nodeId, nodeName, token: credential };
     },
 
-    /** Up to 100 unacknowledged deliveries for an agent token. */
-    async readHostedInbox(token: string, signal?: AbortSignal, afterSeq?: number, wake?: WakeConversations): Promise<HostedDelivery[]> {
+    /** Internal scans peek. Only a recipient-facing read records pickup, even if timing is omitted. */
+    async readHostedInbox(token: string, options: {
+      signal?: AbortSignal; afterSeq?: number; wake?: WakeConversations; pickup?: boolean; includeTiming?: boolean;
+    } = {}): Promise<HostedDelivery[]> {
+      const { signal, afterSeq, wake, pickup, includeTiming } = options;
       const query = afterSeq === undefined ? `limit=${HOSTED_INBOX_PAGE_SIZE}` : `limit=${HOSTED_INBOX_PAGE_SIZE}&after_seq=${afterSeq}`;
-      const data = await labeled("read_inbox", () => call("GET", `/v1/deliveries?${query}`, token, undefined, undefined, false, signal));
+      const mode = (pickup ? "" : "&peek=true") + (includeTiming === true ? "&include_timing=true" : "");
+      const data = await labeled("read_inbox", () => call("GET", `/v1/deliveries?${query}${mode}`, token, undefined, undefined, false, signal));
       if (!Array.isArray(data)) throw new RelaycastCallError(200, "", true);
       return data.flatMap((item) => {
         const delivery = record(item);
@@ -1072,7 +1093,9 @@ export function createRelaycastClient(input: {
         if (afterSeq !== undefined && (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= afterSeq)) {
           throw new RelaycastCallError(200, "", true);
         }
+        const observation = record(delivery?.timing);
         const itemDelivery: HostedDelivery = {
+          ...timingFields(includeTiming, "polling", null, text(observation?.accepted_at), text(observation?.fetched_at)),
           ...(afterSeq !== undefined && typeof seq === "number" ? { seq } : {}),
           delivery_id: id,
           message_id: messageId,

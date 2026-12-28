@@ -47,8 +47,8 @@ export function registerGrokRoutineTools(server: McpServer, context: McpContext)
   }, () => run(() => routines.disconnect(oauth.access.grantId, owner)));
   server.registerTool("grok_bot_routine_status", {
     description: "Read this connection's self-hosted webhook wake-up configuration and last delivery result, without secrets. webhook_accepted means Grok accepted the trigger; confirm the message appeared in the bot's chat before reporting end-to-end success.",
-    inputSchema: {}, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, () => run(() => routines.status(oauth.access.grantId, owner)));
+    inputSchema: { includeTiming }, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, ({ includeTiming }) => run(() => routines.status(oauth.access.grantId, owner, { includeTiming })));
 }
 
 type Run = (fn: () => Promise<unknown>) => Promise<{ structuredContent?: Record<string, unknown>; content: Array<{ type: "text"; text: string }>; isError?: boolean }>;
@@ -129,8 +129,8 @@ function registerCloudCopyTools(server: McpServer, context: McpContext, run: Run
 
   server.registerTool("grok_bot_routine_status", {
     description: "Read this connection's webhook or polling wake-up configuration, reply mode and last delivery result, without secrets. webhook_accepted means Grok accepted the trigger; confirm the message appeared in the bot's chat before reporting end-to-end success.",
-    inputSchema: {}, annotations,
-  }, () => run(() => routines.status(grantId, owner)));
+    inputSchema: { includeTiming }, annotations,
+  }, ({ includeTiming }) => run(() => routines.status(grantId, owner, { includeTiming })));
 
 }
 
