@@ -177,10 +177,16 @@ export const DEDUPE_REPLAY_RETENTION_MS = 30 * 86_400_000;
  * Bounded dedupe replay retention, run by the inbox sweep as the service. A
  * replay older than DEDUPE_REPLAY_RETENTION_MS whose request is no longer
  * pending is deleted; a retry with its key after that files a new request.
+ * `signal` is the sweep's deadline and shutdown signal: an engine whose
+ * database takes one disposes of a stalled connection when it aborts, which
+ * no SQL timeout can do. One already aborted prunes nothing.
  */
-export async function pruneDedupeReplays(deps: TaskLedgerDeps, limit = 100): Promise<number> {
+export async function pruneDedupeReplays(deps: TaskLedgerDeps, limit = 100, signal?: AbortSignal): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new InboxError("invalid_request", 400);
-  return deps.database.transaction(async tx => {
+  if (signal?.aborted) return 0;
+  // Each engine's own transaction signature: one that takes no signal ignores it.
+  const database = deps.database as { transaction<T>(run: (tx: InboxSql) => Promise<T>, signal?: AbortSignal): Promise<T> };
+  return database.transaction(async tx => {
     await tx.query("SELECT set_config('lock_timeout', '250ms', true), set_config('statement_timeout', '1s', true)");
     const now = await ledgerNow(deps, tx);
     return (await tx.query(`DELETE FROM human_inbox_dedupe_replays d USING (
@@ -194,7 +200,7 @@ export async function pruneDedupeReplays(deps: TaskLedgerDeps, limit = 100): Pro
       WHERE d.workspace_id=old.workspace_id AND d.owner_user_id=old.owner_user_id AND d.requester_agent_id=old.requester_agent_id
         AND d.item_kind=old.item_kind AND d.idempotency_ref=old.idempotency_ref RETURNING 1`,
     [new Date(now.getTime() - DEDUPE_REPLAY_RETENTION_MS), now, limit])).rows.length;
-  });
+  }, signal);
 }
 
 /** Records lineage for a request inserted in this same transaction. */
@@ -316,7 +322,9 @@ export class TaskAwareOwnerInbox extends OwnerInbox {
   override async sweep(...args: Parameters<OwnerInbox["sweep"]>) {
     const swept = await super.sweep(...args);
     let pruned: number | null = null;
-    try { pruned = await pruneDedupeReplays(this.deps, args[0] ?? 100); }
+    // The sweep's abort signal, when this engine's sweep takes one, also bounds retention.
+    const signal = (args as unknown[]).find((arg): arg is AbortSignal => arg instanceof AbortSignal);
+    try { pruned = await pruneDedupeReplays(this.deps, args[0] ?? 100, signal); }
     catch { console.error("[owner-inbox] dedupe replay retention unavailable"); }
     return { ...swept, dedupe_replays_pruned: pruned };
   }
