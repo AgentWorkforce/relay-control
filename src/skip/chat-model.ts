@@ -100,7 +100,10 @@ const providers: Record<string, { api: Api; url: string; model: string }> = {
 
 /** The answer JSON, which some models wrap in a Markdown fence despite the instructions. */
 function answerJson(text: string): unknown {
-  return JSON.parse(/^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/.exec(text)?.[1] ?? text);
+  // String operations, not one pattern: matching both fences at once backtracks and blocks the server.
+  const answer = text.trim();
+  return JSON.parse(answer.startsWith("```") && answer.endsWith("```")
+    ? answer.slice(3, -3).replace(/^json/, "") : answer);
 }
 
 /** xAI and Google answer an invalid key with 400, not 401. */

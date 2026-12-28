@@ -190,3 +190,13 @@ test("a workspace key that does not work is reported without falling back or lea
   assert.ok(h.logs.length > 0);
   assert.ok(!JSON.stringify(h.logs).includes(key));
 });
+
+test("a malformed fenced answer is refused without blocking the server", async t => {
+  const h = await start(t, { SELFHOST_SKIP_CHAT_KEY: SERVER_KEY }, () =>
+    Response.json({ content: [{ type: "text", text: "```json" + "\n".repeat(100_000) + "x" }] }));
+  const started = performance.now();
+  const result = await h.chat();
+  assert.equal(result.status, 502);
+  assert.equal(result.body.code, "skip_upstream");
+  assert.ok(performance.now() - started < 5_000);
+});

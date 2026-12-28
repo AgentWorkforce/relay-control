@@ -34,9 +34,10 @@ and subscription logins cannot answer chat. Each use is audited as
 
 A workspace without such a key uses the server's optional Anthropic key,
 `SELFHOST_SKIP_CHAT_KEY`. With neither, chat answers 409 `provider_key_missing`.
-A workspace key that failed its last check, cannot be decrypted or is refused by
-the provider answers 409 `provider_key_rejected`. The server key never replaces
-it. `SELFHOST_SKIP_CHAT_MODEL` overrides the Anthropic chat model for both keys.
+Selected keys that failed their last check or cannot be decrypted are passed
+over; if no usable one remains, chat answers 409 `provider_key_rejected`. So does
+a key the provider refuses. The server key never replaces a failing workspace
+key. `SELFHOST_SKIP_CHAT_MODEL` overrides the Anthropic chat model for both keys.
 
 Voice uses only the server's optional `SELFHOST_SKIP_VOICE_KEY` for OpenAI
 GPT-Live, and is unavailable without it. Both settings support `_FILE`.
