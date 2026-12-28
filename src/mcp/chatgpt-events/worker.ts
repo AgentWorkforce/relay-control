@@ -1,3 +1,4 @@
+import { desktopBindingWorkspaces } from "../../messaging/desktop-owner-recovery.js";
 import { triageEnabled } from "../../shepherd/event-triage.js";
 import { redundantPrEdit } from "../../shepherd/pr-edits.js";
 import { ingestWorkerReport } from "../../shepherd/reports.js";
@@ -124,6 +125,7 @@ const REMINDER_SENDER_ALLOWED = `EXISTS (
     SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, false AS agent FROM person_identities
     UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM hosted_relay_participants
     UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM desktop_relay_identities
+      WHERE NOT (($3::jsonb -> 'migrated') ? workspace_id::text)
     UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM amp_bindings WHERE state='bound'
     UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM capy_bindings WHERE state='bound'
   ) sender ON true
@@ -1035,13 +1037,15 @@ export class ChatEventsWorker {
         AND d.attempts=1 AND (${rootDM}) AND s.event_name='relay.message'
         AND e.wake_read_at <= $1::timestamptz - interval '45 seconds'
         AND e.wake_reply_message_id IS NULL
-        AND e.participant_id=ANY($3::uuid[])
+        AND ($3::jsonb -> 'participants') ? e.participant_id::text
         AND ${REMINDER_SENDER_ALLOWED}
         AND ($4::jsonb -> s.id::text -> 'audience' ->> 0)=c.audience_hash
         AND EXISTS (SELECT 1 FROM shepherd_reply_watch w
           WHERE w.event_id=e.id AND w.subscription_id=s.id)`
         : `c.session_hash IS NULL AND e.wake_read_at IS NULL AND (d.send_started_at <= $3 OR (${early}))`;
-      const routeParameter = reminder ? reminderPins : new Date(+now - WAKE_RECOVERY_AFTER_MS);
+      const routeParameter = reminder
+        ? JSON.stringify({ participants: reminderPins, migrated: desktopBindingWorkspaces() })
+        : new Date(+now - WAKE_RECOVERY_AFTER_MS);
       const eligible = `FROM shepherd_wake_claims c
         JOIN mcp_chat_event_deliveries d USING(event_id,subscription_id)
         JOIN mcp_chat_events e ON e.id=c.event_id

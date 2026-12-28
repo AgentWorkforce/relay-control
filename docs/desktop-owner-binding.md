@@ -49,3 +49,10 @@ the prior snapshot intact on binding failure so recovery history survives.
 Verified MCP actors, owner-input recipients and native delegation bindings
 also require a matching receipt. Never switch a migrated workspace back to
 legacy metadata as an automatic fallback. Diagnose conflicts before retrying.
+
+SQL-only automatic reply and reminder decisions cannot check a current
+receipt. In opted-in workspaces they exclude Desktop rows as automatic
+ownership evidence, even after repair. Control also omits these rows from
+its messaging policy projection. Explicit sender grants and ownership from
+other independently verified sources continue to work. Check these changes
+against each workspace's expected reply and messaging policy before opting in.

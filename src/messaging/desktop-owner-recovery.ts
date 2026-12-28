@@ -61,8 +61,12 @@ function configuredValues(value: string | undefined) {
   return value?.split(",").map(item => item.trim()).filter(Boolean) ?? [];
 }
 
+export function desktopBindingWorkspaces() {
+  return configuredValues(process.env.RELAYCAST_DESKTOP_OWNER_WORKSPACES);
+}
+
 export function requiresDesktopBinding(workspaceId: string) {
-  return configuredValues(process.env.RELAYCAST_DESKTOP_OWNER_WORKSPACES).includes(workspaceId);
+  return desktopBindingWorkspaces().includes(workspaceId);
 }
 
 export function desktopRecoveryApprovals() {
