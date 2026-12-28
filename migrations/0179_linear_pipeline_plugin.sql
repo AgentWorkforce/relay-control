@@ -31,9 +31,11 @@ CREATE TABLE linear_plugin_issue_intake (
 );
 
 CREATE TABLE linear_plugin_comment_bindings (
-  workspace_id uuid NOT NULL REFERENCES linear_plugin_installs(workspace_id),
+  workspace_id uuid NOT NULL REFERENCES linear_plugin_installs(workspace_id) ON DELETE CASCADE,
   comment_id uuid NOT NULL UNIQUE,
   issue_id uuid NOT NULL,
   retired boolean NOT NULL DEFAULT false,
+  custody_token uuid,
+  erased boolean NOT NULL DEFAULT false CHECK (NOT erased OR retired),
   PRIMARY KEY (workspace_id, comment_id)
 );

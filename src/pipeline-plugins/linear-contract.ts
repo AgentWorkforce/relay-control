@@ -7,18 +7,20 @@ export const controlBearer = z.string().regex(/^plg_linear_[A-Za-z0-9_-]{32,128}
 export const tenantId = z.string().min(1).max(255).regex(/^[^\s\x00-\x1f]+$/u);
 export const tenant = z.strictObject({ orgId: tenantId, workspaceId: tenantId });
 export type Tenant = z.infer<typeof tenant>;
-export const issueId = z.uuid();
+export const canonicalUuid = z.uuid().transform((id) => id.toLowerCase());
+export const issueId = canonicalUuid;
 export const issueKey = z.string().regex(/^[A-Z][A-Z0-9]{0,15}-[1-9][0-9]{0,11}$/u);
 export const pullRequest = z.string().regex(/^https:\/\/github\.com\/[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}\/pull\/[1-9][0-9]{0,9}$/u);
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
 const cursor = z.string().min(1).max(1024);
 export const issue = z.strictObject({ id: issueId, key: issueKey, title: z.string().min(1).max(512) });
 export type LinearIssue = z.infer<typeof issue>;
+export const MAX_OPTED_OUT_USERS = 1000;
 export const settings = z.strictObject({
   enabled: z.boolean(),
   dryRun: z.boolean(),
   suggestions: z.boolean(),
-  optedOutUsers: z.array(tenantId).max(1000),
+  optedOutUsers: z.array(tenantId).max(MAX_OPTED_OUT_USERS),
   optedOutTeams: z.array(z.string().regex(/^[A-Z][A-Z0-9]{0,15}$/u)).max(100),
   optedOutIssues: z.array(issueId).max(1000),
 });
@@ -28,7 +30,7 @@ const aggregate = z.strictObject({
   lastCompletedOn: z.iso.date(),
 });
 export type Aggregate = z.infer<typeof aggregate>;
-const comment = { issueId, commentId: z.uuidv4() };
+const comment = { issueId, commentId: z.uuidv4().transform((id) => id.toLowerCase()) };
 const erasure = { erasure: z.boolean() };
 const accepted = z.strictObject({ accepted: z.literal(true) });
 export const protocol = {
@@ -53,7 +55,8 @@ export const protocol = {
   deleteComment: { input: z.strictObject({ ...comment, erasure: z.literal(true) }), output: accepted },
   publishSuggestion: {
     input: z.strictObject({
-      ownerId: tenantId, issueId, dedupeKey: digest, score: z.number().min(0.5).max(0.89),
+      ownerId: canonicalUuid, sessionId: z.string().min(1).max(512), source: tenantId,
+      issueId, dedupeKey: digest, score: z.number().min(0.5).max(0.89),
     }),
     output: accepted,
   },

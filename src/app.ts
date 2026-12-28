@@ -83,6 +83,9 @@ import { bearer } from "./auth/bearer.js";
 import { isLinearOperation, linearPlugin } from "./pipeline-plugins/linear.js";
 import { LINEAR_PLUGIN_PATH } from "./pipeline-plugins/linear-contract.js";
 import { LinearPluginError } from "./pipeline-plugins/linear-provider.js";
+import { InboxError } from "./human-inbox/engine.js";
+import { InboxKeyConflict, InboxMembershipGone, InboxQuestionOwnerUnavailable } from "./human-inbox/questions.js";
+import { PipelineShareCheck } from "./sessions/pipeline-share-check.js";
 import { safeRequestError, safeRequestTarget } from "./request-target.js";
 export { safeRequestPath } from "./request-target.js";
 import { sessionShareDashboardUrl, sessionShareLinkOrigins } from "./sessions/share-origins.js";
@@ -608,12 +611,20 @@ export function createApp(input: {
     | "deviceRequestTimeoutMs" | "signOutRevokeTimeoutMs" | "warn">;
 }): AppHandler {
   const { config, store, admin, telemetry, identity } = input;
-  const linear = linearPlugin({ db: store.database, encryption: config.encryptionKeyring, fetcher: input.linearPluginFetch });
+  const linear = linearPlugin({
+    db: store.database, encryption: config.encryptionKeyring, fetcher: input.linearPluginFetch,
+    ownership: input.shareCheck ?? new PipelineShareCheck(config, store),
+  });
   async function linearReply(response: ServerResponse, work: () => Promise<unknown>) {
     try {
       json(response, 200, await work(), true);
     } catch (error) {
-      if (error instanceof LinearPluginError) json(response, error.status, { error: error.code }, true);
+      if (error instanceof LinearPluginError || error instanceof InboxError || error instanceof ShareError) {
+        if (error.status === 429) response.setHeader("retry-after", "60");
+        json(response, error.status, { error: error.code }, true);
+      } else if (error instanceof InboxKeyConflict) json(response, 409, { error: "idempotency_conflict" }, true);
+      else if (error instanceof InboxMembershipGone || error instanceof InboxQuestionOwnerUnavailable)
+        json(response, 403, { error: "owner_unavailable" }, true);
       else if (error instanceof z.ZodError) json(response, 400, { error: "linear_plugin_invalid_request" }, true);
       else throw error;
     }
@@ -4430,9 +4441,9 @@ finally {button.disabled=false}
 
     // Who may message my agents (docs/messaging-scope.md). Settings only;
     // nothing enforces them yet. Guests are refused (guestRouteAllowed).
-    const linearConfig = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/pipeline-plugins\/linear(?:\/(install|opt-out))?$/);
+    const linearConfig = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/pipeline-plugins\/linear(\/(?:install|opt-out)|)$/);
     if (linearConfig && (method === "GET" || method === "PUT")) {
-      const option = linearConfig[1];
+      const option = linearConfig[1]!.slice(1);
       if (method === "GET" && option) throw new HttpError(404, "not_found", "Route not found");
       const personal = option === "opt-out";
       const { principal, workspace } = await workspaceAccess(request, linearConfig[0]!, !personal);

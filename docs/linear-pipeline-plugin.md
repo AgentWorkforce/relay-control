@@ -27,8 +27,20 @@ and `deleteComment`. `getConfig` reads the current tenant preferences and
 `publishSuggestion` places a deduplicated item in the session owner's inbox.
 The scoped credential cannot supply a provider query, URL, or comment body.
 
-Comment IDs are registered before calling Linear. Existing comments can be
-rewritten or retired with the erasure path while the installation is disabled.
-A confirmed issue-not-found response counts as absence after Control rechecks
-the provider identity. Provider or credential failures leave cleanup pending.
-Keep the credential valid until external erasure receipts have been verified.
+Control checks the issue scope and comment ID before recording custody. A
+Control-issued marker on the comment verifies custody even after an ambiguous
+provider response. Erasure can rewrite content or retract it by replacing the
+plugin's body with a fixed notice. Retraction preserves human replies and
+counts as absence only after verification. A confirmed issue-not-found
+response counts as absence after Control rechecks the provider identity.
+Provider or credential failures leave cleanup pending. Keep the credential
+valid until external erasure receipts have been verified. A workspace can be
+deleted after its plugin comments have been erased.
+
+Suggestion requests include the source and canonical session ID. Control uses
+the owner-scoped Pipeline read to verify the exact session before opening an
+inbox item. Suggestions are refused when ownership cannot be verified.
+
+When more than 1,000 users opt out, the runner receives effective dry-run
+settings and continues cleanup. Control checks personal opt-outs directly
+and rejects live comment writes while the runner's list would be incomplete.

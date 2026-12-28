@@ -41,6 +41,9 @@ const commentQuery = z.object({ issue: z.object({
 const mutationPayload = z.object({ success: z.literal(true) });
 const commentCreated = mutationPayload.extend({ comment: z.object({ id: issueId, issue: z.object({ id: issueId }) }) });
 
+// Control-only proof ties a recovered Linear mutation to its durable reservation.
+const custodyMarker = (token: string) => `\n\nAgent Relay reference: ${token}`;
+
 export function linearProvider(token: string, fetcher: typeof fetch = globalThis.fetch) {
   async function query<T>(
     operation: string, variables: Record<string, unknown>, shape: z.ZodType<T>, absent?: () => T,
@@ -108,7 +111,7 @@ export function linearProvider(token: string, fetcher: typeof fetch = globalThis
       }`, { teams, id }, issueQuery);
       return issues.nodes.find((record) => record.id === id && teams.includes(record.team.id));
     },
-    async find(issue: string, id: string, actor: string, organization: string) {
+    async find(issue: string, id: string, actor: string, organization: string, custodyToken?: string) {
       const result = await query<z.infer<typeof commentQuery> | undefined>(`query PluginFindComment($issue:String!,$id:ID!) {
         issue(id:$issue) { id comments(first:1, filter:{id:{eq:$id}}) {
           nodes { id body user { id } } pageInfo { hasNextPage endCursor }
@@ -124,24 +127,23 @@ export function linearProvider(token: string, fetcher: typeof fetch = globalThis
       const found = result.issue.comments.nodes[0];
       if (!found) return { present: false } as const;
       if (found.id !== id || found.user?.id !== actor) throw new LinearPluginError(409, "linear_comment_custody");
-      return { present: true, digest: sha256(found.body), body: found.body } as const;
+      const marker = custodyToken ? custodyMarker(custodyToken) : "";
+      if (!found.body.endsWith(marker)) throw new LinearPluginError(409, "linear_comment_custody");
+      const body = marker ? found.body.slice(0, -marker.length) : found.body;
+      return { present: true, digest: sha256(body), body } as const;
     },
-    async create(issue: string, id: string, aggregate: Aggregate) {
+    async create(issue: string, id: string, aggregate: Aggregate, custodyToken: string) {
       const { commentCreate } = await query(`mutation PluginCreateComment($input:CommentCreateInput!) {
         commentCreate(input:$input) { success comment { id issue { id } } }
-      }`, { input: { issueId: issue, id, body: renderComment(aggregate), doNotSubscribeToIssue: true } },
+      }`, { input: { issueId: issue, id, body: renderComment(aggregate) + custodyMarker(custodyToken), doNotSubscribeToIssue: true } },
       z.object({ commentCreate: commentCreated }));
       if (commentCreate.comment.id !== id || commentCreate.comment.issue.id !== issue) throw upstream();
     },
-    async update(issue: string, id: string, aggregate: Aggregate) {
+    async update(issue: string, id: string, body: string, custodyToken: string) {
       const { commentUpdate } = await query(`mutation PluginUpdateComment($id:String!,$input:CommentUpdateInput!) {
         commentUpdate(id:$id,input:$input) { success comment { id issue { id } } }
-      }`, { id, input: { body: renderComment(aggregate) } }, z.object({ commentUpdate: commentCreated }));
+      }`, { id, input: { body: body + custodyMarker(custodyToken) } }, z.object({ commentUpdate: commentCreated }));
       if (commentUpdate.comment.id !== id || commentUpdate.comment.issue.id !== issue) throw upstream();
-    },
-    async delete(id: string) {
-      await query("mutation PluginDeleteComment($id:String!) { commentDelete(id:$id) { success } }",
-        { id }, z.object({ commentDelete: mutationPayload }));
     },
   };
 }

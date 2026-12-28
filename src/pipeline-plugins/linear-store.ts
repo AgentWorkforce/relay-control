@@ -1,17 +1,17 @@
 import { z } from "zod";
 import { decryptSecret, encryptSecret, hashSecret, opaqueToken, type EncryptionKeyring } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
-import { controlBearer, settings, type PluginSettings, type Tenant } from "./linear-contract.js";
+import { canonicalUuid, controlBearer, MAX_OPTED_OUT_USERS, settings, type Tenant } from "./linear-contract.js";
 import { LinearPluginError } from "./linear-provider.js";
 
 const sealed = z.strictObject({
-  orgId: z.uuid(), workspaceId: z.uuid(), providerOrgId: z.uuid(),
+  orgId: canonicalUuid, workspaceId: canonicalUuid, providerOrgId: canonicalUuid,
   token: z.string().min(1).max(1024), webhookSecret: z.string().min(16).max(512),
 });
 export const installationInput = z.strictObject({
   token: z.string().min(16).max(1024).regex(/^\S+$/u),
   webhookSecret: z.string().min(16).max(512),
-  teamIds: z.array(z.uuid()).min(1).max(50),
+  teamIds: z.array(canonicalUuid).min(1).max(50),
 });
 export const configInput = settings.omit({ optedOutUsers: true });
 export const personalInput = z.strictObject({ optedOut: z.boolean() });
@@ -21,6 +21,7 @@ type Installation = {
   team_ids: string[]; enabled: boolean; dry_run: boolean; suggestions: boolean;
   opted_out_teams: string[]; opted_out_issues: string[];
 };
+type Binding = { custody_token: string | null; retired: boolean; erased: boolean };
 const scopeKey = ({ orgId, workspaceId }: Tenant) => [workspaceId, orgId];
 const missing = () => new LinearPluginError(404, "linear_plugin_unavailable");
 const denied = () => new LinearPluginError(403, "linear_plugin_refused");
@@ -43,19 +44,29 @@ export function linearPluginStore(db: Database, keyring: EncryptionKeyring) {
     return credential;
   }
 
-  async function config(scope: Tenant, install: Installation, executor: SqlExecutor = db): Promise<PluginSettings> {
-    const result = await executor.query<{ user_id: string }>(`
-      SELECT user_id FROM linear_plugin_user_opt_outs WHERE workspace_id=$1 ORDER BY user_id LIMIT 1001`, [scope.workspaceId]);
-    return settings.parse({
+  function config(install: Installation) {
+    return {
       enabled: install.enabled, dryRun: install.dry_run, suggestions: install.suggestions,
-      optedOutTeams: install.opted_out_teams, optedOutIssues: install.opted_out_issues, optedOutUsers: result.rows.map((row) => row.user_id),
-    });
+      optedOutTeams: install.opted_out_teams, optedOutIssues: install.opted_out_issues,
+    };
+  }
+
+  async function preferences(scope: Tenant, install: Installation) {
+    const { rows } = await db.query<{ user_id: string }>(`
+      SELECT user_id FROM linear_plugin_user_opt_outs WHERE workspace_id=$1 ORDER BY user_id LIMIT $2`,
+    [scope.workspaceId, MAX_OPTED_OUT_USERS + 1]);
+    const overflow = rows.length > MAX_OPTED_OUT_USERS;
+    return {
+      config: { ...config(install), dryRun: install.dry_run || overflow,
+        optedOutUsers: rows.slice(0, MAX_OPTED_OUT_USERS).map(({ user_id }) => user_id) },
+      optOutListOverflow: overflow,
+    };
   }
 
   return {
     async adminView(scope: Tenant) {
       const row = await lookup(scope);
-      return row ? { installed: true, webhookId: row.webhook_id, teamIds: row.team_ids, config: await config(scope, row) }
+      return row ? { installed: true, webhookId: row.webhook_id, teamIds: row.team_ids, ...await preferences(scope, row) }
         : { installed: false, config: { enabled: false, dryRun: true, suggestions: true, optedOutTeams: [], optedOutIssues: [], optedOutUsers: [] } };
     },
     async install(scope: Tenant, input: z.infer<typeof installationInput>, provider: { orgId: string; actorId: string }) {
@@ -86,16 +97,32 @@ export function linearPluginStore(db: Database, keyring: EncryptionKeyring) {
       });
     },
     async optOut(scope: Tenant, userId: string, optedOut: boolean) {
-      if (!await lookup(scope)) throw missing();
-      if (optedOut) await db.query(`
-        INSERT INTO linear_plugin_user_opt_outs (workspace_id,user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [scope.workspaceId, userId]);
-      else await db.query("DELETE FROM linear_plugin_user_opt_outs WHERE workspace_id=$1 AND user_id=$2", [scope.workspaceId, userId]);
-      return { optedOut };
+      return db.transaction(async (tx) => {
+        if (!await lookup(scope, tx, undefined, true)) throw missing();
+        if (optedOut) await tx.query(`
+          INSERT INTO linear_plugin_user_opt_outs (workspace_id,user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [scope.workspaceId, userId]);
+        else await tx.query("DELETE FROM linear_plugin_user_opt_outs WHERE workspace_id=$1 AND user_id=$2", [scope.workspaceId, userId]);
+        return { optedOut };
+      });
     },
     async authorize(scope: Tenant, bearer: string, tx?: SqlExecutor, lock = false) {
       const row = await lookup(scope, tx, hashSecret(bearer), lock);
       if (!row) throw denied();
-      return { row, settings: await config(scope, row, tx), credential: () => credentials(scope, row) };
+      return { row, settings: config(row), credential: () => credentials(scope, row) };
+    },
+    async runnerConfig(scope: Tenant, row: Installation) {
+      return (await preferences(scope, row)).config;
+    },
+    async optedOut(scope: Tenant, userId: string, tx: SqlExecutor = db) {
+      const { rows } = await tx.query(`
+        SELECT 1 FROM linear_plugin_user_opt_outs WHERE workspace_id=$1 AND user_id=$2`, [scope.workspaceId, userId]);
+      return rows.length > 0;
+    },
+    async optOutOverflow(scope: Tenant, tx: SqlExecutor) {
+      const { rows } = await tx.query(`
+        SELECT 1 FROM linear_plugin_user_opt_outs WHERE workspace_id=$1 OFFSET $2 LIMIT 1`,
+      [scope.workspaceId, MAX_OPTED_OUT_USERS]);
+      return rows.length > 0;
     },
     async webhook(id: string) {
       const found = (await db.query<Installation & { workspace_id: string; organization_id: string }>(`
@@ -116,25 +143,30 @@ export function linearPluginStore(db: Database, keyring: EncryptionKeyring) {
     },
     async reserve(tx: SqlExecutor, scope: Tenant, issueId: string, commentId: string) {
       const result = await tx.query(`
-        INSERT INTO linear_plugin_comment_bindings AS b (workspace_id,issue_id,comment_id) VALUES ($1,$2,$3)
-        ON CONFLICT (comment_id) DO UPDATE SET comment_id=excluded.comment_id
-          WHERE b.workspace_id=excluded.workspace_id AND b.issue_id=excluded.issue_id AND NOT b.retired
-        RETURNING 1`, [scope.workspaceId, issueId, commentId]);
+        INSERT INTO linear_plugin_comment_bindings (workspace_id,issue_id,comment_id,custody_token)
+        VALUES ($1,$2,$3,gen_random_uuid()) ON CONFLICT (comment_id) DO NOTHING RETURNING 1`,
+      [scope.workspaceId, issueId, commentId]);
       if (!result.rows.length) throw denied();
     },
     async binding(tx: SqlExecutor, scope: Tenant, issueId: string, commentId: string) {
-      return (await tx.query<{ retired: boolean }>(`
-        SELECT retired FROM linear_plugin_comment_bindings
+      return (await tx.query<Binding>(`
+        SELECT custody_token, retired, erased FROM linear_plugin_comment_bindings
          WHERE workspace_id=$1 AND issue_id=$2 AND comment_id=$3 FOR UPDATE`, [scope.workspaceId, issueId, commentId])).rows[0];
     },
     async retire(tx: SqlExecutor, scope: Tenant, issueId: string, commentId: string) {
-      const value = await tx.query(`
+      const result = await tx.query<Binding>(`
         INSERT INTO linear_plugin_comment_bindings AS b (workspace_id,issue_id,comment_id,retired)
           VALUES ($1,$2,$3,true)
         ON CONFLICT (comment_id) DO UPDATE SET retired=true
           WHERE b.workspace_id=excluded.workspace_id AND b.issue_id=excluded.issue_id
-        RETURNING 1`, [scope.workspaceId, issueId, commentId]);
-      if (!value.rows.length) throw denied();
+        RETURNING custody_token, retired, erased`, [scope.workspaceId, issueId, commentId]);
+      const binding = result.rows[0];
+      if (!binding) throw denied();
+      return binding;
+    },
+    async markErased(tx: SqlExecutor, scope: Tenant, issueId: string, commentId: string) {
+      await tx.query(`UPDATE linear_plugin_comment_bindings SET erased=true
+        WHERE workspace_id=$1 AND issue_id=$2 AND comment_id=$3 AND retired`, [scope.workspaceId, issueId, commentId]);
     },
   };
 }
