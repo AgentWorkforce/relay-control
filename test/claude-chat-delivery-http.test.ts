@@ -12,10 +12,8 @@ test("certain non-delivery retries the original quiet inbox message without ACK 
   const post=async(action:string,body:unknown)=>{const r=await fetch(`${prefix}/${message.message.id}/${action}`,{method:"POST",headers,body:JSON.stringify(body)});assert.equal(r.status,200);return r.json();};
   const claim=await post("claim",{source_id:"desktop"}),old={source_id:"desktop",attempt_id:claim.claim.attemptId};
   assert.equal((await post("begin",old)).dispatch,true);
-  assert.ok(!("timing" in claim));
-  const deferred=await post("settle",{...old,outcome:"deferred",includeTiming:true});
-  assert.deepEqual(deferred.timing, { transport: "desktop", startedAt: null, acceptedAt: null, fetchedAt: null });
-  assert.deepEqual(Object.keys(deferred).sort(),["acknowledged","acknowledgement","retry_at","settled","timing"].sort());
+  const deferred=await post("settle",{...old,outcome:"deferred"});
+  assert.deepEqual(Object.keys(deferred).sort(),["acknowledged","acknowledgement","retry_at","settled"].sort());
   assert.equal(deferred.settled,true);assert.equal(deferred.acknowledged,false);assert.equal(deferred.acknowledgement,"not_attempted");
   assert.ok(Date.parse(deferred.retry_at)-Date.now()>28_000);
   assert.equal(f.world.pending("claude-delivery-test").length,1);
@@ -27,16 +25,12 @@ test("certain non-delivery retries the original quiet inbox message without ACK 
   // No new message/wake was added. A finite known-receipt rescan still sees it.
   const page=await fetch(prefix,{headers});assert.equal(page.status,200);
   assert.equal((await page.json()).deliveries[0].message_id,message.message.id);
-  const next=await post("claim",{source_id:"other",includeTiming:true});assert.notEqual(next.claim.attemptId,old.attempt_id);
-  assert.equal(next.timing.startedAt, null);
+  const next=await post("claim",{source_id:"other"});assert.notEqual(next.claim.attemptId,old.attempt_id);
   const current={source_id:"other",attempt_id:next.claim.attemptId};assert.equal((await post("begin",current)).dispatch,true);
   assert.equal((await post("settle",{...current,outcome:"uncertain"})).settled,true);
   for(const outcome of ["refused","deferred"])assert.equal((await post("settle",{...current,outcome})).settled,false);
   assert.equal(f.world.pending("claude-delivery-test").length,1);
-  const settled = await post("settle", { ...current, outcome: "delivered", includeTiming: true });
-  assert.equal(settled.acknowledged, true);
-  assert.equal(settled.timing.transport, "desktop");
-  assert.ok(settled.timing.startedAt && settled.timing.acceptedAt);
+  assert.equal((await post("settle",{...current,outcome:"delivered"})).acknowledged,true);
   assert.equal(f.world.pending("claude-delivery-test").length,0);
 });
 

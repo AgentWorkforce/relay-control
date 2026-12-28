@@ -1,4 +1,3 @@
-import { timingRequested } from "../messaging/delivery-timing.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiTokenStore } from "../admin/api-tokens.js";
 import { clientIp, cookieRequestAllowed, limiterKey, RateLimiter } from "../auth/device-approval.js";
@@ -157,7 +156,7 @@ export function createReplicasHandler(input: {
       || (spawn && (method === "GET" || method === "DELETE"));
     if (!known) throw new ReplicasError("Not found", 404);
     const actor = await personActor(request, workspaceId, method, helpers);
-    if (rest === "") return { status: 200, body: await workspaceReplicas(deps, actor, timingRequested(request.url)) };
+    if (rest === "") return { status: 200, body: await workspaceReplicas(deps, actor) };
     // The live provider list (PR A); the policy view has its own route.
     if (rest === "/environments") return { status: 200, body: await listEnvironments(deps, actor) };
     if (rest === "/environment-policies") return { status: 200, body: await listEnvironmentPolicies(deps, actor) };

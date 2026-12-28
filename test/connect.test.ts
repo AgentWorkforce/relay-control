@@ -1816,10 +1816,6 @@ test("opt-out races with send, works after end, and removes transient messages",
   const first = await rooms.send(host.connect_id, { binding: "race-host" }, "First");
   const inbox = await rooms.inbox(host.connect_id, { token: guest.body.token });
   assert.equal(inbox.messages.length, 1);
-  assert.ok(!("timing" in inbox.messages[0]!));
-  const timed = await rooms.inbox(host.connect_id, { token: guest.body.token }, [], undefined, true);
-  assert.equal(timed.messages[0]?.timing?.transport, "polling");
-  assert.ok(timed.messages[0]?.timing?.fetchedAt);
   await rooms.inbox(host.connect_id, { token: guest.body.token }, [inbox.messages[0]!.delivery_id]);
   await Promise.all([
     rooms.send(host.connect_id, { binding: "race-host" }, "Racing"),

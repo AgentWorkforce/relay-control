@@ -1,4 +1,3 @@
-import { timingFields } from "./delivery-timing.js";
 import { randomUUID } from "node:crypto";
 import { observeClaudeChat } from "./claude-chat-observation.js";
 import type { Database, SqlExecutor } from "../database.js";
@@ -103,7 +102,7 @@ export class ClaudeChatDeliveryAttempts {
 
   async begin(scope: ClaudeDeliveryScope, source: string, attemptId: string): Promise<boolean> {
     return this.withScope(scope, async (tx, now) => (await tx.query(`UPDATE claude_chat_delivery_attempts
-      SET state='dispatching',dispatch_started_at=$11,dispatch_accepted_at=NULL,lease_expires_at=$12,updated_at=$11
+      SET state='dispatching',lease_expires_at=$12,updated_at=$11
       WHERE ${KEY} AND desktop_source_id=$9 AND attempt_id=$10
         AND state='claimed' AND lease_expires_at > $11 RETURNING attempt_id`,
     [...receiptFields(scope), source, attemptId, now, new Date(now.getTime() + 120_000)])).rows.length > 0);
@@ -113,8 +112,7 @@ export class ClaudeChatDeliveryAttempts {
     outcome: "delivered" | "uncertain" | "refused"): Promise<boolean> {
     if (!["delivered", "uncertain", "refused"].includes(outcome)) throw new Error("Invalid Claude delivery outcome");
     return this.withScope(scope, async (tx, now) => {
-      const changed = await tx.query(`UPDATE claude_chat_delivery_attempts SET state=$11,updated_at=$12,
-          dispatch_accepted_at=CASE WHEN $11='delivered' THEN $12 END
+      const changed = await tx.query(`UPDATE claude_chat_delivery_attempts SET state=$11,updated_at=$12
         WHERE ${KEY} AND desktop_source_id=$9 AND attempt_id=$10
           AND ((state='dispatching' AND ($11<>'refused' OR lease_expires_at>$12))
             OR (state='uncertain' AND $11='delivered')) AND state<>$11 RETURNING attempt_id`,
@@ -131,23 +129,12 @@ export class ClaudeChatDeliveryAttempts {
   async defer(scope: ClaudeDeliveryScope, source: string, attemptId: string): Promise<Date | null> {
     return this.withScope(scope, async (tx, now) => {
       const row = (await tx.query<{ lease_expires_at: Date | string }>(`UPDATE claude_chat_delivery_attempts
-        SET state='claimed',attempt_id=$11,lease_expires_at=$13,updated_at=$12,dispatch_started_at=NULL,dispatch_accepted_at=NULL
+        SET state='claimed',attempt_id=$11,lease_expires_at=$13,updated_at=$12
         WHERE ${KEY} AND desktop_source_id=$9 AND attempt_id=$10
           AND state='dispatching' AND lease_expires_at>$12 RETURNING lease_expires_at`,
       [...receiptFields(scope), source, attemptId, randomUUID(), now, new Date(now.getTime() + 30_000)])).rows[0];
       if (row) observeClaudeChat("deferred");
       return row ? new Date(row.lease_expires_at) : null;
-    });
-  }
-
-  // Receipt deduplication survives route changes. Timing is private to this exact route.
-  async timing(scope: ClaudeDeliveryScope, attemptId: string) {
-    return this.withScope(scope, async tx => {
-      const row = (await tx.query<{ dispatch_started_at: Date | null; dispatch_accepted_at: Date | null }>(
-        `SELECT dispatch_started_at,dispatch_accepted_at FROM claude_chat_delivery_attempts
-          WHERE ${KEY} AND grant_id=$9 AND participant_id=$10 AND attempt_id=$11`,
-        [...receiptFields(scope), scope.grantId, scope.participantId, attemptId])).rows[0];
-      return timingFields(true, "desktop", row?.dispatch_started_at, row?.dispatch_accepted_at);
     });
   }
 

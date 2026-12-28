@@ -1,4 +1,3 @@
-import { timingFields, type CallbackTimes } from "../messaging/delivery-timing.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { signWebhook } from "../amp/webhook.js";
@@ -122,7 +121,7 @@ export class HostedAssistants {
   }
 
   /** What this application can already read with its key, plus webhook delivery. Never a draft or a private decision. */
-  async activity(actor: Owner, id: string, includeTiming = false) {
+  async activity(actor: Owner, id: string) {
     return this.deps.database.transaction(async tx => {
       await this.admin(tx, actor);
       const app = (await tx.query<App>("SELECT * FROM assistant_apps WHERE id=$1 AND workspace_id=$2", [id, actor.workspaceId])).rows[0];
@@ -137,8 +136,8 @@ export class HostedAssistants {
                      WHEN r.expires_at<=now() THEN 'expired' ELSE 'pending' END AS status
            FROM assistant_links l JOIN assistant_requests r ON r.scope=l.scope WHERE l.app_id=$1 ORDER BY r.created_at DESC,r.id LIMIT 100`, [id])).rows;
       // An expiry waiting for its deadline is not an event yet.
-      const events = app.webhook_ciphertext ? (await tx.query<CallbackTimes & { id: string; type: string; attempts: number; delivered_at: Date | null; failed_at: Date | null; created_at: Date }>(
-        `SELECT id,type,attempts,delivered_at,failed_at,GREATEST(created_at,(payload->>'createdAt')::timestamptz) AS created_at,callback_started_at,callback_accepted_at FROM assistant_events
+      const events = app.webhook_ciphertext ? (await tx.query<{ id: string; type: string; attempts: number; delivered_at: Date | null; failed_at: Date | null; created_at: Date }>(
+        `SELECT id,type,attempts,delivered_at,failed_at,GREATEST(created_at,(payload->>'createdAt')::timestamptz) AS created_at FROM assistant_events
           WHERE app_id=$1 AND NOT (type='request.expired' AND attempts=0 AND next_attempt_at>now()) ORDER BY 6 DESC,id LIMIT 50`, [id])).rows : [];
       return { app: this.appView(app),
         connections: connections.map(row => ({ id: row.id, provider: row.provider, organizationId: row.organization_id, userId: row.user_id,
@@ -147,7 +146,6 @@ export class HostedAssistants {
           userId: row.user_id, status: row.status, question: row.question, ...(row.answer === null ? {} : { answer: row.answer }),
           createdAt: row.created_at.toISOString(), expiresAt: row.expires_at.toISOString() })),
         events: events.map(row => ({ id: row.id, type: row.type, attempts: row.attempts, createdAt: row.created_at.toISOString(),
-          ...timingFields(includeTiming, "webhook", row.callback_started_at, row.callback_accepted_at),
           status: row.delivered_at ? "delivered" : row.failed_at ? "failed" : row.attempts ? "retrying" : "queued" })) };
     });
   }
@@ -326,28 +324,26 @@ export class HostedAssistants {
         FROM claimed c, assistant_apps a WHERE e.id=c.id AND a.id=e.app_id
       RETURNING e.id,e.payload,e.attempts,a.webhook_ciphertext`, [LEASE_SECONDS])).rows;
     await Promise.all(due.map(async event => {
-      let startedAt: Date | null = null;
-      let acceptedAt: Date | null = null;
+      let ok = false;
       try {
         const webhook = JSON.parse(decryptSecret(event.webhook_ciphertext, keyring)) as Webhook;
         // Re-checked on every send, so removing an origin stops delivery to it.
         if (this.deps.webhookOrigins.includes(new URL(webhook.url).origin)) {
           const body = JSON.stringify(event.payload), timestamp = Math.floor(Date.now() / 1000);
-          startedAt = new Date();
           const response = await fetchImpl(webhook.url, { method: "POST", body, redirect: "manual",
             signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS), headers: { "content-type": "application/json", "webhook-id": event.id,
               "webhook-timestamp": String(timestamp), "webhook-signature": signWebhook(webhook.secret, event.id, timestamp, body) } });
-          if (response.ok) acceptedAt = new Date();
+          ok = response.status >= 200 && response.status < 300;
           await response.body?.cancel().catch(() => {});
         }
       } catch { /* Retried below. The URL and payload stay out of logs. */ }
       const backoff = Math.min(6 * 60 * 60, 15 * 4 ** (event.attempts - 1));
       // Only the attempt that holds the lease may record the outcome.
-      await database.query(acceptedAt
-        ? "UPDATE assistant_events SET delivered_at=now(),callback_started_at=$3,callback_accepted_at=$4 WHERE id=$1 AND attempts=$2 AND delivered_at IS NULL"
-        : `UPDATE assistant_events SET callback_started_at=$3,callback_accepted_at=$4,next_attempt_at=now()+make_interval(secs => ${backoff}),
+      await database.query(ok
+        ? "UPDATE assistant_events SET delivered_at=now() WHERE id=$1 AND attempts=$2 AND delivered_at IS NULL"
+        : `UPDATE assistant_events SET next_attempt_at=now()+make_interval(secs => ${backoff}),
             failed_at=CASE WHEN attempts>=${MAX_ATTEMPTS} THEN now() END WHERE id=$1 AND attempts=$2 AND delivered_at IS NULL`,
-      [event.id, event.attempts, startedAt, acceptedAt]);
+      [event.id, event.attempts]);
     }));
     return due.length;
   }

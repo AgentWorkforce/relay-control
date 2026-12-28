@@ -225,11 +225,6 @@ test("signed-in create, MCP watch + relay wake link, a post wakes the agent and 
   assert.equal(feed.body.agent.wake, "linked");
   assert.equal(feed.body.events.length, 1);
   assert.equal(feed.body.events[0].delivery, "woken");
-  assert.ok(!("timing" in feed.body.events[0]));
-  const timed = await request(p.origin, `${SHIM}/shims/current?includeTiming=true`, { token: shim.manage_token });
-  assert.equal(timed.body.events[0].timing.transport, "shim_wake");
-  assert.ok(timed.body.events[0].timing.startedAt && timed.body.events[0].timing.acceptedAt);
-  assert.equal(timed.body.events[0].timing.fetchedAt, null);
   assert.equal(feed.body.events[0].event_type, "pull_request.opened");
 
   // The same inbox through the /cloud alias.

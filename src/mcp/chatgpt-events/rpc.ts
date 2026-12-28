@@ -1,4 +1,3 @@
-import { includeTiming } from "../../messaging/delivery-timing.js";
 import { registerInboxApp } from "../inbox-app.js";
 import { registerArtifactApp } from "../artifact-app.js";
 import { registerSharedSessionReads } from "../shared-session-reads.js";
@@ -499,7 +498,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     sdk.registerTool("get_event", {
       description: "Fetch an Agent Relay event by callback eventId. Follow its next steps. For automatic replies use the eventId returned by this tool, which can differ from the callback.",
       inputSchema: { eventId: z.string().regex(/^evt_w?[a-f0-9]{32}$/),
-        includeTiming },
+        includeTiming: z.boolean().optional().describe("Include timing.startedAt and timing.acceptedAt for the successful callback in UTC, or null if unknown. Acceptance does not confirm thread start.") },
       annotations: { readOnlyHint: true },
     }, async ({ eventId, includeTiming }) => {
       let event: Awaited<ReturnType<ChatEvents["getEvent"]>>;
@@ -523,7 +522,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     });
     sdk.registerTool("get_recent_events", {
       description: "List recent Agent Relay events with full message text, oldest first. Pass since as an event cursor or ISO timestamp to read newer events. Scheduled routines pass scheduled=true; polling_active=false means the schedule is disconnected and should stop.",
-      inputSchema: { includeTiming, limit: z.number().int().min(1).max(50).default(20),
+      inputSchema: { limit: z.number().int().min(1).max(50).default(20),
         since: z.string().trim().min(1).max(1024).optional(), scheduled: z.boolean().optional(),
         agent: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).optional() },
       annotations: { readOnlyHint: true },

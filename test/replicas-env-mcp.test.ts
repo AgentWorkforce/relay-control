@@ -387,9 +387,6 @@ test("environment-level MCP: discovery, policies, admission order, enrolment, to
     assert.equal(inbox.status, 200, inbox.text);
     const messages = inbox.body.result.structuredContent.messages as any[];
     assert.ok(messages.length >= 1, inbox.text);
-    assert.ok(!("timing" in messages[0]));
-    const timed = await callTool(api, token(), "check_relay_inbox", { includeTiming: true });
-    assert.ok(timed.body.result.structuredContent.messages[0].timing.fetchedAt);
     assert.ok(messages.some((message) => JSON.stringify(message).includes("ping")), inbox.text);
     const ids = world.deliveries.filter((delivery) => delivery.agent === agent && !delivery.acked).map((delivery) => delivery.id);
     assert.ok(ids.length >= 1);

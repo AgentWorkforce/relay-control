@@ -314,11 +314,6 @@ test("Replicas bridge: spawn, MCP provisioning retry, capability, relay events, 
     assert.equal(delivered.status, 200, delivered.text);
     assert.deepEqual(delivered.body, { ok: true, delivered: true });
     assert.equal(provider.messages.length, before + 1);
-    const timed = await api(`${base}?includeTiming=true`, { token: ownerToken });
-    const receipt = timed.body.spawns.find((item: any) => item.id === spawnId).deliveries[0];
-    assert.equal(receipt.messageId, "9001");
-    assert.equal(receipt.timing.transport, "replicas");
-    assert.ok(receipt.timing.startedAt && receipt.timing.acceptedAt);
     const prompt = provider.messages.at(-1)!.text;
     assert.match(prompt, /^\[via Agent Relay — from "peer" to @replicas-[0-9a-f]{16}; message 9001\]/);
     assert.match(prompt, /send_relay_message/);

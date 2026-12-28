@@ -88,7 +88,6 @@ async function fixture(t: TestContext) {
         const message = state.messages.get(messageId);
         return message ? { id: messageId, agentName: message.agentName, agentId: message.agentId, threadId: null, channelId: "ch" } : null;
       },
-      subscriptionTiming: async () => { throw new Error("Unexpected timing read"); },
       createSubscription: async (key, input) => {
         state.keys.add(key);
         created += 1;
@@ -248,26 +247,6 @@ test("a failed Relaycast subscription removes the webhook and the subscriptions 
     (error: unknown) => error instanceof AgentWakeError && error.code === "relay_subscription_failed");
   assert.deepEqual(state.deleted, ["sub_1"]);
   assert.equal((await database.query("SELECT 1 FROM agent_wake_webhooks")).rows.length, 0);
-});
-
-test("agent wake history uses authorized Relaycast subscription deliveries only on opt-in", async t => {
-  const { deps, owner, database } = await fixture(t);
-  await createAgentWakeWebhook(deps, owner, { agent: AGENT, url: CALLBACK, secret: secret() });
-  const timing = { transport: "webhook" as const, startedAt: NOW.toISOString(), acceptedAt: null, fetchedAt: null };
-  const seen: string[][] = [];
-  deps.relaycast.subscriptionTiming = async (_key, ids) => {
-    seen.push(ids);
-    return [{ eventId: "evt", subscriptionId: "sub_1", timing }, { eventId: "hidden", subscriptionId: "other", timing }];
-  };
-  assert.ok(!("deliveries" in (await listAgentWakeWebhooks(deps, owner)).webhooks[0]!));
-  assert.deepEqual(seen, []);
-  const [hook] = (await listAgentWakeWebhooks(deps, owner, true)).webhooks;
-  assert.deepEqual(hook?.deliveries, [{ eventId: "evt", timing }]);
-  assert.equal(hook?.timingIncomplete, false);
-  assert.deepEqual(seen, [["sub_1", "sub_2"]]);
-  await database.query("UPDATE agent_wake_webhooks SET relaycast_workspace_id='prior'");
-  assert.deepEqual((await listAgentWakeWebhooks(deps, owner, true)).webhooks[0]?.deliveries, []);
-  assert.equal(seen.length, 1);
 });
 
 test("a DM to the agent reaches the callback as a signed MCP Events relay.message, without the text", async (t) => {

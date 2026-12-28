@@ -367,10 +367,6 @@ test("amp reconcileDelivery settles every outcome from the marker alone and neve
   await postEvent(h, binding.binding_id, dmEvent(binding.agent, "m-2"));
   assert.equal(h.transport.injects().length, 1);
 
-  const timed = await h.api(ampPath(h, `/bindings/${binding.binding_id}/deliveries/m-1/check?includeTiming=true`),
-    { method: "POST", token: h.ownerToken });
-  assert.equal(timed.body.timing.transport, "amp");
-  assert.ok(timed.body.timing.startedAt && timed.body.timing.acceptedAt);
   // delivered stays delivered.
   assert.deepEqual((await check("m-1")).body, { confirmed: true, state: "delivered" });
   // rejected or unknown with the marker: settled delivered, the text dropped (sender only).

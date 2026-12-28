@@ -1,4 +1,3 @@
-import { includeTiming } from "../messaging/delivery-timing.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { hashSecret } from "../crypto.js";
@@ -156,9 +155,9 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
   }, input => run(async () => deps.store.send(await seat("connect_send", input.connect_id), proof, input.text, input.to)));
   server.registerTool("connect_inbox", {
     description: "Read pending messages; acknowledge only delivery IDs received by this room seat.",
-    inputSchema: { includeTiming, connect_id: z.string().uuid().optional(), acknowledge: z.array(z.string().uuid()).max(100).default([]) },
+    inputSchema: { connect_id: z.string().uuid().optional(), acknowledge: z.array(z.string().uuid()).max(100).default([]) },
     annotations: { ...readOnly, readOnlyHint: false },
-  }, input => run(async () => deps.store.inbox(await seat("connect_inbox", input.connect_id), proof, input.acknowledge, undefined, input.includeTiming)));
+  }, input => run(async () => deps.store.inbox(await seat("connect_inbox", input.connect_id), proof, input.acknowledge)));
   server.registerTool("connect_status", { description: "Read the current room and participant roster.",
     inputSchema: { connect_id: z.string().uuid().optional() }, annotations: readOnly,
   }, input => run(async () => deps.store.status(await current(input.connect_id), proof)));

@@ -1744,14 +1744,6 @@ test("check_relay_inbox enriches and acknowledges deliveries", async (t) => {
 
   const inbox = structured(await client.callTool({ name: "check_relay_inbox", arguments: {} }));
   assert.equal(inbox.name, "owner-inbox");
-  assert.ok(!("timing" in inbox.messages[0]));
-  const timedInbox = () => client.callTool({ name: "check_relay_inbox", arguments: { includeTiming: true } }).then(structured);
-  const timed = await timedInbox();
-  const { fetchedAt } = timed.messages[0].timing;
-  assert.ok(Number.isFinite(Date.parse(fetchedAt)));
-  assert.deepEqual(timed.messages[0].timing, { transport: "polling", startedAt: null, acceptedAt: null, fetchedAt });
-  assert.deepEqual(await timedInbox(), timed);
-  assert.deepEqual(structured(await client.callTool({ name: "check_relay_inbox", arguments: { includeTiming: false } })), inbox);
   assert.deepEqual(inbox.messages.map((message: any) => [message.text, message.kind, message.sender]),
     [["first", "dm", "peer-bot"], ["second", "dm", "peer-bot"]]);
   assert.match(inbox.messages[0].sender_address, /^peer-bot@/);

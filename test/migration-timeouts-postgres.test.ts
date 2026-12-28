@@ -22,7 +22,7 @@ const pending = [
   "0172_human_inbox_dedupe_replays.sql",
   "0177_relay_task_loop_closure.sql",
   "0178_human_inbox_dedupe_replays_created.sql",
-  "0179_delivery_timing.sql",
+  "0179_mcp_chat_callback_timing.sql",
 ];
 
 test("bounded migration batch: PostgreSQL 17 contention, rollback and exact staging upgrade", {skip:!url, timeout:90_000}, async t => {

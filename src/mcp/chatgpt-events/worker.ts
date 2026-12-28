@@ -527,7 +527,7 @@ export class ChatEventsWorker {
       : Number(row.chat_event_cursor ?? 0);
     const pilot = this.events.shepherds.find(b => b.participantId === row.id && b.wakeSubscriptionIds?.length);
     const wakeConversations: WakeConversations | undefined = pilot ? new WeakMap() : undefined;
-    const messages = await via.readHostedInbox(token, { signal, afterSeq: cursor, wake: wakeConversations });
+    const messages = await via.readHostedInbox(token, signal, cursor, wakeConversations);
     if (!messages.length) return;
     const channelData = new Map<string, { channel: string; channelId: string; addressed: "mention" | "bot-thread"; senderKind: string | null; replyThreadId: string }>();
     let workspaceKey: string | undefined;

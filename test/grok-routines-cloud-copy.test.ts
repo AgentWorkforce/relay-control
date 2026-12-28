@@ -46,27 +46,16 @@ test("Cloud copy: a manual reply dedupes a late wake and sender receipts progres
   await f.setup("POST", { webhook_url: URL, authorization: KEY, reply_mode: "answer" });
   const sent = await f.message("sender", "answer once");
   const recipient = f.world.agents.get("fake-grok")!;
-  const receipt = (includeTiming = false) => routineWakeStatus(f.database, {
-    includeTiming,
+  const receipt = () => routineWakeStatus(f.database, {
     organizationId: f.owner.organizationId, workspaceId: f.owner.workspaceId,
     messageId: sent.message.id, recipientAgentIds: [recipient.id],
   });
 
   assert.equal((await receipt())!.state, "queued");
-  const scanAt = f.clock().toISOString();
-  const original = f.routines.options.fetchImpl!;
-  await new GrokRoutines({ ...f.routines.options, fetchImpl: (input, init) => {
-    f.advance(2_000);
-    return original(input, init);
-  } }).tick();
+  await f.routines.tick();
   const eventId = f.calls[0]!.body.eventId;
   const wakeSent = (await receipt())!;
   assert.equal(wakeSent.state, "wake_sent");
-  assert.equal(wakeSent.wake_sent_at, scanAt);
-  assert.ok(!("timing" in wakeSent));
-  assert.deepEqual((await receipt(true))?.timing, {
-    transport: "webhook", startedAt: scanAt, acceptedAt: f.clock().toISOString(), fetchedAt: null,
-  });
   assert.match(wakeSent.wake_sent_at!, /^\d{4}-\d{2}-\d{2}T/);
   assert.equal(wakeSent.attempts, 1);
   assert.equal(((await f.tool("get_event", { eventId })).structuredContent as any).alreadyAnswered, false);
@@ -103,9 +92,6 @@ test("Cloud copy: send and verified status expose Cloud's top-level recipient_wa
   const status = (await f.tool("get_relay_message_status", { message_id: sent.message_id })).structuredContent as any;
   assert.equal(status.confirmation, "available");
   assert.equal(status.deliveries[0].receipt.readStatus, "unknown");
-  assert.ok(!("timing" in status.deliveries[0]));
-  const timed = (await f.tool("get_relay_message_status", { message_id: sent.message_id, includeTiming: true })).structuredContent as any;
-  assert.deepEqual(timed.deliveries[0].timing, { transport: "relaycast", startedAt: null, acceptedAt: null, fetchedAt: null });
   assert.deepEqual(status.recipient_wake, sent.recipient_wake);
 });
 
@@ -225,15 +211,6 @@ test("Cloud copy: one-paste setup, one Cloud-shaped wake per message, acknowledg
   assert.equal(f.calls.length, 1, "no repeated wake across restarts");
 
   const event = await f.tool("get_event", { eventId: wake.body.eventId });
-  assert.ok(!("timing" in (event.structuredContent as any)));
-  f.advance();
-  const timed = (await f.tool("get_event", { eventId: wake.body.eventId, includeTiming: true })).structuredContent as any;
-  assert.equal(timed.timing.transport, "webhook");
-  assert.ok(timed.timing.startedAt && timed.timing.acceptedAt && timed.timing.fetchedAt);
-  assert.ok(timed.timing.acceptedAt < timed.timing.fetchedAt);
-  const page = (await f.tool("get_recent_events", { includeTiming: true })).structuredContent as any;
-  assert.deepEqual(page.events[0].timing, timed.timing);
-  assert.ok(!("timing" in wake.body));
   const blocks = (event.content as Array<{ text: string }>);
   assert.match(blocks[0]!.text, /^Agent Relay app: how to handle this message\. Sender check: trustedSender false \(not verified/);
   assert.match(blocks[0]!.text, /Reply setting: replyMode notes-only\./);

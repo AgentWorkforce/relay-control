@@ -9,7 +9,7 @@ import { testFeatures } from "./support/features.js";
 import { request } from "./support/harness.js";
 
 test("hosted connect, private review, approval, webhook and follow-up for Dot and Grok Bot", { timeout: 60_000 }, async t => {
-  const { env, cookie, call, apps, newApp, assistant, hosted, start, draft } = await assistantSetup(t);
+  const { env, cookie, call, newApp, assistant, hosted, start, draft } = await assistantSetup(t);
   const app = await newApp("CRM", { webhookUrl: `${WEBHOOK_ORIGIN}/relay` });
   const received: Array<{ headers: Headers; body: string }> = [];
   let failing = 1;
@@ -87,11 +87,6 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot an
   await relay.deliver();
   await env.database.query("UPDATE assistant_events SET next_attempt_at=now()");
   await relay.deliver(); await relay.deliver();
-  const activity = `${apps}/${app.id}/activity`;
-  assert.ok(!("timing" in (await call(activity, { cookie })).events[0]));
-  const timed = await call(`${activity}?includeTiming=true`, { cookie });
-  assert.ok(timed.events.some((event: any) => event.status === "delivered" && event.timing.transport === "webhook"
-    && event.timing.startedAt && event.timing.acceptedAt));
   const events = received.map(item => JSON.parse(item.body));
   assert.equal(received.length, 7, "six events, one retried after a 500");
   assert.equal(new Set(events.map(event => event.id)).size, 6);

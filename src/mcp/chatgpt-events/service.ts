@@ -1,4 +1,3 @@
-import { recordFirstPickup, timingFields, type CallbackTimes, type FetchRow } from "../../messaging/delivery-timing.js";
 import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { CallbackVerifier } from "./callback.js";
@@ -23,6 +22,16 @@ import { retireChatCallbacks } from "./retire.js";
 import { rotateDestination, unchangedDestination, type CallbackDestination } from "./destination.js";
 
 export type ChatInbox = { id: string; name: string };
+
+export type CallbackTimes = {
+  callback_started_at: Date | string | null;
+  callback_accepted_at: Date | string | null;
+};
+
+export function callbackTiming(row: CallbackTimes | undefined) {
+  if (!row?.callback_started_at || !row.callback_accepted_at) return null;
+  return { startedAt: new Date(row.callback_started_at).toISOString(), acceptedAt: new Date(row.callback_accepted_at).toISOString() };
+}
 
 type Subscription = {
   id: string;
@@ -69,8 +78,9 @@ export type RelayEvent = {
 /** Storage-only routing metadata. Never included in an MCP result or callback. */
 export type StoredRelayEvent = RelayEvent & { providerConnectionId?: string };
 
-type EventRow = FetchRow & {
+type EventRow = {
   seq: string | number;
+  id: string;
   participant_id: string;
   agent_name: string;
   created_at: string | Date;
@@ -746,23 +756,14 @@ export class ChatEvents {
     });
   }
 
-  private async eventTiming(tx: SqlExecutor, grant: string, participant: string, events: FetchRow[], enabled?: boolean) {
-    await recordFirstPickup(tx, "chat", grant, events, this.clock());
-    if (!enabled || !events.length) return new Map<string, ReturnType<typeof timingFields>>();
-    // A shared inbox may have several subscriptions. Only a unique accepted
-    // attempt can supply the pair. Keep the inbox fetch independent of it.
-    const { rows } = await tx.query<CallbackTimes & { event_id: string }>(`SELECT d.event_id,
-      CASE WHEN count(*) FILTER (WHERE d.status='delivered') = 1 THEN max(d.callback_started_at) FILTER (WHERE d.status='delivered') END AS callback_started_at,
-      CASE WHEN count(*) FILTER (WHERE d.status='delivered') = 1 THEN max(d.callback_accepted_at) FILTER (WHERE d.status='delivered') END AS callback_accepted_at
+  private async deliveryTiming(tx: SqlExecutor, grant: string, event: EventRow) {
+    // Shared inboxes can have several callbacks. Never guess which accepted
+    // delivery woke the caller or expose another inbox's timing.
+    const { rows } = await tx.query<CallbackTimes>(`SELECT d.callback_started_at, d.callback_accepted_at
       FROM mcp_chat_event_deliveries d JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id
-      WHERE d.event_id = ANY($1::text[]) AND s.grant_id = $2 AND s.participant_id = $3
-      GROUP BY d.event_id`, [events.map(event => event.id), grant, participant]);
-    const callbacks = new Map(rows.map(row => [row.event_id, row]));
-    return new Map(events.map(event => {
-      const callback = callbacks.get(event.id);
-      return [event.id, timingFields(true, callback ? "webhook" : "polling",
-        callback?.callback_started_at, callback?.callback_accepted_at, event.first_fetched_at)];
-    }));
+      WHERE d.event_id = $1 AND d.status = 'delivered' AND s.grant_id = $2 AND s.participant_id = $3
+      LIMIT 2`, [event.id, grant, event.participant_id]);
+    return rows.length === 1 ? callbackTiming(rows[0]) : null;
   }
 
   async getEvent(oauth: McpOAuthConnection, session: string | null, relay: string, eventId: string,
@@ -800,9 +801,7 @@ export class ChatEvents {
       });
       if (providerDelivery) event.payload = { ...event.payload, data: { ...event.payload.data, agent: identity?.agent_name ?? oauth.access.agentName } };
       if (own || providerDelivery) {
-        const timing = own && !forReply
-          ? (await this.eventTiming(tx, grant, event.participant_id, [event], includeTiming)).get(event.id)
-          : undefined;
+        const timing = includeTiming === true ? { timing: own ? await this.deliveryTiming(tx, grant, event) : null } : {};
         if (event.payload.name === RELAY_MESSAGE_EVENT) {
           if ("shepherdWake" in event.payload.data && event.payload.data.shepherdWake === true) {
             const scope = assigned(this.shepherds,oauth,identity);
@@ -854,8 +853,8 @@ export class ChatEvents {
       if (!participant) return [];
       const protectedInbox = this.shepherds.find(b => b.participantId === participant);
       if (protectedInbox && assigned(this.shepherds, oauth, identity) !== protectedInbox) return [];
-      const rows = (await tx.query<FetchRow & { payload: StoredRelayEvent; received: string | number }>(`WITH messages AS (
-        SELECT e.id,e.first_fetched_at,e.payload, p.seq,
+      const rows = (await tx.query<{ payload: StoredRelayEvent; received: string | number }>(`WITH messages AS (
+        SELECT e.payload, p.seq,
           count(*) OVER (PARTITION BY e.payload->'data'->>'from', e.payload->'data'->>'agent') AS received,
           row_number() OVER (PARTITION BY e.payload->'data'->>'from', e.payload->'data'->>'agent' ORDER BY p.seq DESC) AS rank
         FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
@@ -864,9 +863,8 @@ export class ChatEvents {
           AND e.payload->'data'->>'agent' = $3 AND e.payload->'data'->>'from' IS NOT NULL
           AND COALESCE(e.payload->'data'->>'shepherdWake', 'false') <> 'true'
           ${input.peer ? "AND e.payload->'data'->>'from' = $5" : ""}
-      ) SELECT id, first_fetched_at, payload, received FROM messages ${input.peer ? "" : "WHERE rank = 1"} ORDER BY seq DESC LIMIT $4`,
+      ) SELECT payload, received FROM messages ${input.peer ? "" : "WHERE rank = 1"} ORDER BY seq DESC LIMIT $4`,
       [grant, participant, name, input.limit, ...(input.peer ? [input.peer] : [])])).rows;
-      await recordFirstPickup(tx, "chat", grant, rows, this.clock());
       return rows.map(({ payload, received }) => ({
         event: { eventId: payload.eventId, timestamp: payload.timestamp, data: payload.data,
           text: payload.detail?.text ?? payload.data.text ?? null }, received: Number(received),
@@ -875,7 +873,7 @@ export class ChatEvents {
   }
 
   async recent(oauth: McpOAuthConnection, session: string | null, relay: string,
-    input: { limit: number; since?: string; scheduled?: boolean; agent?: string; includeTiming?: boolean }) {
+    input: { limit: number; since?: string; scheduled?: boolean; agent?: string }) {
     return this.withGrant(oauth, async (tx, grant, now) => {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
       const name = identity?.agent_name ?? oauth.access.agentName;
@@ -899,18 +897,16 @@ export class ChatEvents {
       if (!participant) return { events: [], cursor: input.since ?? null };
       const protectedInbox = this.shepherds.find(b => b.participantId === participant);
       if (protectedInbox && assigned(this.shepherds, oauth, identity) !== protectedInbox) return { events: [], cursor: input.since ?? null };
-      const rows = (await tx.query<FetchRow & { payload: StoredRelayEvent; seq: string | number }>(`SELECT e.id,e.first_fetched_at,e.payload, p.seq FROM mcp_chat_events e
+      const rows = (await tx.query<{ payload: StoredRelayEvent; seq: string | number }>(`SELECT e.payload, p.seq FROM mcp_chat_events e
         JOIN mcp_chat_event_positions p ON p.event_id = e.id
         WHERE e.grant_id = $1 AND e.participant_id = $2 AND e.check_subscription_id IS NULL AND ${READABLE_EVENT_WORKSPACE}
         ${after === null ? "" : sequence ? "AND p.seq > $4::bigint" : "AND (e.payload->>'timestamp')::timestamptz > $4::timestamptz"}
         ORDER BY p.seq ${after === null ? "DESC" : "ASC"} LIMIT $3`,
       after === null ? [grant, participant, input.limit] : [grant, participant, input.limit, after])).rows;
       if (after === null) rows.reverse();
-      const visible = rows.filter(({ payload }) => eventAllowed(protectedInbox, payload));
-      const times = await this.eventTiming(tx, grant, participant, visible, input.includeTiming);
-      return { events: visible.map(row => {
+      return { events: rows.filter(({ payload }) => eventAllowed(protectedInbox, payload)).map(row => {
         const { detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
-        return { ...event, ...times.get(row.id), cursor: String(row.seq), text: detail?.text ?? event.data.text ?? null };
+        return { ...event, cursor: String(row.seq), text: detail?.text ?? event.data.text ?? null };
       }), cursor: rows.length ? String(rows.at(-1)!.seq) : input.since ?? null };
 
 

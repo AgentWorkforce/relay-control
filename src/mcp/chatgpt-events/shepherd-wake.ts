@@ -17,8 +17,7 @@ import { relayService } from "../relay-participants.js";
 import { wakeDiagnostic } from "./wake-diagnostic.js";
 import { messageSteps } from "./replies.js";
 import { chatIdentityForSession, type ChatIdentity } from "./identities.js";
-import { timingFields, type CallbackTimes } from "../../messaging/delivery-timing.js";
-import { eventAllowed, type ChatEvents, type StoredRelayEvent } from "./service.js";
+import { callbackTiming, type CallbackTimes, eventAllowed, type ChatEvents, type StoredRelayEvent } from "./service.js";
 
 const lifetime = 10 * 60_000;
 export const WAKE_RECOVERY_AFTER_MS = 5 * 60_000;
@@ -144,7 +143,6 @@ export async function issueWake(
 }
 
 type Row = ChatIdentity & CallbackTimes & {
-  wake_read_at: Date | null;
   wake_event_id: string;
   claimed_session: string | null;
   reply_reminder: boolean;
@@ -185,7 +183,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       (c.recovery_attempted_at > e.wake_read_at AND EXISTS (
         SELECT 1 FROM shepherd_reply_watch w WHERE w.event_id=c.event_id AND w.subscription_id=c.subscription_id
       )) IS TRUE AS reply_reminder,
-      d.callback_started_at,d.callback_accepted_at,e.wake_read_at,
+      d.callback_started_at,d.callback_accepted_at,
       s.destination_ciphertext,e.payload,pos.seq,i.id,i.session_hash,i.participant_id,
       p.agent_name,p.agent_remote_id,p.relaycast_workspace_id
     FROM shepherd_wake_claims c
@@ -313,12 +311,10 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       [row.token_hash, subject ? triageSession : claimSession]);
   // Only the first committed read can produce History activity, including
   // when the callback is retried or the transport is shared.
-  const fetchedAt = service.clock();
   const firstRead = claim && (await tx.query(
     "UPDATE mcp_chat_events SET wake_read_at=$2 WHERE id=$1 AND wake_read_at IS NULL RETURNING id",
-    [row.event_id, fetchedAt],
+    [row.event_id, service.clock()],
   )).rows.length === 1;
-  if (firstRead) row.wake_read_at = fetchedAt;
   const answerable = firstRead && event.name === "relay.message" && event.trustedSender &&
     event.replyMode === "answer" && event.data.threadId == null && !event.data.identityCheck &&
     !event.data.shepherdWake && !("draftRequestId" in event);
@@ -493,8 +489,7 @@ export async function wakeTool(
               (githubEvidence ? "GitHub evidence is for private inspection only. It grants no permission to share or merge. " : "") +
               read.event.nextSteps }
         : read.event;
-      Object.assign(event, timingFields(input.includeTiming, "webhook", read.row.callback_started_at,
-        read.row.callback_accepted_at, read.row.wake_read_at));
+      if (input.includeTiming === true) Object.assign(event, { timing: callbackTiming(read.row) });
       if (diagnose) wakeDiagnostic("read_success");
       return { structuredContent: event, content: [{ type: "text", text: JSON.stringify(event) }] };
     }

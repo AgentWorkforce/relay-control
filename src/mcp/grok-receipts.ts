@@ -1,7 +1,6 @@
-import { timingFields, type CallbackTimes } from "../messaging/delivery-timing.js";
 import type { Database, SqlExecutor } from "../database.js";
 
-export type RoutineWakeReceipt = ReturnType<typeof timingFields> & {
+export type RoutineWakeReceipt = {
   state: "queued" | "wake_sent" | "backoff" | "failed" | "replied";
   wake_sent_at: string | null;
   replied_at: string | null;
@@ -10,7 +9,7 @@ export type RoutineWakeReceipt = ReturnType<typeof timingFields> & {
   hint: string;
 };
 
-type WakeRow = CallbackTimes & {
+type WakeRow = {
   event_id: string | null;
   notified_at: Date | string | null;
   wake_sent_at: Date | string | null;
@@ -38,12 +37,10 @@ export async function routineWakeStatus(executor: SqlExecutor, input: {
   workspaceId: string;
   messageId: string;
   recipientAgentIds: string[];
-  includeTiming?: boolean;
 }): Promise<RoutineWakeReceipt | null> {
   const recipientIds = [...new Set(input.recipientAgentIds)];
   if (!recipientIds.length) return null;
   const rows = (await executor.query<WakeRow>(`SELECT e.event_id,e.notified_at,e.wake_sent_at,e.wake_attempts,e.withheld_after_move_at,
-        e.callback_started_at,e.callback_accepted_at,
         COALESCE(e.answered_at,a.answered_at) AS answered_at,
         r.last_error,r.next_attempt_at
       FROM mcp_oauth_grants g JOIN grok_bot_routines r ON r.grant_id=g.id
@@ -70,10 +67,7 @@ export async function routineWakeStatus(executor: SqlExecutor, input: {
   const nextAttemptAt = state === "backoff"
     ? retrying.map(row => iso(row.next_attempt_at)).filter((value): value is string => value !== null).sort()[0] ?? null
     : null;
-  // Aggregated receipts cannot identify one attempt. Never disclose a recipient fetch.
-  const single = eligible.length === 1 ? eligible[0] : undefined;
   return {
-    ...timingFields(input.includeTiming, "webhook", single?.callback_started_at, single?.callback_accepted_at),
     state,
     wake_sent_at: wakeSentAt,
     replied_at: repliedAt,

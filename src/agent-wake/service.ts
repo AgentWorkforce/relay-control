@@ -39,7 +39,7 @@ export type AgentWakeActor = { userId: string; workspaceId: string; organization
 export type AgentWakeDeps = {
   database: Database;
   keyring: EncryptionKeyring;
-  relaycast: Pick<RelaycastClient, "subscriptionTiming" | "createSubscription" | "deleteSubscription" | "getAgent" | "getMessage">;
+  relaycast: Pick<RelaycastClient, "createSubscription" | "deleteSubscription" | "getAgent" | "getMessage">;
   /** Control's public origin (and base path); Relaycast delivers to the receiver under it. */
   publicBaseUrl: string;
   /** Origins a callback may be on. Empty: the feature is off. */
@@ -167,26 +167,12 @@ function subscriptionsFor(agent: string, agentId: string, channels: readonly str
   ];
 }
 
-export async function listAgentWakeWebhooks(deps: AgentWakeDeps, actor: AgentWakeActor, includeTiming = false) {
-  const relay = await requireAdmin(deps.database, actor);
+export async function listAgentWakeWebhooks(deps: AgentWakeDeps, actor: AgentWakeActor) {
+  await requireAdmin(deps.database, actor);
   const rows = (await deps.database.query<Row>(
     "SELECT * FROM agent_wake_webhooks WHERE workspace_id = $1 AND organization_id = $2 ORDER BY created_at, id",
     [actor.workspaceId, actor.organizationId])).rows;
-  // Bound admin reads to one page across the current realm. A workspace
-  // rebind must never send an old subscription ID with the new credential.
-  const current = (row: Row) => row.relaycast_workspace_id === relay.relaycastWorkspaceId;
-  const ids = includeTiming ? rows.filter(current).flatMap(row => row.relaycast_subscription_ids) : [];
-  const history = ids.length ? await deps.relaycast.subscriptionTiming(
-    decryptSecret(relay.key, deps.keyring), ids, AbortSignal.timeout(5_000),
-  ).catch(() => null) : [];
-  return { webhooks: rows.map(row => {
-    const subscriptions = current(row) ? row.relaycast_subscription_ids : [];
-    return { ...view(deps, row), ...(includeTiming && {
-      deliveries: (history ?? []).filter(item => subscriptions.includes(item.subscriptionId))
-        .map(({ eventId, timing }) => ({ eventId, timing })),
-      timingIncomplete: !subscriptions.length || history === null,
-    }) };
-  }) };
+  return { webhooks: rows.map(row => view(deps, row)) };
 }
 
 export async function createAgentWakeWebhook(deps: AgentWakeDeps, actor: AgentWakeActor, body: unknown) {

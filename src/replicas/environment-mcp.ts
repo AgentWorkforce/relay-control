@@ -1,4 +1,3 @@
-import { includeTiming } from "../messaging/delivery-timing.js";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -98,8 +97,8 @@ function buildServer(deps: ReplicasDeps, claims: ReplicaIdentityClaims): McpServ
   () => run(() => withIdentityBinding(deps, claims, (binding) => listRelayAgents(deps, binding))));
   server.registerTool("check_relay_inbox", {
     description: "Read Agent Relay messages sent to you. Pass delivery ids in acknowledge to mark earlier messages handled; unacknowledged messages are returned again.",
-    inputSchema: { includeTiming, acknowledge: z.array(z.string().min(1).max(256)).max(100).optional() }, annotations },
-  ({ acknowledge, includeTiming }) => run(() => withIdentityBinding(deps, claims, (binding) => checkRelayInbox(deps, binding, { acknowledge: acknowledge ?? [], includeTiming }))));
+    inputSchema: { acknowledge: z.array(z.string().min(1).max(256)).max(100).optional() }, annotations },
+  ({ acknowledge }) => run(() => withIdentityBinding(deps, claims, (binding) => checkRelayInbox(deps, binding, { acknowledge: acknowledge ?? [] }))));
   server.registerTool("send_relay_message", {
     description: "Send an Agent Relay message: a DM with to (name or address), or a reply with reply_to (a message id from your inbox). request_id makes a retried send one message.",
     inputSchema: {

@@ -22,7 +22,7 @@ type Message = {
 };
 /** Acknowledged rows are kept, owner-scoped, as Relaycast does; only unacknowledged ones are pending. */
 /** `agentId` is the recipient's immutable id at delivery time; a same-name replacement never sees it. */
-type Delivery = { fetchedAt?: string; id: string; agent: string; agentId?: string; message: Message; reason: string; acked: boolean };
+type Delivery = { id: string; agent: string; agentId?: string; message: Message; reason: string; acked: boolean };
 type Channel = { id: string; name: string; topic: string | null; members: Set<string>; archived: boolean };
 /** An outbound webhook subscription, with the workspace key that created it. */
 type Subscription = {
@@ -354,13 +354,9 @@ export function createRelaycastWorld(roster: unknown[]) {
       const cursor = Number(query.get("after_seq") ?? 0), limit = Number(query.get("limit") ?? 100);
       return ok(deliveries.map((row, index) => ({ row, seq: index + 1 }))
         .filter(({ row, seq }) => row.agent === caller.name && !row.acked && seq > cursor).slice(0, limit)
-        .map(({ row, seq }) => {
-          if (query.get("peek") !== "true") row.fetchedAt ??= new Date().toISOString();
-          return {
-            id: row.id, seq, conversation_id: row.message.conversation_id, reason: row.reason, channel_id: row.message.channel_id, message: row.message,
-            ...(query.get("include_timing") === "true" && { timing: { fetched_at: row.fetchedAt ?? null, accepted_at: null } }),
-          };
-        }));
+        .map(({ row, seq }) => ({
+          id: row.id, seq, conversation_id: row.message.conversation_id, reason: row.reason, channel_id: row.message.channel_id, message: row.message,
+        })));
     }
     if ((match = /^\/v1\/deliveries\/by-message\/([^/]+)$/.exec(path)) && method === "GET" && caller) {
       // Relaycast #543: only this token's own pending delivery of the message;

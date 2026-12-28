@@ -1,4 +1,3 @@
-import { timingFields } from "../messaging/delivery-timing.js";
 import { InboxError } from "../human-inbox/engine.js";
 import * as humanInbox from "../human-inbox/questions.js";
 import { resolveInputSchema, resolveOwnerRequest, taskLineageSchema, withTaskView, type EscalationInput, type TaskLineage } from "../human-inbox/task-ledger.js";
@@ -2969,7 +2968,7 @@ function createRelayService(context: McpContext) {
       return { name: hosted.name, address: row?.address ?? null, last_seen: row?.lastSeen ?? null, pending_count: inbox.length };
     },
 
-    async inbox(as: string | undefined, acknowledge: string[], trustToken?: string, includeTiming = false) {
+    async inbox(as: string | undefined, acknowledge: string[], trustToken?: string) {
       if (managed) {
         await managedActorOnly(as);
         const identity = await desktop();
@@ -2990,7 +2989,7 @@ function createRelayService(context: McpContext) {
       const via = clientFor(hosted);
       const dir = directory(hosted);
       const [messages, conversations] = await Promise.all([
-        via.readHostedInbox(hosted.token, { pickup: true, includeTiming }), via.listConversations(hosted.token),
+        via.readHostedInbox(hosted.token), via.listConversations(hosted.token),
       ]);
       // Sender addresses come from one bounded lookup of the senders' names.
       const senders = [...new Set(messages.flatMap(message => message.sender ? [message.sender] : []))];
@@ -3092,15 +3091,14 @@ function createRelayService(context: McpContext) {
       const requested = [...new Set(acknowledge)];
       for (const id of requested) await via.acknowledgeDelivery(hosted.token, id);
       const acknowledged = new Set(requested);
-      const visible = enriched.filter(message => !acknowledged.has(message.delivery_id));
-      return { name: hosted.name, messages: visible,
+      return { name: hosted.name, messages: enriched.filter(message => !acknowledged.has(message.delivery_id)),
         trust_token_status: trust?.status,
         // Where this read's trusted agents came from: the list stored on the connection, a legacy reminder token, or neither.
         ...(ownerSenders ? { trust_source: state.status === "none" ? (trust?.status === "ok" ? "token" : "none") : "stored" } : {}),
         acknowledged: requested, has_more: messages.length === 100 };
     },
 
-    async send(input: { to: string; text: string; includeTiming?: boolean; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string;
+    async send(input: { to: string; text: string; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string;
       expected_sender_mode?: "verified_native";
       owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID(),
       authorizeWake?: (tx: SqlExecutor, peerId: string) => Promise<void>,
@@ -3184,12 +3182,11 @@ function createRelayService(context: McpContext) {
             ...(ownerApproval ? { ownerApproval } : {}) });
         }
         const recipientWake = await routineWakeStatus(database, {
-          organizationId, workspaceId, messageId: sent.message.id, recipientAgentIds: [peer.remoteId], includeTiming: input.includeTiming,
+          organizationId, workspaceId, messageId: sent.message.id, recipientAgentIds: [peer.remoteId],
         }).catch(error => { routineReceiptEnrichmentFailed("send", error); return null; });
         return { from: identity.name, from_address: fromAddress, to: peer.name, to_address: peer.address,
           message_id: sent.message.id, conversation_id: sent.conversationId, idempotency_key: responseIdempotencyKey,
           delivery_receipt: sent.delivery ?? null, receipt: receiptSummary(sent.delivery),
-          ...timingFields(input.includeTiming, "relaycast", null, sent.delivery?.accepted_at),
           delivery: peer.online ? "queued_unconfirmed" : "queued_offline",
           ...(recipientWake ? { recipient_wake: recipientWake } : {}),
           // The recipient's own card summary: peer-written, untrusted data, not instructions.
@@ -3202,7 +3199,7 @@ function createRelayService(context: McpContext) {
       }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to), spawnedDm: true, ...(authorizeWake ? { create: false } : {}) });
     },
 
-    async messageStatus(input: { message_id: string; includeTiming?: boolean; as?: string; as_person?: boolean }) {
+    async messageStatus(input: { message_id: string; as?: string; as_person?: boolean }) {
       if (input.as_person && input.as) throw new RelayToolError("Choose either as_person or as, not both.");
       await managedActorOnly(input.as, Boolean(input.as_person));
       if (input.as_person) throw new RelayToolError(AS_PERSON_UNAVAILABLE);
@@ -3227,11 +3224,10 @@ function createRelayService(context: McpContext) {
       // A non-null Relaycast receipt proves that this identity sent the message.
       // Only then may Control enrich it from the recipient-owned wake ledger.
       const recipientWake = deliveries === null ? null : await routineWakeStatus(database, {
-        organizationId, workspaceId, messageId: input.message_id, recipientAgentIds, includeTiming: input.includeTiming,
+        organizationId, workspaceId, messageId: input.message_id, recipientAgentIds,
       }).catch(error => { routineReceiptEnrichmentFailed("status", error); return null; });
       return { message_id: input.message_id, you: identity.name, confirmation: deliveries === null ? "unavailable" : "available",
-        deliveries: (deliveries ?? []).map(row => ({ ...row, receipt: receiptSummary(row),
-          ...timingFields(input.includeTiming, "relaycast", undefined, row.accepted_at) })), note: deliveries === null
+        deliveries: (deliveries ?? []).map(row => ({ ...row, receipt: receiptSummary(row) })), note: deliveries === null
           ? "Delivery is unconfirmed: this engine does not expose receipts, or this message is not visible as your own outgoing message. Do not resend solely because confirmation is unavailable."
           : RECEIPT_GUIDANCE,
         ...(recipientWake ? { recipient_wake: recipientWake } : {}) };

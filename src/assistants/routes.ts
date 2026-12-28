@@ -1,4 +1,3 @@
-import { timingRequested } from "../messaging/delivery-timing.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
@@ -88,7 +87,7 @@ export function createAssistantRoutes(input: { hosted: HostedAssistants; browser
       if (apps[1] !== actor.workspaceId) throw new AssistantHostError(404, "not_found");
       if (apps[3]) {
         if (method !== "GET") throw new AssistantHostError(405, "method_not_allowed");
-        return { status: 200, body: await hosted.activity(actor, apps[2]!, timingRequested(request.url)) };
+        return { status: 200, body: await hosted.activity(actor, apps[2]!) };
       }
       if (!apps[2] && method === "GET") return { status: 200, body: await hosted.listApps(actor) };
       if (!apps[2] && method === "POST") return { status: 201, body: await hosted.createApp(actor, parseJson((await body())!)) };
