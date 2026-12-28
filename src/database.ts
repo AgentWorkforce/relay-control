@@ -19,8 +19,14 @@ export interface Database extends SqlExecutor {
 
 export class PostgresDatabase implements Database {
   readonly #pool: pg.Pool;
+  readonly #beforeBegin?: (connection: SqlExecutor) => Promise<void>;
 
-  constructor(databaseUrl: string | pg.Pool) {
+  constructor(databaseUrl: string | pg.Pool, options: {
+    /** Configure and verify this exact connection before BEGIN. Prepared
+     * connections are destroyed on release so session settings cannot leak. */
+    beforeBegin?: (connection: SqlExecutor) => Promise<void>;
+  } = {}) {
+    this.#beforeBegin = options.beforeBegin;
     this.#pool = typeof databaseUrl !== "string" ? databaseUrl : new pg.Pool({
       connectionString: databaseUrl,
       max: 10,
@@ -43,6 +49,18 @@ export class PostgresDatabase implements Database {
     signal?.throwIfAborted();
     const client = await this.#pool.connect();
     let destroyed = false;
+    let began = false;
+    // PostgreSQL transaction_timeout terminates the session, including while
+    // application code is between queries. A prepared migration connection
+    // must report that failure through its transaction, never an unhandled
+    // client 'error' event or a second ROLLBACK on a dead connection.
+    let connectionFailure: Error | undefined;
+    const rememberFailure = (error: Error) => { connectionFailure ??= error; };
+    if (this.#beforeBegin) client.on("error", rememberFailure);
+    const checkConnection = () => {
+      signal?.throwIfAborted();
+      if (connectionFailure) throw connectionFailure;
+    };
     const cancel = () => {
       destroyed = true;
       // Dispose of this checked-out connection to interrupt even a query
@@ -51,23 +69,26 @@ export class PostgresDatabase implements Database {
     };
     signal?.addEventListener("abort", cancel, { once: true });
     try {
-      signal?.throwIfAborted();
-      await client.query("BEGIN");
+      checkConnection();
       const executor: SqlExecutor = {
         query: async <R extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
-          signal?.throwIfAborted();
+          checkConnection();
           const result = params.length > 0
             ? await client.query(sql, params)
             : await client.query(sql);
           return { rows: result.rows as R[] };
         },
         exec: async (sql: string) => {
-          signal?.throwIfAborted();
+          checkConnection();
           await client.query(sql);
         },
       };
+      await this.#beforeBegin?.(executor);
+      checkConnection();
+      await client.query("BEGIN");
+      began = true;
       const result = await run(executor);
-      signal?.throwIfAborted();
+      checkConnection();
       await client.query("COMMIT");
       return result;
     } catch (error) {
@@ -75,7 +96,9 @@ export class PostgresDatabase implements Database {
       // A failed ROLLBACK (typically a dead connection) must not mask the
       // original error: callers classify COMMIT failures by it.
       try {
-        await client.query("ROLLBACK");
+        const fatal = this.#beforeBegin && typeof error === "object" && error !== null &&
+          (error as {severity?: string}).severity === "FATAL";
+        if ((!this.#beforeBegin || began) && !connectionFailure && !fatal) await client.query("ROLLBACK");
       } catch (rollbackError) {
         if (typeof error === "object" && error !== null) {
           try {
@@ -88,7 +111,11 @@ export class PostgresDatabase implements Database {
       throw error;
     } finally {
       signal?.removeEventListener("abort", cancel);
-      if (!destroyed) client.release();
+      if (!destroyed) {
+        if (this.#beforeBegin) client.release(true);
+        else client.release();
+      }
+      if (this.#beforeBegin) client.off("error", rememberFailure);
     }
   }
 
