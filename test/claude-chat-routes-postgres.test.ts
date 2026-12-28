@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { ClaudeChatRoutes } from "../src/messaging/claude-chat-routes.js";
+import { pruneChatSessions } from "../src/mcp/chatgpt-events/identities.js";
 import { lockUser } from "../src/tenancy.js";
 import { routesFixture } from "./claude-chat-routes.fixture.js";
 
@@ -96,4 +98,40 @@ test("PostgreSQL route authorization locks only its destination, not shared auth
       });
       await assert.rejects(f.database.transaction(tx=>tx.query("SELECT 1 FROM claude_chat_routes WHERE id=$1 FOR UPDATE NOWAIT",[route.id])),{code:"55P03"});
     }finally{release();await held;}
+  });
+
+
+test("PostgreSQL idle pruning skips an actual uncommitted native bind and preserves its committed route",
+  { skip: !postgresUrl ? "TEST_DATABASE_URL is not set" : false, timeout: 60_000 }, async t => {
+    const f = await routesFixture(t, postgresUrl);
+    await f.name("first", "claude-delivery-test");
+    await f.name("unlinked", "claude-delivery-test");
+    await f.database.query(`UPDATE mcp_chat_identities SET last_seen_at=$1,
+      created_at=CASE WHEN id=$2 THEN $3::timestamptz ELSE $3::timestamptz-interval '1 day' END`,
+      [new Date(f.clock().getTime()-31*86400000), f.native.identityId, f.clock()]);
+    let started!: () => void, release!: () => void;
+    const inserted = new Promise<void>(resolve => { started=resolve; });
+    const commit = new Promise<void>(resolve => { release=resolve; });
+    const routes = new ClaudeChatRoutes({ ...f.routes.options, database: {
+      query: f.database.query.bind(f.database), exec: f.database.exec.bind(f.database), close: async () => {},
+      transaction: run => f.database.transaction(async tx => {
+        const result = await run(tx); started(); await commit; return result;
+      }),
+    } });
+    const binding = routes.bind(f.owner, f.native);
+    void binding.catch(() => {});
+    let pruning: Promise<void> | undefined;
+    try {
+      await inserted;
+      pruning = f.database.transaction(async tx => {
+        await tx.exec("SET LOCAL statement_timeout='5s'");
+        await pruneChatSessions(tx, f.scope.grantId, f.scope.participantId, "no-current-session", f.clock());
+      });
+      await Promise.race([pruning, delay(3_000).then(() => { throw new Error("Cleanup waited for the native bind instead of skipping it"); })]);
+      assert.equal((await f.database.query("SELECT count(*)::int AS n FROM mcp_chat_identities")).rows[0]!.n, 2);
+      release(); const route = await binding;
+      assert.equal((await f.routes.list(f.owner))[0]!.id, route.id);
+      await f.database.transaction(tx => pruneChatSessions(tx, f.scope.grantId, f.scope.participantId, "no-current-session", f.clock()));
+      assert.equal((await f.routes.list(f.owner))[0]!.id, route.id);
+    } finally { release(); await Promise.allSettled([binding, pruning]); }
   });

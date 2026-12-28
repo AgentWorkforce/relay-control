@@ -70,10 +70,16 @@ export async function providerChatIdentity(tx: SqlExecutor, grant: string, relay
 
 export async function pruneChatSessions(tx: SqlExecutor, grant: string, participant: string, sessionHash: string, now: Date,
   wakeOnlyIds: readonly string[] = []) {
+  // Do not wait on an in-flight bind and then use its older snapshot to
+  // remove the newly linked identity. Skip it, then check routes in a fresh
+  // statement snapshot while holding the other identity rows stable.
+  const locked = await tx.query<{ id: string }>(`SELECT id FROM mcp_chat_identities
+    WHERE grant_id=$1 AND participant_id=$2 FOR UPDATE SKIP LOCKED`, [grant, participant]);
+  if (!locked.rows.length) return;
   await tx.query(`WITH candidates AS (
     SELECT i.id, i.last_seen_at, row_number() OVER (ORDER BY i.last_seen_at DESC, i.id DESC) AS rank
     FROM mcp_chat_identities i
-    WHERE i.grant_id = $1 AND i.participant_id = $2 AND i.session_hash <> $3
+    WHERE i.grant_id = $1 AND i.participant_id = $2 AND i.session_hash <> $3 AND i.id=ANY($9::uuid[])
       AND i.last_seen_at < $4
       -- Explicit wake-only identities have no subscription of their own.
       -- Exclude them before both the age and idle-count eviction rules.
@@ -87,5 +93,5 @@ export async function pruneChatSessions(tx: SqlExecutor, grant: string, particip
   )
   DELETE FROM mcp_chat_identities WHERE id IN (
     SELECT id FROM candidates WHERE rank > $5 OR last_seen_at < $6)`,
-  [grant, participant, sessionHash, new Date(now.getTime() - 60 * 60_000), MAX_IDLE_SESSIONS_PER_NAME - 1, new Date(now.getTime() - 30 * DAY_MS), now, wakeOnlyIds]);
+  [grant, participant, sessionHash, new Date(now.getTime() - 60 * 60_000), MAX_IDLE_SESSIONS_PER_NAME - 1, new Date(now.getTime() - 30 * DAY_MS), now, wakeOnlyIds, locked.rows.map(row => row.id)]);
 }
