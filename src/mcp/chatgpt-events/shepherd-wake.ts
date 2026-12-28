@@ -145,6 +145,7 @@ export async function issueWake(
 type Row = ChatIdentity & {
   wake_event_id: string;
   claimed_session: string | null;
+  reply_reminder: boolean;
   expires_at: Date;
   token_hash: string;
   event_id: string;
@@ -179,6 +180,9 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
   const pairedSend = named?.kind === "primary" && !claim && !op.triage;
   const rows = await tx.query<Row>(
     `SELECT ${wakeEventId} AS wake_event_id,c.session_hash AS claimed_session,c.expires_at,c.token_hash,c.event_id,c.subscription_id,c.audience_hash,
+      (c.recovery_attempted_at > e.wake_read_at AND EXISTS (
+        SELECT 1 FROM shepherd_reply_watch w WHERE w.event_id=c.event_id AND w.subscription_id=c.subscription_id
+      )) IS TRUE AS reply_reminder,
       s.destination_ciphertext,e.payload,pos.seq,i.id,i.session_hash,i.participant_id,
       p.agent_name,p.agent_remote_id,p.relaycast_workspace_id
     FROM shepherd_wake_claims c
@@ -339,7 +343,10 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
   }
   const command = subject && event.name === "relay.message" && row.audience_hash === current &&
     wakeEvidenceEnabled(binding) ? evidenceCommand(event.data.text) : undefined;
-  return { binding, row, event, firstRead, subject, command, includedStatusBrief };
+  const remindedStatus = claim && !firstRead && !completed && row.reply_reminder && binding.stagingReplyReminder &&
+    subject && row.audience_hash === current && wakeEvidenceEnabled(binding) &&
+    (command !== undefined || (binding.wakeStatusBrief && event.name === "relay.message" && event.data.text === "shepherd status"));
+  return { binding, row, event, firstRead, subject, command, includedStatusBrief, remindedStatus };
 }
 
 const reply = z.strictObject({
@@ -457,7 +464,10 @@ export async function wakeTool(
       // arguments. Give the model the exact session-bound route in one read.
       const direct = read.event.name === "relay.message" && read.event.data.threadId == null &&
         !read.event.data.identityCheck && !read.event.data.shepherdWake && !("draftRequestId" in read.event);
-      const receiptOnly = direct && (githubEvidence !== undefined || read.includedStatusBrief);
+      // Unread recovery shares the retry slot but precedes the first read.
+      // Only a watched, already-read DM can restore the reminder instruction.
+      // Keep private evidence first-read-only, even on the original session.
+      const receiptOnly = direct && (githubEvidence !== undefined || read.includedStatusBrief || read.remindedStatus);
       const event = read.event.trustedSender && read.event.replyMode === "answer"
         ? { ...read.event,
             ...(githubEvidence ? { githubEvidence } : {}),

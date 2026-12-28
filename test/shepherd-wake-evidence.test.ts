@@ -221,3 +221,50 @@ test("private status requests describe a safe acknowledgment only on the verifie
   delete f.b.stagingWakeEvidence;
   assert.doesNotMatch((await f.read("shepherd run 123")).event.nextSteps, hint);
 });
+
+test("a watched status reminder retains receipt-only guidance without replaying evidence or granting a second reply", async t => {
+  const f = await pilot(t);
+  Object.assign(f.b, { wakeLedgerCounts: true, wakeStatusBrief: true, stagingReplyReminder: true });
+  for (const text of ["shepherd status", "shepherd pr status", "shepherd run 123", "shepherd status please"]) {
+    const { alias, event } = await f.read(text);
+    const calls = f.calls.length;
+    f.advance(45_001);
+    await f.worker.recoverUnreadWakes(false);
+    assert.equal(f.callbacks.at(-1)?.eventId, alias);
+    await f.deny("other", "get_event", { eventId: alias });
+    const resumed = await f.get(alias, "pool");
+    assert.deepEqual(resumed.replyRoute, event.replyRoute);
+    assert.equal(resumed.statusBrief, undefined);
+    assert.equal(resumed.ledgerSummary, undefined);
+    assert.equal(resumed.githubEvidence, undefined);
+    assert.equal(f.calls.length, calls);
+    if (text === "shepherd status please") {
+      assert.doesNotMatch(resumed.nextSteps, /acknowledge receipt only/);
+    } else {
+      assert.match(resumed.nextSteps, /acknowledge receipt only/);
+      assert.doesNotMatch(resumed.nextSteps, /say what is unknown/);
+    }
+    const args = { ...resumed.replyRoute, text: "ack" };
+    await f.tool("send_relay_message", args, "pool");
+    await f.deny("pool", "send_relay_message", args);
+  }
+});
+
+test("an unread recovery is not a status reminder and disabling reminders removes the hint", async t => {
+  const f = await pilot(t, true);
+  Object.assign(f.b, { wakeLedgerCounts: true, wakeStatusBrief: true, stagingReplyReminder: true });
+  const { alias } = await f.deliver("shepherd status");
+  f.advance(61_000);
+  await f.worker.recoverUnreadWakes(false);
+  assert.equal(f.callbacks.length, 2);
+  f.advance(1);
+  assert.match((await f.get(alias, "pool")).nextSteps, /acknowledge receipt only/);
+  assert.doesNotMatch((await f.get(alias, "pool")).nextSteps, /acknowledge receipt only/);
+
+  const watched = await f.read("shepherd status");
+  f.advance(46_000);
+  await f.worker.recoverUnreadWakes(false);
+  assert.match((await f.get(watched.alias, "pool")).nextSteps, /acknowledge receipt only/);
+  delete f.b.stagingReplyReminder;
+  assert.doesNotMatch((await f.get(watched.alias, "pool")).nextSteps, /acknowledge receipt only/);
+});
