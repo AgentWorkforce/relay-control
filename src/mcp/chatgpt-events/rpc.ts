@@ -1,4 +1,5 @@
 import { registerInboxApp } from "../inbox-app.js";
+import { registerArtifactApp } from "../artifact-app.js";
 import { registerSharedSessionReads } from "../shared-session-reads.js";
 import { MCP_HISTORY_SCOPE } from "../oauth/protocol.js";
 import { wakeDiagnostic } from "./wake-diagnostic.js";
@@ -318,7 +319,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     if (oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) {
       // Resolving a named chat is mandatory for messaging. Read failures
       // propagate so the request cannot silently act as the default agent.
-      const messaging = method === "tools/call" && !["use_relay_identity", "list_relay_identities", "release_relay_identity", "get_event", "get_recent_events", "relay_events_status", "answer_reply_question"].includes(tool);
+      const messaging = method === "tools/call" && !["use_relay_identity", "list_relay_identities", "release_relay_identity", "get_event", "get_recent_events", "relay_events_status", "answer_reply_question", "open_artifact"].includes(tool);
       if (messaging) oauth.requireRelayScope = true;
       if (messaging && session) {
         const identity = await service.resolveSession(oauth, session, relay);
@@ -373,6 +374,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         readConversation: async (peer: string, agent: string, limit: number) => relayService(context).read({ agent: peer, as: agent, limit }),
       } : {}),
     }, { viewMayProvision: true, conversationMayProvision: true });
+    registerArtifactApp(sdk);
     const identityName = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
     const identityError = (message: string) => ({ isError: true, content: [{ type: "text" as const, text: message }] });
     sdk.registerTool("use_relay_identity", {

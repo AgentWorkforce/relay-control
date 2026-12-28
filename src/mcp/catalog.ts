@@ -75,7 +75,9 @@ export const SHARED_SESSION_READ_TOOLS = [...SHARED_SESSION_APP_TOOLS, "list_ses
 export const SESSION_SHARE_TOOLS = ["create_share", "list_shares", "revoke_share", "open_share"] as const;
 /** Read-only proxies for the read API's /v1/relayfacts routes (relayfacts.ts). */
 export const RELAYFACTS_TOOLS = ["relayfacts_list", "relayfacts_get"] as const;
-const SCREEN_TOOLS = ["show_ui", "show_ui_guide"] as const;
+const SCREEN_TOOLS = ["show_ui", "show_ui_guide", "open_artifact"] as const;
+// Artifact review is stateless; this server has no live canvas store.
+const SELFHOST_SCREEN_TOOLS = ["open_artifact"] as const;
 const EVENT_TOOLS = ["get_event", "get_recent_events", "relay_events_status", "answer_reply_question",
   "use_relay_identity", "list_relay_identities", "release_relay_identity"] as const;
 const INBOX_APP_TOOLS = ["relay_inbox", "relay_inbox_tab", "relay_inbox_refresh", "relay_inbox_conversation"] as const;
@@ -135,7 +137,7 @@ export const TOOL_GROUPS: Readonly<Record<ToolGroupId, GroupDefinition>> = {
   agent_rules: { title: "Agent Relay operating rules", tools: AGENT_RULES_TOOLS },
   slashy_inbox: { title: "Slashy inbox reminder", tools: SLASHY_INBOX_TOOLS },
   relay_inbox_app: { title: "Relay inbox app", tools: INBOX_APP_TOOLS, relayEventsOnly: true },
-  screens: { title: "Live screens (show_ui)", tools: SCREEN_TOOLS },
+  screens: { title: "Live screens and artifact review", tools: SCREEN_TOOLS },
   events_settings: { title: "Event handling settings", tools: EVENTS_SETTINGS_TOOLS, relayEventsOnly: true },
   session_access: { title: "Session access management", tools: SESSION_ACCESS_TOOLS },
   device_approval: { title: "Agent Relay device sign-in approval (Claude Code on the web)", tools: DEVICE_APPROVAL_TOOLS },
@@ -192,8 +194,9 @@ export function planToolGroups(options: { providerManagement?: boolean; amp?: bo
   // handler's disabled refusal rather than an unknown-tool error.
   if (options.deviceApproval) groups.push("device_approval");
   if (options.ownerInboxReview) groups.push("owner_inbox_review");
-  groups.push("capability_discovery");
-  return groups.map(group => ({ group, tools: group === "relay_messaging" ? enabledRelayTools(options.claudeChat ? [...TOOL_GROUPS[group].tools, ...CLAUDE_CHAT_IDENTITY_TOOLS] : TOOL_GROUPS[group].tools) : TOOL_GROUPS[group].tools }));
+  groups.push("screens", "capability_discovery");
+  return groups.map(group => ({ group, tools: group === "relay_messaging" ? enabledRelayTools(options.claudeChat ? [...TOOL_GROUPS[group].tools, ...CLAUDE_CHAT_IDENTITY_TOOLS] : TOOL_GROUPS[group].tools)
+    : group === "screens" ? SELFHOST_SCREEN_TOOLS : TOOL_GROUPS[group].tools }));
 }
 
 export type ToolPlanRegistrars = { [G in ToolGroupId]?: (entry: ToolPlanEntry) => void };
