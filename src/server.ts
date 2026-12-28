@@ -65,6 +65,8 @@ import {
 } from "./analytics/lifecycle.js";
 import { createDelegationRetention } from "./delegation/retention.js";
 import { createApprovalDecisionNotifier } from "./delegation/approval-decision-notice.js";
+import { createTaskLoop, taskLoopConfig } from "./mcp/relay-task-loop.js";
+import { RELAY_TASKS_SENDER, sendAsSystemSender } from "./messaging/support-identity.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { sessionAccessConfigured } from "./sessions/access.js";
 import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
@@ -270,6 +272,31 @@ const approvalDecisionNotifier = createApprovalDecisionNotifier({
   internalSecret: identityConfig.relaycastInternalSecret,
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
+// Relay task loop closure (docs/relay-tasks.md): stall nudges, escalation, the task-event
+// outbox consumer and background PR/CI sync. Off unless RELAY_TASK_LOOP_ENABLED=true.
+const taskLoopSettings = taskLoopConfig(process.env);
+const taskLoopRelaycast = createRelaycastClient({ internalOrigin: config.relaycastUrl });
+const taskLoop = features.launch && taskLoopSettings.enabled ? createTaskLoop({
+  database: store.database,
+  config: taskLoopSettings.config,
+  binding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
+  // Called only from sweeps, after `inbox` below is constructed.
+  inbox: { cancel: (owner, id, actor) => inbox.cancel(owner, id, actor) },
+  send: (workspace, input, authorized) => sendAsSystemSender({ database: store.database, relaycast: taskLoopRelaycast,
+    gateOnly: Boolean(config.relaygatePublicUrl) }, workspace, RELAY_TASKS_SENDER, input, authorized),
+  github: {
+    fetchImpl: globalThis.fetch,
+    // The workspace's GitHub connection when it has one; otherwise the public API (public repositories only).
+    token: async (workspaceId: string) => {
+      try {
+        return (await admin.connections.runtimeToken({ workspaceId, provider: "github",
+          actor: { kind: "service", subject: "relay-task-pr-state" } })).accessToken;
+      } catch {
+        return null;
+      }
+    },
+  },
+}) : null;
 const providerCleanupAbort=new AbortController();
 let directoryRenewalTimer: ReturnType<typeof setInterval> | null = null;
 let connectExpiryTimer: ReturnType<typeof setInterval> | null = null;
@@ -397,6 +424,7 @@ async function start(): Promise<void> {
   eventsShimSweeper?.start();
   delegationRetention.start();
   approvalDecisionNotifier.start();
+  taskLoop?.start();
   if(mcpOAuthActive(config)) {
     console.log("[selfhost-api] hosted MCP OAuth active", mcpOAuthActiveNotice());
     mcpOAuthTeardown.start();
@@ -590,6 +618,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await eventsShimSweeper?.stop();
   delegationRetention.stop();
   await approvalDecisionNotifier.stop();
+  await taskLoop?.stop();
   await mcpOAuthTeardown.stop();
   await launchRetirement.stop();
   await grokRoutines.stop();

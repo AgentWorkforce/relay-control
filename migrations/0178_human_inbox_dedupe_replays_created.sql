@@ -2,6 +2,11 @@
 -- selects the oldest replays across every owner under a 1s statement timeout.
 -- Twin of Cloud's human_inbox_dedupe_replays_created index (cloud#7172).
 --
--- Additive (expand): one index on the table 0172 created, which holds only
--- replays recorded since then. No table, column, constraint or row changes.
+-- Additive (expand): one index on the table 0172 created. No table, column,
+-- constraint or row changes. Locking: migrate() runs every pending file in one
+-- transaction, so CONCURRENTLY is unavailable. 0172 is applied nowhere yet, so
+-- on every upgrade 0172 and this file run in that same transaction and the
+-- index is built on a table that is empty and invisible to other sessions;
+-- nothing waits on its SHARE lock. Were 0172 ever applied alone first, the
+-- table holds at most 30 days of replay receipts (pruneDedupeReplays).
 CREATE INDEX human_inbox_dedupe_replays_created ON human_inbox_dedupe_replays (created_at);
