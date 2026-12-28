@@ -6,12 +6,14 @@ import { migrate } from "../src/migrations.js";
 import { runShepherdEvidence } from "../src/shepherd/evidence.js";
 import { PGliteDatabase } from "./support/harness.js";
 
-test("Events cannot opt into history even with explicit relay:history", () => {
+test("Events history requires explicit consent and is never added to baseline access", () => {
   const events = "/api/v1/mcp/relay-events", sessions = "/api/v1/mcp/shared-sessions";
   const auth = createMcpOAuthProtocol({ publicOrigin: "https://example.test", enabledResources: [events, sessions] });
-  assert.deepEqual(auth.grantedScopesFor(events, "relay:mcp relay:history"), ["relay:mcp"]);
+  assert.deepEqual(auth.grantedScopesFor(events, "relay:mcp relay:history"), ["relay:mcp", "relay:history"]);
   assert.deepEqual(auth.grantedScopesFor(sessions, "relay:mcp relay:history"), ["relay:mcp", "relay:history"]);
   assert.deepEqual(auth.grantedScopesFor(sessions, undefined), ["relay:mcp"]);
+  assert.deepEqual(auth.grantedScopesFor(events, undefined), ["relay:events", "relay:mcp"]);
+  assert.throws(() => auth.grantedScopesFor(events, "relay:history"), /invalid_scope/);
 });
 
 test("assigned task evidence excludes sessions, unreceipted reports, approvals and hidden field search", async t => {

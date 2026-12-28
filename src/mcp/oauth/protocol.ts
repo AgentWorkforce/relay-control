@@ -36,7 +36,7 @@ type McpOAuthResource = { name: string; scopes: readonly McpOAuthScope[]; public
 const MCP_OAUTH_RESOURCES: Readonly<Record<McpOAuthResourcePath, McpOAuthResource>> = {
   "/mcp": { name: "Agent Relay", scopes: [MCP_RELAY_SCOPE, MCP_AGENTS_SCOPE], publicPath: "/mcp" },
   "/api/v1/mcp/shared-sessions": { name: "Agent Relay Sessions", scopes: [MCP_RELAY_SCOPE, MCP_AGENTS_SCOPE, MCP_HISTORY_SCOPE] },
-  "/api/v1/mcp/relay-events": { name: "Agent Relay events", scopes: [MCP_EVENTS_SCOPE, MCP_RELAY_SCOPE, MCP_AGENTS_SCOPE] },
+  "/api/v1/mcp/relay-events": { name: "Agent Relay events", scopes: [MCP_EVENTS_SCOPE, MCP_RELAY_SCOPE, MCP_AGENTS_SCOPE, MCP_HISTORY_SCOPE] },
 };
 export const APP_BASE_PATH = "/cloud";
 const toAppPath = (path: string) => `${APP_BASE_PATH}${path}`;
