@@ -389,3 +389,41 @@ test("when a stalled task recovers, its pending card is retired, and the next st
   assert.equal(all.length, 2);
   assert.equal((await card(all[1]!.id)).cancelled_at, null);
 });
+
+test("a stall restores the reconcile state it replaced, and never overwrites one an editor set since", async t => {
+  const { f, loop, task, touch, read } = await setup(t);
+  for (const prior of ["on_track", "due_soon", "overdue"]) {
+    const id = await task({ reconcile_state: prior, owner_agent_name: `worker-${prior}` });
+    await loop.sweep();
+    assert.equal((await read(id)).reconcile_state, "stalled");
+    f.advance(MINUTE);
+    await touch(id);
+    await loop.sweep();
+    assert.equal((await read(id)).reconcile_state, prior, `recovery puts back ${prior}`);
+  }
+  const edited = await task({ reconcile_state: "on_track", owner_agent_name: "worker-edited" });
+  await loop.sweep();
+  f.advance(MINUTE);
+  await f.db.query("UPDATE relay_tasks SET reconcile_state='blocked_on_decision', last_update_at=$2, revision=revision+1 WHERE id=$1",
+    [edited, f.clock()]);
+  await loop.sweep();
+  assert.equal((await read(edited)).reconcile_state, "blocked_on_decision");
+});
+
+test("another filer's open stalled_task card is never adopted, retired or read as the loop's own", async t => {
+  const { f, loop, task, touch, state, cards, card } = await setup(t);
+  const id = await task({ owner_kind: null, owner_agent_name: null, owner_agent_id: null, owner_relay_address: null });
+  await f.grant("lead", "orchestrator", null);
+  const foreign = await f.file("lead", { escalation_kind: "stalled_task", question: "Is this task stuck?", severity: "urgent",
+    idempotency_key: "lead-1", task: { task_id: id } }) as { request_id: string };
+  await loop.sweep();
+  assert.equal((await cards()).length, 1, "the loop's filing deduplicated onto the orchestrator's open card");
+  assert.equal((await state(id))!.escalation_request_id, null);
+  assert.equal((await f.db.query<{ outcome: string }>(
+    "SELECT outcome FROM relay_task_loop_actions WHERE kind='escalation'")).rows[0]!.outcome, "held_by_other");
+  f.advance(MINUTE);
+  await touch(id);
+  await loop.sweep();
+  assert.equal((await card(foreign.request_id)).cancelled_at, null, "recovery never cancels someone else's card");
+  assert.equal((await f.db.query("SELECT 1 FROM relay_task_loop_actions WHERE kind='retire_card'")).rows.length, 0);
+});

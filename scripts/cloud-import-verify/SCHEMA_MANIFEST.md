@@ -421,7 +421,7 @@ hashes are unchanged. The new tables start empty and grant no sender authority.
 0177 adds Relay task loop closure (docs/relay-tasks.md, "Loop closure"): the
 `relay_task_loop_state`, `relay_task_loop_actions` and
 `relay_task_outbox_cursors` tables. The disposable PostgreSQL 15 harness adds
-45 catalogue objects (three tables, 26 columns, ten constraints and six
+47 catalogue objects (three tables, 28 columns, ten constraints and six
 indexes). All 4,251 prior definitions and 167 migration hashes are unchanged.
 The migration is additive; the new tables start empty and nothing is built on
 an existing table.

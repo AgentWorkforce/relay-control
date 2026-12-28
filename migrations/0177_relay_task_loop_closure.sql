@@ -14,6 +14,10 @@ CREATE TABLE relay_task_loop_state (
   -- activity starts a new epoch, which resets nudges and escalation.
   epoch_at timestamptz NOT NULL,
   stalled_at timestamptz,
+  -- Whether this stall's mark set relay_tasks.reconcile_state to 'stalled',
+  -- and the value it replaced, restored when the task recovers.
+  marked_stalled boolean NOT NULL DEFAULT false,
+  prior_reconcile_state text,
   nudge_count integer NOT NULL DEFAULT 0,
   last_nudged_at timestamptz,
   next_action_at timestamptz,

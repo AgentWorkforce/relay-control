@@ -144,6 +144,7 @@ type Candidate = {
   session_id: string | null; session_source: string | null;
   has_state: boolean; epoch_at: Date | string | null; stalled_at: Date | string | null; nudge_count: number | null;
   next_action_at: Date | string | null; escalated_at: Date | string | null; escalation_request_id?: string | null;
+  marked_stalled?: boolean; prior_reconcile_state?: string | null;
 };
 
 const hash = (...parts: string[]) => createHash("sha256").update(parts.join(":")).digest("hex");
@@ -402,7 +403,7 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     await ensureState(tx, candidate.id, candidate.workspace_id, candidate.last_activity, at);
     const [task] = (await tx.query<Candidate & { watched: boolean }>(`SELECT t.id::text AS id, ${LAST_ACTIVITY} AS last_activity,
         ${WATCHED} AS watched, t.reconcile_state, st.epoch_at, st.stalled_at, st.nudge_count, st.next_action_at, st.escalated_at
-        , st.escalation_request_id
+        , st.escalation_request_id, st.marked_stalled, st.prior_reconcile_state
       FROM relay_tasks t JOIN relay_task_loop_state st ON st.task_id=t.id
         LEFT JOIN relay_spawns s ON s.id=t.spawn_id AND s.workspace_id=t.workspace_id
       WHERE t.id=$1 FOR UPDATE OF st`, [candidate.id])).rows;
@@ -410,12 +411,15 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     const lastActivity = ms(task.last_activity)!;
     const stalled = task.stalled_at !== null;
     if (stalled && lastActivity > ms(task.epoch_at)!) {
-      // Activity resumed: a new epoch. Clear only the stalled flag the loop itself set.
-      await tx.query(`UPDATE relay_task_loop_state SET epoch_at=$2, stalled_at=NULL, nudge_count=0, last_nudged_at=NULL,
-          next_action_at=NULL, escalated_at=NULL, escalation_request_id=NULL, updated_at=$3 WHERE task_id=$1`,
-      [task.id, task.last_activity, at]);
-      await tx.query(`UPDATE relay_tasks SET reconcile_state=NULL, revision=revision+1, updated_at=$2
-        WHERE id=$1 AND reconcile_state='stalled'`, [task.id, at]);
+      // Activity resumed: a new epoch. Restore the reconcile state the loop's own mark replaced, and only while
+      // the task still reads 'stalled': an editor who set reconcile_state since then owns it.
+      await tx.query(`UPDATE relay_task_loop_state SET epoch_at=$2, stalled_at=NULL, marked_stalled=false, prior_reconcile_state=NULL,
+          nudge_count=0, last_nudged_at=NULL, next_action_at=NULL, escalated_at=NULL, escalation_request_id=NULL, updated_at=$3
+        WHERE task_id=$1`, [task.id, task.last_activity, at]);
+      if (task.marked_stalled) {
+        await tx.query(`UPDATE relay_tasks SET reconcile_state=$3, revision=revision+1, updated_at=$2
+          WHERE id=$1 AND reconcile_state='stalled'`, [task.id, at, task.prior_reconcile_state ?? null]);
+      }
       // The ended stall's card is stale: retire it, so the next stall's card is never deduplicated onto it.
       if (task.escalation_request_id) {
         await plan(tx, { id: taskLoopActionId(task.id, "retire", task.escalation_request_id), task_id: task.id,
@@ -434,10 +438,12 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     if (!stalled) {
       if (lastActivity > at.getTime() - config.quietMs) return null;
       if (!budget.take(candidate.workspace_id)) return null;
-      await tx.query(`UPDATE relay_task_loop_state SET epoch_at=$2, stalled_at=$3, nudge_count=0, next_action_at=$3, updated_at=$3
-        WHERE task_id=$1`, [task.id, task.last_activity, at]);
-      await tx.query(`UPDATE relay_tasks SET reconcile_state='stalled', revision=revision+1, updated_at=$2
-        WHERE id=$1 AND reconcile_state IS DISTINCT FROM 'stalled'`, [task.id, at]);
+      // Mark only over the value just read (compare-and-set), and remember it so recovery can put it back.
+      const before = task.reconcile_state ?? null;
+      const marked = before !== "stalled" && (await tx.query(`UPDATE relay_tasks SET reconcile_state='stalled', revision=revision+1,
+          updated_at=$2 WHERE id=$1 AND reconcile_state IS NOT DISTINCT FROM $3 RETURNING id`, [task.id, at, before])).rows.length > 0;
+      await tx.query(`UPDATE relay_task_loop_state SET epoch_at=$2, stalled_at=$3, marked_stalled=$4, prior_reconcile_state=$5,
+          nudge_count=0, next_action_at=$3, updated_at=$3 WHERE task_id=$1`, [task.id, task.last_activity, at, marked, marked ? before : null]);
       const next = await act(tx, { ...task0, epoch_at: task.last_activity, nudge_count: 0, escalated_at: null }, at);
       return next === "escalations" ? "escalations" : next === "nudges" ? "nudges" : "stalled";
     }
@@ -563,6 +569,11 @@ export function createTaskLoop(deps: TaskLoopDeps) {
             expires_in_minutes: config.escalationExpiresMinutes }, now,
           { task: action.detail.lineage!, escalation: { kind: "stalled_task", filedByAgentId: TASK_LOOP_FILER.agentId,
             filedByName: TASK_LOOP_FILER.name } });
+        // A dedupe hit can return another filer's open stalled_task card for this task (an orchestrator's own
+        // escalation). The owner already has that card: never adopt it as the loop's own, retire it, or read its answer.
+        const [holder] = (await deps.database.query<{ requester_agent_id: string }>(
+          "SELECT requester_agent_id FROM human_inbox_questions WHERE id=$1", [card.request_id])).rows;
+        if (holder?.requester_agent_id !== TASK_LOOP_FILER.agentId) { await settle(action.id, "held_by_other", false, at); return null; }
         await deps.database.query(`UPDATE relay_task_loop_state SET escalation_request_id=$2, updated_at=$3 WHERE task_id=$1`,
           [action.task_id, card.request_id, at]);
         await settle(action.id, "filed", true, at);

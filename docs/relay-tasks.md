@@ -164,9 +164,11 @@ phase fails alone. Defaults, with their environment overrides:
   full quiet period) and activity the loop itself observed (a background pull
   request or CI change, or a task-linked owner inbox outcome). After the quiet period the task is
   marked `reconcile_state: "stalled"` (a new `revision`; `last_update_at` is
-  unchanged) and a stall epoch starts. Any later activity ends the epoch:
-  the loop clears `stalled` (only if it is still `stalled`) and resets its
-  nudges and escalation.
+  unchanged), over the value it read and only if that value is unchanged, and
+  a stall epoch starts. Any later activity ends the epoch: the loop restores
+  the reconcile state its mark replaced (`on_track`, `due_soon`, ... or null),
+  only while the task still reads `stalled`, so a value an editor set since is
+  kept; and it resets its nudges and escalation.
 - **Nudges.** An agent-owned task's agent gets a DM from the workspace's
   `agent-relay-tasks` system sender (registered and owned by Control, like the
   support sender) at the stall and after each backoff, at most the cap per
@@ -182,7 +184,10 @@ phase fails alone. Defaults, with their environment overrides:
   `Why:` (last activity and the reason); the task's originating session is its
   display-only `source`. Escalations never go to `#owner-decisions`. When the
   task recovers, the loop cancels its still-pending card as its filer, so the
-  next stall files a fresh card instead of deduplicating onto a stale one. All
+  next stall files a fresh card instead of deduplicating onto a stale one.
+  If another filer (an orchestrator's own `stalled_task` escalation) already
+  holds the task's open card, the owner has it: the loop never adopts, retires
+  or reads that card as its own. All
   loop cards share one requester, so the inbox's 20 pending cards per requester
   caps them per owner; a card refused for a full inbox waits, without spending
   attempts, until there is room.
