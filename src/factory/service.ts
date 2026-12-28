@@ -1,3 +1,4 @@
+import { timingFields } from "../messaging/delivery-timing.js";
 /**
  * Factory control operations (design §6): connect, discover, bind, unbind,
  * disconnect, member purge and workspace cleanup. Provider and Relaycast I/O
@@ -697,13 +698,14 @@ export function createFactoryService(deps: FactoryServiceDeps) {
       log({ event: "factory.unbind", bindingHash: bindingHash(bindingId), outcome: "retired" });
     },
 
-    async delivery(access: FactoryAccess, bindingId: string, messageId: string) {
+    async delivery(access: FactoryAccess, bindingId: string, messageId: string, includeTiming = false) {
       const row = await ownBinding(access, bindingId);
       if (!/^[A-Za-z0-9_-]{1,128}$/.test(messageId)) throw FACTORY_ERRORS.deliveryNotFound();
       const delivery = await findDelivery(database, row.id, messageId);
       if (!delivery) throw FACTORY_ERRORS.deliveryNotFound();
       // Read-only: an unknown send stays unknown (no provider reconciliation in v1).
-      return { state: delivery.state, ...(delivery.code ? { code: delivery.code } : {}) };
+      return { state: delivery.state, ...timingFields(includeTiming, "factory", delivery.dispatch_started_at, delivery.dispatch_accepted_at),
+        ...(delivery.code ? { code: delivery.code } : {}) };
     },
 
     /** Records a dormant history intent. 202 means accepted, never completed. */

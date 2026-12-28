@@ -1,3 +1,4 @@
+import { recordFetch, timingFields, type FetchRow } from "../messaging/delivery-timing.js";
 import { randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { hashSecret, opaqueToken, secureEqual } from "../crypto.js";
@@ -778,12 +779,12 @@ export class ConnectStore {
     return { connect_id: roomId, guest_seat: "closed" as const, replay: committed.replay };
   }
 
-  async inbox(roomId: string, proof: SeatProof, acknowledge: string[] = [], address?: string) {
+  async inbox(roomId: string, proof: SeatProof, acknowledge: string[] = [], address?: string, includeTiming = false) {
     return this.admitted(roomId, proof, "inbox",
-      () => this.inboxUnchecked(roomId, proof, acknowledge), address);
+      () => this.inboxUnchecked(roomId, proof, acknowledge, includeTiming), address);
   }
 
-  private async inboxUnchecked(roomId: string, proof: SeatProof, acknowledge: string[] = []) {
+  private async inboxUnchecked(roomId: string, proof: SeatProof, acknowledge: string[], includeTiming: boolean) {
     if (acknowledge.length > 100 || acknowledge.some(id => !/^[0-9a-f-]{36}$/.test(id))) throw new ConnectError("connect_invalid_request", 400);
     return this.roomTransaction(async tx => {
       const room = await roomFor(tx, roomId, true); active(room, this.now());
@@ -797,26 +798,29 @@ export class ConnectStore {
       if (acknowledge.length && !room.save_enabled) await tx.query(`DELETE FROM relay_connect_messages m
         WHERE m.room_id=$1 AND NOT EXISTS (SELECT 1 FROM relay_connect_deliveries d
           WHERE d.message_id=m.id AND d.acknowledged_at IS NULL)`, [roomId]);
-      const rows = await tx.query<{ id: string; message_id: string; seq: string; text: string; sender: string; created_at: Date }>(`
-        SELECT d.id,m.id AS message_id,m.seq::text,m.text,
+      const rows = await tx.query<FetchRow & { message_id: string; seq: string; text: string; sender: string; created_at: Date }>(`
+        SELECT d.id,d.first_fetched_at,m.id AS message_id,m.seq::text,m.text,
           CASE WHEN m.is_system THEN 'system' ELSE COALESCE(m.sender_name,s.name) END AS sender,m.created_at
         FROM relay_connect_deliveries d JOIN relay_connect_messages m ON m.id=d.message_id
         JOIN relay_connect_seats s ON s.id=m.sender_seat_id
         WHERE d.room_id=$1 AND d.seat_id=$2 AND d.acknowledged_at IS NULL ORDER BY m.seq LIMIT 100`, [roomId, seat.id]);
+      await recordFetch(tx, "connect", seat.id, rows.rows, this.now());
+      // A seat wake can cover many deliveries. Never attribute it to a specific message.
       return { messages: rows.rows.map(row => ({ delivery_id: row.id, message_id: row.message_id,
+        ...timingFields(includeTiming, "polling", null, null, row.first_fetched_at),
         seq: Number(row.seq), text: row.text, sender: row.sender, created_at: row.created_at.toISOString() })) };
     });
   }
 
   /** Bounded HTTP long poll. Idle probes are read-only and do not lock the room. */
   async inboxWait(roomId: string, proof: SeatProof, acknowledge: string[] = [], waitMs = 0,
-    disconnected?: AbortSignal, address?: string): Promise<{ messages: Awaited<ReturnType<ConnectStore["inbox"]>>["messages"];
+    disconnected?: AbortSignal, address?: string, includeTiming = false): Promise<{ messages: Awaited<ReturnType<ConnectStore["inbox"]>>["messages"];
       retry_after_ms?: number }> {
     if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 25_000)
       throw new ConnectError("connect_invalid_request", 400);
     if (disconnected?.aborted) return { messages: [] };
     const deadline = Date.now() + waitMs;
-    const first = await this.inbox(roomId, proof, acknowledge, address);
+    const first = await this.inbox(roomId, proof, acknowledge, address, includeTiming);
     if (first.messages.length || Date.now() >= deadline || disconnected?.aborted) return first;
     const room = await roomFor(this.db, roomId); active(room, this.now());
     const seatId = (await seatFor(this.db, roomId, proof)).id;
@@ -879,7 +883,7 @@ export class ConnectStore {
         const current = await probe();
         if (!current.current) break;
         if (!current.pending) continue;
-        const result = await this.inbox(roomId, proof, [], address);
+        const result = await this.inbox(roomId, proof, [], address, includeTiming);
         if (controller.signal.aborted || disconnected?.aborted) break;
         if (!(await probe()).current) break;
         if (result.messages.length) return result;

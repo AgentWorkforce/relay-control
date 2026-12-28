@@ -1,3 +1,4 @@
+import { hostedDeliveryKey, hostedFetch, includeTiming, timingRequested } from "./delivery-timing.js";
 import { acknowledgeClaudeDelivery, CLAUDE_ACK_INLINE_TIMEOUT_MS, repairClaudeAcknowledgements } from "./claude-chat-acknowledgements.js";
 import { serveClaudeChatPush } from "./claude-chat-push.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -21,7 +22,7 @@ const renewing = new WeakMap<Database, Map<string, Promise<Credential>>>();
 const source = z.string().min(1).max(200);
 const cursor = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
   .describe("Page-start after_seq used to read the page containing this message; use 0 for its first page, never that page's next_after_seq.");
-const claimBody = z.object({ source_id: source, after_seq: cursor.optional() }).strict();
+const claimBody = z.object({ includeTiming, source_id: source, after_seq: cursor.optional() }).strict();
 const beginBody = claimBody.extend({ attempt_id: z.uuid() }).strict();
 const settleBody = beginBody.extend({ outcome: z.enum(["delivered", "uncertain", "refused", "deferred"]) }).strict();
 const bindBody = z.object({ identity_id: z.uuid(), native_organization_id: z.uuid(),
@@ -205,6 +206,10 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
       if (error instanceof ClaudeChatInboxPageError) throw new MessagingHttpError(503, "claude_inbox_unavailable", "Claude Chat inbox is unavailable.");
       throw error;
     }
+    const keys = page.deliveries.map(item => hostedDeliveryKey(routeScope.relayWorkspaceId, routeScope.relayAgentId, item.delivery_id));
+    const timed = timingRequested(request.url);
+    const times = await hostedFetch(deps.database, routeScope.participantId, keys, timed);
+    if (timed) page.deliveries = page.deliveries.map((item, i) => ({ ...item, ...times.get(keys[i]!) }));
     // One bounded repair per pushed scan, rather than once on every page.
     if (after === 0) await repairClaudeAcknowledgements({ scope: routeScope, attempts,
       send: (id, signal) => current.client.acknowledgeDelivery(current.token, id, signal) });
@@ -256,35 +261,33 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     }
     const settled = await attempts.settle(scope, input.source_id, input.attempt_id, input.outcome);
     const acknowledgement = settled && (input.outcome === "delivered" || input.outcome === "refused") ? await acknowledge(input.after_seq) : "not_attempted";
-    deps.json(response, 200, { settled, acknowledged:acknowledgement==="acknowledged", acknowledgement }, true);
+    const timing = input.includeTiming && settled ? await attempts.timing(scope, input.attempt_id) : {};
+    deps.json(response, 200, { ...timing, settled, acknowledged:acknowledgement==="acknowledged", acknowledgement }, true);
     return true;
   }
   const input = await body(action === "claim" ? claimBody : beginBody);
   if (action === "begin") {
     // The durable claim and opaque attempt prove membership; no inbox read.
-    deps.json(response, 200, { dispatch: await attempts.begin(scope, input.source_id, (input as z.infer<typeof beginBody>).attempt_id) }, true);
+    const attemptId = (input as z.infer<typeof beginBody>).attempt_id;
+    const dispatch = await attempts.begin(scope, input.source_id, attemptId);
+    deps.json(response, 200, { dispatch, ...(dispatch && input.includeTiming ? await attempts.timing(scope, attemptId) : {}) }, true);
     return true;
   }
   const previous = await attempts.status(scope);
   if (previous && ["delivered", "refused", "uncertain"].includes(previous.state)) {
     if (previous.state !== "uncertain") await acknowledge(input.after_seq);
-    deps.json(response, 200, { claim: null, existing_state: previous.state, retry_at: null }, true);
+    deps.json(response, 200, { ...(input.includeTiming ? await attempts.timing(scope) : {}), claim: null, existing_state: previous.state, retry_at: null }, true);
     return true;
   }
   const inbox = await pending(input.after_seq ?? 0);
   const delivery = inbox.messages.find(item => item.message_id === messageId);
   if (!delivery) throw new MessagingHttpError(409, "claude_delivery_not_pending", "This message is not in the supplied page. Use the page-start after_seq that returned it, or rescan from zero.");
-  if (action === "claim") {
-    const claim = await attempts.claim(scope, input.source_id, delivery.delivery_id);
-    const existing = claim ? null : await attempts.status(scope);
-    // A lost acknowledgement can be recovered by another opted-in Desktop,
-    // using the durable success proof; it never authorizes another injection.
-    if (existing?.state === "delivered" || existing?.state === "refused") await acknowledge(input.after_seq);
-    deps.json(response, 200, { claim, existing_state: existing?.state ?? null,
-      retry_at: existing?.state === "claimed" ? existing.expiresAt.toISOString() : null }, true);
-  } else {
-    // The union was validated against beginBody on this branch.
-    deps.json(response, 200, { dispatch: await attempts.begin(scope, input.source_id, (input as z.infer<typeof beginBody>).attempt_id) }, true);
-  }
+  const claim = await attempts.claim(scope, input.source_id, delivery.delivery_id);
+  const existing = claim ? null : await attempts.status(scope);
+  // A lost acknowledgement can be recovered by another opted-in Desktop,
+  // using the durable success proof; it never authorizes another injection.
+  if (existing?.state === "delivered" || existing?.state === "refused") await acknowledge(input.after_seq);
+  deps.json(response, 200, { ...(input.includeTiming ? await attempts.timing(scope) : {}), claim, existing_state: existing?.state ?? null,
+    retry_at: existing?.state === "claimed" ? existing.expiresAt.toISOString() : null }, true);
   return true;
 }

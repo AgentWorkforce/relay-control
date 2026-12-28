@@ -1,3 +1,4 @@
+import { pruneDeliveryTiming } from "../src/messaging/delivery-timing.js";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
@@ -258,9 +259,16 @@ test("a DM to the agent reaches the callback as a signed MCP Events relay.messag
   assert.equal(state.posted.length, 1);
   const [sent] = state.posted;
   assert.equal(sent!.url, CALLBACK);
+  assert.ok(!("deliveries" in (await listAgentWakeWebhooks(deps, owner)).webhooks[0]!));
+  const timed = (await listAgentWakeWebhooks(deps, owner, true)).webhooks[0]!;
+  assert.deepEqual(timed.deliveries, [{ eventId: sent!.headers["webhook-id"],
+    timing: { transport: "webhook", startedAt: NOW.toISOString(), acceptedAt: NOW.toISOString(), fetchedAt: null } }]);
   assert.ok(verifyWebhook(callbackSecret, { id: sent!.headers["webhook-id"]!, timestamp: sent!.headers["webhook-timestamp"]!,
     signature: sent!.headers["webhook-signature"]! }, sent!.body, Math.floor(NOW.getTime() / 1000)));
   const body = JSON.parse(sent!.body) as Record<string, unknown>;
+  await deps.database.query("UPDATE agent_wake_delivery_timing SET callback_started_at=now()-interval '31 days'");
+  await pruneDeliveryTiming(deps.database);
+  assert.deepEqual((await listAgentWakeWebhooks(deps, owner, true)).webhooks[0]!.deliveries, []);
   assert.equal(body.name, DM_EVENT);
   assert.equal(body.eventId, sent!.headers["webhook-id"]);
   assert.equal(body.cursor, body.eventId);

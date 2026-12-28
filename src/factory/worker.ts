@@ -250,7 +250,7 @@ export function createFactoryWorker(deps: FactoryWorkerDeps) {
    * generation the row was claimed under; a sweep-expired row can only be
    * confirmed `delivered` by the same claim's positive ack.
    */
-  async function finalize(claimRow: Claim, outcome: Outcome): Promise<boolean> {
+  async function finalize(claimRow: Claim, outcome: Outcome, startedAt: Date | null = null, acceptedAt: Date | null = null): Promise<boolean> {
     let state: string = outcome.state;
     let code: string | null = "code" in outcome ? outcome.code : null;
     let nextAttemptDelay = 0;
@@ -265,6 +265,7 @@ export function createFactoryWorker(deps: FactoryWorkerDeps) {
     const result = await database.query<{ message_id: string }>(
       `UPDATE factory_deliveries
           SET state = $4, code = $5, factory_message_id = $6, lease_until = NULL,
+              dispatch_started_at=$8, dispatch_accepted_at=$9,
               next_attempt_at = now() + ($7::bigint * interval '1 millisecond'),
               payload_envelope = CASE WHEN $4 = 'pending' THEN payload_envelope ELSE NULL END,
               reply_hash = CASE WHEN $4 IN ('pending', 'rejected') THEN NULL ELSE reply_hash END,
@@ -276,7 +277,7 @@ export function createFactoryWorker(deps: FactoryWorkerDeps) {
         RETURNING message_id`,
       [
         claimRow.binding_id, claimRow.message_id, claimRow.lease_owner, state, code,
-        outcome.state === "delivered" ? outcome.factoryMessageId : null, nextAttemptDelay,
+        outcome.state === "delivered" ? outcome.factoryMessageId : null, nextAttemptDelay, startedAt, acceptedAt,
       ],
     );
     if (result.rows.length === 0) {
@@ -311,12 +312,15 @@ export function createFactoryWorker(deps: FactoryWorkerDeps) {
       text: payload.text,
     });
     let outcome: Outcome;
+    let startedAt: Date | null = null;
+    let acceptedAt: Date | null = null;
     try {
       const ack = await runtime.inject(
         key,
         { sessionId: claimRow.session_id, computerId: claimRow.computer_id, text },
-        () => fence(claimRow),
+        async () => { await fence(claimRow); startedAt = new Date(); },
       );
+      acceptedAt = new Date();
       outcome = { state: "delivered", factoryMessageId: ack.messageId };
     } catch (error) {
       if (error instanceof FenceRefused) {
@@ -331,7 +335,7 @@ export function createFactoryWorker(deps: FactoryWorkerDeps) {
         outcome = { state: "unknown", code: "inject_failed" };
       }
     }
-    await finalize(claimRow, outcome);
+    await finalize(claimRow, outcome, startedAt, acceptedAt);
   }
 
   async function injectBatch(limit = INJECT_BATCH): Promise<number> {

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { pruneDeliveryTiming } from "./messaging/delivery-timing.js";
 import { shepherdGithub } from "./shepherd/read-app.js";
 import { ownerInbox } from "./human-inbox/requests.js";
 import { ConnectStore } from "./connect/store.js";
@@ -359,6 +360,10 @@ const workloadIntrospectionResourceCounts = workloadRuntime?.workloadIntrospecti
 if (workloadIntrospectionResourceCounts?.length) {
   console.log("[selfhost-api] scoped workload introspection configured", { resources: workloadIntrospectionResourceCounts });
 }
+const deliveryTimingPruning = setInterval(() => {
+  void pruneDeliveryTiming(database).catch(() => console.warn("[selfhost-api] delivery timing cleanup unavailable"));
+}, 60_000).unref();
+
 const workloadPruning = workloadRuntime ? setInterval(() => {
   void workloadRuntime.pruneExpired().catch(() => console.warn("[selfhost-api] workload ledger cleanup unavailable"));
 }, 60_000).unref() : undefined;
@@ -609,6 +614,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
   if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);
+  clearInterval(deliveryTimingPruning);
   if (workloadPruning) clearInterval(workloadPruning);
   await telemetry.stop();
   await amp.stop();

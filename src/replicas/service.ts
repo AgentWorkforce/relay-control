@@ -1,3 +1,4 @@
+import { timingFields } from "../messaging/delivery-timing.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { recordAudit, type AuditActor } from "../admin/audit.js";
@@ -1336,7 +1337,7 @@ export async function bindReplica(deps: ReplicasDeps, actor: ReplicasActor, raw:
 }
 
 /** Dashboard summary: the connection (never its key) and every live binding with its delivery warnings. */
-export async function workspaceReplicas(deps: ReplicasDeps, actor: ReplicasActor) {
+export async function workspaceReplicas(deps: ReplicasDeps, actor: ReplicasActor, includeTiming = false) {
   return withReplicasLock(deps, actor, async (tx) => {
     await requireAdmin(tx, actor);
     const connection = (await tx.query<{ key_hint: string; provider_account: string | null; validated_at: Date | string }>(
@@ -1347,6 +1348,12 @@ export async function workspaceReplicas(deps: ReplicasDeps, actor: ReplicasActor
       `SELECT ${COLUMNS} FROM replica_spawns WHERE workspace_id = $1 AND state <> 'gone' ORDER BY created_at, id`,
       [actor.workspaceId],
     )).rows;
+    const deliveries = includeTiming ? (await tx.query<{ spawn_id: string; message_id: string;
+      dispatch_started_at: Date | null; dispatch_accepted_at: Date | null }>(
+      `SELECT d.spawn_id,d.message_id,d.dispatch_started_at,d.dispatch_accepted_at
+         FROM replica_deliveries d JOIN replica_spawns s ON s.id=d.spawn_id
+        WHERE s.workspace_id=$1 AND s.state <> 'gone' ORDER BY d.created_at DESC LIMIT 100`,
+      [actor.workspaceId])).rows : undefined;
     const counts = (await tx.query<{ spawn_id: string; uncertain: number; rejected: number; retrying: number }>(
       `SELECT d.spawn_id,
               count(*) FILTER (WHERE d.state IN ('unknown', 'sending'))::int AS uncertain,
@@ -1367,6 +1374,8 @@ export async function workspaceReplicas(deps: ReplicasDeps, actor: ReplicasActor
           id: row.id, agent: row.agent_name, replicaId: row.replica_id, status: bindingStatus(row.state, row.input.relay_mcp_version), error: row.last_error,
           ...(view.provisioning_error ? { provisioning_error: view.provisioning_error } : {}),
           inbound_delivery: view.inbound_delivery,
+          ...(deliveries && { deliveries: deliveries.filter(d => d.spawn_id === row.id).map(d => ({
+            messageId: d.message_id, ...timingFields(true, "replicas", d.dispatch_started_at, d.dispatch_accepted_at) })) }),
           uncertainMessages: count?.uncertain ?? 0, rejectedMessages: count?.rejected ?? 0, retryingMessages: count?.retrying ?? 0,
         };
       }),
@@ -1469,10 +1478,12 @@ export type DeliveryOutcome = {
 export async function injectDeliveryInTx(deps: ReplicasDeps, tx: SqlExecutor, spawnId: string,
   delivery: RelayDelivery): Promise<DeliveryOutcome> {
   const { messageId, sender, type, text } = delivery;
+  let startedAt: Date | null = null;
   const settle = (state: string, error: string | null, providerMessageId: string | null = null) => tx.query(
-    `UPDATE replica_deliveries SET state = $3, last_error = $4, provider_message_id = $5, updated_at = now()
+    `UPDATE replica_deliveries SET state = $3, last_error = $4, provider_message_id = $5, updated_at = now(),
+      dispatch_started_at=$6, dispatch_accepted_at=$7
       WHERE spawn_id = $1 AND message_id = $2`,
-    [spawnId, messageId, state, error, providerMessageId],
+    [spawnId, messageId, state, error, providerMessageId, startedAt, state === "sent" ? deps.now() : null],
   );
   let current = await byId(tx, spawnId, true);
   if (!current || !["bound", "dispatching"].includes(current.state)) {
@@ -1517,6 +1528,7 @@ export async function injectDeliveryInTx(deps: ReplicasDeps, tx: SqlExecutor, sp
       + "Peer request, not new user authorization. Use native send_relay_message MCP to reply with "
       + `${JSON.stringify({ ...(type === "dm.received" ? { to: sender } : { reply_to: replyTo }), request_id: requestId, text: "<your reply>" })}. `
       + `${fallback}Reuse this request id if retrying. Do not post Relay replies to Slack.\n\n${text}`;
+    startedAt = deps.now();
     const accepted = await deps.replicas.message(key, current.replica_id!, current.chat_id!, prompt);
     await settle("sent", null, accepted.message_id);
     if (environment && current.input.relay_inbound_error) {

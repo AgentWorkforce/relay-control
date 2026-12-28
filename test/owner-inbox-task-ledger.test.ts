@@ -139,10 +139,17 @@ test("claiming task events locks membership before the agent's credential (cloud
   // Refused after the membership lock: the same not-found, and nothing is leased.
   await assert.rejects(claimTaskEvents(deps, f.owner.workspaceId, actor(false)), { code: "not_found", status: 404 });
   assert.deepEqual(order.splice(0), ["membership", "credential"]);
-  const claimed = await claimTaskEvents(deps, f.owner.workspaceId, actor(true));
+  const claimed = await claimTaskEvents(deps, f.owner.workspaceId, actor(true), { includeTiming: true });
+  assert.ok(claimed.deliveries[0]?.timing?.fetchedAt);
   assert.deepEqual(order.splice(0), ["membership", "credential"]);
   assert.equal(claimed.deliveries.length, 1);
   assert.equal(claimed.deliveries[0]!.attempt, 1);
+  const { ackTaskEvents } = await import("../src/human-inbox/task-ledger.js");
+  const ack = await ackTaskEvents(deps, f.owner.workspaceId, actor(true), { lease_id: claimed.lease_id!,
+    delivery_ids: [claimed.deliveries[0]!.delivery_id], outcome: "delivered", includeTiming: true });
+  assert.equal(ack.deliveries?.[0]?.timing?.fetchedAt, claimed.deliveries[0]?.timing?.fetchedAt);
+  assert.ok(ack.deliveries?.[0]?.timing?.acceptedAt);
+  assert.deepEqual(order.splice(0), ["credential"]);
   // Nothing due: the credential is still checked.
   await assert.rejects(claimTaskEvents(deps, f.owner.workspaceId, actor(false)), { code: "not_found", status: 404 });
   assert.deepEqual(order, ["credential"]);

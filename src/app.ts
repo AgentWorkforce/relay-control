@@ -2330,7 +2330,7 @@ export function createApp(input: {
               limiterKey(clientIp(request)), parsed.data.guest_seat_id), true);
           }
           if (action === "inbox") {
-            const parsed = z.object({ acknowledge: z.array(z.string().uuid()).max(100).optional(),
+            const parsed = z.object({ includeTiming: z.boolean().optional(), acknowledge: z.array(z.string().uuid()).max(100).optional(),
               wait_ms: z.number().int().min(0).max(25_000).optional() }).safeParse(body);
             if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
             const disconnected = new AbortController();
@@ -2339,7 +2339,7 @@ export function createApp(input: {
             try {
               const inbox = await connect.inboxWait(roomId!, proof,
                 parsed.data.acknowledge ?? [], parsed.data.wait_ms ?? 0, disconnected.signal,
-                limiterKey(clientIp(request)));
+                limiterKey(clientIp(request)), parsed.data.includeTiming);
               if (response.destroyed) return;
               return json(response, 200, inbox, true);
             } finally { response.off("close", onClose); }

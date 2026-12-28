@@ -40,6 +40,8 @@ export type FactoryBindingRow = {
 export type FactoryDeliveryState = "pending" | "sending" | "delivered" | "unknown" | "rejected";
 
 export type FactoryDeliveryRow = {
+  dispatch_started_at: Date | null;
+  dispatch_accepted_at: Date | null;
   binding_id: string;
   message_id: string;
   workspace_id: string;
@@ -543,7 +545,7 @@ export async function markReleaseFailed(executor: SqlExecutor, bindingId: string
 
 // ----------------------------------------------------------------- deliveries
 
-const DELIVERY_COLUMNS = `binding_id, message_id, workspace_id, organization_id, relay_delivery_id,
+const DELIVERY_COLUMNS = `dispatch_started_at, dispatch_accepted_at, binding_id, message_id, workspace_id, organization_id, relay_delivery_id,
   sender_agent_name, sender_agent_id, payload_envelope, state, attempts, lease_owner, claim_generation,
   factory_message_id, code, reply_expires_at, reply_result, reply_body_hash`;
 

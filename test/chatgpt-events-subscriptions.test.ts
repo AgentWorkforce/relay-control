@@ -332,7 +332,9 @@ test("get_event only returns the matching successful callback timing on request"
   const { eventId } = f.callbacks[0]!;
   const { timestamp } = JSON.parse(f.callbackRequests[0]!.body);
   const timed = () => f.tool("get_event", { eventId, includeTiming: true });
-  assert.equal((await timed()).callback, null);
+  const first = (await timed()).timing;
+  assert.equal(first.acceptedAt, null);
+  assert.equal(first.fetchedAt, f.clock().toISOString());
 
   f.advance(deliveryRetryDelay(1));
   const startedAt = f.clock().toISOString();
@@ -342,27 +344,31 @@ test("get_event only returns the matching successful callback timing on request"
   f.advance();
   const plain = await f.get(eventId);
   assert.equal(plain.timestamp, timestamp);
-  assert.ok(!("callback" in plain));
+  assert.ok(!("timing" in plain));
   assert.deepEqual(await f.tool("get_event", { eventId, includeTiming: false }), plain);
-  assert.deepEqual(await timed(), { ...plain, callback: { startedAt, acceptedAt } });
-  assert.ok(!f.callbackRequests.some(request => "callback" in JSON.parse(request.body)));
+  const timing = { transport: "webhook", startedAt, acceptedAt, fetchedAt: first.fetchedAt };
+  assert.deepEqual(await timed(), { ...plain, timing });
+  const recent = await f.tool("get_recent_events", { includeTiming: true });
+  assert.deepEqual(recent.events[0].timing, timing);
+  assert.ok(!("timing" in (await f.tool("get_recent_events", {})).events[0]));
+  assert.ok(!f.callbackRequests.some(request => "timing" in JSON.parse(request.body)));
   const invalid = await f.rpc("tools/call", { name: "get_event", arguments: { eventId, includeTiming: "true" } });
   assert.equal(invalid.isError, true);
 
   await f.name("other");
   const other = await f.tool("get_event", { eventId, includeTiming: true }, "other");
   assert.equal(other.for_agent, DEFAULT_AGENT);
-  assert.ok(!("callback" in other));
+  assert.ok(!("timing" in other));
 
   // A later delivery must not supply timing for this event.
   await f.dm(DEFAULT_AGENT, "second");
   await f.worker.runOnce();
-  assert.deepEqual((await timed()).callback, { startedAt, acceptedAt });
+  assert.deepEqual((await timed()).timing, timing);
   const second = await f.subscribe("second");
   await f.database.query(`INSERT INTO mcp_chat_event_deliveries
     (event_id, subscription_id, status, attempts, next_attempt_at, callback_started_at, callback_accepted_at)
     VALUES ($1, $2, 'delivered', 1, now(), now(), now())`, [eventId, second.id]);
-  assert.equal((await timed()).callback, null, "two accepted callbacks are ambiguous");
+  assert.equal((await timed()).timing.acceptedAt, null, "two accepted callbacks are ambiguous");
 });
 
 test("get_event never estimates callback timing for an in-flight or legacy delivery", async t => {
@@ -371,14 +377,14 @@ test("get_event never estimates callback timing for an in-flight or legacy deliv
   await f.dm(DEFAULT_AGENT, "read during the callback");
   const timed = (eventId: string) => f.tool("get_event", { eventId, includeTiming: true });
   let during;
-  f.callback.onSend = async ({ eventId }) => { during = (await timed(eventId)).callback; };
+  f.callback.onSend = async ({ eventId }) => { during = (await timed(eventId)).timing.acceptedAt; };
   await f.worker.runOnce();
   assert.equal(during, null);
   const { eventId } = f.callbacks[0]!;
-  assert.ok((await timed(eventId)).callback);
+  assert.ok((await timed(eventId)).timing);
   await f.database.query(`UPDATE mcp_chat_event_deliveries SET callback_started_at = NULL, callback_accepted_at = NULL
     WHERE event_id = $1`, [eventId]);
-  assert.equal((await timed(eventId)).callback, null);
+  assert.equal((await timed(eventId)).timing.acceptedAt, null);
 });
 
 test("callback takeover and restoration preserves a failed, sender-filtered delivery", async t => {
@@ -902,6 +908,10 @@ test("manual event reads ingest without a webhook and keep independent connectio
   await f.dm(DEFAULT_AGENT, "second pull");
   const first = await f.tool("get_recent_events");
   assert.deepEqual(first.events.map((event: { text: string }) => event.text), ["first pull", "second pull"]);
+  const fetchedAt = f.clock().toISOString();
+  f.advance();
+  const pulled = await f.tool("get_event", { eventId: first.events[0].eventId, includeTiming: true });
+  assert.deepEqual(pulled.timing, { transport: "polling", startedAt: null, acceptedAt: null, fetchedAt });
   assert.equal(f.callbacks.length, 0);
   assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_subscriptions")).rows[0]?.count, 0);
   const second = await f.anotherConnection();

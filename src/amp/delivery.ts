@@ -1,3 +1,4 @@
+import { timingFields } from "../messaging/delivery-timing.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { SqlExecutor } from "../database.js";
@@ -390,6 +391,7 @@ export async function finalize(
   claim: Claim,
   outcome: "delivered" | "rejected" | "unknown",
   code: string | null,
+  startedAt: Date | null = null, acceptedAt: Date | null = null,
 ): Promise<boolean> {
   return deps.database.transaction(async (tx) => {
     const current = await tx.query<{ payload_ciphertext: string | null }>(
@@ -402,12 +404,12 @@ export async function finalize(
           SET state = $4, code = $5, lease_owner = NULL, lease_until = NULL,
               payload_ciphertext = CASE WHEN $4 = 'rejected' THEN d.payload_ciphertext ELSE $6 END,
               reply_hash = CASE WHEN $4 = 'rejected' THEN NULL ELSE d.reply_hash END,
-              updated_at = $7
+              updated_at = $7, dispatch_started_at=$8, dispatch_accepted_at=$9
          FROM amp_bindings b
         WHERE d.id = $1 AND b.id = d.binding_id AND d.state = 'sending'
           AND d.lease_owner = $2 AND d.claim_generation = $3 AND b.generation = $3 AND b.state = 'bound'
         RETURNING d.id`,
-      [claim.deliveryId, claim.leaseOwner, claim.generation, outcome, code, reduced, deps.now()],
+      [claim.deliveryId, claim.leaseOwner, claim.generation, outcome, code, reduced, deps.now(), startedAt, acceptedAt],
     );
     if (!updated.rows.length) {
       console.warn("[amp] stale_completion", { deliveryId: claim.deliveryId });
@@ -451,13 +453,18 @@ export async function processClaim(deps: AmpDeps, claim: Claim): Promise<Result>
   if (!fenced) return { status: 200, body: { ok: true, skipped: true } };
   let outcome: "delivered" | "rejected" | "unknown" = "delivered";
   let code: string | null = null;
+  let startedAt: Date | null = null;
+  let acceptedAt: Date | null = null;
   try {
-    await deps.run(fenced.key, { kind: "inject", threadId: fenced.binding.thread_id, text: prompt(deps, claim, fenced.binding, fenced.payload) });
+    const text = prompt(deps, claim, fenced.binding, fenced.payload);
+    startedAt = deps.now();
+    await deps.run(fenced.key, { kind: "inject", threadId: fenced.binding.thread_id, text });
+    acceptedAt = deps.now();
   } catch (error) {
     outcome = error instanceof AmpRuntimeError && error.outcome === "rejected" ? "rejected" : "unknown";
     code = error instanceof AmpRuntimeError ? error.code : "amp_runtime_unavailable";
   }
-  if (!(await finalize(deps, claim, outcome, code))) return { status: 200, body: { ok: true, skipped: true } };
+  if (!(await finalize(deps, claim, outcome, code, startedAt, acceptedAt))) return { status: 200, body: { ok: true, skipped: true } };
   if (outcome !== "delivered") {
     return { status: outcome === "rejected" ? 503 : 200, body: { ok: outcome !== "rejected", delivered: false, outcome } };
   }
@@ -608,7 +615,7 @@ export async function replySend(deps: AmpDeps, bindingId: string, bearer: string
  * delivery as delivered; absence never authorizes a resend, and nothing is
  * ever re-sent from here. A row under a live lease is left to the worker.
  */
-export async function reconcileDelivery(deps: AmpDeps, actor: AmpActor, bindingId: string, messageId: string) {
+export async function reconcileDelivery(deps: AmpDeps, actor: AmpActor, bindingId: string, messageId: string, includeTiming = false) {
   if (!UUID.test(bindingId) || !MESSAGE_ID.test(messageId)) {
     throw new AmpError(400, "invalid_request", "Invalid delivery identity.");
   }
@@ -651,8 +658,8 @@ export async function reconcileDelivery(deps: AmpDeps, actor: AmpActor, bindingI
     if (!row || row.state !== "bound" || row.generation !== located.row.generation) {
       throw new AmpError(404, "binding_not_found", "Binding not found.");
     }
-    const current = await tx.query<{ state: string; payload_ciphertext: string | null }>(
-      "SELECT state, payload_ciphertext FROM amp_deliveries WHERE binding_id = $1 AND message_id = $2 FOR UPDATE",
+    const current = await tx.query<{ state: string; payload_ciphertext: string | null; dispatch_started_at: Date | null; dispatch_accepted_at: Date | null }>(
+      "SELECT state, payload_ciphertext, dispatch_started_at, dispatch_accepted_at FROM amp_deliveries WHERE binding_id = $1 AND message_id = $2 FOR UPDATE",
       [bindingId, messageId],
     );
     const delivery = current.rows[0];
@@ -671,6 +678,6 @@ export async function reconcileDelivery(deps: AmpDeps, actor: AmpActor, bindingI
     if (confirmed) {
       await tx.query("UPDATE amp_bindings SET last_error = NULL, updated_at = now() WHERE id = $1", [bindingId]);
     }
-    return { confirmed, state: delivery.state };
+    return { confirmed, state: delivery.state, ...timingFields(includeTiming, "amp", delivery.dispatch_started_at, delivery.dispatch_accepted_at) };
   });
 }

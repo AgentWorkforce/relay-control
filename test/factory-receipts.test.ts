@@ -17,6 +17,11 @@ test("factory delivery receipt is readable by the binding owner only and never r
   assert.equal(ok.status, 200);
   assert.deepEqual(ok.body, { state: "delivered" });
   assert.equal(ok.headers.get("cache-control"), "no-store");
+  const timed = (await env.api(path("m-ok") + "?includeTiming=true", { token: env.ownerToken })).body;
+  assert.equal(timed.timing.transport, "factory");
+  assert.ok(timed.timing.startedAt && timed.timing.acceptedAt);
+  const uncertain = (await env.api(path("m-500") + "?includeTiming=true", { token: env.ownerToken })).body;
+  assert.equal(uncertain.timing.acceptedAt, null);
   const requestsBefore = env.factory.requests.length;
   assert.deepEqual((await env.api(path("m-500"), { token: env.ownerToken })).body, { state: "unknown", code: "factory_http_500" });
   assert.equal(env.factory.requests.length, requestsBefore, "a receipt read makes no provider call");

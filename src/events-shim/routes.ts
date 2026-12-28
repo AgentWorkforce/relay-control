@@ -1,3 +1,4 @@
+import { timingRequested } from "../messaging/delivery-timing.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   EVENTS_SHIM_LIMITS,
@@ -206,6 +207,13 @@ export function createEventsShimRoutes(input: EventsShimRoutesInput) {
     }
     try {
       const answer = await handleEventsShimRequest(webRequest, relative, options);
+      if (method === "GET" && /^\/shims\/current\/?$/.test(relative) && answer?.ok && timingRequested(request.url)) {
+        const feed = await answer.json() as { shim_id: string; events: { id: string }[] };
+        const times = await store.feedTiming(feed.shim_id, feed.events.map(event => event.id));
+        for (const event of feed.events) Object.assign(event, times.get(event.id));
+        await send(response, Response.json(feed, { headers: answer.headers }));
+        return true;
+      }
       await send(response, answer ?? new Response(JSON.stringify({ error: "Not found" }), {
         status: 404,
         headers: { "content-type": "application/json", "cache-control": "no-store" },

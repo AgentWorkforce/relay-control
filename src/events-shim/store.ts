@@ -1,3 +1,4 @@
+import { timingFields } from "../messaging/delivery-timing.js";
 import type {
   DeliveryState,
   EventsShimStore,
@@ -344,6 +345,15 @@ export class PostgresEventsShimStore implements EventsShimStore {
     return result.rows.map(eventFrom);
   }
 
+  // Only enrich the retained event IDs in a successful manage-token feed.
+  async feedTiming(shimId: string, ids: string[]) {
+    const rows = await this.database.query<{ id: string; wake_claimed_at: Date | null; wake_accepted_at: Date | null;
+      first_fetched_at: Date | null }>(`SELECT id,wake_claimed_at,wake_accepted_at,first_fetched_at FROM events_shim_events
+        WHERE shim_id=$1 AND id=ANY($2::uuid[])`, [shimId, ids]);
+    return new Map(rows.rows.map(row => [row.id, timingFields(true, row.wake_claimed_at ? "shim_wake" : "polling",
+      row.wake_claimed_at, row.wake_accepted_at, row.first_fetched_at)]));
+  }
+
   async listStalledWakes(input: {
     staleBefore: string;
     receivedBefore: string;
@@ -420,7 +430,9 @@ export class PostgresEventsShimStore implements EventsShimStore {
           ORDER BY seq ASC
           LIMIT $4::int
           FOR UPDATE SKIP LOCKED)
-       UPDATE events_shim_events e SET delivery = $2, delivered_at = $3, claim_token = $8, wake_error = NULL
+       UPDATE events_shim_events e SET delivery = $2, delivered_at = $3, claim_token = $8, wake_error = NULL,
+              wake_claimed_at = CASE WHEN $2='sending' THEN $3 ELSE wake_claimed_at END,
+              first_fetched_at = CASE WHEN $2='sending' THEN first_fetched_at ELSE coalesce(first_fetched_at,$3) END
          FROM picked
         WHERE e.id = picked.id
           AND ${claimable("e.", "$6")}
@@ -467,7 +479,7 @@ export class PostgresEventsShimStore implements EventsShimStore {
   // precision, written from the same JS string), so the comparison is exact.
   async confirmWake(shimId: string, eventId: string, claimedAt: string, at: string): Promise<void> {
     await this.database.query(
-      `UPDATE events_shim_events SET delivery = 'woken', delivered_at = $4
+      `UPDATE events_shim_events SET delivery = 'woken', delivered_at = $4, wake_accepted_at = $4
         WHERE shim_id = $1 AND id = $2 AND delivery = 'sending' AND delivered_at = $3::timestamptz`,
       [shimId, eventId, claimedAt, at],
     );

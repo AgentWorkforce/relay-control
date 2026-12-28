@@ -1,3 +1,4 @@
+import { timingRequested } from "../messaging/delivery-timing.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
 import type { Principal } from "../store.js";
@@ -135,7 +136,7 @@ export function createAgentWakeHandler(input: { deps: AgentWakeDeps | null; brow
       const known = hookId === null ? method === "GET" || method === "POST" : method === "DELETE";
       if (!known) throw new AgentWakeError(405, "method_not_allowed", "Method not allowed.");
       const who = await actor(request, workspaceId, method, helpers);
-      if (method === "GET") return send(200, await listAgentWakeWebhooks(deps, who)), true;
+      if (method === "GET") return send(200, await listAgentWakeWebhooks(deps, who, timingRequested(request.url))), true;
       if (method === "DELETE") return send(200, await deleteAgentWakeWebhook(deps, who, hookId!)), true;
       let raw: string;
       try {

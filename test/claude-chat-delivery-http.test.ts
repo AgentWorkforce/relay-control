@@ -30,7 +30,10 @@ test("certain non-delivery retries the original quiet inbox message without ACK 
   assert.equal((await post("settle",{...current,outcome:"uncertain"})).settled,true);
   for(const outcome of ["refused","deferred"])assert.equal((await post("settle",{...current,outcome})).settled,false);
   assert.equal(f.world.pending("claude-delivery-test").length,1);
-  assert.equal((await post("settle",{...current,outcome:"delivered"})).acknowledged,true);
+  const settled = await post("settle", { ...current, outcome: "delivered", includeTiming: true });
+  assert.equal(settled.acknowledged, true);
+  assert.equal(settled.timing.transport, "desktop");
+  assert.ok(settled.timing.startedAt && settled.timing.acceptedAt);
   assert.equal(f.world.pending("claude-delivery-test").length,0);
 });
 

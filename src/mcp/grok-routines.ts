@@ -1,3 +1,4 @@
+import { hostedDeliveryKey } from "../messaging/delivery-timing.js";
 import { WORKSPACE_MOVED, WORKSPACE_RECHECK_MS } from "./chatgpt-events/workspace.js";
 import { randomBytes } from "node:crypto";
 import type { SelfhostConfig } from "../config.js";
@@ -259,7 +260,7 @@ export class GrokRoutines {
     });
   }
 
-  async event(grantId: string, owner: Owner, eventId: string) {
+  async event(grantId: string, owner: Owner, eventId: string, includeTiming = false) {
     return this.options.database.transaction(async tx => {
       const grant = await this.grant(tx, grantId, owner);
       const routine = (await tx.query<Routine>("SELECT * FROM grok_bot_routines WHERE grant_id=$1", [grantId])).rows[0];
@@ -267,15 +268,15 @@ export class GrokRoutines {
         [owner.workspaceId])).rows[0];
       if (!workspace) return null;
       return getEvent(tx, this.options.keyring, grant, routine?.reply_mode ?? "notes-only", eventId, this.retainedSince(),
-        { userId: owner.userId, workspaceId: owner.workspaceId, relaycastWorkspaceId: workspace.relaycast_workspace_id });
+        { userId: owner.userId, workspaceId: owner.workspaceId, relaycastWorkspaceId: workspace.relaycast_workspace_id }, this.now(), includeTiming);
     });
   }
 
-  async recent(grantId: string, owner: Owner, input: { since?: string; limit: number; scheduled?: boolean }) {
+  async recent(grantId: string, owner: Owner, input: { since?: string; limit: number; scheduled?: boolean; includeTiming?: boolean }) {
     return this.options.database.transaction(async tx => {
       const grant = await this.grant(tx, grantId, owner);
       const routine = (await tx.query<Routine>("SELECT * FROM grok_bot_routines WHERE grant_id=$1", [grantId])).rows[0] ?? null;
-      return recentEvents(tx, this.options.keyring, grant, routine, input, this.retainedSince());
+      return recentEvents(tx, this.options.keyring, grant, routine, input, this.retainedSince(), this.now());
     });
   }
 
@@ -490,12 +491,27 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
             const saved = JSON.parse(decryptSecret(credentialsCiphertext, this.options.keyring));
             const credentials = parseGrokRoutineCredentials(saved.url, saved.key);
             const eventId = hashSecret(JSON.stringify([grant.id, fresh]));
-            const response = await (this.options.fetchImpl ?? fetch)(credentials.url, { method: "POST", redirect: "error",
-              signal: requestSignal,
-              headers: { "content-type": "application/json", Authorization: `Bearer ${credentials.key}`, "webhook-id": eventId },
-              body: JSON.stringify({ eventId, name: "relay.inbox", agent: remote.name, pending_count: ids.length }) });
-            await response.body?.cancel();
-            if (!response.ok) throw new Error("webhook_unavailable");
+            const startedAt = this.now();
+            let acceptedAt: Date | null = null;
+            try {
+              const response = await (this.options.fetchImpl ?? fetch)(credentials.url, { method: "POST", redirect: "error",
+                signal: requestSignal,
+                headers: { "content-type": "application/json", Authorization: `Bearer ${credentials.key}`, "webhook-id": eventId },
+                body: JSON.stringify({ eventId, name: "relay.inbox", agent: remote.name, pending_count: ids.length }) });
+              if (response.ok) acceptedAt = this.now();
+              await response.body?.cancel().catch(() => {});
+            } catch { /* Record this attempt before scheduling a retry. */ }
+            // The original inbox notification covers only the newly announced IDs.
+            await tx.query(`INSERT INTO hosted_delivery_timing(participant_id,delivery_key,callback_started_at,callback_accepted_at)
+              SELECT $1,k,$3,$4 FROM unnest($2::text[]) k ORDER BY k
+              ON CONFLICT (participant_id,delivery_key) DO UPDATE SET
+                callback_started_at=excluded.callback_started_at,callback_accepted_at=excluded.callback_accepted_at
+              WHERE hosted_delivery_timing.callback_accepted_at IS NULL`,
+            [participant.id, fresh.map(id => hostedDeliveryKey(live, remote.id, id)), startedAt, acceptedAt]);
+            if (!acceptedAt) {
+              await this.failed(tx, grant.id, routine.failures);
+              return null;
+            }
           }
           await tx.query(`UPDATE grok_bot_routines SET notified_delivery_ids=$2,failures=0,last_error=NULL,
             next_attempt_at=$3,updated_at=$4,last_delivered_at=CASE WHEN $5 THEN $4 ELSE last_delivered_at END WHERE grant_id=$1`,
@@ -570,22 +586,30 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
         // An event whose payload cannot be read (a removed key) is skipped rather than blocking later wakes.
         const body = wakeBody(row, this.options.keyring, remote.name);
         // Cloud's `from` narrows which messages wake the routine; others stay readable through get_recent_events.
-        let sent = false;
+        let startedAt: Date | null = null;
+        let acceptedAt: Date | null = null;
         if (body && (!routine.from_filter || row.sender === routine.from_filter)) {
           await tx.query("UPDATE grok_bot_events SET wake_attempts=wake_attempts+1 WHERE grant_id=$1 AND event_id=$2",
             [grant.id, row.event_id]);
+          startedAt = this.now();
           try {
             const response = await (this.options.fetchImpl ?? fetch)(credentials.url, { method: "POST", redirect: "error", signal: input.signal,
               headers: { "content-type": "application/json", ...grokRoutineHeaders(credentials.key, grant.id, row.event_id) },
               body: JSON.stringify(body) });
-            await response.body?.cancel();
-            if (!response.ok) throw new Error("webhook_unavailable");
-          } catch { failure = true; break; }
+            if (response.ok) acceptedAt = this.now();
+            await response.body?.cancel().catch(() => {});
+          } catch { /* A failed request remains pending for the next scan. */ }
+          if (!acceptedAt) {
+            await tx.query(`UPDATE grok_bot_events SET callback_started_at=$3,callback_accepted_at=NULL
+              WHERE grant_id=$1 AND event_id=$2`, [grant.id, row.event_id, startedAt]);
+            failure = true;
+            break;
+          }
           woke = true;
-          sent = true;
         }
-        await tx.query(`UPDATE grok_bot_events SET notified_at=$3,wake_sent_at=CASE WHEN $4 THEN $3 ELSE wake_sent_at END
-          WHERE grant_id=$1 AND event_id=$2`, [grant.id, row.event_id, now, sent]);
+        await tx.query(`UPDATE grok_bot_events SET notified_at=$3,wake_sent_at=coalesce($5,wake_sent_at),
+            callback_started_at=$4,callback_accepted_at=$5
+          WHERE grant_id=$1 AND event_id=$2`, [grant.id, row.event_id, acceptedAt ?? now, startedAt, acceptedAt]);
       }
     } else if (routine.delivery_mode === "polling") {
       // A schedule reads the log itself; nothing is pending a wake.

@@ -1,3 +1,4 @@
+import { timingRequested } from "../messaging/delivery-timing.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { ApiTokenStore } from "../admin/api-tokens.js";
@@ -175,7 +176,7 @@ export function createAmpHandler(input: {
       return send(await bind(deps, actor, body.threadId ?? body.thread_id), 201), true;
     }
     if (binding) return send(await unbind(deps, actor, decode(binding[1]!))), true;
-    return send(await reconcileDelivery(deps, actor, decode(check![1]!), decode(check![2]!))), true;
+    return send(await reconcileDelivery(deps, actor, decode(check![1]!), decode(check![2]!), timingRequested(request.url))), true;
   }
 
   async function internalJob(request: IncomingMessage, response: ServerResponse, helpers: AmpHelpers) {

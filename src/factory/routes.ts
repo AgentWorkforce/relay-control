@@ -1,3 +1,4 @@
+import { timingRequested } from "../messaging/delivery-timing.js";
 /**
  * Factory HTTP surface (design §3) and module wiring. Mounted once from
  * app.ts; when SELFHOST_FACTORY_ENABLED is false every factory path answers
@@ -281,7 +282,7 @@ export function mountFactoryRoutes(module: FactoryModule, helpers: FactoryRouteH
       methods(["GET"]);
       const bindingId = segment(parts[1]!);
       const messageId = segment(parts[3]!);
-      run = async (access) => json(response, 200, await service.delivery(access, bindingId, messageId), true);
+      run = async (access) => json(response, 200, await service.delivery(access, bindingId, messageId, timingRequested(request.url)), true);
     } else if (route(["bindings", "*", "history", "schedule"])) {
       methods(["POST"]);
       const bindingId = segment(parts[1]!);

@@ -359,37 +359,30 @@ callbacks cannot prove chat ownership.
 
 To measure a message handoff, call `get_event` with the callback's `eventId`
 and `includeTiming: true`. The existing `timestamp` keeps its original meaning.
-The optional `callback` object gives two UTC timestamps for the HTTP attempt
-that completed the original delivery, even when an earlier attempt failed.
+See [delivery timing](delivery-timing.md) for other transports and polling.
 
 ```json
 {
-  "callback": {
+  "timing": {
+    "transport": "webhook",
     "startedAt": "2026-12-28T12:00:00.350Z",
-    "acceptedAt": "2026-12-28T12:00:00.680Z"
+    "acceptedAt": "2026-12-28T12:00:00.680Z",
+    "fetchedAt": "2026-12-28T12:00:35.000Z"
   }
 }
 ```
 
-For that attempt, Control records `startedAt` just before sending the callback
-and `acceptedAt` when it receives an HTTP 2xx response. A successful response
-alone does not establish that the client started a thread or read the message.
-Compare `acceptedAt` with the client's thread start time using synchronized
-clocks. Exclude threads started by a Shepherd recovery resend or reply
-reminder. These reuse the original wake and its timestamps, so the interval
-would include the wait for recovery.
+Compare `acceptedAt` with the client's thread start using synchronized clocks.
+Exclude threads started by a Shepherd recovery resend or reply reminder.
+These reuse the original wake and its timestamps, so the interval would
+include the wait for recovery.
 
-Control records timing regardless of the flag. Omitting it or passing
-`false` leaves the response unchanged. With `includeTiming: true`, handle
-these cases separately.
-
-- Ordinary message reads return `callback: null` when the caller has no
-  unique, completed delivery with timing. For an in-flight callback, a later
-  read can retrieve the timing. Older deliveries may have no timestamps.
+- Ordinary reads return null callback times when no unique accepted attempt
+  can be identified. A later read can resolve an in-flight callback.
 - A rotating wake that is still pending returns the “Wake unavailable or
   delivery pending” error. Retry the same `get_event` once after five seconds,
   then stop.
-- Identity checks and notices for another agent omit `callback`.
+- Identity checks and notices for another agent omit `timing`.
 
 For messaging connections, pass the original `inboxId` from
 `relay_events_status` to `answer_reply_question` with the person's explicit

@@ -243,8 +243,8 @@ test("a rotating wake can request timing only in its authorized session", async 
   f.advance();
   const args = { eventId: alias, includeTiming: true };
   const timed = await f.tool("get_event", args, "woken");
-  assert.deepEqual(timed.callback, { startedAt: now, acceptedAt: now });
-  assert.ok(!("callback" in await f.get(alias, "woken")));
+  assert.deepEqual(timed.timing, { transport: "webhook", startedAt: now, acceptedAt: now, fetchedAt: f.clock().toISOString() });
+  assert.ok(!("timing" in await f.get(alias, "woken")));
   await f.deny("different-session", "get_event", args);
 });
 

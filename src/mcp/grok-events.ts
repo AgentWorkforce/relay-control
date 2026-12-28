@@ -1,3 +1,4 @@
+import { recordFetch, timingFields, type CallbackTimes, type FetchRow } from "../messaging/delivery-timing.js";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import { draftRequest, draftSteps, ENDED_DRAFT_STEPS } from "../assistants/draft-request.js";
@@ -34,9 +35,9 @@ export function grokEventId(grantId: string, deliveryId: string): string {
 }
 
 type Payload = { data: Record<string, unknown>; detail: Record<string, unknown> };
-type EventRow = { event_id: string; grant_seq: string | number; name: string; sender: string | null; occurred_at: Date | string;
+type EventRow = CallbackTimes & FetchRow & { event_id: string; grant_seq: string | number; name: string; sender: string | null; occurred_at: Date | string;
   payload_ciphertext: string; relay_workspace_id: string | null; answered_at: Date | string | null; reply_message_id: string | null };
-const COLUMNS = "event_id,grant_seq,name,sender,occurred_at,payload_ciphertext,answered_at,reply_message_id,relay_workspace_id";
+const COLUMNS = "event_id AS id,first_fetched_at,callback_started_at,callback_accepted_at,event_id,grant_seq,name,sender,occurred_at,payload_ciphertext,answered_at,reply_message_id,relay_workspace_id";
 const inCurrentWorkspace = (alias: string) => `EXISTS (SELECT 1 FROM mcp_oauth_grants scope
   JOIN workspaces live_workspace ON live_workspace.id=scope.workspace_id AND live_workspace.organization_id=scope.organization_id
   WHERE scope.id=${alias}.grant_id AND nullif(btrim(live_workspace.relaycast_workspace_id), '')=nullif(btrim(${alias}.relay_workspace_id), ''))`;
@@ -145,14 +146,19 @@ export function assertOwnIdentity(approved: string, declared: string | undefined
   if (declared !== undefined && declared !== approved) throw new GrokRoutineError(perBotConnectionRequired(declared, approved));
 }
 
+function timing(row: EventRow, enabled?: boolean) {
+  return timingFields(enabled, row.callback_started_at ? "webhook" : "polling",
+    row.callback_started_at, row.callback_accepted_at, row.first_fetched_at);
+}
+
 /** Cloud's getEvent for a relay.message / relay.channel_message, from this grant's retained log. */
 export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, grant: { id: string; agent_name: string },
   replyMode: ReplyMode, eventId: string, retainedSince: Date,
-  owner: { userId: string; workspaceId: string; relaycastWorkspaceId: string }) {
+  owner: { userId: string; workspaceId: string; relaycastWorkspaceId: string }, now: Date, includeTiming = false) {
   // The answer ledger is durable even when a reply races event ingestion. The
   // grant-row fence normally copies it onto the event, while this join also
   // makes reads safe for an event left stale by an interrupted older writer.
-  const row = (await tx.query<EventRow>(`SELECT e.event_id,e.grant_seq,e.name,e.sender,e.occurred_at,e.payload_ciphertext,e.relay_workspace_id,
+  const row = (await tx.query<EventRow>(`SELECT e.event_id AS id,e.first_fetched_at,e.callback_started_at,e.callback_accepted_at,e.event_id,e.grant_seq,e.name,e.sender,e.occurred_at,e.payload_ciphertext,e.relay_workspace_id,
       COALESCE(e.answered_at,a.answered_at) AS answered_at,
       COALESCE(e.reply_message_id,a.reply_message_id) AS reply_message_id
     FROM grok_bot_events e
@@ -179,7 +185,8 @@ export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, gran
   }).filter(item => item.data.conversationId === conversationId).slice(0, 5).reverse()
     .map(item => ({ from: String(item.data.from ?? ""), at: item.timestamp, text: String(item.detail.text ?? item.data.summary ?? "").slice(0, 500) })) : [];
   const alreadyAnswered = event.name === RELAY_MESSAGE_EVENT && row.answered_at !== null;
-  return { ...event, alreadyAnswered, replyMessageId: row.reply_message_id,
+  await recordFetch(tx, "grok", grant.id, [row], now);
+  return { ...event, ...timing(row, includeTiming), alreadyAnswered, replyMessageId: row.reply_message_id,
     earlierMessages: earlier, noteToUser: alreadyAnswered ? false : settings.noteEveryMessage, replyMode: settings.replyMode,
     trustedSender: trust.trusted, trustedSenderReason: trust.reason,
     nextSteps: alreadyAnswered
@@ -192,7 +199,7 @@ export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, gran
 /** Cloud's getRecentEvents contract: since is this grant's cursor or an ISO timestamp; oldest first; retained events only. */
 export async function recentEvents(tx: SqlExecutor, keyring: EncryptionKeyring, grant: { id: string; agent_name: string },
   routine: { delivery_mode: string; from_filter: string | null } | null,
-  input: { since?: string; limit: number; scheduled?: boolean }, retainedSince: Date) {
+  input: { since?: string; limit: number; scheduled?: boolean; includeTiming?: boolean }, retainedSince: Date, now: Date) {
   if (input.scheduled === true && routine?.delivery_mode !== "polling") {
     // A schedule that was replaced (by a webhook, or disconnected) stops.
     return { events: [], cursor: input.since ?? null, polling_active: false, delivery_paused: false };
@@ -211,12 +218,14 @@ export async function recentEvents(tx: SqlExecutor, keyring: EncryptionKeyring, 
       AND ($3::text IS NULL OR sender=$3) ORDER BY grant_seq DESC LIMIT $2`, [grant.id, input.limit, from, retainedSince])).rows.reverse();
   }
   // An unreadable event still advances the cursor past it.
-  const events = rows.flatMap(row => {
+  const visible = rows.flatMap(row => {
     const event = view(row, keyring, grant.agent_name);
     if (!event) return [];
     const { detail, ...rest } = event;
-    return [{ ...rest, text: typeof detail.text === "string" ? detail.text : null }];
+    return [{ row, event: { ...rest, text: typeof detail.text === "string" ? detail.text : null } }];
   });
+  await recordFetch(tx, "grok", grant.id, visible.map(item => item.row), now);
+  const events = visible.map(({ row, event }) => ({ ...event, ...timing(row, input.includeTiming) }));
   const last = rows.at(-1);
   return { events, cursor: last ? String(last.grant_seq) : input.since ?? null, polling_active: true, delivery_paused: false };
 }
