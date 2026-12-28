@@ -236,6 +236,18 @@ async function wakeCiphertext(f: Awaited<ReturnType<typeof rotatingWakeFixture>>
   return result.rows[0]!.destination_ciphertext;
 }
 
+test("a rotating wake can request timing only in its authorized session", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias } = await f.deliver("time this wake");
+  const now = f.clock().toISOString();
+  f.advance();
+  const args = { eventId: alias, includeTiming: true };
+  const timed = await f.tool("get_event", args, "woken");
+  assert.deepEqual(timed.callback, { startedAt: now, acceptedAt: now });
+  assert.ok(!("callback" in await f.get(alias, "woken")));
+  await f.deny("different-session", "get_event", args);
+});
+
 test("a healthy shepherd renewal keeps an unclaimed alias and its original deadline", async t => {
   const f = await rotatingWakeFixture(t);
   const { alias, canonical } = await f.deliver("unclaimed before renewal");

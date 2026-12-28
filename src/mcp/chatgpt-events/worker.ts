@@ -834,6 +834,8 @@ export class ChatEventsWorker {
       let deliveryFailed = false;
       let definitelyUnsent = false;
       let dispatchAt: Date | undefined;
+      let callbackStartedAt: Date | null = null;
+      let callbackAcceptedAt: Date | null = null;
       let stampedOwnReceipt = false;
       let postingWake = false;
       let renewalId: string | null = null;
@@ -918,10 +920,13 @@ export class ChatEventsWorker {
           postingWake = true;
           wakeDiagnostic("callback_attempt");
         }
-        const response = await postCallback(destination.url,
-          { ...destinationHeaders(destination, row.event_id, now, body),
-            "X-MCP-Subscription-Id": row.subscription_id },
-          body, this.requestSignal(), false, this.options.fetchImpl);
+        const headers = { ...destinationHeaders(destination, row.event_id, now, body),
+          "X-MCP-Subscription-Id": row.subscription_id };
+        // send_started_at can belong to an earlier attempt. Time this request
+        // and its response before body cleanup or the settlement transaction.
+        callbackStartedAt = this.now();
+        const response = await postCallback(destination.url, headers, body, this.requestSignal(), false, this.options.fetchImpl);
+        if (response.ok) callbackAcceptedAt = this.now();
         if (postingWake) {
           postingWake = false;
           wakeDiagnostic(response.ok ? "callback_accepted" : "callback_refused");
@@ -964,9 +969,11 @@ export class ChatEventsWorker {
             [row.event_id, row.subscription_id, row.attempts, new Date(+completedAt + WORKSPACE_RECHECK_MS)]);
             return;
           }
-          const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
+          const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5,
+            callback_started_at = $6, callback_accepted_at = $7
             WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
-          [row.event_id, row.subscription_id, row.attempts, status, new Date((isShepherdWake(row.payload) ? now : completedAt).getTime() + deliveryRetryDelay(row.attempts, row.payload))]);
+          [row.event_id, row.subscription_id, row.attempts, status, new Date((isShepherdWake(row.payload) ? now : completedAt).getTime() + deliveryRetryDelay(row.attempts, row.payload)),
+            definitelyUnsent ? null : callbackStartedAt, callbackAcceptedAt]);
           if (gone && updated.rows.length) await this.events.stopCallback(tx, row, renewalId, completedAt);
           if (status === "delivered" && updated.rows.length) await tx.query(`UPDATE mcp_chat_events
             SET provider_delivered_at=coalesce(provider_delivered_at,$2) WHERE id=$1

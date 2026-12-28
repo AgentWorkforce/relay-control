@@ -357,6 +357,31 @@ receives wake-ups. Keep the active callback and its sender filters unless
 the person explicitly asks to transfer delivery. Default and unbound
 callbacks cannot prove chat ownership.
 
+To measure a handoff, call `get_event` with the callback's `eventId` and
+`includeTiming: true`. The existing `timestamp` keeps its original meaning.
+The optional `callback` object gives two UTC timestamps for the same successful
+HTTP attempt, even when an earlier attempt failed.
+
+```json
+{
+  "callback": {
+    "startedAt": "2026-12-28T12:00:00.350Z",
+    "acceptedAt": "2026-12-28T12:00:00.680Z"
+  }
+}
+```
+
+Control records `startedAt` just before sending the callback and `acceptedAt`
+when it receives an HTTP 2xx response. Compare `acceptedAt` with the client's
+thread start time using synchronized clocks. A successful response alone
+does not establish that the client started a thread or read the message.
+
+Control records timing regardless of the flag. Omitting it or passing
+`false` leaves the response unchanged. A requested `callback` is `null`
+when no unique, completed delivery with timing is available to the caller.
+This includes older events and reads that race the HTTP response. For an
+ordinary message, a later `get_event` can retrieve the recorded timing.
+
 For messaging connections, pass the original `inboxId` from
 `relay_events_status` to `answer_reply_question` with the person's explicit
 choice. A changed inbox requires a new answer. Consent is shared by chats

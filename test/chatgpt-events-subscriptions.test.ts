@@ -322,6 +322,65 @@ test("cancel and resubscribe invalidates old checks without blocking a fresh che
   assert.equal((await f.get(checks[1]!.id, "work")).identity_check, "bound");
 });
 
+test("get_event only returns the matching successful callback timing on request", async t => {
+  const f = await fixture(t);
+  await f.subscribe("first");
+  await f.dm(DEFAULT_AGENT, "measure this callback");
+  f.callback.status = 503;
+  f.callback.onSend = async () => { f.advance(35); };
+  await f.worker.runOnce();
+  const { eventId } = f.callbacks[0]!;
+  const { timestamp } = JSON.parse(f.callbackRequests[0]!.body);
+  const timed = () => f.tool("get_event", { eventId, includeTiming: true });
+  assert.equal((await timed()).callback, null);
+
+  f.advance(deliveryRetryDelay(1));
+  const startedAt = f.clock().toISOString();
+  f.callback.status = 202;
+  await f.worker.deliver();
+  const acceptedAt = f.clock().toISOString();
+  f.advance();
+  const plain = await f.get(eventId);
+  assert.equal(plain.timestamp, timestamp);
+  assert.ok(!("callback" in plain));
+  assert.deepEqual(await f.tool("get_event", { eventId, includeTiming: false }), plain);
+  assert.deepEqual(await timed(), { ...plain, callback: { startedAt, acceptedAt } });
+  assert.ok(!f.callbackRequests.some(request => "callback" in JSON.parse(request.body)));
+  const invalid = await f.rpc("tools/call", { name: "get_event", arguments: { eventId, includeTiming: "true" } });
+  assert.equal(invalid.isError, true);
+
+  await f.name("other");
+  const other = await f.tool("get_event", { eventId, includeTiming: true }, "other");
+  assert.equal(other.for_agent, DEFAULT_AGENT);
+  assert.ok(!("callback" in other));
+
+  // A later delivery must not supply timing for this event.
+  await f.dm(DEFAULT_AGENT, "second");
+  await f.worker.runOnce();
+  assert.deepEqual((await timed()).callback, { startedAt, acceptedAt });
+  const second = await f.subscribe("second");
+  await f.database.query(`INSERT INTO mcp_chat_event_deliveries
+    (event_id, subscription_id, status, attempts, next_attempt_at, callback_started_at, callback_accepted_at)
+    VALUES ($1, $2, 'delivered', 1, now(), now(), now())`, [eventId, second.id]);
+  assert.equal((await timed()).callback, null, "two accepted callbacks are ambiguous");
+});
+
+test("get_event never estimates callback timing for an in-flight or legacy delivery", async t => {
+  const f = await fixture(t);
+  await f.subscribe("in-flight");
+  await f.dm(DEFAULT_AGENT, "read during the callback");
+  const timed = (eventId: string) => f.tool("get_event", { eventId, includeTiming: true });
+  let during;
+  f.callback.onSend = async ({ eventId }) => { during = (await timed(eventId)).callback; };
+  await f.worker.runOnce();
+  assert.equal(during, null);
+  const { eventId } = f.callbacks[0]!;
+  assert.ok((await timed(eventId)).callback);
+  await f.database.query(`UPDATE mcp_chat_event_deliveries SET callback_started_at = NULL, callback_accepted_at = NULL
+    WHERE event_id = $1`, [eventId]);
+  assert.equal((await timed(eventId)).callback, null);
+});
+
 test("callback takeover and restoration preserves a failed, sender-filtered delivery", async t => {
   const f = await fixture(t);
   const older = await f.subscribe("older", { from: "sender" });

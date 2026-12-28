@@ -171,7 +171,8 @@
     {"name":"0175_shepherd_response.sql","sha256":"4e1af20d54621c8f6bc24e4409eb9042542c8e51278a872dabbf6e3fd0cf2150"},
     {"name":"0176_claude_chat_delivery_attempts.sql","sha256":"e1023386ba0962562000f8ce371c77704ae2579f3fc3316b9e8ae540f1869f2d"},
     {"name":"0177_relay_task_loop_closure.sql","sha256":"16ac68973c7066e5100a77adb41a524c77980ef3a106e7f0fdc684c7ad199849"},
-    {"name":"0178_human_inbox_dedupe_replays_created.sql","sha256":"3e67d371f04f0e5090d70d5c88ff819a491f3a032ebf1e5c6c7242b1d3c09edf"}
+    {"name":"0178_human_inbox_dedupe_replays_created.sql","sha256":"3e67d371f04f0e5090d70d5c88ff819a491f3a032ebf1e5c6c7242b1d3c09edf"},
+    {"name":"0179_mcp_chat_callback_timing.sql","sha256":"9215e11496d497dd96c42d6706ffe45cf418af15e565c910cad38cebd9bb2be1"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1320,6 +1321,8 @@
     {"kind":"column","name":"public.mcp_attestation_tool_uses.user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_attestation_tool_uses.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_chat_event_deliveries.attempts","definition":{"collation":null,"default":"0","generated":"","identity":"","not_null":true,"position":4,"type":"integer"}},
+    {"kind":"column","name":"public.mcp_chat_event_deliveries.callback_accepted_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":9,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.mcp_chat_event_deliveries.callback_started_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":8,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.mcp_chat_event_deliveries.disposition","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":6,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_event_deliveries.event_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_event_deliveries.next_attempt_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"timestamp with time zone"}},
@@ -4493,5 +4496,5 @@
   "optional":{
 
   },
-  "sha256":"ad2a7a3a941568c828576c0ec05a2eb9902fbfc2e4d3c986e9814f2044ada316"
+  "sha256":"077c8aa3a0fd88fe4c4b6e9419449293d3bfd79c412fdc97087c6d8cb629e937"
 }
