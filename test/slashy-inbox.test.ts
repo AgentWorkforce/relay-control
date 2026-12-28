@@ -109,7 +109,7 @@ test("Slashy reminder text uses the tools' real shapes and the narrow owner gate
 
 test("the Slashy group is planned only for Slashy connections", () => {
   const names = (options: Parameters<typeof planToolGroups>[0]) => planToolGroups(options).flatMap(entry => entry.tools);
-  assert.deepEqual(names({ slashy: true }).slice(-3), [...SLASHY_INBOX_TOOLS, "describe_capabilities"]);
+  assert.deepEqual(planToolGroups({ slashy: true }).find(entry => entry.group === "slashy_inbox")?.tools, SLASHY_INBOX_TOOLS);
   assert.ok(!names({}).includes("connect_slashy_inbox"));
   assert.ok(!names({ slashy: true, staffReadGrant: true }).includes("connect_slashy_inbox"));
   assert.ok(!names({ slashy: true, agentIdentity: true }).includes("connect_slashy_inbox"));
