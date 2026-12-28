@@ -63,6 +63,19 @@ function linkDestination(text,start){
   }
   return null;
 }
+function previousCharacter(text,index){var last=text.charCodeAt(index-1),first=text.charCodeAt(index-2);return last>=56320&&last<=57343&&first>=55296&&first<=56319?text.slice(index-2,index):text.charAt(index-1);}
+function nextCharacter(text,index){var point=text.codePointAt(index);return point===undefined?"":String.fromCodePoint(point);}
+function delimiterSpace(value){return !value||/\s/.test(value);}
+function delimiterPunctuation(value){if(!value)return false;var code=value.charCodeAt(0);return (code>=33&&code<=47)||(code>=58&&code<=64)||(code>=91&&code<=96)||(code>=123&&code<=126)||/\p{P}/u.test(value);}
+function rejectDelimiter(value,text,start,end,width){
+  var marker=value.charAt(0),before=previousCharacter(text,start),after=nextCharacter(text,end),first=nextCharacter(value,width),last=previousCharacter(value,value.length-width);
+  if(marker==="*"&&(before===marker||after===marker))return true;
+  if(marker==="_"&&(/[\p{L}\p{N}_]/u.test(before)||/[\p{L}\p{N}_]/u.test(after)))return true;
+  // Mixed code/emphasis falls back to literal outer markers; code stays intact.
+  if(value.indexOf("\x60")!==-1)return true;
+  var close=end-width,slashes=0;while(close>0&&text.charAt(--close)==="\\")slashes++;
+  return slashes%2===1||delimiterSpace(first)||(delimiterPunctuation(first)&&!delimiterSpace(before)&&!delimiterPunctuation(before))||delimiterSpace(last)||(delimiterPunctuation(last)&&!delimiterSpace(after)&&!delimiterPunctuation(after));
+}
 // Bounded Markdown subset: paragraphs, headings, fences, quotes, flat lists,
 // tables, emphasis, code, links. Every unmatched token remains literal text.
 function inline(parent,text,depth){
@@ -82,8 +95,8 @@ function inline(parent,text,depth){
         else node=el("span",value);
       }else node=textNode(value);
     }else{
-      var marker=value.charAt(0), double=value.slice(0,2)==="**"||value.slice(0,2)==="__"||value.slice(0,2)==="~~", width=double?2:1;
-      if((marker==="*"&&(text.charAt(match.index-1)===marker||text.charAt(token.lastIndex)===marker))||/\s/.test(value.charAt(width))||/\s/.test(value.charAt(value.length-width-1))||(value.charAt(0)==="_"&&(/[\p{L}\p{N}_]/u.test(text.charAt(match.index-1))||/[\p{L}\p{N}_]/u.test(text.charAt(token.lastIndex))))){token.lastIndex=match.index+1;continue;}
+      var double=value.slice(0,2)==="**"||value.slice(0,2)==="__"||value.slice(0,2)==="~~", width=double?2:1;
+      if(rejectDelimiter(value,text,match.index,token.lastIndex,width)){token.lastIndex=match.index+1;continue;}
       node=el(value.slice(0,2)==="~~"?"del":double?"strong":"em");inline(node,value.slice(width,-width),depth+1);
     }
     if(match.index>at)parent.appendChild(textNode(text.slice(at,match.index)));

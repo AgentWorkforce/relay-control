@@ -655,4 +655,50 @@ describe("artifact delimiter and list fidelity", () => {
     });
   });
 
+  for (const content of ["a*.*", "test*.ts and test*.js", "foo*.ts bar*.js", "x~~.~~", "test**.ts and test**.js", "é*.ts and é*.js", "*a.*word", "word*𐄀*"]) it(`keeps punctuation-flanked glob markers literal: ${content}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.textContent, content);
+      for (const tag of ["em", "strong", "del"]) assert.equal(preview.all(tag).length, 0);
+    });
+  });
+  for (const [content, visible, code] of [
+    ["Use *.ts or `*.js`", "Use *.ts or *.js", "*.js"],
+    ["Use *text `a*b` end*", "Use *text a*b end*", "a*b"],
+    ["**text `code` end**", "**text code end**", "code"],
+    ["prefix _text `code` end_", "prefix _text code end_", "code"],
+    ["~~text `code` end~~", "~~text code end~~", "code"],
+  ] as const) it(`keeps code ahead of crossing emphasis: ${content}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.textContent, visible);
+      assert.equal(preview.all("code")[0]!.textContent, code);
+      for (const tag of ["em", "strong", "del"]) assert.equal(preview.all(tag).length, 0);
+    });
+  });
+  it("keeps adjacent standalone code and emphasis supported", async () => {
+    await roundtrip("`a*b` then *done*", preview => {
+      assert.equal(preview.textContent, "a*b then done");
+      assert.equal(preview.all("code")[0]!.textContent, "a*b");
+      assert.equal(preview.all("em")[0]!.textContent, "done");
+    });
+  });
+  for (const [content, visible] of [[String.raw`*a\*`, "*a*"], [String.raw`**a\**`, "**a**"], [String.raw`~~a\~~`, "~~a~~"]] as const) it(`does not use an escaped delimiter to close emphasis: ${content}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.textContent, visible);
+      for (const tag of ["em", "strong", "del"]) assert.equal(preview.all(tag).length, 0);
+    });
+  });
+  it("supports punctuation at the edge of otherwise valid emphasis", async () => {
+    await roundtrip("*“ok”*", preview => {
+      assert.equal(preview.all("em")[0]!.textContent, "“ok”");
+      assert.equal(preview.textContent, "“ok”");
+    });
+  });
+  it("keeps indented prose outside the documented code-block subset", async () => {
+    await roundtrip("    y = a*b*c", preview => {
+      assert.equal(preview.all("pre").length, 0);
+      assert.equal(preview.textContent, "    y = abc");
+      assert.equal(preview.all("em")[0]!.textContent, "b");
+    });
+  });
+
 });

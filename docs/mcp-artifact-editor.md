@@ -44,7 +44,7 @@ unordered lists, task markers, block quotes, fenced code, tables, emphasis,
 strikethrough, inline code, and links. Escaped table pipes stay inside their
 cells; following headings, quotes, lists and fences end a table. Link destinations
 support balanced parentheses, with a 2,048-character and 32-level parsing bound.
-Other syntax remains literal text. Source
+Unsupported block forms remain prose and may contain inline formatting. Source
 shows the full source read-only; Edit provides a textarea and live preview.
 Reset restores the original. Preview and source switches preserve the draft.
 
@@ -104,6 +104,12 @@ for every case below; returning content never applies file changes.
   Asterisks inside adjacent delimiter runs are not partially consumed;
   unsupported triple runs such as `***x***` remain literal. Rejected delimiters
   stay in a coalesced text run, and later valid Markdown can still render.
+- Word-adjacent patterns such as `test*.ts and test*.js` retain their markers:
+  delimiter flanking checks whitespace and punctuation on both sides. Escaped
+  delimiters do not close emphasis. Code spans take precedence; mixed emphasis
+  spanning backticks conservatively retains the outer emphasis markers instead
+  of using a literal code character as a delimiter. Standalone code and adjacent
+  emphasis remain supported.
 - Ordered markers contain at most nine digits and retain their original
   starting value, including values above one million. Longer numeric prefixes
   remain literal. Only a numeric start of one interrupts a paragraph (including `01.`);
@@ -116,6 +122,8 @@ for every case below; returning content never applies file changes.
   separated path patterns such as `src/*/lib/*.ts` can also be valid emphasis;
   use inline code or text format for a literal Preview. These are Markdown transformations,
   with exact-source/return regressions; Preview is not a source diff.
+  Four-space indented code is outside the block subset and remains prose,
+  where inline formatting may apply. Use fenced code or text format for code.
 
 The existing node-budget fallback remains visible and preserves all source.
 
@@ -192,7 +200,7 @@ paired change with the Desktop owner before rollout.
 
 The original paired feature is [cloud#7458](https://github.com/AgentWorkforce/cloud/pull/7458).
 The preview fidelity repair is [cloud#7477](https://github.com/AgentWorkforce/cloud/pull/7477),
-pinned here to `2f9a21ddbce02f04a05234338f8ed27d28d02842`. The manifest
+pinned here to `4f1633d6a6dff010b16f826fca75cf5e6fff6b1e`. The manifest
 `mcp-apps/artifact-source.json` records the source paths, hashes and adaptations.
 `src/mcp/artifact-app-html.ts` and `artifact-limits.ts` are byte-identical to that
 Cloud head. The registrar uses local NodeNext `.js` imports and omits Cloud's
