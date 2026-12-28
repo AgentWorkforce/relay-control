@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- A verified staging shepherd reminder preserves the receipt-only instruction for status requests without repeating private evidence or permitting another send.
 - Fixed: linking or unlinking a Claude Chat destination follows personal session revocation's lock order, so simultaneous sign-out or membership removal cannot deadlock the operation. Revoked personal authentication is still refused before changing a destination. No migration.
 - Staging observer chats can opt into a private stored scan summary for the exact `shepherd status` message. Interactive status also counts sending and uncertain dispatches.
 - The offline shepherd handoff check flags missing managed closure evidence and reused assessment receipts across observers and sweeps.
