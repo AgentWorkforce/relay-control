@@ -70,8 +70,8 @@ const REPLICAS_TOOLS = ["list_replicas_environments", "spawn_replica", "get_repl
   "bind_replica", "release_replica"] as const;
 const CAPY_BINDING_TOOLS = ["bind_capy_thread", "unbind_capy_thread"] as const;
 const CAPY_SPAWN_TOOLS = ["list_capy_projects", "spawn_capy_thread", "get_capy_thread_spawn"] as const;
-export const SHARED_SESSION_READ_TOOLS = ["open_shared_sessions", "search_shared_sessions", "get_shared_session",
-  "get_shared_session_context", "list_session_timings", "list_session_summaries", "get_session_summary"] as const;
+export const SHARED_SESSION_APP_TOOLS = ["open_shared_sessions", "search_shared_sessions", "get_shared_session", "get_shared_session_context"] as const;
+export const SHARED_SESSION_READ_TOOLS = [...SHARED_SESSION_APP_TOOLS, "list_session_timings", "list_session_summaries", "get_session_summary"] as const;
 export const SESSION_SHARE_TOOLS = ["create_share", "list_shares", "revoke_share", "open_share"] as const;
 /** Read-only proxies for the read API's /v1/relayfacts routes (relayfacts.ts). */
 export const RELAYFACTS_TOOLS = ["relayfacts_list", "relayfacts_get"] as const;
@@ -401,6 +401,12 @@ export function describeCapabilities(input: {
     if (id === "grok_routines") return { ...base, status: "unavailable", tools: [...definition.tools],
       reason: "Webhook wake-ups require a Grok Bot OAuth connection on this self-hosted server.",
       how_to_enable: "Connect Grok Bot to this server's /cloud/api/v1/mcp/shared-sessions endpoint, then call connect_grok_bot_routine." };
+    if (id === "relay_inbox_app") return { ...base, status: "unavailable", tools: [...definition.tools],
+      ...(input.chatEventsEndpoint ? { other_endpoint: input.chatEventsEndpoint } : {}),
+      reason: "The Relay inbox app is served on the separate Relay Events OAuth resource.",
+      how_to_enable: input.chatEventsEndpoint
+        ? "Connect from an MCP Apps host to the Events endpoint with relay:events and call relay_inbox."
+        : "Ask the operator to enable SELFHOST_MCP_EVENTS, then connect with relay:events." };
     if (id === "events") return { ...base, status: "unavailable", tools: [...definition.tools],
       ...(input.chatEventsEndpoint ? { other_endpoint: input.chatEventsEndpoint } : {}),
       reason: "ChatGPT Relay Events uses a separate OAuth resource.",

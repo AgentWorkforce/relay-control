@@ -33,7 +33,11 @@
     "migrate": "node dist/migrate-cli.js",
     "relaycast-rekey": "node dist/relaycast-rekey-cli.js",
     "worker-enrollment": "node dist/worker-enrollment-cli.js",
-    "flows-operator": "node dist/flows-operator-cli.js"
+    "flows-operator": "node dist/flows-operator-cli.js",
+    "mcp-apps:build": "node mcp-apps/scripts/build.mjs",
+    "mcp-apps:check": "node mcp-apps/scripts/build.mjs --check",
+    "mcp-apps:typecheck": "tsc -p mcp-apps/tsconfig.json",
+    "mcp-apps:test": "node --import tsx --test mcp-apps/tests/*.test.ts"
   },
   "dependencies": {
     "@agent-relay/events-shim": "18.15.0",
@@ -52,9 +56,18 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.3.16",
+    "@modelcontextprotocol/client": "2.0.0",
+    "@modelcontextprotocol/core": "2.0.0",
+    "@modelcontextprotocol/ext-apps": "2.0.3",
     "@types/node": "^22.0.0",
     "@types/pg": "^8.15.4",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
     "@types/ws": "^8.18.2",
+    "esbuild": "0.21.5",
+    "playwright": "1.60.0",
+    "preact": "10.29.1",
+    "react": "19.3.1",
     "tsx": "^4.21.0",
     "typescript": "^5.7.0"
   },

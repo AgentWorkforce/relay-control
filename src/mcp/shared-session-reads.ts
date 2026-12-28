@@ -2,6 +2,7 @@ import { normalizeReadIncomplete, ReadIncompleteSchema } from "../sessions/read-
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { SHARED_SESSIONS_HTML } from "./generated/shared-sessions-resource.js";
 import { SHARED_SESSION_READ_TOOLS } from "./catalog.js";
 import { type McpContext, SharedSessionsToolError, sessionCitation, toolError } from "./context.js";
 import { noteResultOwners, withReadAudit } from "./read-audit.js";
@@ -12,11 +13,16 @@ import { agentPrefixTooShort, AGENT_VALUE, MAX_AGENT_LENGTH, selectAgent } from 
 /**
  * Shared-session transcript reads, ported from Cloud's
  * `packages/web/lib/mcp/shared-sessions-core.ts`. Schemas, bounds, focus
- * logic and public error messages match Cloud. Self-host serves no MCP App
- * widget resource, so `open_shared_sessions` carries no UI metadata and the
- * caller answers through the plain-text fallback tools.
+ * logic and public error messages match Cloud. The bundled MCP App uses the
+ * same authenticated reads; unsupported hosts retain the plain-text fallback.
  */
 
+export const SHARED_SESSIONS_RESOURCE_URI = "ui://agent-relay/shared-sessions-v3.html";
+export const SHARED_SESSIONS_COMPAT_RESOURCE_URI = "ui://agent-relay/shared-sessions-v2.html";
+const RESOURCE_METADATA = {
+  ui: { csp: { connectDomains: [], resourceDomains: [] } },
+  "openai/ui": { availableDisplayModes: ["inline", "fullscreen"] },
+};
 const MAX_SESSION_ID_LENGTH = 512;
 const MAX_SOURCE_LENGTH = 128;
 const MAX_CURSOR_LENGTH = 4_096;
@@ -459,13 +465,23 @@ function parsePage<T extends z.ZodType>(schema: T, body: unknown, allowIncomplet
 export function registerSharedSessionReads(mcpServer: McpServer, context: McpContext): void {
   // Every read below writes one shared_session_read_audit row (docs/shared-session-read-audit.md).
   const server = withReadAudit(mcpServer, context);
+  for (const uri of [SHARED_SESSIONS_RESOURCE_URI, SHARED_SESSIONS_COMPAT_RESOURCE_URI]) {
+    const compatibility = uri === SHARED_SESSIONS_COMPAT_RESOURCE_URI;
+    mcpServer.registerResource(compatibility ? "Shared agent sessions (v2 compatibility)" : "Shared agent sessions", uri, {
+      title: compatibility ? "Shared agent sessions (v2 compatibility)" : "Shared agent sessions",
+      description: compatibility
+        ? "Deprecated v2 compatibility alias for cached tools/list results. Re-list tools to use the v3 shared sessions view."
+        : "Search and inspect shared coding-agent transcript evidence.",
+      mimeType: "text/html;profile=mcp-app", _meta: RESOURCE_METADATA,
+    }, async () => ({ contents: [{ uri, mimeType: "text/html;profile=mcp-app", text: SHARED_SESSIONS_HTML, _meta: RESOURCE_METADATA }] }));
+  }
   const origin = context.origin;
   registerSessionSummaries(server, context);
 
   server.registerTool(SHARED_SESSION_READ_TOOLS[0], {
     title: "Shared agent sessions",
     description:
-      "Open Relay to pick up where your agents left off. Search shared transcript evidence and explicitly attach selected context to this conversation. Historical evidence does not indicate a currently running agent.",
+      "Open the Agent Relay Sessions view of shared agent work, including a chronological timeline of loaded transcript events. Session relationships are not yet available in this view. Searches shared transcript evidence and attaches context the person selects to this conversation. Historical evidence does not indicate a currently running agent.",
     inputSchema: z.strictObject({}),
     outputSchema: {
       workspace_id: z.string(),
@@ -473,6 +489,11 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
       fallback_tools: z.array(z.string()),
     },
     annotations: READ_ANNOTATIONS,
+    _meta: {
+      ui: { resourceUri: SHARED_SESSIONS_RESOURCE_URI, visibility: ["model", "app"] },
+      "openai/outputTemplate": SHARED_SESSIONS_RESOURCE_URI,
+      "openai/ui": { entrypoints: [{ type: "global" }, { type: "thread" }] },
+    },
   }, async () => {
     try {
       const workspaceId = resolveWorkspace(undefined, context);
@@ -488,6 +509,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
   });
 
   server.registerTool("search_shared_sessions", {
+    _meta: { ui: { visibility: ["model", "app"] } },
     title: "Search shared session transcripts",
     description:
       "Search the actual transcript event content shared in an authorized workspace. Returns bounded matching excerpts and source-session citation links, not merely session metadata. Set agent to instead list one agent's sessions, newest first, returned in sessions. Transcript searches default to the last 90 days before until (or now); pass an earlier since to search older transcripts. Narrowing with since makes searches markedly faster.",
@@ -586,6 +608,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
   });
 
   server.registerTool("get_shared_session", {
+    _meta: { ui: { visibility: ["model", "app"] } },
     title: "Get a shared session transcript",
     description:
       "Read one bounded page of transcript events from a shared session, with a citation link. Pass source when it was returned by search to disambiguate provider session IDs.",
@@ -627,6 +650,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
   });
 
   server.registerTool("get_shared_session_context", {
+    _meta: { ui: { visibility: ["model", "app"] } },
     title: "Get recent shared session context",
     description:
       "Build a bounded chronological context window from workspace-scoped transcript events. Omit an anchor for recent context and follow next_cursor for older context pages, or center once on a transcript query or search-result timestamp.",

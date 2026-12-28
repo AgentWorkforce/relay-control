@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { runOwnerInboxTaskLedgerContract } from "../contracts/owner-inbox/v1/suite.mjs";
+import { InboxKeyConflict } from "../src/human-inbox/questions.js";
 import { taskLedgerFixture } from "./support/task-ledger-fixture.js";
 
 test("owner-inbox v1 Task Ledger contract, Control adapter and production stores", async t => {
@@ -29,6 +30,82 @@ test("the open-dedupe index refuses a second open holder even without the quota 
     created_by_agent_id,created_at) VALUES ('huq_indexbackstop',$1,$2,'question',$3,'index-backstop','agent',now())`,
   [f.owner.workspaceId, f.owner.ownerUserId, lineage.task_id]), /duplicate key/u);
   assert.equal((await f.ask("agent", { idempotency_key: "b", task: lineage })).request_id, first.request_id);
+});
+
+test("a dedupe replay retention failure is logged and never fails the expiry sweep", async t => {
+  const { PGliteDatabase } = await import("./support/harness.js");
+  const { migrate } = await import("../src/migrations.js");
+  const { ownerInbox } = await import("../src/human-inbox/requests.js");
+  const db = new PGliteDatabase(); t.after(() => db.close()); await migrate(db);
+  // Only the retention statement fails, as a lock or statement timeout would.
+  const failing = Object.assign(Object.create(db) as typeof db, {
+    transaction: <T>(run: (tx: typeof db) => Promise<T>) => db.transaction(tx => {
+      const query = tx.query.bind(tx) as (sql: string, params?: unknown[]) => Promise<unknown>;
+      return run({ query: (sql: string, params?: unknown[]) => /DELETE FROM human_inbox_dedupe_replays/u.test(sql)
+        ? Promise.reject(new Error("canceling statement due to lock timeout")) : query(sql, params) } as unknown as typeof db);
+    }),
+  });
+  const logged: unknown[] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => { logged.push(args); });
+  const swept = await ownerInbox(failing, "https://inbox.example.test").sweep();
+  assert.deepEqual(swept, { expired: 0, dedupe_replays_pruned: null });
+  assert.deepEqual(logged, [["[owner-inbox] dedupe replay retention unavailable"]]);
+});
+
+test("dedupe replay retention runs under the sweep's abort signal, and an aborted sweep prunes nothing", async t => {
+  const { PGliteDatabase } = await import("./support/harness.js");
+  const { migrate } = await import("../src/migrations.js");
+  const { ownerInbox } = await import("../src/human-inbox/requests.js");
+  const db = new PGliteDatabase(); t.after(() => db.close()); await migrate(db);
+  const signals: (AbortSignal | undefined)[] = [];
+  const watched = Object.assign(Object.create(db) as typeof db, {
+    transaction: <T>(run: (tx: typeof db) => Promise<T>, signal?: AbortSignal) => db.transaction(tx => {
+      const query = tx.query.bind(tx) as (sql: string, params?: unknown[]) => Promise<unknown>;
+      return run({ query: (sql: string, params?: unknown[]) => {
+        if (/DELETE FROM human_inbox_dedupe_replays/u.test(sql)) signals.push(signal);
+        return query(sql, params);
+      } } as unknown as typeof db);
+    }),
+  });
+  const inbox = ownerInbox(watched, "https://inbox.example.test");
+  const live = new AbortController();
+  assert.deepEqual(await inbox.sweep(100, live.signal), { expired: 0, dedupe_replays_pruned: 0 });
+  assert.deepEqual(signals, [live.signal]);
+  const stopped = new AbortController(); stopped.abort();
+  assert.equal((await inbox.sweep(100, stopped.signal)).dedupe_replays_pruned, 0);
+  assert.equal(signals.length, 1, "an aborted sweep starts no retention transaction");
+});
+
+test("a dedupe replay never shows another agent the owner's dismissal note", async t => {
+  const f = await taskLedgerFixture(t);
+  for (const file of [f.ask, f.requestApproval]) {
+    const task = { task_id: randomUUID(), dedupe_key: randomUUID() }, own = randomUUID(), alias = randomUUID(), hit = randomUUID();
+    const held = await file("holder", { idempotency_key: own, task });
+    for (const [agent, idempotency_key] of [["holder", alias], ["other", hit]] as const) {
+      assert.equal((await file(agent, { idempotency_key, task })).request_id, held.request_id);
+    }
+    await f.dismiss(held.request_id, { idempotency_key: randomUUID(), reason_detail: "private owner note" });
+    const other = await file("other", { idempotency_key: hit, task });
+    assert.equal(other.request_id, held.request_id);
+    assert.equal(JSON.stringify(other).includes("private owner note"), false);
+    const resolution = (other as { task?: { resolution: Record<string, unknown> | null } }).task?.resolution;
+    assert.equal(resolution?.resolution, "dismissed");
+    assert.equal(resolution?.reason_detail, null);
+    // The holder's own identity still reads its full item.
+    assert.equal(JSON.stringify(await file("holder", { idempotency_key: alias, task })).includes("private owner note"), true);
+  }
+});
+
+test("a deduplicated question retry compares the lifetime inbox_version sets, not the flag", async t => {
+  const { openQuestion } = await import("../src/human-inbox/questions.js");
+  const f = await taskLedgerFixture(t), task = { task_id: randomUUID(), dedupe_key: "version-retry" };
+  const ask = (terms: { inbox_version?: 1; expires_in_minutes?: number }) => openQuestion(f.db, f.owner, { agentId: "other", name: "Other" },
+    { question: "Which branch?", severity: "normal", idempotency_key: "retry", ...terms }, f.clock, { task });
+  const held = await f.ask("holder", { idempotency_key: "holder", task });
+  assert.equal((await ask({ expires_in_minutes: 60 })).request_id, held.request_id);
+  assert.equal((await ask({ inbox_version: 1 })).request_id, held.request_id);
+  // Without either, the question would never expire: other terms.
+  await assert.rejects(ask({}), { constructor: InboxKeyConflict });
 });
 
 test("Task Ledger owner calls lock membership before the caller's credential (cloud#7177 review)", async t => {

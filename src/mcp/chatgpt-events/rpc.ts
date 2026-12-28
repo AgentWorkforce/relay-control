@@ -1,3 +1,6 @@
+import { registerInboxApp } from "../inbox-app.js";
+import { registerSharedSessionReads } from "../shared-session-reads.js";
+import { MCP_HISTORY_SCOPE } from "../oauth/protocol.js";
 import { wakeDiagnostic } from "./wake-diagnostic.js";
 import { TRIAGE_TOOL, triageEnabled } from "../../shepherd/event-triage.js";
 import { wakeTool, triageInput } from "./shepherd-wake.js";
@@ -36,7 +39,7 @@ const writerTools = new Set([
 
 const SERVER = { name: "agent-relay-events", title: "Agent Relay", version: "1.0.0" };
 const INSTRUCTIONS = "Use relay_events_status to set up Agent Relay wake-ups. When Agent Relay wakes you, call get_event and follow its instructions.";
-const CAPABILITIES = { tools: {}, events: { listChanged: false }, extensions: { "io.modelcontextprotocol/events": {} } };
+const CAPABILITIES = { resources: {}, tools: {}, events: { listChanged: false }, extensions: { "io.modelcontextprotocol/events": {} } };
 
 function toolResult(content: Record<string, unknown>) {
   return { structuredContent: content, content: [{ type: "text" as const, text: JSON.stringify(content) }] };
@@ -213,6 +216,8 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           throw new ChatEventsError("Invalid provider callback session.");
         }
         return ok(await service.unsubscribe(oauth, params, relay, session));
+      case "resources/list":
+      case "resources/read":
       case "tools/list":
       case "tools/call":
         return await tools();
@@ -228,7 +233,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         : error(-32003, cause.message, 403);
     }
     const stage = method === "events/subscribe" ? subscribeStageOf(cause) : undefined;
-    const knownMethods = ["initialize", "server/discover", "ping", "events/list", "events/subscribe", "events/unsubscribe", "tools/list", "tools/call"];
+    const knownMethods = ["initialize", "server/discover", "ping", "events/list", "events/subscribe", "events/unsubscribe", "tools/list", "tools/call", "resources/list", "resources/read"];
     // Error names/messages and request parameters can contain credentials.
     console.error("[chatgpt-events] RPC failed", {
       method: knownMethods.includes(method) ? method : "unknown", stage: stage ?? "request",
@@ -335,6 +340,39 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         verifiedReply = !("draftRequestId" in event);
       });
     }
+    if (oauth.access.principal.scopes.includes(MCP_HISTORY_SCOPE)) registerSharedSessionReads(sdk, context);
+    const inboxIdentity = async () => {
+      const identity = session ? await service.resolveSession(oauth, session, relay) : null;
+      return identity ? { id: identity.participant_id, name: identity.agent_name } : openDefault();
+    };
+    registerInboxApp(sdk, {
+      agentName: async () => (await inboxIdentity()).name,
+      // Self-host has no configurable pause or sender allowlist yet.
+      settings: async () => ({ allowedSenders: "any", senderAllowlist: "", deliveryPaused: false, noteEveryMessage: true }),
+      refresh: async () => {
+        try {
+          const inbox = await inboxIdentity();
+          const worker = new ChatEventsWorker({ database: context.relay.database, keyring: context.relay.keyring,
+            shepherds: service.shepherds, client: context.relay.client, gate: context.relay.gateClient, now: service.clock });
+          await worker.refresh(oauth, session, relay, inbox.id);
+          return { status: "ok" };
+        } catch (error) {
+          if (error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused) throw error;
+          return { status: "failed", message: "The upstream inbox could not be fully refreshed. These are saved events; do not interpret an empty list as no new messages." };
+        }
+      },
+      conversationHeads: async limit => service.inboxEvents(oauth, session, relay, { agent: (await inboxIdentity()).name, limit }),
+      peerEvents: async (peer, agent, limit) => ({ events: (await service.inboxEvents(oauth, session, relay, { peer, agent, limit })).map(row => row.event).reverse() }),
+      // The async authoritative check is performed by inboxEvents before reading messages.
+      assertIdentity: async declared => {
+        const identity = session ? await service.resolveSession(oauth, session, relay) : null;
+        const name = identity?.agent_name ?? oauth.access.agentName;
+        if (declared !== undefined && declared !== name) throw new ChatEventsError("This connection can read only its own Relay identity.", MCP_EVENTS_ERRORS.forbidden);
+      },
+      ...(oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE) ? {
+        readConversation: async (peer: string, agent: string, limit: number) => relayService(context).read({ agent: peer, as: agent, limit }),
+      } : {}),
+    }, { viewMayProvision: true, conversationMayProvision: true });
     const identityName = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
     const identityError = (message: string) => ({ isError: true, content: [{ type: "text" as const, text: message }] });
     sdk.registerTool("use_relay_identity", {

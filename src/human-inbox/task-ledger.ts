@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { INBOX_REQUEST_ID, InboxError, inboxRequestStatus, OwnerInbox, type InboxActor, type InboxDatabase, type InboxDeps,
   type InboxOwner, type InboxRow, type InboxSql } from "./engine.js";
@@ -134,6 +134,75 @@ export async function openDedupeHolder(tx: InboxSql, owner: InboxOwner, dedupeKe
   return null;
 }
 
+/**
+ * Dedupe replays. A submission answered by an open dedupe holder records its
+ * own idempotency key against that holder, so a retry with the same key
+ * returns the same request after the holder settles, when the open-item slot
+ * would otherwise accept it as a new filing or hand it another holder. A
+ * replay is bound to the submission's terms: a retry with other terms
+ * conflicts. Call under the owner's inbox quota lock, after resolving the
+ * caller's own idempotent replay and before checking the current holder.
+ * `idempotencyRef` is the key the kind replays by (an approval's
+ * deterministic request id, a question's idempotency key).
+ */
+export function dedupeReplayFingerprint(terms: unknown): string {
+  return createHash("sha256").update(JSON.stringify(["dedupe-replay-v1", terms])).digest("hex");
+}
+
+export async function dedupeReplay(tx: InboxSql, owner: InboxOwner, input: { requesterAgentIds: string[];
+  itemKind: "approval" | "question"; idempotencyRef: string; fingerprint: string }):
+  Promise<{ requestId: string; requesterAgentId: string; sameTerms: boolean } | null> {
+  const rows = (await tx.query<{ request_id: string; requester_agent_id: string; terms_fingerprint: string }>(`SELECT request_id,
+      requester_agent_id, terms_fingerprint FROM human_inbox_dedupe_replays
+    WHERE workspace_id=$1 AND owner_user_id=$2 AND item_kind=$3 AND idempotency_ref=$4
+      AND requester_agent_id IN (SELECT jsonb_array_elements_text($5::jsonb))`,
+  [owner.workspaceId, owner.ownerUserId, input.itemKind, input.idempotencyRef, JSON.stringify(input.requesterAgentIds)])).rows;
+  // The caller's identities in its own order, as its idempotent replay resolves them.
+  const row = input.requesterAgentIds.map(id => rows.find(candidate => candidate.requester_agent_id === id)).find(Boolean);
+  return row ? { requestId: row.request_id, requesterAgentId: row.requester_agent_id, sameTerms: row.terms_fingerprint === input.fingerprint } : null;
+}
+
+export async function recordDedupeReplay(tx: InboxSql, owner: InboxOwner, input: { requesterAgentId: string;
+  itemKind: "approval" | "question"; idempotencyRef: string; fingerprint: string; requestId: string; now: Date }) {
+  await tx.query(`INSERT INTO human_inbox_dedupe_replays (workspace_id, owner_user_id, requester_agent_id, item_kind, idempotency_ref,
+      request_id, terms_fingerprint, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
+  [owner.workspaceId, owner.ownerUserId, input.requesterAgentId, input.itemKind, input.idempotencyRef, input.requestId,
+    input.fingerprint, input.now]);
+}
+
+/** A dedupe replay is kept 30 days, and longer while its request is still pending. */
+export const DEDUPE_REPLAY_RETENTION_MS = 30 * 86_400_000;
+
+/**
+ * Bounded dedupe replay retention, run by the inbox sweep as the service. A
+ * replay older than DEDUPE_REPLAY_RETENTION_MS whose request is no longer
+ * pending is deleted; a retry with its key after that files a new request.
+ * `signal` is the sweep's deadline and shutdown signal: an engine whose
+ * database takes one disposes of a stalled connection when it aborts, which
+ * no SQL timeout can do. One already aborted prunes nothing.
+ */
+export async function pruneDedupeReplays(deps: TaskLedgerDeps, limit = 100, signal?: AbortSignal): Promise<number> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new InboxError("invalid_request", 400);
+  if (signal?.aborted) return 0;
+  // Each engine's own transaction signature: one that takes no signal ignores it.
+  const database = deps.database as { transaction<T>(run: (tx: InboxSql) => Promise<T>, signal?: AbortSignal): Promise<T> };
+  return database.transaction(async tx => {
+    await tx.query("SELECT set_config('lock_timeout', '250ms', true), set_config('statement_timeout', '1s', true)");
+    const now = await ledgerNow(deps, tx);
+    return (await tx.query(`DELETE FROM human_inbox_dedupe_replays d USING (
+        SELECT r.workspace_id, r.owner_user_id, r.requester_agent_id, r.item_kind, r.idempotency_ref FROM human_inbox_dedupe_replays r
+        WHERE r.created_at < $1
+          AND NOT EXISTS (SELECT 1 FROM delegation_approval_requests a WHERE a.id=r.request_id AND a.status='pending'
+            AND a.cancelled_at IS NULL AND a.expires_at > $2)
+          AND NOT EXISTS (SELECT 1 FROM human_inbox_questions q WHERE q.id=r.request_id AND q.answer IS NULL
+            AND q.cancelled_at IS NULL AND (q.expires_at IS NULL OR q.expires_at > $2))
+        ORDER BY r.created_at LIMIT $3) old
+      WHERE d.workspace_id=old.workspace_id AND d.owner_user_id=old.owner_user_id AND d.requester_agent_id=old.requester_agent_id
+        AND d.item_kind=old.item_kind AND d.idempotency_ref=old.idempotency_ref RETURNING 1`,
+    [new Date(now.getTime() - DEDUPE_REPLAY_RETENTION_MS), now, limit])).rows.length;
+  }, signal);
+}
+
 /** Records lineage for a request inserted in this same transaction. */
 export async function linkTaskRequest(tx: InboxSql, owner: InboxOwner, input: { requestId: string; task: TaskLineage;
   createdByAgentId: string; now: Date; escalation?: TaskEscalation; principals?: TaskPrincipals }): Promise<void> {
@@ -208,13 +277,16 @@ export async function withTaskView<T extends { request_id: string; status: strin
 /**
  * A dedupe hit as the caller sees it. The caller's own item: its full view.
  * Another identity's item: only routing facts and lineage, never its text,
- * actions or requester, so dedupe is no cross-agent read path.
+ * actions or requester, so dedupe is no cross-agent read path. A replay can
+ * reach a settled item, so the free-text note on its resolution is withheld too.
  */
 export function dedupedView<T extends { request_id: string; kind: string; status: string; severity: string;
   created_at: string | null; expires_at: string | null; task?: TaskBlock }>(view: T, ownItem: boolean):
   (T | Pick<T, "kind" | "request_id" | "status" | "severity" | "created_at" | "expires_at" | "task">) & { deduplicated: true } {
-  return ownItem ? { ...view, deduplicated: true } : { kind: view.kind, request_id: view.request_id, status: view.status,
-    severity: view.severity, created_at: view.created_at, expires_at: view.expires_at, task: view.task, deduplicated: true };
+  if (ownItem) return { ...view, deduplicated: true };
+  const task = view.task?.resolution ? { ...view.task, resolution: { ...view.task.resolution, reason_detail: null } } : view.task;
+  return { kind: view.kind, request_id: view.request_id, status: view.status,
+    severity: view.severity, created_at: view.created_at, expires_at: view.expires_at, task, deduplicated: true };
 }
 
 /**
@@ -241,6 +313,20 @@ export class TaskAwareOwnerInbox extends OwnerInbox {
   }
   override async cancel(owner: InboxOwner, id: string, actor: InboxActor) {
     return withTaskView(this.deps.database, owner, await super.cancel(owner, id, actor));
+  }
+  /**
+   * The engine's bounded expiry maintenance, then dedupe replay retention (each engine's own sweep arguments).
+   * Expiry has already committed, so a retention failure (a lock or statement timeout) is logged and reported as
+   * null rather than failing the sweep and whatever its caller does next.
+   */
+  override async sweep(...args: Parameters<OwnerInbox["sweep"]>) {
+    const swept = await super.sweep(...args);
+    let pruned: number | null = null;
+    // The sweep's abort signal, when this engine's sweep takes one, also bounds retention.
+    const signal = (args as unknown[]).find((arg): arg is AbortSignal => arg instanceof AbortSignal);
+    try { pruned = await pruneDedupeReplays(this.deps, args[0] ?? 100, signal); }
+    catch { console.error("[owner-inbox] dedupe replay retention unavailable"); }
+    return { ...swept, dedupe_replays_pruned: pruned };
   }
 }
 
