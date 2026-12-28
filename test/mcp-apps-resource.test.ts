@@ -17,6 +17,12 @@ test("the pinned Cloud MCP App sources and artifact retain their checksums", asy
   }
   assert.equal(createHash("sha256").update(SHARED_SESSIONS_HTML).digest("hex"), manifest.html_sha256);
   assert.ok(Buffer.byteLength(SHARED_SESSIONS_HTML) < 64 * 1024);
+  const uiContracts = await readFile(new URL("../mcp-apps/src/contracts.ts", import.meta.url), "utf8");
+  const serverContracts = await readFile(new URL("../src/mcp/session-lineage-contracts.ts", import.meta.url), "utf8");
+  assert.equal(serverContracts.slice(serverContracts.indexOf("\n") + 1), uiContracts.split("export interface SessionEvent")[0]);
+  const traversal = (await readFile(new URL("../src/mcp/session-lineage.ts", import.meta.url), "utf8"))
+    .replace('"./session-lineage-contracts.js"', '"@cloud/chatgpt-app/contracts"');
+  assert.equal(createHash("sha256").update(traversal).digest("hex"), manifest.upstream_sha256["src/mcp/session-lineage.ts"]);
 });
 
 test("the MCP App regenerates without drift and its pure contracts pass", { timeout: 300_000 }, async () => {

@@ -151,6 +151,14 @@ select:focus-visible {
   border-radius: var(--radius-bubble);
   overflow-wrap: anywhere;
 }
+.session-tree .session-tree {
+  margin-top: 8px;
+}
+.session-tree .session-tree li {
+  padding: 8px 0 8px 8px;
+  border-width: 0 0 0 1px;
+  border-radius: 0;
+}
 .columns {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);

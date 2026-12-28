@@ -3,7 +3,7 @@ import {
   SESSION_GRAPH_RELATIONSHIPS,
   sessionGraphKey,
 } from "./contracts";
-import type { SessionEvent, SessionPage } from "./contracts";
+import type { SessionEvent, SessionPage, SessionLineage } from "./contracts";
 
 /** Invalid times sort last; ties preserve server order. Filtering keeps evidence intact. */
 export function timelineEvents(
@@ -18,6 +18,53 @@ export function timelineEvents(
       return ((Number.isFinite(aTime) ? aTime : Infinity) -
         (Number.isFinite(bTime) ? bTime : Infinity)) || 0;
     });
+}
+
+/** A finite tree projection of a graph: shared descendants and cycles use references. */
+export type LineageBranch = { sessionId: string; edge?: SessionLineage["relationships"][number]; reference: boolean; children: LineageBranch[] };
+export function lineageForest(lineage: SessionLineage): LineageBranch[] {
+  const seen = new Set<string>();
+  const walk = (sessionId: string, edge?: SessionLineage["relationships"][number]): ReturnType<typeof lineageForest>[number] => {
+    const reference = seen.has(sessionId);
+    seen.add(sessionId);
+    return {sessionId, edge, reference, children: reference ? [] : lineage.relationships
+      .filter(item => item.parent_session_id === sessionId)
+      .map(item => walk(item.child_session_id, item))};
+  };
+  const roots = lineage.nodes.filter(node => !lineage.relationships.some(edge => edge.child_session_id === node.session_id));
+  const forest = roots.map(node => walk(node.session_id));
+  for (const node of lineage.nodes) if (!seen.has(node.session_id)) forest.push(walk(node.session_id));
+  return forest;
+}
+
+function LineageTree({page, selected}: {page: SessionPage; selected: SessionEvent}) {
+  const lineage = page.lineage;
+  const render = (nodes: ReturnType<typeof lineageForest>) => <ul className="session-tree">
+    {nodes.map((node, index) => <li key={`${node.sessionId}:${index}`} data-session-key={sessionGraphKey(selected.source, node.sessionId)}>
+      {node.edge && <span>{node.edge.relationship} → </span>}
+      <strong>{node.sessionId === page.session_id ? selected.task_title || node.sessionId : node.sessionId}</strong>
+      {node.reference && <span> · reference (already shown)</span>}
+      {node.edge?.spawned_at && <time dateTime={node.edge.spawned_at}> · {node.edge.spawned_at}</time>}
+      {node.edge?.tool_use_id && <p className="meta">Replay tool ID: {node.edge.tool_use_id}</p>}
+      {node.edge?.evidence_ref && <p className="meta">Recorded evidence: {node.edge.evidence_ref}</p>}
+      {node.children.length > 0 && render(node.children)}
+    </li>)}
+  </ul>;
+  return <section aria-label="Session SDLC tree">
+    <h3>Recorded session relationships</h3>
+    {lineage && lineage.coverage !== "unavailable" ? render(lineageForest(lineage)) : <ul className="session-tree" aria-label="Known sessions">
+      <li data-session-key={sessionGraphKey(selected.source, page.session_id)}><strong>{selected.task_title || page.session_id}</strong></li>
+    </ul>}
+    <p role="status">{!lineage || lineage.coverage === "unavailable"
+      ? "Relationship coverage unavailable. This single session is not a complete SDLC tree."
+      : lineage.coverage === "partial"
+        ? "Partial lineage coverage. Some catalog relationships could not be verified or exceed the read limits."
+        : lineage.relationships.length === 0
+          ? "Complete authorized catalog coverage. No recorded relationships."
+          : "Complete authorized catalog lineage. All recorded relationships in this connected tree were verified."}</p>
+    <p className="meta">{selected.source} · Historical sessions. Relationship types: {SESSION_GRAPH_RELATIONSHIPS.filter(value => value !== "unknown").join(", ")}.
+      {" "}No relationships are inferred from transcript text.</p>
+  </section>;
 }
 
 export function SessionHistory({ page, selected }: {
@@ -69,30 +116,12 @@ export function SessionHistory({ page, selected }: {
                 <strong> · Selected excerpt</strong>
               )}
             </div>
+            {event.tool_use_id && <p className="meta">Replay tool ID: {event.tool_use_id}</p>}
             <pre>{event.content || "(No text content)"}</pre>
             {event.content_truncated && <small>Source excerpt truncated</small>}
           </article>
         </li>)}
       </ol>
-    </section> : <section aria-label="Session SDLC tree">
-      <h3>Recorded session relationships</h3>
-      <ul className="session-tree" aria-label="Known sessions">
-        <li data-session-key={sessionGraphKey(selected.source, page.session_id)}>
-          <strong>{selected.task_title || page.session_id}</strong>
-          <p className="meta">{selected.source} · {page.session_id} · Historical session</p>
-        </li>
-      </ul>
-      <p role="status">
-        Relationship coverage unavailable. This transcript read does not include
-        parent or child relationships; this single session is not a complete SDLC tree.
-      </p>
-      <p className="meta">
-        Relationship types: {SESSION_GRAPH_RELATIONSHIPS.filter(value => value !== "unknown").join(", ")}.
-        {" "}No relationships are inferred from transcript text.
-      </p>
-      <p className="meta">
-        Open the session citation in the Cloud dashboard to inspect its recorded relationship graph.
-      </p>
-    </section>}
+    </section> : <LineageTree page={page} selected={selected} />}
   </>;
 }

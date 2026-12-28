@@ -109,7 +109,7 @@ export type McpContext = {
   cursorCloud?: CursorCloudDeps;
   customerSupport?: CustomerSupportConnection;
   /** GET a workspace-scoped RelayHistory path (with its query); throws SharedSessionsToolError. */
-  readHistory: (path: string, options?: { timeoutMessage?: string }) => Promise<unknown>;
+  readHistory: (path: string, options?: { timeoutMessage?: string; timeoutMs?: number }) => Promise<unknown>;
   /**
    * Set only when session reads follow per-session access (the reader-kind
    * mint setting): list_team_activity then shows a roster session binding
@@ -295,7 +295,7 @@ export function historyReader(
   // Proves the flagged mode's hop to the public session-read route is this
   // reader (see readerKindOf). Derived from the secret; never logged.
   const marker = mcpReaderMarker(config.sessionReadApi.secret);
-  return async (path: string, options: { timeoutMessage?: string } = {}): Promise<unknown> => {
+  return async (path: string, options: { timeoutMessage?: string; timeoutMs?: number } = {}): Promise<unknown> => {
     // MCP admission authenticates the person; content reads additionally need
     // the issue-time read scope. Neither a handoff nor a service credential
     // may be promoted by the reader's Control handoff.
@@ -314,8 +314,8 @@ export function historyReader(
       // caller token to Control, and an mcp_at_ token must never leave here.
       // readViaSessionRead decides selection (SESSION_READ_API_MCP_READS, or
       // the one-workspace point-summary override) and answers null otherwise.
-      const result = (staffGrant || desktopGrant || oauthGrant ? null : await readViaSessionRead(config, identity, url.pathname, url.searchParams, marker))
-        ?? await readWorkspaceHistory(config, identity, url.pathname, url.searchParams);
+      const result = (staffGrant || desktopGrant || oauthGrant ? null : await readViaSessionRead(config, identity, url.pathname, url.searchParams, marker, options))
+        ?? await readWorkspaceHistory(config, identity, url.pathname, url.searchParams, options);
       if (result.status === "unsupported") {
         throw new BackendUnsupportedError(result.reason);
       }

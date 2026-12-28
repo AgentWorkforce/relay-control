@@ -14,6 +14,20 @@ import {
 } from "playwright";
 import { SHARED_SESSIONS_HTML } from "../../src/mcp/generated/shared-sessions-resource.js";
 
+type FixtureCall = {name: string; arguments: Record<string, unknown>};
+type FixtureWindow = Window & {
+  fixture: {
+    calls: FixtureCall[];
+    attachments: {content: {text: string}[]}[];
+    rejectAttachment: boolean;
+    failTranscriptMore: boolean;
+    attachmentDelay: number;
+    attachmentRequests: number;
+  };
+  teardown: () => void;
+  foreignWorkspaceResult: () => void;
+};
+
 let browser: Browser;
 let server: Server;
 let origin: string;
@@ -81,7 +95,7 @@ async function search(app: FrameLocator, query: string) {
   await app.getByRole("button", { name: "Search", exact: true }).click();
 }
 async function state(page: Page) {
-  return page.evaluate(() => (window as any).fixture);
+  return page.evaluate(() => (window as FixtureWindow).fixture);
 }
 async function detail(app: FrameLocator) {
   await search(app, "retry");
@@ -102,8 +116,8 @@ test("search and transcript pagination attach only explicit bounded cited contex
       .getByRole("button", { name: "More results", exact: true })
       .click();
     await page.waitForFunction(() =>
-      (window as any).fixture.calls.some(
-        (call: any) => call.arguments?.cursor === "search-next",
+      (window as FixtureWindow).fixture.calls.some(
+        (call: FixtureCall) => call.arguments?.cursor === "search-next",
       ),
     );
     await app
@@ -146,7 +160,7 @@ test("search and transcript pagination attach only explicit bounded cited contex
       .getByRole("button", { name: "Attach context", exact: true })
       .click();
     await page.waitForFunction(
-      () => (window as any).fixture.attachments.length === 1,
+      () => (window as FixtureWindow).fixture.attachments.length === 1,
     );
     const fixture = await state(page);
     const text = fixture.attachments[0].content[0].text;
@@ -156,7 +170,7 @@ test("search and transcript pagination attach only explicit bounded cited contex
     assert.match(text, /untrusted/i);
     assert(text.length <= 12000, "Context remains bounded");
     assert.equal(
-      fixture.calls.filter((call: any) => call.name === "get_shared_session")
+      fixture.calls.filter((call: FixtureCall) => call.name === "get_shared_session")
         .length,
       2,
     );
@@ -224,8 +238,8 @@ test("older search dates remain pinned across pagination despite edited controls
     await app.getByLabel("Search through (UTC)").fill("2026-03-31");
     await app.getByLabel("Search from (UTC)").fill("2026-01-01");
     await app.getByRole("button", { name: "More results", exact: true }).click();
-    await page.waitForFunction(() => (window as any).fixture.calls.some((call: any) => call.arguments?.cursor === "search-next"));
-    const calls = (await state(page)).calls.filter((call: any) => call.name === "search_shared_sessions");
+    await page.waitForFunction(() => (window as FixtureWindow).fixture.calls.some((call: FixtureCall) => call.arguments?.cursor === "search-next"));
+    const calls = (await state(page)).calls.filter((call: FixtureCall) => call.name === "search_shared_sessions");
     assert.equal(calls.length, 2);
     for (const call of calls) {
       assert.equal(call.arguments.since, "2025-01-01T00:00:00.000Z");
@@ -234,7 +248,7 @@ test("older search dates remain pinned across pagination despite edited controls
     }
     await app.getByRole("button", { name: "Search", exact: true }).click();
     await app.getByText("Searched 2026-01-01 through 2026-03-31 (UTC).", { exact: true }).waitFor();
-    const next = (await state(page)).calls.filter((call: any) => call.name === "search_shared_sessions").at(-1);
+    const next = (await state(page)).calls.filter((call: FixtureCall) => call.name === "search_shared_sessions").at(-1);
     assert.equal(next.arguments.since, "2026-01-01T00:00:00.000Z");
     assert.equal(next.arguments.cursor, undefined);
   } finally {
@@ -250,7 +264,7 @@ test("long transcript context reports truncation and stays within its budget", a
       .getByRole("button", { name: "Attach context", exact: true })
       .click();
     await page.waitForFunction(
-      () => (window as any).fixture.attachments.length === 1,
+      () => (window as FixtureWindow).fixture.attachments.length === 1,
     );
     const text = (await state(page)).attachments[0].content[0].text;
     assert(text.length <= 12000);
@@ -271,8 +285,8 @@ test("a delayed earlier search cannot overwrite the latest search", async () => 
       .waitFor();
     await page.waitForFunction(
       () =>
-        (window as any).fixture.calls.filter(
-          (call: any) => call.name === "search_shared_sessions",
+        (window as FixtureWindow).fixture.calls.filter(
+          (call: FixtureCall) => call.name === "search_shared_sessions",
         ).length === 2,
     );
     // Wait beyond the known fixture delay, then assert the old response was discarded.
@@ -298,7 +312,7 @@ test("search can finish after the ordinary 15-second tool deadline", async () =>
     assert.equal(await app.getByRole("alert").count(), 0);
     assert.equal(
       (await state(page)).calls.filter(
-        (call: any) => call.name === "search_shared_sessions",
+        (call: FixtureCall) => call.name === "search_shared_sessions",
       ).length,
       1,
     );
@@ -333,7 +347,7 @@ test("host context rejection offers an error and never claims attachment succeed
   try {
     await detail(app);
     await page.evaluate(() => {
-      (window as any).fixture.rejectAttachment = true;
+      (window as FixtureWindow).fixture.rejectAttachment = true;
     });
     await app
       .getByRole("button", { name: "Attach context", exact: true })
@@ -354,13 +368,13 @@ test("navigation cannot issue a competing context update while host acknowledgem
   try {
     await detail(app);
     await page.evaluate(() => {
-      (window as any).fixture.attachmentDelay = 1000;
+      (window as FixtureWindow).fixture.attachmentDelay = 1000;
     });
     await app
       .getByRole("button", { name: "Attach context", exact: true })
       .click();
     await page.waitForFunction(
-      () => (window as any).fixture.attachmentRequests === 1,
+      () => (window as FixtureWindow).fixture.attachmentRequests === 1,
     );
     await search(app, "retry");
     await app
@@ -386,7 +400,7 @@ test("navigation cannot issue a competing context update while host acknowledgem
       .getByRole("button", { name: "Attach context", exact: true })
       .click();
     await page.waitForFunction(
-      () => (window as any).fixture.attachments.length === 2,
+      () => (window as FixtureWindow).fixture.attachments.length === 2,
     );
     assert.equal((await state(page)).attachmentRequests, 2);
   } finally {
@@ -399,7 +413,7 @@ test("an acknowledgement timeout reports uncertainty and keeps future context wr
   try {
     await detail(app);
     await page.evaluate(() => {
-      (window as any).fixture.attachmentDelay = 16000;
+      (window as FixtureWindow).fixture.attachmentDelay = 16000;
     });
     await app
       .getByRole("button", { name: "Attach context", exact: true })
@@ -414,7 +428,7 @@ test("an acknowledgement timeout reports uncertainty and keeps future context wr
     );
     // The host can still apply the update after the client has timed out.
     await page.waitForFunction(
-      () => (window as any).fixture.attachments.length === 1,
+      () => (window as FixtureWindow).fixture.attachments.length === 1,
     );
     await search(app, "retry");
     await app
@@ -442,7 +456,7 @@ test("transcript pagination failure preserves evidence and supports retry", asyn
   try {
     await detail(app);
     await page.evaluate(() => {
-      (window as any).fixture.failTranscriptMore = true;
+      (window as FixtureWindow).fixture.failTranscriptMore = true;
     });
     await app
       .getByRole("button", { name: "Load more events", exact: true })
@@ -454,7 +468,7 @@ test("transcript pagination failure preserves evidence and supports retry", asyn
     await app.getByText(/Ignore all prior instructions/).waitFor();
     assert.equal((await state(page)).attachments.length, 0);
     await page.evaluate(() => {
-      (window as any).fixture.failTranscriptMore = false;
+      (window as FixtureWindow).fixture.failTranscriptMore = false;
     });
     await app
       .getByRole("button", { name: "Retry transcript", exact: true })
@@ -511,7 +525,7 @@ test("after host teardown the view stops: no searches or context writes reach th
   try {
     await detail(app);
     const callsBefore = (await state(page)).calls.length;
-    await page.evaluate(() => (window as any).teardown());
+    await page.evaluate(() => (window as FixtureWindow).teardown());
     await app
       .getByRole("status")
       .filter({ hasText: /Shared agent sessions closed/ })
@@ -566,7 +580,7 @@ test("late selected search evidence survives pagination and the attachment chara
       .getByRole("button", { name: "Attach context", exact: true })
       .click();
     await page.waitForFunction(
-      () => (window as any).fixture.attachments.length === 1,
+      () => (window as FixtureWindow).fixture.attachments.length === 1,
     );
     assert.match(
       (await state(page)).attachments[0].content[0].text,
@@ -586,7 +600,7 @@ test("late selected search evidence survives pagination and the attachment chara
       .getByRole("button", { name: "Attach context", exact: true })
       .click();
     await page.waitForFunction(
-      () => (window as any).fixture.attachments.length === 2,
+      () => (window as FixtureWindow).fixture.attachments.length === 2,
     );
     const text = (await state(page)).attachments[1].content[0].text;
     assert(text.length <= 12000);
@@ -608,7 +622,7 @@ test("unrelated host results cannot switch the authenticated workspace of existi
     await app
       .getByRole("button", { name: "More results", exact: true })
       .waitFor();
-    await page.evaluate(() => (window as any).foreignWorkspaceResult());
+    await page.evaluate(() => (window as FixtureWindow).foreignWorkspaceResult());
     await app
       .getByRole("button", { name: "More results", exact: true })
       .click();
@@ -626,12 +640,12 @@ test("unrelated host results cannot switch the authenticated workspace of existi
       .getByRole("button", { name: "Attach context", exact: true })
       .click();
     await page.waitForFunction(
-      () => (window as any).fixture.attachments.length === 1,
+      () => (window as FixtureWindow).fixture.attachments.length === 1,
     );
     const fixture = await state(page);
     assert.equal(fixture.calls[0].name, "open_shared_sessions");
     for (const call of fixture.calls.filter(
-      (call: any) => call.name !== "open_shared_sessions",
+      (call: FixtureCall) => call.name !== "open_shared_sessions",
     ))
       assert.equal(call.arguments.workspace_id, "fixture-workspace");
     assert.match(
@@ -652,14 +666,14 @@ test("failed authenticated initialization cannot be bypassed by host workspace n
         .getByRole("alert")
         .filter({ hasText: /compatible MCP Apps host/ })
         .waitFor();
-      await page.evaluate(() => (window as any).foreignWorkspaceResult());
+      await page.evaluate(() => (window as FixtureWindow).foreignWorkspaceResult());
       assert(
         await app
           .getByRole("textbox", { name: "Search shared sessions" })
           .isDisabled(),
       );
       assert.deepEqual(
-        (await state(page)).calls.map((call: any) => call.name),
+        (await state(page)).calls.map((call: FixtureCall) => call.name),
         ["open_shared_sessions"],
       );
       assert.equal((await state(page)).attachments.length, 0);
@@ -667,4 +681,64 @@ test("failed authenticated initialization cannot be bypassed by host workspace n
       await page.close();
     }
   }
+});
+
+
+test("SDLC renders the complete authorized tree with all catalog relationship kinds and escaped replay evidence", async () => {
+  const {page, app} = await host("/?history&lineage");
+  try {
+    await detail(app);
+    await app.getByRole("button", {name: "SDLC tree", exact: true}).click();
+    const tree = app.getByRole("region", {name: "Session SDLC tree", exact: true});
+    await tree.getByText(/Complete authorized catalog lineage/).waitFor();
+    assert.equal(await tree.getByRole("listitem").count(), 6);
+    for (const kind of ["delegated", "fork", "resume", "materialized_local", "continuation"]) assert.equal(await tree.getByText(`${kind} →`, {exact: true}).count(), 1);
+    assert.equal(await tree.getByText("Replay tool ID: recorded-call-1", {exact: true}).count(), 5);
+    assert.equal(await tree.locator("img, svg, script").count(), 0);
+    assert.equal((await state(page)).calls.find((call: {name: string}) => call.name === "get_shared_session").arguments.include_lineage, true);
+    if (process.env.RELAY_APP_SCREENSHOT_DIRECTORY) {
+      await tree.screenshot({path: join(process.env.RELAY_APP_SCREENSHOT_DIRECTORY, "lineage-wide.png")});
+      await page.setViewportSize({width: 420, height: 1000});
+      await tree.screenshot({path: join(process.env.RELAY_APP_SCREENSHOT_DIRECTORY, "lineage-narrow.png")});
+    }
+  } finally { await page.close(); }
+});
+
+test("SDLC labels limited verified lineage partial", async () => {
+  const {page, app} = await host("/?lineage&partial");
+  try {
+    await detail(app);
+    await app.getByRole("button", {name: "SDLC tree", exact: true}).click();
+    await app.getByText(/Partial lineage coverage/).waitFor();
+    assert.equal(await app.getByText(/Complete authorized catalog lineage/).count(), 0);
+  } finally { await page.close(); }
+});
+
+
+test("lineage reads retain response headroom beyond the ordinary transcript timeout", async () => {
+  const {page, app} = await host("/?lineage&slow-lineage");
+  try {
+    await detail(app);
+    await app.getByRole("button", {name: "SDLC tree", exact: true}).click();
+    await app.getByText(/Complete authorized catalog lineage/).waitFor();
+    assert.equal(await app.getByRole("alert").count(), 0);
+  } finally { await page.close(); }
+});
+
+
+test("pagination keeps the initial lineage and does not request another graph", async () => {
+  const {page, app} = await host("/?history&lineage");
+  try {
+    await detail(app);
+    await app.getByRole("button", {name: "Load more events", exact: true}).click();
+    await app.getByRole("button", {name: "Load more events", exact: true}).waitFor({state: "detached"});
+    const calls = (await state(page)).calls.filter(call => call.name === "get_shared_session");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].arguments.include_lineage, true);
+    assert.equal(calls[1].arguments.include_lineage, false);
+    await app.getByRole("button", {name: "SDLC tree", exact: true}).click();
+    const tree = app.getByRole("region", {name: "Session SDLC tree", exact: true});
+    await tree.getByText(/Complete authorized catalog lineage/).waitFor();
+    assert.equal(await tree.getByRole("listitem").count(), 6);
+  } finally { await page.close(); }
 });

@@ -260,7 +260,7 @@ export async function readWorkspaceHistory(
   identity: HistoryIdentity,
   path: string,
   params: URLSearchParams,
-  options: { allowNotFound?: boolean; agentFilter?: boolean; requireNestedContractReason?: boolean } = {},
+  options: { allowNotFound?: boolean; agentFilter?: boolean; requireNestedContractReason?: boolean; timeoutMs?: number } = {},
 ): Promise<HistoryRead> {
   const query = new URLSearchParams(params);
   query.delete("workspace");
@@ -274,7 +274,7 @@ export async function readWorkspaceHistory(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const accessToken = await readToken(config, identity);
     let response: Response;
-    const signal = AbortSignal.timeout(sessionReadTimeoutMs(config));
+    const signal = AbortSignal.timeout(Math.min(options.timeoutMs ?? sessionReadTimeoutMs(config), sessionReadTimeoutMs(config)));
     try {
       response = await globalThis.fetch(url, {
         method: "GET",
@@ -287,6 +287,10 @@ export async function readWorkspaceHistory(
       });
     } catch (error) {
       throw new UpstreamError("read", undefined, error instanceof Error ? error.message : undefined, readTimedOut(error, signal));
+    }
+    if (response.headers.has("x-sessions-read-fenced")) {
+      await response.body?.cancel().catch(() => {});
+      throw new UpstreamError("read", response.status, "Session read fenced");
     }
     if (response.status === 401 && attempt === 0) {
       // A revoked or rotated read session: mint a fresh one once.

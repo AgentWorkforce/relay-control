@@ -1,3 +1,5 @@
+import { readSessionLineage, SessionLineageSchema } from "./session-lineage.js";
+import { recordedReplayToolId } from "./session-lineage-contracts.js";
 import { normalizeReadIncomplete, ReadIncompleteSchema } from "../sessions/read-incomplete.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { randomUUID } from "node:crypto";
@@ -167,6 +169,10 @@ export const EventSchema = z.object({
   contentTruncated: z.boolean().optional(),
   toolName: z.string().max(512).nullable().optional(),
   toolStatus: z.string().max(128).nullable().optional(),
+  toolCalls: z.unknown().optional(),
+  toolUseId: z.unknown().optional(), tool_use_id: z.unknown().optional(),
+  callId: z.unknown().optional(), call_id: z.unknown().optional(),
+  toolCallId: z.unknown().optional(), tool_call_id: z.unknown().optional(),
 });
 
 const EventsPageSchema = z.object({
@@ -201,6 +207,7 @@ const ToolEventSchema = z.object({
   content_truncated: z.boolean(),
   tool_name: z.string().nullable(),
   tool_status: z.string().nullable(),
+  tool_use_id: z.string().max(1024).nullable(),
   citation_url: z.string().url(),
   /** Twin rows of the same utterance recorded by another ingestion path; see groupTwinEvents. */
   also_recorded_as: z.array(z.object({
@@ -242,6 +249,7 @@ const AgentSessionsPageSchema = z.object({
 });
 
 const SessionOutputSchema = z.object({
+  lineage: SessionLineageSchema.optional(),
   workspace_id: z.string(),
   session_id: z.string(),
   source: z.string().nullable(),
@@ -260,6 +268,7 @@ const SessionOutputSchema = z.object({
 });
 
 const ContextOutputSchema = z.object({
+  lineage: SessionLineageSchema.optional(),
   workspace_id: z.string(),
   session_id: z.string(),
   source: z.string().nullable(),
@@ -364,6 +373,7 @@ export function groupTwinEvents(events: RecallEvent[]): GroupedRecallEvent[] {
 
 function toToolEvent(event: GroupedRecallEvent, origin: string, maxContent: number) {
   const normalizedContent = boundedContent(event.content, maxContent);
+  const toolId = recordedReplayToolId(event);
   return {
     event_id: event.eventId,
     session_id: event.sessionId,
@@ -382,6 +392,7 @@ function toToolEvent(event: GroupedRecallEvent, origin: string, maxContent: numb
     content_truncated: (event.contentTruncated ?? false) || normalizedContent.truncated,
     tool_name: event.toolName ?? null,
     tool_status: event.toolStatus ?? null,
+    tool_use_id: toolId && toolId.length <= 1024 ? toolId : null,
     citation_url: sessionCitation(origin, event.sessionId, event.source),
     ...(event.alsoRecordedAs ? {
       also_recorded_as: event.alsoRecordedAs.map((twin) => ({
@@ -427,7 +438,7 @@ function pageOverview(events: RecallEvent[], maxContent: number) {
 export function buildDirectEventsPath(sessionId: string, input: {
   source?: string; limit: number; cursor?: string; order: "asc" | "desc"; maxContent: number;
 }): string {
-  const params = new URLSearchParams({ limit: String(input.limit), order: input.order, maxContent: String(input.maxContent) });
+  const params = new URLSearchParams({ limit: String(input.limit), order: input.order, maxContent: String(input.maxContent), includeMessageId: "true" });
   if (input.source) params.set("source", input.source);
   if (input.cursor) params.set("cursor", input.cursor);
   return `/v1/sessions/${encodeURIComponent(sessionId)}/events?${params.toString()}`;
@@ -457,6 +468,19 @@ function parsePage<T extends z.ZodType>(schema: T, body: unknown, allowIncomplet
   return parsed.data;
 }
 
+async function maybeLineage(input: {include_lineage: boolean; session_id: string}, source: string | null, context: McpContext) {
+  if (!input.include_lineage) return undefined;
+  if (!source) return {coverage: "unavailable" as const, nodes: [], relationships: []};
+  return readSessionLineage({workspaceId: context.workspace.id, source, sessionId: input.session_id,
+    read: async path => {
+      const body = await context.readHistory(path, {timeoutMs: 8_000});
+      if (body && typeof body === "object" && "incomplete" in body) {
+        throw new SharedSessionsToolError(INCOMPLETE_COVERAGE_MESSAGE);
+      }
+      return body;
+    }});
+}
+
 /**
  * The open entrypoint, the three transcript reads and list_session_timings.
  * Registration does no I/O; every read goes through the request context, and
@@ -481,7 +505,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
   server.registerTool(SHARED_SESSION_READ_TOOLS[0], {
     title: "Shared agent sessions",
     description:
-      "Open the Agent Relay Sessions view of shared agent work, including a chronological timeline of loaded transcript events. Session relationships are not yet available in this view. Searches shared transcript evidence and attaches context the person selects to this conversation. Historical evidence does not indicate a currently running agent.",
+      "Open the Agent Relay Sessions view of shared agent work, including a chronological timeline, recorded replay tool IDs and an authorized catalog SDLC lineage tree with explicit complete, partial or unavailable coverage. Searches shared transcript evidence and attaches context the person selects to this conversation. Historical evidence does not indicate a currently running agent.",
     inputSchema: z.strictObject({}),
     outputSchema: {
       workspace_id: z.string(),
@@ -611,8 +635,9 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
     _meta: { ui: { visibility: ["model", "app"] } },
     title: "Get a shared session transcript",
     description:
-      "Read one bounded page of transcript events from a shared session, with a citation link. Pass source when it was returned by search to disambiguate provider session IDs.",
+      "Read one bounded page of transcript events with recorded replay tool IDs and a citation link. Set include_lineage for authorized catalog relationships and explicit graph coverage. Pass source when it was returned by search to disambiguate provider session IDs.",
     inputSchema: {
+      include_lineage: z.boolean().default(false).describe("Include a bounded catalog lineage graph. Every endpoint is independently verified readable in this workspace; coverage reports limits or unavailable data."),
       session_id: z.string().trim().min(1).max(MAX_SESSION_ID_LENGTH),
       workspace_id: WorkspaceIdSchema,
       source: SourceSchema,
@@ -633,10 +658,12 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
       assertEventScope(page.events, input.session_id, input.source);
       if (page.events.length === 0 && !input.cursor) throw new SharedSessionsToolError(NOT_FOUND_MESSAGE);
       const source = sourceForEvents(input.source, page.events);
+      const lineage = await maybeLineage(input, source, context);
       const grouped = groupTwinEvents(page.events);
       return toolSuccess({
         workspace_id: workspaceId,
         session_id: input.session_id,
+        ...(lineage ? {lineage} : {}),
         source,
         citation_url: sessionCitation(origin, input.session_id, source ?? undefined),
         page_overview: pageOverview(grouped, input.max_content),
@@ -655,6 +682,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
     description:
       "Build a bounded chronological context window from workspace-scoped transcript events. Omit an anchor for recent context and follow next_cursor for older context pages, or center once on a transcript query or search-result timestamp.",
     inputSchema: {
+      include_lineage: z.boolean().default(false).describe("Include a bounded catalog lineage graph. Every endpoint is independently verified readable in this workspace; coverage reports limits or unavailable data."),
       session_id: z.string().trim().min(1).max(MAX_SESSION_ID_LENGTH),
       workspace_id: WorkspaceIdSchema,
       source: SourceSchema,
@@ -745,9 +773,11 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
 
       if (events.length === 0) throw new SharedSessionsToolError(NOT_FOUND_MESSAGE);
       const source = sourceForEvents(input.source, events);
+      const lineage = await maybeLineage(input, source, context);
       return toolSuccess({
         workspace_id: workspaceId,
         session_id: input.session_id,
+        ...(lineage ? {lineage} : {}),
         source,
         citation_url: sessionCitation(origin, input.session_id, source ?? undefined),
         events: events.map((event) => toToolEvent(event, origin, input.max_content)),

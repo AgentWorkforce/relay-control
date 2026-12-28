@@ -19,7 +19,7 @@ type ReaderConfig = Pick<SelfhostConfig,"publicBaseUrl"|"sessionReadMcpReads"|"s
 };
 
 /** Per-user reader client. Only Control sees the reader's internal issuer secret. */
-const READ_ROUTES = /^\/v1\/(?:events|sessions(?:\/activity|\/[^/]+\/(?:turns|metadata|events|summary|timing))?|relayfacts(?:\/[^/]+)?)$/;
+const READ_ROUTES = /^\/v1\/(?:events|sessions(?:\/activity|\/[^/]+\/(?:turns|metadata|events|summary|timing|catalog))?|relayfacts(?:\/[^/]+)?)$/;
 /** The point summary route alone; the optional one-workspace override selects nothing else. */
 const POINT_SUMMARY_ROUTE = /^\/v1\/sessions\/[^/]+\/summary$/;
 const READ_API_CURSOR = /^b96[a-z][0-9]+:/;
@@ -133,7 +133,7 @@ function pointSummaryOverride(config:ReaderConfig,identity:HistoryIdentity,path:
   return Boolean(selectedWorkspace) && identity.workspaceId===selectedWorkspace && POINT_SUMMARY_ROUTE.test(path);
 }
 
-export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIdentity,path:string,params:URLSearchParams,marker:string):Promise<HistoryRead|null> {
+export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIdentity,path:string,params:URLSearchParams,marker:string,options:{timeoutMs?:number}={}):Promise<HistoryRead|null> {
   const cursor=params.get("cursor");
   const selected=Boolean(config.sessionReadApi && (
     (config.sessionReadMcpReads && READ_ROUTES.test(path)) || pointSummaryOverride(config,identity,path)));
@@ -149,9 +149,13 @@ export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIde
     if(url.origin!==new URL(held.baseUrl).origin) throw new UpstreamError("read");
     let response:Response;
     try {
-      response=await globalThis.fetch(url,{method:"GET",redirect:"error",signal:AbortSignal.timeout(15_000),
+      response=await globalThis.fetch(url,{method:"GET",redirect:"error",signal:AbortSignal.timeout(Math.min(options.timeoutMs??15_000,15_000)),
         headers:{accept:"application/json",authorization:`Bearer ${held.accessToken}`}});
     } catch { throw new UpstreamError("read"); }
+    if(response.headers.has("x-sessions-read-fenced")) {
+      await response.body?.cancel().catch(()=>{});
+      throw new UpstreamError("read",response.status,"Session read fenced");
+    }
     if(response.status===401 && attempt===0) {
       await response.body?.cancel().catch(()=>{});
       rejectedAccess=held.accessToken; // Refresh through Control once, never remint.
