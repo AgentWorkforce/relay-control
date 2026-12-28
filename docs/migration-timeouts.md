@@ -1,0 +1,48 @@
+# Bounded migration sessions
+
+Run `agent-relay-selfhost-migrate --bounded-timeouts` to opt in. Without the flag,
+existing behavior is preserved; unknown or duplicate flags refuse startup.
+The API has no corresponding flag. The chart's migration-only `migrations.args`
+can carry it without shared environment changes. Do not change a credential URL, role defaults
+or the API's PostgreSQL settings to enable it.
+
+The migration runner configures the exact checked-out connection before
+`BEGIN`, including before the advisory migration lock. It verifies all three
+effective server values before running any migration:
+
+| PostgreSQL setting | Maximum |
+| --- | --- |
+| `lock_timeout` | 1 second per lock acquisition |
+| `statement_timeout` | 10 seconds per statement |
+| `transaction_timeout` | 30 seconds per transaction |
+
+A stricter nonzero existing value is retained. A missing setting, unsupported
+server, failed configuration or readback mismatch refuses the transaction.
+`transaction_timeout` requires PostgreSQL 17 or newer. Configured connections
+are discarded after success or failure, so the settings cannot leak to a
+later pool user. The runner invokes the migration batch once; it adds no retry.
+Applied SQL files and their checksums are unchanged.
+
+These are PostgreSQL execution controls, not a promise of instantaneous lock
+release, a Kubernetes wall-clock deadline or a completion receipt. The Job's
+deadline includes scheduling and image pull; Pod termination has its own grace
+period. Preserve zero automatic Job retries for the staging acceptance window.
+
+## Failure and reconciliation
+
+Do not promote the API after a failed or ambiguous migration Job. Before a
+separately approved retry, the authorized operator must confirm that the old
+backend has gone and its locks are released, then reconcile the actual migration
+ledger and checksums through the separately approved migration-credential path.
+Never grant the API ledger access or expose migration credentials to it.
+
+A lock or statement cancellation before commit rolls the batch back. A
+transaction timeout terminates its session. A lost reply around `COMMIT` can
+still leave completion ambiguous; a failed Job alone does not establish rollback.
+Stop and reconcile rather than delete/recreate the Job or retry automatically.
+
+The staging 167-to-170 upgrade expects exactly `0172`, `0177` and `0178` pending,
+with all 167 baseline checksums unchanged. Refresh this expectation, the target
+preflight, backup/capacity receipts, replacement Job identity, trusted plan and
+exact approval whenever source or deployment inputs change. Live use still
+requires the executing operator's authorized reconciliation path.

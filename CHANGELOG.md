@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Operators can opt migrate-cli into verified PostgreSQL 17+ lock, statement and transaction timeouts with `--bounded-timeouts`. The settings apply to the exact migration connection before its transaction starts, retain stricter existing limits, and leave the API and default migration behavior unchanged.
 - Claude Chat delivery destinations survive idle identity cleanup. Destination admission deduplicates consumed callbacks and refuses an oversized distinct set without changing the selected route.
 - A verified staging shepherd reminder preserves the receipt-only instruction for status requests without repeating private evidence or permitting another send.
 - Fixed: linking or unlinking a Claude Chat destination follows personal session revocation's lock order, so simultaneous sign-out or membership removal cannot deadlock the operation. Revoked personal authentication is still refused before changing a destination. No migration.

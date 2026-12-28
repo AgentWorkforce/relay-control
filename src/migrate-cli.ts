@@ -10,10 +10,17 @@ import {
   formatMissingRoleError,
 } from "./migrate-diagnostics.js";
 import { migrate } from "./migrations.js";
+import { migrationTimeoutsEnabled, prepareMigrationTimeouts } from "./migration-timeouts.js";
 
+const bounded = migrationTimeoutsEnabled(process.argv.slice(2));
 const databaseUrl = loadMigrationsDatabaseUrl();
 const runtimeRole = loadRuntimeDatabaseRole();
-const database = new PostgresDatabase(databaseUrl);
+const database = new PostgresDatabase(databaseUrl, bounded ? {
+  beforeBegin: async connection => {
+    const timeouts = await prepareMigrationTimeouts(connection);
+    console.log(JSON.stringify({ migration_timeouts_ms: timeouts }));
+  },
+} : {});
 
 try {
   // Best effort: a login that is the database master still migrates, but the
