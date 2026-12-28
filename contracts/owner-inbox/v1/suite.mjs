@@ -918,5 +918,32 @@ export async function runOwnerInboxTaskLedgerContract(f) {
     assert.equal(types[answered.request_id].task.origin_agent_id,"wedged-agent");
     assert.equal(JSON.stringify(types).includes("restart it on another node"),false);
   });
+  await check("a dedupe replay older than 30 days is kept while its request is pending, and pruned once it settles",async()=>{
+    const lineage=task({dedupe_key:key()}),replayKey=key();
+    const first=await f.ask("ledger-agent",{idempotency_key:key(),task:lineage});
+    assert.equal((await f.ask("other-agent",{idempotency_key:replayKey,task:lineage})).request_id,first.request_id);
+    const kept=async()=>(await f.query("SELECT count(*)::int AS n FROM human_inbox_dedupe_replays WHERE request_id=$1",[first.request_id])).rows[0].n;
+    // Aged past retention while its holder is still pending: the sweep keeps it, so a retry still replays the holder.
+    await f.query("UPDATE human_inbox_dedupe_replays SET created_at=created_at-interval '31 days' WHERE request_id=$1",[first.request_id]);
+    await f.sweep();
+    assert.equal(await kept(),1);
+    assert.equal((await f.ask("other-agent",{idempotency_key:replayKey,task:lineage})).request_id,first.request_id);
+    await f.decide(first.request_id,"answer","main");
+    await f.sweep();
+    assert.equal(await kept(),0);
+  });
+  // Last: it moves the clock 31 days.
+  await check("a dedupe replay is kept 30 days after it is recorded and while its request is pending, then pruned by the sweep",async()=>{
+    const lineage=task({dedupe_key:key()}),replayKey=key();
+    const first=await f.ask("ledger-agent",{idempotency_key:key(),task:lineage});
+    assert.equal((await f.ask("other-agent",{idempotency_key:replayKey,task:lineage})).request_id,first.request_id);
+    await f.decide(first.request_id,"answer","main");
+    f.advance(29*86_400_000);await f.sweep();
+    assert.equal((await f.ask("other-agent",{idempotency_key:replayKey,task:lineage})).request_id,first.request_id);
+    f.advance(2*86_400_000);
+    const swept=await f.sweep();assert.ok(typeof swept.dedupe_replays_pruned==="number"&&swept.dedupe_replays_pruned>=1);
+    const after=await f.ask("other-agent",{idempotency_key:replayKey,task:lineage});
+    assert.notEqual(after.request_id,first.request_id);assert.notEqual(after.deduplicated,true);
+  });
   return checked;
 }
