@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fixture, NAMED, DEFAULT_AGENT, PATH } from "./chatgpt-events.fixture.js";
+import { fixture, rotatingWakeFixture, NAMED, DEFAULT_AGENT, PATH } from "./chatgpt-events.fixture.js";
 
 const inboxUri = "ui://agent-relay/inbox-v1";
 
@@ -97,4 +97,22 @@ test("events-only grants read their named inbox without gaining Relay reply acce
   const { ChatEvents } = await import("../src/mcp/chatgpt-events/service.js");
   const service = new ChatEvents(f.database, f.worker.options.keyring, f.clock);
   assert.deepEqual(await service.inboxEvents(conn, null, "fake-workspace", { agent: DEFAULT_AGENT, limit: 50 }), []);
+});
+
+
+test("redeemed wake transports remain fenced from app history and inbox tools even with explicit history consent", async t => {
+  const f = await rotatingWakeFixture(t);
+  await f.database.query("UPDATE mcp_oauth_grants SET scopes = array_append(scopes, 'relay:history') WHERE id = $1", [f.owner.grantId]);
+  await f.database.query("UPDATE mcp_oauth_sessions SET scopes = array_append(scopes, 'relay:history') WHERE grant_id = $1", [f.owner.grantId]);
+  const { alias } = await f.deliver("wake-only evidence");
+  await f.get(alias, "fresh-wake");
+  for (const [name, args] of [
+    ["open_shared_sessions", {}], ["search_shared_sessions", { query: "evidence" }],
+    ["relay_inbox", {}], ["relay_inbox_refresh", {}], ["relay_inbox_conversation", { agent: "test-peer" }],
+  ] as const) await f.deny("fresh-wake", name, args);
+  // Static HTML discovery contains no tenant evidence; only tool calls read it.
+  const resource = await f.rpc("resources/read", { uri: "ui://agent-relay/shared-sessions-v3.html" }, "fresh-wake");
+  for (const privateValue of ["wake-only evidence", f.owner.workspaceId, f.owner.userId]) {
+    assert.ok(!resource.contents[0].text.includes(privateValue));
+  }
 });
