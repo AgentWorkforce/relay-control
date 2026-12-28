@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Added opt-in private decision notices, versioned approval evidence for verified destinations, conditional recovery of an existing Desktop identity, and product-owned Owner Inbox push delivery. Existing producers retain their transport until a workspace opts in. See [mobile rollout](docs/mobile-inbox-v2.md) and [approval evidence](docs/approval-evidence-rollout.md).
 - Operators can opt migrate-cli into verified PostgreSQL 17+ lock, statement and transaction timeouts with `--bounded-timeouts`. The settings apply to the exact migration connection before its transaction starts, retain stricter existing limits, and leave the API and default migration behavior unchanged.
 - Claude Chat delivery destinations survive idle identity cleanup. Destination admission deduplicates consumed callbacks and refuses an oversized distinct set without changing the selected route.
 - A verified staging shepherd reminder preserves the receipt-only instruction for status requests without repeating private evidence or permitting another send.

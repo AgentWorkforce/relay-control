@@ -1,3 +1,4 @@
+import { requiresDesktopBinding } from "../../messaging/desktop-owner-recovery.js";
 import { ownedSenders } from "../grok-events.js";
 import type { SqlExecutor } from "../../database.js";
 import { draftRequest, draftSteps, ENDED_DRAFT_STEPS } from "../../assistants/draft-request.js";
@@ -9,12 +10,12 @@ export async function verifiedMember(tx: SqlExecutor, workspace: string, relay: 
   const result = await tx.query(`SELECT 1 FROM (
     SELECT user_id FROM person_identities WHERE workspace_id=$1 AND relaycast_workspace_id=$2 AND agent_remote_id=$3
     UNION ALL SELECT user_id FROM hosted_relay_participants WHERE workspace_id=$1 AND relaycast_workspace_id=$2 AND agent_remote_id=$3
-    UNION ALL SELECT user_id FROM desktop_relay_identities WHERE workspace_id=$1 AND relaycast_workspace_id=$2 AND agent_remote_id=$3
+    UNION ALL SELECT user_id FROM desktop_relay_identities WHERE workspace_id=$1 AND relaycast_workspace_id=$2 AND agent_remote_id=$3 AND NOT $4::boolean
     UNION ALL SELECT user_id FROM amp_bindings WHERE workspace_id=$1 AND relaycast_workspace_id=$2 AND agent_remote_id=$3 AND state='bound'
     UNION ALL SELECT user_id FROM capy_bindings WHERE workspace_id=$1 AND relaycast_workspace_id=$2 AND agent_remote_id=$3 AND state='bound'
   ) identities JOIN workspaces w ON w.id=$1 AND w.relaycast_workspace_id=$2
   JOIN organization_memberships m ON m.organization_id=w.organization_id AND m.user_id=identities.user_id
-  WHERE m.role <> 'guest' LIMIT 1`, [workspace, relay, sender]);
+  WHERE m.role <> 'guest' LIMIT 1`, [workspace, relay, sender, requiresDesktopBinding(workspace)]);
   return result.rows.length > 0;
 }
 

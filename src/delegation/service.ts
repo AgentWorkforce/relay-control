@@ -1,3 +1,5 @@
+import { currentDesktopOwner } from "../messaging/desktop-owner-policy.js";
+import { approvalFromProof } from "./private-evidence.js";
 import { delegatedDeployEnvironment, operationalReceipt, type OperationalApproval } from "./operational.js";
 import { createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
@@ -32,7 +34,6 @@ import {
   DEFAULT_TIER_O_CLASSES,
   HIGH_RISK_CLASSES,
   highRisk,
-  ownerApprovalSchema,
   ownerDisplay,
   PR_TARGET,
   releaseTargetSha,
@@ -435,7 +436,7 @@ export async function resolveBinding(executor: SqlExecutor, workspaceId: string,
 /** Every binding row resolveBinding weighs (at most 3), for its uniqueness rule. */
 async function bindingRows(executor: SqlExecutor, workspaceId: string, relaycastWorkspaceId: string,
   agentId: string, includePerson: boolean): Promise<BindingRow[]> {
-  return (await executor.query<BindingRow>(
+  const rows = (await executor.query<BindingRow>(
     `SELECT 'desktop'::text AS source, user_id::text, agent_remote_id AS agent_id, agent_name, address, true AS verified
        FROM desktop_relay_identities
       WHERE workspace_id = $1 AND relaycast_workspace_id = $2 AND agent_remote_id = $3
@@ -459,6 +460,14 @@ async function bindingRows(executor: SqlExecutor, workspaceId: string, relaycast
      LIMIT 3`,
     [workspaceId, relaycastWorkspaceId, agentId, includePerson],
   )).rows;
+  const row = rows[0];
+  // Keep the row in the ambiguity check. An invalid receipt must not let a
+  // claim or spawn silently become the only remaining authority.
+  if (rows.length === 1 && row?.source === "desktop" && !await currentDesktopOwner({
+    workspaceId, relayWorkspaceId: relaycastWorkspaceId, userId: row.user_id, agentId: row.agent_id,
+    name: row.agent_name, address: row.address ?? "",
+  })) return [{ ...row, verified: false }];
+  return rows;
 }
 
 function bindingFrom(rows: BindingRow[]): AgentBinding | null {
@@ -1960,8 +1969,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
     ].filter((field): field is string => Boolean(field));
     if (deliveryMismatch.length) refuse("not_pending", "pending_delivery", { mismatched: deliveryMismatch.join(",") });
     context.senderId = senderId!;
-    if (!delivered!.owner_approval) refuse("no_approval");
-    const parsed = ownerApprovalSchema.safeParse(delivered!.owner_approval);
+    const parsed = approvalFromProof(delivered!);
     if (!parsed.success) refuse("no_approval");
     const approval = parsed.data!;
     if (!UUID.test(approval.owner_id)) refuse("not_delegate");
@@ -2681,7 +2689,7 @@ export { CLAIM_TTL_MS };
  *
  * How an answer is treated, as Cloud's redactRelaycastQuote:
  *   2xx (a repeat returns the first redaction)        → redacted, done
- *   404 owner_approval_not_found                      → absent, done
+ *   404 on both quote and evidence excerpt routes    → absent, done
  *   5xx, 429, a network error or timeout, or a 404
  *       without that code (route not deployed yet)    → retry with backoff
  *   any other answer (400, 401, 403, a redirect)      → rejected: not retried,
@@ -2695,15 +2703,23 @@ export function relaycastQuoteRedactor(input: { relaycastUrl: string; internalSe
   const fetchImpl = input.fetchImpl ?? globalThis.fetch;
   return async (relaycastWorkspaceId, messageId) => {
     try {
-      const response = await fetchImpl(`${base}/internal/workspaces/${encodeURIComponent(relaycastWorkspaceId)}/messages/${
-        encodeURIComponent(messageId)}/owner-approval/redact-quote`, {
+      const messageUrl = `${base}/internal/workspaces/${encodeURIComponent(relaycastWorkspaceId)}/messages/${encodeURIComponent(messageId)}`;
+      const erase = (suffix: string) => fetchImpl(`${messageUrl}/${suffix}`, {
         method: "POST", headers: { authorization: `Bearer ${secret}` },
         redirect: "manual", signal: AbortSignal.timeout(10_000),
       });
+      // Historical queue entries identify a message, not a storage version.
+      // Probe the excerpt only on an explicit, authenticated legacy miss.
+      let response = await erase("owner-approval/redact-quote");
+      if (response.status === 404) {
+        const body = await response.json().catch(() => null) as { error?: { code?: unknown } } | null;
+        if (body?.error?.code !== "owner_approval_not_found") return { outcome: "retry", status: 404 };
+        response = await erase("private-evidence/redact-excerpt");
+      }
       const status = response.status;
       if (status === 404) {
         const body = await response.json().catch(() => null) as { error?: { code?: unknown } } | null;
-        return { outcome: body?.error?.code === "owner_approval_not_found" ? "absent" : "retry", status };
+        return { outcome: body?.error?.code === "private_evidence_not_found" ? "absent" : "retry", status };
       }
       // Only the status matters on every other answer: release the body.
       await drainBody(response, "delegation.relaycast_redact_quote");

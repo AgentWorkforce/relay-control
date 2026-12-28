@@ -1,3 +1,4 @@
+import { requiresDesktopBinding } from "./desktop-owner-recovery.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { iso, recordAudit } from "../admin/audit.js";
@@ -128,7 +129,8 @@ export type AttestedAgentOwners = {
  * - desktop_relay_identities: kept only after Relaycast confirmed the token the
  *   person's signed-in Desktop presented controls exactly that agent id (or,
  *   for a spawned chat, the person's node claim and launch receipt matched).
- *   Skipped on gate-only installs, where the stored id is relaygate's.
+ *   Skipped on gate-only installs, where the stored id is relaygate's,
+ *   and in migrated cohorts where an SQL row alone cannot prove ownership.
  * - relay_spawns in state ready: launched through Control for the person, the
  *   invocation attributed by Relaycast to the person's actor and node.
  * - capy_bindings and factory_bindings in state bound: registered by Control
@@ -169,7 +171,7 @@ export async function attestedAgentOwners(
         WHERE workspace_id = $1 AND relaycast_workspace_id = $2
      ) owned
      ORDER BY agent_id, person_id`,
-    [input.workspaceId, input.relaycastWorkspaceId, input.gateOnly],
+    [input.workspaceId, input.relaycastWorkspaceId, input.gateOnly || requiresDesktopBinding(input.workspaceId)],
   );
   const owners = new Map<string, string | null>();
   const invalid = new Set<string>();

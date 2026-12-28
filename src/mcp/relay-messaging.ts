@@ -1,3 +1,4 @@
+import { requestsApprovalEvidence } from "./approval-evidence-rollout.js";
 import { selectClaudeChatIdentity } from "./claude-chat.js";
 import { CLAUDE_CHAT_CREATE_ACTOR_TOOLS } from "./claude-chat-protocol.js";
 import { inboxKeySchema, questionIdSchema, questionInputSchema, severitySchema } from "../human-inbox/questions.js";
@@ -7,7 +8,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { McpContext } from "./context.js";
 import { setCardInputSchema } from "./relay-agent-cards.js";
-import { CHANNEL_REPLIES_PER_POST, ownerHash, relayFailure, relayService, type RelayToolOperation } from "./relay-participants.js";
+import { CHANNEL_REPLIES_PER_POST, ownerHash, relayFailure, relayService, RelayToolError, type RelayToolOperation } from "./relay-participants.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import { actionClass, approvalEnvironmentSchema } from "../delegation/scope.js";
 
@@ -31,6 +32,8 @@ const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,64}$/;
 /** A model-made key outside the accepted pattern maps to a stable valid key, so a retry still deduplicates. */
 function normalizeIdempotencyKey(key: string | undefined): string | undefined {
   if (key === undefined || IDEMPOTENCY_KEY.test(key)) return key;
+  // Hashing a malformed, versioned key would silently turn this into a legacy send.
+  if (requestsApprovalEvidence(key)) throw new RelayToolError("Invalid private evidence idempotency key.");
   return `k${ownerHash(JSON.stringify(["hosted-mcp-send-key:v1", key])).slice(0, 40)}`;
 }
 
@@ -157,6 +160,9 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
     // A sent message cannot be unsent: app review counts it as destructive.
     annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, ({ automatic_event_id, ...input }, extra) => run(async service => {
+    if (automatic_event_id && requestsApprovalEvidence(input.idempotency_key)) {
+      throw new RelayToolError("Private evidence is unavailable for automatic replies.");
+    }
     if (automatic_event_id && verifyReply) await verifyReply(automatic_event_id, input);
     return service.send({ ...input, idempotency_key: automatic_event_id ?? normalizeIdempotencyKey(input.idempotency_key) },
       directMessageKey(sessionId, extra.requestId));

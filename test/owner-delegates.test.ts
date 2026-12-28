@@ -662,6 +662,27 @@ test("claim completion requires both proofs before revealing policy or changing 
 // ---------------------------------------------------------------------------
 // Attestation
 
+test("attestation: only the exact recipient of a valid private claim reaches the live grant", async (t) => {
+  const { env, recipient, bot } = await ready(t);
+  const { quote, ...payload } = env.approval([{ class: "merge", target: "AgentWorkforce/relay#2250" }]);
+  const evidence = { kind: "agentrelay.owner_approval", version: 1, payload, excerpt: quote };
+  const deliver = (attachment: unknown, legacy: unknown = null, updatedAt: string | null = null) =>
+    env.world.sendApprovalAs(bot.name, recipient.name, "merge", legacy, { evidence: attachment, updatedAt }).message.id;
+  const accepted = await env.attest(recipient, deliver(evidence));
+  assert.equal(accepted.body.verdict, "delegate", accepted.raw);
+  assert.equal(accepted.body.claims.quote, quote);
+  for (const id of [
+    deliver(evidence, payload),
+    deliver(evidence, null, "2026-11-23T07:51:00Z"),
+    deliver({ ...evidence, kind: "org.untrusted" }),
+    deliver({ ...evidence, version: 2 }),
+    deliver({ ...evidence, payload: { ...payload, quote } }),
+    deliver({ ...evidence, payload: { ...payload, actions: [{ class: "unknown", target: "*" }] } }),
+  ]) assert.equal((await env.attest(recipient, id)).body.reason, "no_approval");
+  const outside = deliver({ ...evidence, payload: { ...payload, actions: [{ class: "merge", target: "foreign/repo#1" }] } });
+  assert.equal((await env.attest(recipient, outside)).body.reason, "out_of_scope");
+});
+
 test("attestation: a live delegate's in-scope approval is signed and verifies against the JWKS", async (t) => {
   const { env, recipient, bot, grantId } = await ready(t);
   const messageId = send(env, bot, recipient, env.approval([{ class: "merge", target: "AgentWorkforce/relay#2250" }],
@@ -2046,11 +2067,12 @@ test("the owner redacts one message's quote; Relaycast is asked, and a failure s
   assert.deepEqual(await outcome(second), { relaycast_outcome: "redacted", relaycast_status: 200, attempts: 60, done: true });
   assert.deepEqual(env.world.quoteRedactions.map(row => row.messageId), [messageId, second]);
 
-  // 404 owner_approval_not_found is final (absent); another 4xx is parked as rejected, still unfinished.
+  // A confirmed absence from both routes is final; another 4xx is parked as rejected, still unfinished.
   const third = send(env, bot, recipient, env.approval([{ ...merge, target: "AgentWorkforce/relay#122" }]));
   const fourth = send(env, bot, recipient, env.approval([{ ...merge, target: "AgentWorkforce/relay#123" }]));
   for (const id of [third, fourth]) assert.equal((await env.attest(recipient, id)).status, 200);
   env.world.failNext("POST", path(third), 404, { code: "owner_approval_not_found" });
+  env.world.failNext("POST", path(third).replace("owner-approval/redact-quote", "private-evidence/redact-excerpt"), 404, { code: "private_evidence_not_found" });
   env.world.failNext("POST", path(fourth), 403, { code: "forbidden" });
   assert.equal((await env.bearer("/delegates/quotes/redact", "POST", { message_id: third })).body.relaycast, "redacted");
   assert.equal((await env.bearer("/delegates/quotes/redact", "POST", { message_id: fourth })).body.relaycast, "queued");

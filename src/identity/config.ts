@@ -88,6 +88,7 @@ export type IdentityConfig = {
   bootstrap: BootstrapConfig | null;
   /** Relaycast's internal admin secret, for provisioning the default workspace. */
   relaycastInternalSecret: string | null;
+  relaycastPrivateNotices?: string;
   oidc: OidcConfig | null;
   /** SELFHOST_MICROSOFT_*: "Continue with Microsoft", beside any generic OIDC provider. */
   microsoft: OidcConfig | null;
@@ -554,6 +555,7 @@ export function loadIdentityConfig(env: Env = process.env): IdentityConfig {
   return {
     bootstrap,
     relaycastInternalSecret,
+    relaycastPrivateNotices: readSecret(env, "RELAYCAST_PRIVATE_NOTICES"),
     oidc: loadOidc(env),
     microsoft,
     microsoftSiteOrigins: loadMicrosoftSiteOrigins(env, microsoft),

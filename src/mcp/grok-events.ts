@@ -1,3 +1,4 @@
+import { requiresDesktopBinding } from "../messaging/desktop-owner-recovery.js";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import { draftRequest, draftSteps, ENDED_DRAFT_STEPS } from "../assistants/draft-request.js";
@@ -55,10 +56,10 @@ export async function ownedSenders(tx: SqlExecutor, owner: { userId: string; wor
   if (!ids.length) return { owned: new Set(), people: new Set() };
   const owned = (await tx.query<{ agent_remote_id: string }>(`SELECT agent_remote_id FROM (
       SELECT agent_remote_id FROM hosted_relay_participants WHERE workspace_id=$1 AND user_id=$2 AND relaycast_workspace_id=$3
-      UNION SELECT agent_remote_id FROM desktop_relay_identities WHERE workspace_id=$1 AND user_id=$2 AND relaycast_workspace_id=$3
+      UNION SELECT agent_remote_id FROM desktop_relay_identities WHERE workspace_id=$1 AND user_id=$2 AND relaycast_workspace_id=$3 AND NOT $5::boolean
       UNION SELECT agent_remote_id FROM amp_bindings WHERE workspace_id=$1 AND user_id=$2 AND relaycast_workspace_id=$3 AND state='bound'
       UNION SELECT agent_remote_id FROM capy_bindings WHERE workspace_id=$1 AND user_id=$2 AND relaycast_workspace_id=$3 AND state='bound'
-    ) mine WHERE agent_remote_id=ANY($4::text[])`, [owner.workspaceId, owner.userId, owner.relaycastWorkspaceId, ids])).rows;
+    ) mine WHERE agent_remote_id=ANY($4::text[])`, [owner.workspaceId, owner.userId, owner.relaycastWorkspaceId, ids, requiresDesktopBinding(owner.workspaceId)])).rows;
   const people = (await tx.query<{ agent_remote_id: string }>(
     "SELECT agent_remote_id FROM person_identities WHERE workspace_id=$1 AND agent_remote_id=ANY($2::text[])",
     [owner.workspaceId, ids])).rows;

@@ -2,7 +2,7 @@ import { cancellableDatabase } from "./alert-cancellation.js";
 import { inboxRequestStatus, type InboxDeps, type InboxOwner, type InboxRow } from "./engine.js";
 import type { InboxAlert, InboxAlertSink } from "./notifications.js";
 
-type Producer = Record<string, unknown> & {
+export type Producer = Record<string, unknown> & {
   workspace_id: string; owner_user_id: string; scope_id: string; gateway_origin: string;
   encrypted_credential: string; expires_at: Date | string;
 };
@@ -15,25 +15,35 @@ export type AlertFetch = (input: string, init: RequestInit) => Promise<Response>
 const unavailable = () => new Error("owner_inbox_alert_unavailable");
 
 /** Sealed producer records are server-only; copying ciphertext to another owner fails closed. */
-function producerCredential(raw: string, producer: Producer): string {
+export function producerCredential(raw: string, producer: Producer) {
   try {
     const value: unknown = JSON.parse(raw);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw unavailable();
     const record = value as Record<string, unknown>;
-    if (Object.keys(record).sort().join() !== "credential,gateway_origin,owner_user_id,scope_id,version,workspace_id" ||
-      record.version !== 1 || record.workspace_id !== producer.workspace_id || record.owner_user_id !== producer.owner_user_id ||
+    if (record.workspace_id !== producer.workspace_id || record.owner_user_id !== producer.owner_user_id ||
       record.scope_id !== producer.scope_id || record.gateway_origin !== producer.gateway_origin ||
-      typeof record.credential !== "string" || !/^oia_live_[A-Za-z0-9_-]{43,128}$/.test(record.credential)) throw unavailable();
-    return record.credential;
+      typeof record.credential !== "string") throw unavailable();
+    const fields = Object.keys(record).sort().join();
+    // An outstanding v1 lease can never become a v2 send, even on a lost acknowledgment.
+    const v2 = /^mobile_v2_[A-Za-z0-9_-]{1,118}$/.test(producer.scope_id);
+    if (!v2 && record.version === 1 && fields === "credential,gateway_origin,owner_user_id,scope_id,version,workspace_id" &&
+      /^oia_live_[A-Za-z0-9_-]{43,128}$/.test(record.credential)) return {version: 1, token: record.credential} as const;
+    if (v2 && record.version === 2 && fields === "credential,gateway_origin,owner_user_id,register,scope_id,verify,version,workspace_id" &&
+      /^mpa_live_[A-Za-z0-9_-]{43,128}$/.test(record.credential) &&
+      typeof record.register === "string" && /^mpd_live_[A-Za-z0-9_-]{43,128}$/.test(record.register) &&
+      typeof record.verify === "string" && /^mpv_live_[A-Za-z0-9_-]{43,128}$/.test(record.verify)) {
+      return {version: 2, token: record.credential, register: record.register, verify: record.verify} as const;
+    }
+    throw unavailable();
   } catch { throw unavailable(); } // JSON error text can contain the secret: never retain it.
 }
 
-function producerEndpoint(origin: string): string {
+export function producerEndpoint(origin: string, path: "/v1/notifications/owner-inbox" | "/v2/notifications/owner-inbox" | "/v2/mobile/push-device"): string {
   try {
     const url = new URL(origin);
     if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash ||
       url.pathname !== "/" || /[?#]/.test(origin)) throw unavailable();
-    return new URL("/v1/notifications/owner-inbox", url.origin).toString();
+    return new URL(path, url.origin).toString();
   } catch { throw unavailable(); }
 }
 
@@ -74,7 +84,7 @@ export function createOwnerInboxAlertSink(deps: InboxDeps, decrypt: DecryptAlert
       return { producer, expiresAt: Math.floor(expiry.getTime() / 1000), attempts:outbox.attempts, leaseUntil:new Date(outbox.next_attempt_at) };
     });
     // Decryption can await a platform crypto provider. Check cancellation after it.
-    let credential: string;
+    let credential: ReturnType<typeof producerCredential>;
     try { credential = producerCredential(await decrypt(prepared.producer.encrypted_credential), prepared.producer); }
     catch { throw unavailable(); }
     if (signal.aborted || prepared.expiresAt <= Math.floor(Date.now() / 1000)) throw unavailable();
@@ -104,10 +114,11 @@ export function createOwnerInboxAlertSink(deps: InboxDeps, decrypt: DecryptAlert
     });
     if (!valid || signal.aborted) throw unavailable();
     let response:Response;
-    try {response = await fetchImpl(producerEndpoint(prepared.producer.gateway_origin), {
+    try {response = await fetchImpl(producerEndpoint(prepared.producer.gateway_origin,
+      credential.version === 2 ? "/v2/notifications/owner-inbox" : "/v1/notifications/owner-inbox"), {
       method: "POST", redirect: "error", signal,
-      headers: { Authorization: `Bearer ${credential}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ idempotency_key: alert.idempotencyKey, request_id: alert.requestId, expires_at: prepared.expiresAt }),
+      headers: { Authorization: `Bearer ${credential.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ...(credential.version === 2 ? {scope_id: prepared.producer.scope_id} : {}), idempotency_key: alert.idempotencyKey, request_id: alert.requestId, expires_at: prepared.expiresAt }),
     });} catch {throw unavailable();}
     if (signal.aborted || response.status !== 202) throw unavailable();
     let acknowledgement:unknown;

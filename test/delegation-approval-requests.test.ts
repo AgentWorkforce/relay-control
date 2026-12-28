@@ -879,6 +879,89 @@ async function noticeFixture(t: TestContext) {
   return { f, other, requester, watcher, sent, notifier };
 }
 
+test("private approval notices stay on their original transport through retries and redact subscriber details", async (t) => {
+  const { f, requester, watcher } = await noticeFixture(t);
+  const asked = await f.ask({ actions: [MERGE], note: "private scope", notify: ["watcher-bot"] });
+  const approved = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(approved.status, 200);
+  const { createApprovalDecisionNotifier } = await import("../src/delegation/approval-decision-notice.js");
+  const secret = "pns_live_" + "a".repeat(43);
+  const config = { workspace_id: "rw_notices", cutover_at: "2025-01-01T00:00:00Z", secret };
+  const sent: { url: string; authorization: string; body: string; key: string }[] = [];
+  const notifier = (privateNotices: string, internalSecret: string | null = "legacy") =>
+    createApprovalDecisionNotifier({ database: f.env.database, relaycastUrl: "https://relaycast.test",
+      privateNotices, internalSecret, relaycastBinding: async () => ({ relaycastWorkspaceId: "rw_notices" }),
+      fetchImpl: async (url, init) => {
+        const headers = new Headers(init?.headers);
+        sent.push({ url: String(url), authorization: headers.get("authorization")!,
+          body: String(init?.body), key: headers.get("idempotency-key")! });
+        if (sent.length === 1) throw new Error("response lost");
+        return Response.json({ ok: true, data: { message_id: "m1", delivery_id: "d1" } }, { status: 201 });
+      } });
+  for (const raw of ["broken", JSON.stringify([{ ...config, secret: null }]), JSON.stringify([config, config])]) {
+    await notifier(raw).sweep();
+    assert.equal(sent.length, 0);
+  }
+  await notifier(JSON.stringify([config]), null).sweep();
+  assert.equal(sent.length, 3);
+  assert.deepEqual(sent[0], sent[1]);
+  assert.ok(sent.every(row => row.url === "https://relaycast.test/internal/workspaces/rw_notices/notices"
+    && row.authorization === "Bearer " + secret && !row.body.includes("private scope") && !row.body.includes("acme/web")));
+  assert.equal(sent[0]!.key, `owner-approval-decision:${asked.request_id}:${requester.id}:approved`);
+  const first = JSON.parse(sent[0]!.body);
+  assert.deepEqual(Object.keys(first).sort(), ["recipient_agent_id", "text"]);
+  assert.equal(first.recipient_agent_id, requester.id);
+  assert.ok(first.text.includes(approved.body.approval_id));
+  const second = JSON.parse(sent[2]!.body);
+  assert.equal(second.recipient_agent_id, watcher.id);
+  assert.doesNotMatch(second.text, /apv_|expires at/);
+  assert.match(second.text, /get_owner_approval_request/);
+  assert.deepEqual(await notifier(JSON.stringify([config])).sweep(), { expired: 0, notified: 0 });
+});
+
+test("a full sweep of paused notice requests leaves room for other workspaces and stays retryable", async (t) => {
+  const { f } = await noticeFixture(t);
+  const { database, workspaceId, otherWorkspaceId, ownerId } = f.env;
+  await database.query(`INSERT INTO delegation_approval_requests
+    (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, actions, status, expires_at, decided_at)
+    SELECT 'apq_sweep' || lpad(i::text, 4, '0'), CASE WHEN i <= 100 THEN $1::uuid ELSE $2::uuid END,
+      $3, 'agent', 'Agent', '[]'::jsonb, 'denied', now() + interval '1 hour', now()
+    FROM generate_series(1, 101) AS i`, [workspaceId, otherWorkspaceId, ownerId]);
+  const { createApprovalDecisionNotifier } = await import("../src/delegation/approval-decision-notice.js");
+  const sent: string[] = [];
+  const run = (secret: string | null) => createApprovalDecisionNotifier({
+    database, relaycastUrl: "https://relaycast.test", internalSecret: "legacy",
+    privateNotices: JSON.stringify([{ workspace_id: "paused", cutover_at: "2025-01-01T00:00:00Z", secret }]),
+    relaycastBinding: async id => ({ relaycastWorkspaceId: id === workspaceId ? "paused" : "active" }),
+    fetchImpl: async url => {
+      sent.push(String(url));
+      return Response.json({ ok: true, data: { message_id: "m", delivery_id: "d" } }, { status: 201 });
+    },
+  }).sweep();
+  assert.equal((await run(null)).notified, 100);
+  assert.equal(sent.length, 0);
+  await run(null);
+  assert.deepEqual(sent, ["https://relaycast.test/internal/workspaces/active/owner-approval-decisions"]);
+  const pending = await database.query("SELECT request_id FROM delegation_approval_decision_notices WHERE sent_at IS NULL");
+  assert.equal(pending.rows.length, 100);
+  const restored = "pns_live_" + "x".repeat(43);
+  await run(restored);
+  assert.equal(sent.length, 101);
+  assert.ok(sent.slice(1).every(url => url === "https://relaycast.test/internal/workspaces/paused/notices"));
+  assert.equal((await run(restored)).notified, 0);
+});
+
+test("private notice routing is pinned to request creation time even when the decision occurs after cutover", async () => {
+  const { approvalNoticeTransport } = await import("../src/delegation/private-approval-notice.js");
+  const secret = "pns_live_" + "a".repeat(43);
+  const at = new Date("2026-12-17T05:00:00Z");
+  const raw = JSON.stringify([{ workspace_id: "ws", cutover_at: at.toISOString(), secret }]);
+  assert.deepEqual(approvalNoticeTransport(raw, "ws", new Date(at.getTime() - 1), "v1"),
+    { path: "owner-approval-decisions", secret: "v1" });
+  assert.deepEqual(approvalNoticeTransport(raw, "ws", at, "v1"), { path: "notices", secret });
+  assert.equal(approvalNoticeTransport(raw, "ws", at, secret), null);
+});
+
 test("an approved request tells its requester the approval id and expiry, and each notify subscriber the decision only", async (t) => {
   const { f, other, requester, watcher, sent, notifier } = await noticeFixture(t);
   assert.match(toolError(await f.call("request_owner_approval", { actions: [MERGE], notify: ["nobody-here"] })), /^invalid_request: notify: nobody-here is not a current participant/);

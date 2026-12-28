@@ -20,7 +20,7 @@ export function createConnectWake(store: ControlPlaneStore, deps: MessagingDeps)
     const row = await findDesktopIdentityByAddress(store.database, notice.workspaceId, notice.userId, notice.address);
     if (!row || row.relaycastWorkspaceId !== workspace.relaycastWorkspaceId || row.nativeSessionKind === "codex_sender")
       throw new Error("connect_wake_unavailable");
-    const desktop = await verifyDesktopIdentity({ keyring: deps.keyring, client, ...(gate ? { gate } : {}),
+    const desktop = await verifyDesktopIdentity({ workspaceId: workspace.id, keyring: deps.keyring, client, ...(gate ? { gate } : {}),
       relaycastApiKey: workspace.relaycastApiKey, userId: notice.userId,
       relaycastWorkspaceId: workspace.relaycastWorkspaceId, row });
     queue.waiting = true;

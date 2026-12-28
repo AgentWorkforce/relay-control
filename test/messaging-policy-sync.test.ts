@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import test, { type TestContext } from "node:test";
+import { ownedSenders } from "../src/mcp/grok-events.js";
+import { verifiedMember } from "../src/mcp/chatgpt-events/replies.js";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { NO_FEATURES } from "../src/features.js";
@@ -623,6 +625,25 @@ test("only attested sources map agents: each source in and out of its state, oth
   // Gate-only installs: Desktop rows hold relaygate's id, not the engine's, so they are left out.
   const gated = await attestedAgentOwners(database, { workspaceId: a.workspaceId, relaycastWorkspaceId: a.relaycastId, gateOnly: true });
   assert.deepEqual(gated.owners.map((owner) => owner.agentId).filter((id) => id !== "agt_leaver"), expected.map((owner) => owner.agentId).filter((id) => id !== "agt_desktop"));
+
+  // SQL-only projections must not grant Desktop trust without a current receipt.
+  const prior = process.env.RELAYCAST_DESKTOP_OWNER_WORKSPACES;
+  const sender = () => ownedSenders(database, {
+    workspaceId: a.workspaceId, userId: otherId, relaycastWorkspaceId: a.relaycastId,
+  }, ["agt_desktop"]);
+  const member = () => verifiedMember(database, a.workspaceId, a.relaycastId, "agt_desktop");
+  assert.ok((await sender()).owned.has("agt_desktop"));
+  assert.equal(await member(), true);
+  process.env.RELAYCAST_DESKTOP_OWNER_WORKSPACES = a.workspaceId;
+  try {
+    const migrated = await attestedAgentOwners(database, { workspaceId: a.workspaceId, relaycastWorkspaceId: a.relaycastId, gateOnly: false });
+    assert.deepEqual(migrated, gated);
+    assert.equal((await sender()).owned.has("agt_desktop"), false);
+    assert.equal(await member(), false);
+  } finally {
+    if (prior === undefined) delete process.env.RELAYCAST_DESKTOP_OWNER_WORKSPACES;
+    else process.env.RELAYCAST_DESKTOP_OWNER_WORKSPACES = prior;
+  }
 
   // The other organization on the same Relaycast id gets its own sources only, from its own workspace.
   const theirs = await attestedAgentOwners(database, { workspaceId: b.workspaceId, relaycastWorkspaceId: a.relaycastId, gateOnly: false });
