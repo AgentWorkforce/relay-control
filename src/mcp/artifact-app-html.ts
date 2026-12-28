@@ -4,7 +4,8 @@
 // where a dot that excludes them can make greedy prefixes backtrack quadratically.
 // Rejected emphasis openers resume after one character. Table detection shares
 // one column-count check across block starts and paragraph lookahead.
-// Overwide rows end the table; rejected underscores stay in one pending text run.
+// Overwide rows end the table; rejected delimiters stay in one pending text run.
+// Emphasis requires non-whitespace inside; bounded list starts never clamp numbers.
 export const ARTIFACT_EDITOR_HTML = String.raw`<!doctype html>
 <html lang="en">
 <head>
@@ -25,7 +26,7 @@ textarea{display:block;width:100%;min-height:340px;resize:vertical;font:13px/1.6
 <header><h1 id="title">Artifact editor</h1><div class="toolbar" role="group" aria-label="Artifact controls">
 <button id="preview" aria-pressed="true" disabled>Preview</button><button id="source" aria-pressed="false" disabled>Source</button><button id="edit" aria-pressed="false" disabled>Edit</button><button id="reset" disabled>Reset edits</button><span id="change"></span><button id="return" class="primary" disabled>Return edits</button>
 </div></header>
-<p class="note">Edits stay in this panel until you return them to the conversation. Your host may ask before posting. Links open through your host. Images and raw HTML are shown as text.</p>
+<p class="note">Markdown formatting can hide syntax, fence labels, list markers and link destinations. Use Source to review exact text. Edits stay in this panel until returned. Your host may ask before posting. Links open through your host; images use text placeholders and raw HTML stays text.</p>
 <main id="workspace"><section id="source-pane" hidden><label for="editor">Document source</label><textarea id="editor" aria-label="Document source" spellcheck="false" readonly></textarea></section><article id="rendered" class="document" aria-label="Document preview">Waiting for an artifact…</article></main>
 <p id="status" role="status" aria-live="polite"></p>
 <script>
@@ -83,8 +84,11 @@ function inline(parent,text,depth){
         else if(url){node=el("button");node.type="button";node.className="md-link";inline(node,label,depth+1);node.addEventListener("click",function(target){return function(){request("ui/open-link",{url:target}).catch(function(error){status(error.message);});};}(url));}
         else node=el("span",value);
       }else node=textNode(value);
-    }else if(value.charAt(0)==="_"&&(/[\p{L}\p{N}_]/u.test(text.charAt(match.index-1))||/[\p{L}\p{N}_]/u.test(text.charAt(token.lastIndex)))){token.lastIndex=match.index+1;continue;}
-    else{var double=value.slice(0,2)==="**"||value.slice(0,2)==="__"||value.slice(0,2)==="~~", width=double?2:1;node=el(value.slice(0,2)==="~~"?"del":double?"strong":"em");inline(node,value.slice(width,-width),depth+1);}
+    }else{
+      var double=value.slice(0,2)==="**"||value.slice(0,2)==="__"||value.slice(0,2)==="~~", width=double?2:1;
+      if(/\s/.test(value.charAt(width))||/\s/.test(value.charAt(value.length-width-1))||(value.charAt(0)==="_"&&(/[\p{L}\p{N}_]/u.test(text.charAt(match.index-1))||/[\p{L}\p{N}_]/u.test(text.charAt(token.lastIndex))))){token.lastIndex=match.index+1;continue;}
+      node=el(value.slice(0,2)==="~~"?"del":double?"strong":"em");inline(node,value.slice(width,-width),depth+1);
+    }
     if(match.index>at)parent.appendChild(textNode(text.slice(at,match.index)));
     parent.appendChild(node);at=token.lastIndex;
   }
@@ -105,7 +109,7 @@ function cells(line){
 }
 function startsTable(header,rule){if(header.indexOf("|")===-1)return false;var columns=cells(header),rules=cells(rule);return columns.length>0&&columns.length===rules.length&&rules.every(function(cell){return /^:?-{3,}:?$/.test(cell);});}
 function fenceStart(line){var match=/^ {0,3}(\x60{3,}|~{3,})(.*)$/s.exec(line);return match&&!(match[1].charAt(0)==="\x60"&&match[2].indexOf("\x60")!==-1)?match:null;}
-function startsBlock(line){return Boolean(fenceStart(line))||/^ {0,3}(?:#{1,6}[ \t]+|>|[-+*][ \t]+|\d+[.)][ \t]+|(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(line);}
+function startsBlock(line,inParagraph){var ordered=/^ {0,3}(\d{1,9})[.)][ \t]+/.exec(line);return Boolean(fenceStart(line))||/^ {0,3}(?:#{1,6}[ \t]+|>|[-+*][ \t]+|(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(line)||Boolean(ordered&&(!inParagraph||ordered[1]==="1"));}
 function blocks(parent,lines,depth){
   var i=0;
   while(i<lines.length){
@@ -119,9 +123,9 @@ function blocks(parent,lines,depth){
     if((match=/^ {0,3}(#{1,6})[ \t]+(.*)$/s.exec(line))){var heading=el("h"+match[1].length), headingText=match[2].trimEnd(), end=headingText.length;while(end>0&&headingText.charAt(end-1)==="#")end--;if(end===0||/[ \t]/.test(headingText.charAt(end-1)))headingText=headingText.slice(0,end).trimEnd();inline(heading,headingText,0);parent.appendChild(heading);i++;continue;}
     if(/^ {0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)){parent.appendChild(el("hr"));i++;continue;}
     if(depth<4&&/^ {0,3}> ?/.test(line)){var quote=el("blockquote"), quoted=[];while(i<lines.length&&/^ {0,3}> ?/.test(lines[i]))quoted.push(lines[i++].replace(/^ {0,3}> ?/,""));blocks(quote,quoted,depth+1);parent.appendChild(quote);continue;}
-    if((match=/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/s.exec(line))){
-      var ordered=/\d/.test(match[1]), list=el(ordered?"ol":"ul");if(ordered)list.start=Math.min(1000000,parseInt(match[1],10));
-      while(i<lines.length&&(match=/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/s.exec(lines[i]))&&/\d/.test(match[1])===ordered){var item=el("li");inline(item,match[2].replace(/^\[ \] /,"☐ ").replace(/^\[[xX]\] /,"☑ "),0);list.appendChild(item);i++;}parent.appendChild(list);continue;
+    if((match=/^\s{0,3}([-+*]|\d{1,9}[.)])\s+(.+)$/s.exec(line))){
+      var ordered=/\d/.test(match[1]), list=el(ordered?"ol":"ul");if(ordered)list.start=parseInt(match[1],10);
+      while(i<lines.length&&(match=/^\s{0,3}([-+*]|\d{1,9}[.)])\s+(.+)$/s.exec(lines[i]))&&/\d/.test(match[1])===ordered){var item=el("li");inline(item,match[2].replace(/^\[ \] /,"☐ ").replace(/^\[[xX]\] /,"☑ "),0);list.appendChild(item);i++;}parent.appendChild(list);continue;
     }
     if(i+1<lines.length&&startsTable(line,lines[i+1])){
       var wrap=el("div"), table=el("table"), head=el("thead"), row=el("tr"), columns=cells(line);wrap.className="table-wrap";
@@ -129,7 +133,7 @@ function blocks(parent,lines,depth){
       while(i<lines.length&&lines[i].trim()&&lines[i].indexOf("|")!==-1&&!startsBlock(lines[i])){var values=cells(lines[i]);if(values.length>columns.length)break;i++;var tr=el("tr");columns.forEach(function(_,n){var td=el("td");inline(td,values[n]||"",0);tr.appendChild(td);});body.appendChild(tr);}table.appendChild(body);wrap.appendChild(table);parent.appendChild(wrap);continue;
     }
     var paragraph=[line];i++;
-    while(i<lines.length&&lines[i].trim()&&!startsBlock(lines[i])&&!(i+1<lines.length&&startsTable(lines[i],lines[i+1])))paragraph.push(lines[i++]);
+    while(i<lines.length&&lines[i].trim()&&!startsBlock(lines[i],true)&&!(i+1<lines.length&&startsTable(lines[i],lines[i+1])))paragraph.push(lines[i++]);
     var p=el("p");inline(p,paragraph.join("\n"),0);parent.appendChild(p);
   }
 }

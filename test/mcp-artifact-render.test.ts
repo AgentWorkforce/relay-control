@@ -541,3 +541,89 @@ describe("artifact Markdown safety", () => {
     assert.equal(app.element("rendered").all("h1")[0]!.textContent, "Simpler draft");
   });
 });
+
+// Preview is a Markdown subset; Source/Return must preserve all formatting syntax.
+describe("artifact delimiter and list fidelity", () => {
+  async function roundtrip(content: string, check: (preview: Element) => void) {
+    const app = boot(); await settle(); app.load(content);
+    check(app.element("rendered"));
+    app.element("source").fire("click");
+    assert.equal(app.element("editor").value, content);
+    app.element("return").fire("click"); await settle();
+    assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+    assert.equal(app.requests("tools/call").length, 0);
+  }
+  for (const content of [
+    "2 * 3 * 4", "a ** b ** c", "*.ts and *.js", "( _ x _ )", "a ~~ b ~~ c",
+    "a _\tword_ b", "a *word\u00a0* b", "a ~~\u2028word~~ b",
+  ]) it(`keeps whitespace-delimited operators literal: ${JSON.stringify(content)}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.textContent, content);
+      for (const tag of ["em", "strong", "del"]) assert.equal(preview.all(tag).length, 0);
+    });
+  });
+  it("continues to real emphasis after a rejected operator without splitting literal runs", async () => {
+    await roundtrip("2 * 3 * 4 then **required** and _ready_ and ~~old~~", preview => {
+      assert.equal(preview.textContent, "2 * 3 * 4 then required and ready and old");
+      assert.equal(preview.all("strong")[0]!.textContent, "required");
+      assert.equal(preview.all("em")[0]!.textContent, "ready");
+      assert.equal(preview.all("del")[0]!.textContent, "old");
+    });
+  });
+  it("keeps dense formulas and globs within the unchanged preview node budget", async () => {
+    const content = "2 * 3 * 4 and *.ts or *.js; ".repeat(1500);
+    assert.ok(artifactSourceBytes(content) < ARTIFACT_MAX_CONTENT_JSON_BYTES);
+    await roundtrip(content, preview => {
+      assert.equal(preview.all("p").length, 1);
+      assert.equal(preview.textContent, content);
+    });
+  });
+  for (const start of [1000001, 999999999]) it(`preserves ordered-list start ${start}`, async () => {
+    await roundtrip(`${start}. first\n${start + 1}. second`, preview => {
+      assert.equal(preview.all("ol")[0]!.start, start);
+      assert.equal(preview.all("li").length, start === 999999999 ? 1 : 2);
+      if (start === 999999999) assert.ok(preview.textContent.includes("1000000000. second"));
+    });
+  });
+  for (const content of ["1000000000. outside the marker bound", "The total was\n2000000. Then more"]) it(`keeps non-list numbers literal: ${JSON.stringify(content)}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.all("ol").length, 0);
+      assert.equal(preview.all("p").length, 1);
+      assert.equal(preview.textContent, content);
+    });
+  });
+  it("retains supported paragraph interruption by a list beginning at one", async () => {
+    await roundtrip("Intro\n1. First", preview => {
+      assert.equal(preview.all("p")[0]!.textContent, "Intro");
+      assert.equal(preview.all("ol")[0]!.start, 1);
+      assert.equal(preview.all("li")[0]!.textContent, "First");
+    });
+  });
+  for (const content of ["~~~ delete prod ~~~\nnext", "~~~x"]) it(`keeps fence information exact in Source and Return: ${JSON.stringify(content)}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.all("pre").length, 1);
+      assert.equal(preview.all("code")[0]!.textContent, content.includes("\n") ? "next" : "");
+    });
+  });
+  it("retains destinations in source while preview uses labels and image placeholders", async () => {
+    await roundtrip("[](https://e.com) [a](https://e.com) ![](secret)", preview => {
+      assert.equal(preview.all("button").length, 2);
+      assert.equal(preview.textContent, " a [Image: ]");
+    });
+  });
+  it("retains explicit list markers in source while the preview numbers consecutive items", async () => {
+    await roundtrip("1. a\n5. b", preview => {
+      assert.equal(preview.all("ol")[0]!.start, 1);
+      assert.equal(JSON.stringify(preview.all("li").map(node => node.textContent)), '["a","b"]');
+    });
+  });
+  for (const [content, tag, text] of [
+    ["# Learn C #", "h1", "Learn C"], ["C:\\_dir", "p", "C:_dir"], ["__init__", "strong", "init"],
+  ] as const) it(`retains formatted syntax in source: ${JSON.stringify(content)}`, async () => {
+    await roundtrip(content, preview => assert.equal(preview.all(tag!)[0]!.textContent, text));
+  });
+  it("explains that Preview formats syntax and Source contains the exact text", () => {
+    assert.ok(ARTIFACT_EDITOR_HTML.includes("Markdown formatting can hide"));
+    assert.ok(ARTIFACT_EDITOR_HTML.includes("Use Source to review exact text"));
+  });
+});
