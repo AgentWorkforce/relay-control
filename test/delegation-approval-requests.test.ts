@@ -919,6 +919,38 @@ test("private approval notices stay on their original transport through retries 
   assert.deepEqual(await notifier(JSON.stringify([config])).sweep(), { expired: 0, notified: 0 });
 });
 
+test("a full sweep of paused notice requests leaves room for other workspaces and stays retryable", async (t) => {
+  const { f } = await noticeFixture(t);
+  const { database, workspaceId, otherWorkspaceId, ownerId } = f.env;
+  await database.query(`INSERT INTO delegation_approval_requests
+    (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, actions, status, expires_at, decided_at)
+    SELECT 'apq_sweep' || lpad(i::text, 4, '0'), CASE WHEN i <= 100 THEN $1::uuid ELSE $2::uuid END,
+      $3, 'agent', 'Agent', '[]'::jsonb, 'denied', now() + interval '1 hour', now()
+    FROM generate_series(1, 101) AS i`, [workspaceId, otherWorkspaceId, ownerId]);
+  const { createApprovalDecisionNotifier } = await import("../src/delegation/approval-decision-notice.js");
+  const sent: string[] = [];
+  const run = (secret: string | null) => createApprovalDecisionNotifier({
+    database, relaycastUrl: "https://relaycast.test", internalSecret: "legacy",
+    privateNotices: JSON.stringify([{ workspace_id: "paused", cutover_at: "2025-01-01T00:00:00Z", secret }]),
+    relaycastBinding: async id => ({ relaycastWorkspaceId: id === workspaceId ? "paused" : "active" }),
+    fetchImpl: async url => {
+      sent.push(String(url));
+      return Response.json({ ok: true, data: { message_id: "m", delivery_id: "d" } }, { status: 201 });
+    },
+  }).sweep();
+  assert.equal((await run(null)).notified, 100);
+  assert.equal(sent.length, 0);
+  await run(null);
+  assert.deepEqual(sent, ["https://relaycast.test/internal/workspaces/active/owner-approval-decisions"]);
+  const pending = await database.query("SELECT request_id FROM delegation_approval_decision_notices WHERE sent_at IS NULL");
+  assert.equal(pending.rows.length, 100);
+  const restored = "pns_live_" + "x".repeat(43);
+  await run(restored);
+  assert.equal(sent.length, 101);
+  assert.ok(sent.slice(1).every(url => url === "https://relaycast.test/internal/workspaces/paused/notices"));
+  assert.equal((await run(restored)).notified, 0);
+});
+
 test("private notice routing is pinned to request creation time even when the decision occurs after cutover", async () => {
   const { approvalNoticeTransport } = await import("../src/delegation/private-approval-notice.js");
   const secret = "pns_live_" + "a".repeat(43);

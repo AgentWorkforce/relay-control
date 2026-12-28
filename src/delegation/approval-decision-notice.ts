@@ -133,7 +133,15 @@ export function createApprovalDecisionNotifier(deps: ApprovalDecisionNotifierDep
       return;
     }
     const transport = approvalNoticeTransport(deps.privateNotices, binding.relaycastWorkspaceId, request.createdAt, deps.internalSecret);
-    if (!transport) return;
+    if (!transport) {
+      // A paused workspace must rotate behind other requests in the global
+      // least-recently-tried sweep. A claim advances claimed_at only.
+      for (const recipient of recipients) {
+        if (Date.now() >= deadlineAt) break;
+        await claim(request.id, recipient.agentId, status);
+      }
+      return;
+    }
     const url = `${base}/internal/workspaces/${encodeURIComponent(binding.relaycastWorkspaceId)}/${transport.path}`;
     // Never-tried recipients first, then the least recently tried, so one that keeps timing out cannot spend
     // every pass's budget ahead of the others.
