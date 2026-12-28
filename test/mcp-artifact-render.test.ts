@@ -313,6 +313,88 @@ describe("artifact editor MCP Apps bridge", () => {
 });
 
 describe("artifact Markdown safety", () => {
+  for (const [index, rule] of ["---", "--- | --- | ---"].entries()) {
+    for (const prefix of ["", "Intro\n"]) it(`keeps mismatched table columns literal ${index}: ${rule} (${prefix ? "after paragraph" : "at document start"})`, async () => {
+      const content = prefix + "A | B\n" + rule + "\nUse A | B | C";
+      const app = boot(); await settle(); app.load(content);
+      const preview = app.element("rendered");
+      assert.equal(preview.all("table").length, 0);
+      if (rule === "---") assert.equal(preview.all("hr").length, 1);
+      assert.ok(preview.textContent.includes("Use A | B | C"));
+      assert.ok(preview.all("p")[0]!.textContent.includes(prefix + "A | B"));
+      app.element("source").fire("click");
+      assert.equal(app.element("editor").value, content);
+      app.element("return").fire("click"); await settle();
+      assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+    });
+  }
+
+  for (const [index, prefix, delimiter, tag] of [
+    [0, "Set user_id to ", "_", "em"],
+    [1, "Set user__id to ", "__", "strong"],
+    [2, "Set Δ_名 to ", "_", "em"],
+    [3, "Use _word_id and ", "_", "em"],
+  ] as const) it(`keeps identifier underscores from consuming later emphasis ${index}`, async () => {
+    const content = prefix + delimiter + "required" + delimiter + ".";
+    const app = boot(); await settle(); app.load(content);
+    const preview = app.element("rendered");
+    assert.equal(preview.textContent, prefix + "required.");
+    assert.deepEqual(plain(preview.all(tag).map(node => node.textContent)), ["required"]);
+    app.element("source").fire("click");
+    assert.equal(app.element("editor").value, content);
+    app.element("return").fire("click"); await settle();
+    assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+  });
+
+  it("bounds rescanning after a rejected identifier delimiter near the source limit", async () => {
+    const content = "name_" + " ".repeat(48_000) + "_required_";
+    assert.ok(artifactSourceBytes(content) < ARTIFACT_MAX_CONTENT_JSON_BYTES);
+    const app = boot(); await settle(); app.load(content);
+    assert.equal(app.element("rendered").all("em")[0]!.textContent, "required");
+    app.element("source").fire("click");
+    assert.equal(app.element("editor").value, content);
+    app.element("return").fire("click"); await settle();
+    assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+  });
+
+  for (const [index, table, row] of [
+    [0, "A | B\n--- | ---\n", "Use A | B | C"],
+    [1, "| A | B |\n| --- | --- |\n| one | two |\n", "| Use A | B | C |"],
+  ] as const) it(`keeps overwide body rows visible after a valid table ${index}`, async () => {
+    const content = table + row;
+    const app = boot(); await settle(); app.load(content);
+    const preview = app.element("rendered");
+    assert.equal(preview.all("table").length, 1);
+    assert.ok(preview.all("p").some(node => node.textContent === row));
+    app.element("source").fire("click");
+    assert.equal(app.element("editor").value, content);
+    app.element("return").fire("click"); await settle();
+    assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+  });
+
+  it("keeps dense identifier prose inside the preview node budget", async () => {
+    const content = "Set max_retry_count and min_delay_ms in cfg. ".repeat(1000);
+    assert.ok(artifactSourceBytes(content) < ARTIFACT_MAX_CONTENT_JSON_BYTES);
+    const app = boot(); await settle(); app.load(content);
+    assert.equal(app.element("rendered").all("p").length, 1);
+    assert.equal(app.element("rendered").textContent, content);
+    app.element("source").fire("click");
+    assert.equal(app.element("editor").value, content);
+    app.element("return").fire("click"); await settle();
+    assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+  });
+
+  it("parses later Markdown inside rejected underscore spans without opening links automatically", async () => {
+    const app = boot(); await settle();
+    app.load("snake_case *x* and `code` [docs](https://example.com/docs) more_");
+    const preview = app.element("rendered");
+    assert.deepEqual(plain(preview.all("em").map(node => node.textContent)), ["x"]);
+    assert.deepEqual(plain(preview.all("code").map(node => node.textContent)), ["code"]);
+    assert.equal(app.requests("ui/open-link").length, 0);
+    preview.all("button")[0]!.fire("click"); await settle();
+    assert.deepEqual(plain(app.requests("ui/open-link")[0]!.params), { url: "https://example.com/docs" });
+  });
+
   it("preserves escaped pipes in table cells and at their boundaries", async () => {
     const app = boot(); await settle();
     app.load("| Expression | Meaning |\n| --- | --- |\n| A \\| B | Bitwise OR |\n| \\|start | end\\| |");
@@ -458,4 +540,165 @@ describe("artifact Markdown safety", () => {
     app.edit("# Simpler draft"); await app.advance(120);
     assert.equal(app.element("rendered").all("h1")[0]!.textContent, "Simpler draft");
   });
+});
+
+// Preview is a Markdown subset; Source/Return must preserve all formatting syntax.
+describe("artifact delimiter and list fidelity", () => {
+  async function roundtrip(content: string, check: (preview: Element) => void) {
+    const app = boot(); await settle(); app.load(content);
+    check(app.element("rendered"));
+    app.element("source").fire("click");
+    assert.equal(app.element("editor").value, content);
+    app.element("return").fire("click"); await settle();
+    assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+    assert.equal(app.requests("tools/call").length, 0);
+  }
+  for (const content of [
+    "**/*.ts", "src/**/*.ts", "***x***",
+    "2 * 3 * 4", "a ** b ** c", "*.ts and *.js", "( _ x _ )", "a ~~ b ~~ c",
+    "a _\tword_ b", "a *word\u00a0* b", "a ~~\u2028word~~ b",
+  ]) it(`keeps literal operator and delimiter-run examples: ${JSON.stringify(content)}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.textContent, content);
+      for (const tag of ["em", "strong", "del"]) assert.equal(preview.all(tag).length, 0);
+    });
+  });
+  it("continues to real emphasis after a rejected operator without splitting literal runs", async () => {
+    await roundtrip("2 * 3 * 4 then **required** and _ready_ and ~~old~~", preview => {
+      assert.equal(preview.textContent, "2 * 3 * 4 then required and ready and old");
+      assert.equal(preview.all("strong")[0]!.textContent, "required");
+      assert.equal(preview.all("em")[0]!.textContent, "ready");
+      assert.equal(preview.all("del")[0]!.textContent, "old");
+    });
+  });
+  it("keeps dense formulas and globs within the unchanged preview node budget", async () => {
+    const content = "2 * 3 * 4 and *.ts or *.js; ".repeat(1500);
+    assert.ok(artifactSourceBytes(content) < ARTIFACT_MAX_CONTENT_JSON_BYTES);
+    await roundtrip(content, preview => {
+      assert.equal(preview.all("p").length, 1);
+      assert.equal(preview.textContent, content);
+    });
+  });
+  for (const start of [1000001, 999999999]) it(`preserves ordered-list start ${start}`, async () => {
+    await roundtrip(`${start}. first\n${start + 1}. second`, preview => {
+      assert.equal(preview.all("ol")[0]!.start, start);
+      assert.equal(preview.all("li").length, start === 999999999 ? 1 : 2);
+      if (start === 999999999) assert.ok(preview.textContent.includes("1000000000. second"));
+    });
+  });
+  for (const content of ["1000000000. outside the marker bound", "The total was\n2000000. Then more"]) it(`keeps non-list numbers literal: ${JSON.stringify(content)}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.all("ol").length, 0);
+      assert.equal(preview.all("p").length, 1);
+      assert.equal(preview.textContent, content);
+    });
+  });
+  it("retains supported paragraph interruption by a list beginning at one", async () => {
+    await roundtrip("Intro\n1. First", preview => {
+      assert.equal(preview.all("p")[0]!.textContent, "Intro");
+      assert.equal(preview.all("ol")[0]!.start, 1);
+      assert.equal(preview.all("li")[0]!.textContent, "First");
+    });
+  });
+  for (const content of ["~~~ delete prod ~~~\nnext", "~~~x"]) it(`keeps fence information exact in Source and Return: ${JSON.stringify(content)}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.all("pre").length, 1);
+      assert.equal(preview.all("code")[0]!.textContent, content.includes("\n") ? "next" : "");
+    });
+  });
+  it("retains destinations in source while preview uses labels and image placeholders", async () => {
+    await roundtrip("[](https://e.com) [a](https://e.com) ![](secret)", preview => {
+      assert.equal(preview.all("button").length, 2);
+      assert.equal(preview.textContent, " a [Image: ]");
+    });
+  });
+  it("retains explicit list markers in source while the preview numbers consecutive items", async () => {
+    await roundtrip("1. a\n5. b", preview => {
+      assert.equal(preview.all("ol")[0]!.start, 1);
+      assert.equal(JSON.stringify(preview.all("li").map(node => node.textContent)), '["a","b"]');
+    });
+  });
+  for (const [content, tag, text] of [
+    ["# Learn C #", "h1", "Learn C"], ["C:\\_dir", "p", "C:_dir"], ["__init__", "strong", "init"],
+  ] as const) it(`retains formatted syntax in source: ${JSON.stringify(content)}`, async () => {
+    await roundtrip(content, preview => assert.equal(preview.all(tag)[0]!.textContent, text));
+  });
+  it("explains that Preview formats syntax and Source contains the exact text", () => {
+    assert.ok(ARTIFACT_EDITOR_HTML.includes("Markdown formatting can hide"));
+    assert.ok(ARTIFACT_EDITOR_HTML.includes("Use Source to review exact text"));
+  });
+  it("keeps supported emphasis beside punctuation", async () => {
+    await roundtrip("(*ready*) and [**set**]", preview => {
+      assert.equal(preview.textContent, "(ready) and [set]");
+      assert.equal(preview.all("em")[0]!.textContent, "ready");
+      assert.equal(preview.all("strong")[0]!.textContent, "set");
+    });
+  });
+  it("retains exact source for unspaced arithmetic that is valid Markdown", async () => {
+    await roundtrip("2*3*4 and x**2**y", preview => {
+      assert.equal(preview.textContent, "234 and x2y");
+      assert.equal(preview.all("em")[0]!.textContent, "3");
+      assert.equal(preview.all("strong")[0]!.textContent, "2");
+    });
+  });
+  it("retains exact source for separated path globs that are valid Markdown", async () => {
+    await roundtrip("src/*/lib/*.ts", preview => {
+      assert.equal(preview.textContent, "src//lib/.ts");
+      assert.equal(preview.all("em")[0]!.textContent, "/lib/");
+    });
+  });
+  it("allows a zero-padded numeric start of one to interrupt a paragraph", async () => {
+    await roundtrip("Intro\n01. First", preview => {
+      assert.equal(preview.all("p")[0]!.textContent, "Intro");
+      assert.equal(preview.all("ol")[0]!.start, 1);
+      assert.equal(preview.all("li")[0]!.textContent, "First");
+    });
+  });
+
+  for (const content of ["a*.*", "test*.ts and test*.js", "foo*.ts bar*.js", "x~~.~~", "test**.ts and test**.js", "é*.ts and é*.js", "*a.*word", "word*𐄀*"]) it(`keeps punctuation-flanked glob markers literal: ${content}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.textContent, content);
+      for (const tag of ["em", "strong", "del"]) assert.equal(preview.all(tag).length, 0);
+    });
+  });
+  for (const [content, visible, code] of [
+    ["Use *.ts or `*.js`", "Use *.ts or *.js", "*.js"],
+    ["Use *text `a*b` end*", "Use *text a*b end*", "a*b"],
+    ["**text `code` end**", "**text code end**", "code"],
+    ["prefix _text `code` end_", "prefix _text code end_", "code"],
+    ["~~text `code` end~~", "~~text code end~~", "code"],
+  ] as const) it(`keeps code ahead of crossing emphasis: ${content}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.textContent, visible);
+      assert.equal(preview.all("code")[0]!.textContent, code);
+      for (const tag of ["em", "strong", "del"]) assert.equal(preview.all(tag).length, 0);
+    });
+  });
+  it("keeps adjacent standalone code and emphasis supported", async () => {
+    await roundtrip("`a*b` then *done*", preview => {
+      assert.equal(preview.textContent, "a*b then done");
+      assert.equal(preview.all("code")[0]!.textContent, "a*b");
+      assert.equal(preview.all("em")[0]!.textContent, "done");
+    });
+  });
+  for (const [content, visible] of [[String.raw`*a\*`, "*a*"], [String.raw`**a\**`, "**a**"], [String.raw`~~a\~~`, "~~a~~"]] as const) it(`does not use an escaped delimiter to close emphasis: ${content}`, async () => {
+    await roundtrip(content, preview => {
+      assert.equal(preview.textContent, visible);
+      for (const tag of ["em", "strong", "del"]) assert.equal(preview.all(tag).length, 0);
+    });
+  });
+  it("supports punctuation at the edge of otherwise valid emphasis", async () => {
+    await roundtrip("*“ok”*", preview => {
+      assert.equal(preview.all("em")[0]!.textContent, "“ok”");
+      assert.equal(preview.textContent, "“ok”");
+    });
+  });
+  it("keeps indented prose outside the documented code-block subset", async () => {
+    await roundtrip("    y = a*b*c", preview => {
+      assert.equal(preview.all("pre").length, 0);
+      assert.equal(preview.textContent, "    y = abc");
+      assert.equal(preview.all("em")[0]!.textContent, "b");
+    });
+  });
+
 });
