@@ -170,7 +170,8 @@
     {"name":"0174_approval_request_subscribers.sql","sha256":"272254595d179f28cdabf443952134241e2d97465049b4047fc661b79f2178e9"},
     {"name":"0175_shepherd_response.sql","sha256":"4e1af20d54621c8f6bc24e4409eb9042542c8e51278a872dabbf6e3fd0cf2150"},
     {"name":"0176_claude_chat_delivery_attempts.sql","sha256":"e1023386ba0962562000f8ce371c77704ae2579f3fc3316b9e8ae540f1869f2d"},
-    {"name":"0177_relay_task_loop_closure.sql","sha256":"16ac68973c7066e5100a77adb41a524c77980ef3a106e7f0fdc684c7ad199849"}
+    {"name":"0177_relay_task_loop_closure.sql","sha256":"16ac68973c7066e5100a77adb41a524c77980ef3a106e7f0fdc684c7ad199849"},
+    {"name":"0178_human_inbox_dedupe_replays_created.sql","sha256":"3e67d371f04f0e5090d70d5c88ff819a491f3a032ebf1e5c6c7242b1d3c09edf"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -3859,6 +3860,7 @@
     {"kind":"index","name":"public.human_inbox_alert_producers.human_inbox_alert_producers_pkey","definition":{"definition":"CREATE UNIQUE INDEX human_inbox_alert_producers_pkey ON public.human_inbox_alert_producers USING btree (workspace_id, owner_user_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.human_inbox_confirmations.human_inbox_confirmations_pkey","definition":{"definition":"CREATE UNIQUE INDEX human_inbox_confirmations_pkey ON public.human_inbox_confirmations USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.human_inbox_confirmations.human_inbox_confirmations_request_idx","definition":{"definition":"CREATE INDEX human_inbox_confirmations_request_idx ON public.human_inbox_confirmations USING btree (workspace_id, owner_user_id, request_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
+    {"kind":"index","name":"public.human_inbox_dedupe_replays.human_inbox_dedupe_replays_created","definition":{"definition":"CREATE INDEX human_inbox_dedupe_replays_created ON public.human_inbox_dedupe_replays USING btree (created_at)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.human_inbox_dedupe_replays.human_inbox_dedupe_replays_pkey","definition":{"definition":"CREATE UNIQUE INDEX human_inbox_dedupe_replays_pkey ON public.human_inbox_dedupe_replays USING btree (workspace_id, owner_user_id, requester_agent_id, item_kind, idempotency_ref)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.human_inbox_event_deliveries.human_inbox_event_deliveries_due","definition":{"definition":"CREATE INDEX human_inbox_event_deliveries_due ON public.human_inbox_event_deliveries USING btree (workspace_id, subscriber_kind, subscriber_id, next_attempt_at) WHERE ((delivered_at IS NULL) AND (dead_lettered_at IS NULL))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.human_inbox_event_deliveries.human_inbox_event_deliveries_event","definition":{"definition":"CREATE INDEX human_inbox_event_deliveries_event ON public.human_inbox_event_deliveries USING btree (event_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
@@ -4491,5 +4493,5 @@
   "optional":{
 
   },
-  "sha256":"7aa12ae5e9dd779623dafe841db30ec7f4629f751a923edcbb4d23881c75ce27"
+  "sha256":"ad2a7a3a941568c828576c0ec05a2eb9902fbfc2e4d3c986e9814f2044ada316"
 }
