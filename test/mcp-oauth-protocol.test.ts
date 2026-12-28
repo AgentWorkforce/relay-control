@@ -227,14 +227,14 @@ test("explicit scope requires resource access; omitted scope alone gets the base
   assert.deepEqual(protocol.grantedScopesFor(SHARED, "cli:auth relay:mcp"), ["relay:mcp"]);
 });
 
-test("relay:history is opt-in, offered only by the sessions resource and never granted without resource access", () => {
+test("relay:history is opt-in on sessions and events and never granted without resource access", () => {
   const sharedOnly = createMcpOAuthProtocol({ publicOrigin: ORIGIN, enabledResources: [SHARED], mountedEndpoints: ["authorization", "token"] });
   assert.ok(sharedOnly.authorizationServerMetadata().scopes_supported.includes("relay:history"));
   assert.ok(sharedOnly.protectedResourceMetadata(SHARED).scopes_supported.includes("relay:history"));
   const rootOnly = createMcpOAuthProtocol({ publicOrigin: ORIGIN, enabledResources: ["/mcp"], mountedEndpoints: ["authorization", "token"] });
   assert.deepEqual(rootOnly.authorizationServerMetadata().scopes_supported, ["relay:mcp", "relay:agents"]);
   assert.equal(protocol.protectedResourceMetadata("/mcp").scopes_supported.includes("relay:history"), false);
-  assert.equal(protocol.protectedResourceMetadata(EVENTS).scopes_supported.includes("relay:history"), false);
+  assert.equal(protocol.protectedResourceMetadata(EVENTS).scopes_supported.includes("relay:history"), true);
   // Omission never grants it, so the default challenge never advertises it either.
   assert.deepEqual(protocol.grantedScopesFor(SHARED, undefined), ["relay:mcp"]);
   assert.ok(!protocol.mcpOAuthChallenge(SHARED_URL).includes("relay:history"));
@@ -247,13 +247,15 @@ test("relay:history is opt-in, offered only by the sessions resource and never g
   }
   // Existing behaviour kept: relay:agents alone is still accepted as before.
   assert.deepEqual(protocol.grantedScopesFor(SHARED, "relay:agents"), ["relay:agents"]);
-  // Root and Events resources never carry it, even when requested.
+  // Root never carries it; Events offers it only after explicit consent.
   assert.deepEqual(protocol.grantedScopesFor("/mcp", "relay:mcp relay:history"), ["relay:mcp"]);
-  assert.deepEqual(protocol.grantedScopesFor(EVENTS, "relay:events relay:history"), ["relay:events"]);
+  assert.deepEqual(protocol.grantedScopesFor(EVENTS, "relay:events relay:history"), ["relay:events", "relay:history"]);
   assert.throws(() => protocol.grantedScopesFor("/mcp", "relay:history"), /invalid_scope/);
   const requested = protocol.validateAuthorizationRequest(params({ scope: "relay:mcp relay:history" }), client);
   assert.ok(requested.ok);
   assert.deepEqual(requested.value.scopes, ["relay:mcp", "relay:history"]);
+  assert.deepEqual(protocol.grantedScopesFor(EVENTS, undefined), ["relay:events", "relay:mcp"]);
+  assert.throws(() => protocol.grantedScopesFor(EVENTS, "relay:history"), /invalid_scope/);
   // Events launch consent still names its own three scopes and nothing else.
   const launch = { resource: EVENTS_URL, scopes: ["relay:events", "relay:mcp", "relay:agents"], redirectUri: REDIRECT };
   assert.equal(protocol.isEventsLaunchConsent(launch), true);

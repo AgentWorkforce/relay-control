@@ -816,6 +816,39 @@ export class ChatEvents {
       WHERE p.id = $1 AND g.id = $2 AND p.chat_grant_id IS NULL`, [participant, grant])).rows.length > 0;
   }
 
+  /** Inbox app reads only ordinary DMs for the currently authorized participant. */
+  async inboxEvents(oauth: McpOAuthConnection, session: string | null, relay: string,
+    input: { peer?: string; agent: string; limit: number }) {
+    return this.withGrant(oauth, async (tx, grant, now) => {
+      const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
+      const name = identity?.agent_name ?? oauth.access.agentName;
+      if (input.agent !== name) throw new ChatEventsError("This connection can read only its own Relay identity.", MCP_EVENTS_ERRORS.forbidden);
+      const participant = identity?.participant_id ?? (await tx.query<{ id: string }>(`SELECT p.id
+        FROM hosted_relay_participants p JOIN mcp_oauth_grants g ON p.agent_remote_id = g.agent_remote_id
+          AND p.workspace_id = g.workspace_id AND p.user_id = g.user_id
+        WHERE g.id = $1 AND p.relaycast_workspace_id = $2 AND p.chat_grant_id IS NULL`, [grant, relay])).rows[0]?.id;
+      if (!participant) return [];
+      const protectedInbox = this.shepherds.find(b => b.participantId === participant);
+      if (protectedInbox && assigned(this.shepherds, oauth, identity) !== protectedInbox) return [];
+      const rows = (await tx.query<{ payload: StoredRelayEvent; received: string | number }>(`WITH messages AS (
+        SELECT e.payload, p.seq,
+          count(*) OVER (PARTITION BY e.payload->'data'->>'from', e.payload->'data'->>'agent') AS received,
+          row_number() OVER (PARTITION BY e.payload->'data'->>'from', e.payload->'data'->>'agent' ORDER BY p.seq DESC) AS rank
+        FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
+        WHERE e.grant_id = $1 AND e.participant_id = $2 AND e.check_subscription_id IS NULL
+          AND ${READABLE_EVENT_WORKSPACE} AND e.payload->>'name' = 'relay.message'
+          AND e.payload->'data'->>'agent' = $3 AND e.payload->'data'->>'from' IS NOT NULL
+          AND COALESCE(e.payload->'data'->>'shepherdWake', 'false') <> 'true'
+          ${input.peer ? "AND e.payload->'data'->>'from' = $5" : ""}
+      ) SELECT payload, received FROM messages ${input.peer ? "" : "WHERE rank = 1"} ORDER BY seq DESC LIMIT $4`,
+      [grant, participant, name, input.limit, ...(input.peer ? [input.peer] : [])])).rows;
+      return rows.map(({ payload, received }) => ({
+        event: { eventId: payload.eventId, timestamp: payload.timestamp, data: payload.data,
+          text: payload.detail?.text ?? payload.data.text ?? null }, received: Number(received),
+      }));
+    });
+  }
+
   async recent(oauth: McpOAuthConnection, session: string | null, relay: string,
     input: { limit: number; since?: string; scheduled?: boolean; agent?: string }) {
     return this.withGrant(oauth, async (tx, grant, now) => {
