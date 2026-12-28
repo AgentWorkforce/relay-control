@@ -139,6 +139,80 @@ days in the requested IANA timezone; completed tasks have both flags false.
 Create and patch responses compute flags in UTC. List/get accept `timezone`,
 defaulting to UTC.
 
+## Loop closure
+
+A background worker (`src/mcp/relay-task-loop.ts`, migration 0177; the twin of
+Cloud's relay task loop) closes the loop on quiet tasks. It runs only with the
+launch feature and `RELAY_TASK_LOOP_ENABLED=true`, once a minute, and every
+phase fails alone. Defaults, with their environment overrides:
+
+| Setting | Default | Override |
+| --- | --- | --- |
+| Quiet period before a task is stalled | 60 min | `RELAY_TASK_LOOP_QUIET_MINUTES` |
+| Nudges per stall | 3 | `RELAY_TASK_LOOP_NUDGE_MAX` |
+| Wait after the first nudge (doubles each time: 15, 30, 60 min) | 15 min | `RELAY_TASK_LOOP_NUDGE_BACKOFF_MINUTES` |
+| Background pull request re-read | every 5 min | `RELAY_TASK_LOOP_PR_SYNC_MINUTES` |
+
+- **Watched tasks.** Agent-owned `todo` or `in_progress` tasks, and unowned
+  `in_progress` tasks, that are not archived and whose `reconcile_state` is not
+  `blocked_on_decision` or `dropped`. Unowned `todo` tasks are backlog and a
+  person-owned task is that person's to pace; neither is watched. Shepherd
+  tasks are never touched (no stall marking, nudges or PR sync): Shepherd
+  keeps its own watch and binds a PR's head, CI and check time together.
+- **Stall.** Last activity is the latest of `last_update_at`, `created_at`,
+  the reservation of the task's current launch (a newly launched worker gets a
+  full quiet period) and activity the loop itself observed (a background pull
+  request or CI change, or a task-linked owner inbox outcome). After the quiet period the task is
+  marked `reconcile_state: "stalled"` (a new `revision`; `last_update_at` is
+  unchanged), over the value it read and only if that value is unchanged, and
+  a stall epoch starts. Any later activity ends the epoch: the loop restores
+  the reconcile state its mark replaced (`on_track`, `due_soon`, ... or null),
+  only while the task still reads `stalled`, so a value an editor set since is
+  kept; and it resets its nudges and escalation.
+- **Nudges.** An agent-owned task's agent gets a DM from the workspace's
+  `agent-relay-tasks` system sender (registered and owned by Control, like the
+  support sender) at the stall and after each backoff, at most the cap per
+  epoch. At most 10 actions are planned per workspace per sweep and 100 tasks
+  per sweep, so a backlog never becomes a storm.
+- **Escalation.** Once the nudges are spent (or at once when the task has no
+  agent owner, or its agent is unknown to Relaycast), the loop files one
+  `stalled_task` escalation per epoch into the task creator's Owner Inbox
+  ("Needs your input"; urgent, 24 hour expiry, dedupe key
+  `stalled_task:{task_id}`, filed by the loop as `agent-relay-tasks`) and DMs
+  the task's orchestrator, if any. The card is one plain question answered with
+  a swipe, `Reassign the stalled task "…"?`, with Yes/No choices and a one-line
+  `Why:` (last activity and the reason); the task's originating session is its
+  display-only `source`. Escalations never go to `#owner-decisions`. When the
+  task recovers, the loop cancels its still-pending card as its filer, so the
+  next stall files a fresh card instead of deduplicating onto a stale one.
+  If another filer (an orchestrator's own `stalled_task` escalation) already
+  holds the task's open card, the owner has it: the loop never adopts, retires
+  or reads that card as its own. All
+  loop cards share one requester, so the inbox's 20 pending cards per requester
+  caps them per owner; a card refused for a full inbox waits, without spending
+  attempts, until there is room.
+- **Outbox consumer.** The loop reads `human_inbox_events` gap-free (the task
+  event feed's `(xact_id, seq)` horizon) from its own cursor in
+  `relay_task_outbox_cursors`, applying each event in the transaction that
+  advances the cursor. An answered or resolved escalation is activity and sends
+  a resume notice to the task's agent and orchestrator, carrying the owner's
+  Yes or No for the loop's own card and never free text; a dismissed or expired one is not activity, so the same stall is not
+  refiled. Question and approval outcomes are activity only (their requesters
+  are already told).
+- **Background PR/CI sync.** Tasks with an open, draft or unknown `pr_url`
+  are re-read at most every sync period, spending the same 30 reads a minute
+  workspace budget as explicit refreshes (at most 10 per workspace per sweep).
+  A change is written with a new `revision` and counts as activity; an
+  unreadable read changes nothing.
+- **Idempotency.** Every DM or card is first a `relay_task_loop_actions` row
+  whose id is its Relaycast or Owner Inbox idempotency key, so retries, lost
+  responses and replicas send one. An action is rechecked right before it is
+  sent and dropped when its task finished, moved, changed owner or its epoch
+  ended. Dispatch runs before the optional pull request sync and each has its
+  own budget, so a slow GitHub never holds back nudges, cards or notices. Transient
+  failures retry up to five times; settled actions are pruned after 30 days.
+  A nudge, notice or card grants nothing.
+
 ## Routes and input
 
 Under `/api/v1/workspaces/{ws}`:

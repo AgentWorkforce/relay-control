@@ -29,6 +29,26 @@ const taskId = z.string().uuid();
 /** Most pull request reads one workspace may make per minute, and the shortest gap between refreshes of one task (as Cloud). */
 export const PR_READS_PER_WORKSPACE_MINUTE = 30;
 export const PR_REFRESH_MIN_INTERVAL_MS = 30_000;
+/**
+ * Reserves one GitHub pull request read against a workspace's budget: one
+ * atomic upsert on its policy row (a fixed one-minute window). Shared by
+ * explicit task writes and the background loop (relay-task-loop.ts), so both
+ * spend the same 30 reads a minute. False when the budget is spent.
+ */
+export async function reserveTaskPullRequestRead(db: SqlExecutor, workspaceId: string): Promise<boolean> {
+  const { rows } = await db.query<{ reads: number }>(
+    `INSERT INTO relay_task_policies (workspace_id, pr_read_window_start, pr_read_count)
+      VALUES ($1, now(), 1)
+      ON CONFLICT (workspace_id) DO UPDATE SET
+        pr_read_count = CASE WHEN relay_task_policies.pr_read_window_start > now() - interval '1 minute'
+          THEN relay_task_policies.pr_read_count + 1 ELSE 1 END,
+        pr_read_window_start = CASE WHEN relay_task_policies.pr_read_window_start > now() - interval '1 minute'
+          THEN relay_task_policies.pr_read_window_start ELSE now() END
+      RETURNING pr_read_count AS reads`,
+    [workspaceId],
+  );
+  return Number(rows[0]?.reads ?? Number.POSITIVE_INFINITY) <= PR_READS_PER_WORKSPACE_MINUTE;
+}
 type Row = Record<string, unknown> & {
   id: string;
   spawn_id: string | null;
@@ -343,18 +363,7 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie",
    * later conflicts all count. False when the budget is spent (as Cloud).
    */
   async function reservePullRequestRead() {
-    const { rows } = await db.query<{ reads: number }>(
-      `INSERT INTO relay_task_policies (workspace_id, pr_read_window_start, pr_read_count)
-        VALUES ($1, now(), 1)
-        ON CONFLICT (workspace_id) DO UPDATE SET
-          pr_read_count = CASE WHEN relay_task_policies.pr_read_window_start > now() - interval '1 minute'
-            THEN relay_task_policies.pr_read_count + 1 ELSE 1 END,
-          pr_read_window_start = CASE WHEN relay_task_policies.pr_read_window_start > now() - interval '1 minute'
-            THEN relay_task_policies.pr_read_window_start ELSE now() END
-        RETURNING pr_read_count AS reads`,
-      [ws],
-    );
-    return Number(rows[0]?.reads ?? Number.POSITIVE_INFINITY) <= PR_READS_PER_WORKSPACE_MINUTE;
+    return reserveTaskPullRequestRead(db, ws);
   }
   /** GitHub is read (bounded) before the write and never inside a transaction. A value the caller supplied wins. */
   async function pullRequestColumns(

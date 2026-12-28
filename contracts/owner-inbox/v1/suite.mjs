@@ -512,6 +512,38 @@ export async function runOwnerInboxTaskLedgerContract(f) {
     assert.equal(await pendingQuestions(),before+1);
     await assert.rejects(f.requestApproval("ledger-agent",{idempotency_key:key(),task:lineage}),error("dedupe_kind_conflict",409));
   });
+  await check("a dedupe hit is replayed by the caller's own key after the holder settles",async()=>{
+    // Questions: another identity's submission answered by the holder keeps answering with it once it is answered.
+    const lineage=task({dedupe_key:key()}),firstKey=key(),secondKey=key();
+    const first=await f.ask("ledger-agent",{idempotency_key:firstKey,task:lineage});
+    const second=await f.ask("other-agent",{idempotency_key:secondKey,task:lineage});
+    assert.equal(second.request_id,first.request_id);assert.equal(second.deduplicated,true);
+    await f.decide(first.request_id,"answer","main");
+    const retried=await f.ask("other-agent",{idempotency_key:secondKey,task:lineage});
+    assert.equal(retried.request_id,first.request_id);assert.equal(retried.deduplicated,true);assert.equal(retried.status,"answered");
+    assert.equal(Object.hasOwn(retried,"question"),false);assert.equal(Object.hasOwn(retried,"answer"),false);
+    await assert.rejects(f.ask("other-agent",{idempotency_key:secondKey,question:"Which tag?",task:lineage}),error("idempotency_conflict",409));
+    const fresh=await f.ask("other-agent",{idempotency_key:key(),task:lineage});
+    assert.notEqual(fresh.request_id,first.request_id);assert.notEqual(fresh.deduplicated,true);
+    // The holder's own identity under a second key gets its full item back, answer included.
+    const own=task({dedupe_key:key()}),ownFirst=await f.ask("ledger-agent",{idempotency_key:key(),task:own}),ownKey=key();
+    assert.equal((await f.ask("ledger-agent",{idempotency_key:ownKey,task:own})).request_id,ownFirst.request_id);
+    await f.decide(ownFirst.request_id,"answer","release");
+    const ownRetry=await f.ask("ledger-agent",{idempotency_key:ownKey,task:own});
+    assert.equal(ownRetry.request_id,ownFirst.request_id);assert.equal(ownRetry.answer,"release");assert.equal(ownRetry.deduplicated,true);
+    // Approvals: the same, keyed by the caller's idempotency key.
+    const approvalLineage=task({dedupe_key:key()}),approvalKey=key();
+    const held=await f.requestApproval("ledger-agent",{idempotency_key:key(),task:approvalLineage});
+    const hit=await f.requestApproval("other-agent",{idempotency_key:approvalKey,task:approvalLineage});
+    assert.equal(hit.request_id,held.request_id);assert.equal(hit.deduplicated,true);
+    await f.decide(held.request_id,"deny");
+    const again=await f.requestApproval("other-agent",{idempotency_key:approvalKey,task:approvalLineage});
+    assert.equal(again.request_id,held.request_id);assert.equal(again.deduplicated,true);assert.equal(again.status,"denied");
+    await assert.rejects(f.requestApproval("other-agent",{idempotency_key:approvalKey,expires_in_minutes:30,task:approvalLineage}),
+      error("idempotency_conflict",409));
+    const next=await f.requestApproval("other-agent",{idempotency_key:key(),task:approvalLineage});
+    assert.notEqual(next.request_id,held.request_id);
+  });
   await check("idempotent replay resolves before dedupe and compares lineage",async()=>{
     const dedupe_key=key(),idempotency_key=key(),lineage=task({dedupe_key});
     const first=await f.ask("ledger-agent",{idempotency_key,task:lineage});
@@ -885,6 +917,33 @@ export async function runOwnerInboxTaskLedgerContract(f) {
     assert.equal(types[withdrawn.request_id].type,"escalation.cancelled");
     assert.equal(types[answered.request_id].task.origin_agent_id,"wedged-agent");
     assert.equal(JSON.stringify(types).includes("restart it on another node"),false);
+  });
+  await check("a dedupe replay older than 30 days is kept while its request is pending, and pruned once it settles",async()=>{
+    const lineage=task({dedupe_key:key()}),replayKey=key();
+    const first=await f.ask("ledger-agent",{idempotency_key:key(),task:lineage});
+    assert.equal((await f.ask("other-agent",{idempotency_key:replayKey,task:lineage})).request_id,first.request_id);
+    const kept=async()=>(await f.query("SELECT count(*)::int AS n FROM human_inbox_dedupe_replays WHERE request_id=$1",[first.request_id])).rows[0].n;
+    // Aged past retention while its holder is still pending: the sweep keeps it, so a retry still replays the holder.
+    await f.query("UPDATE human_inbox_dedupe_replays SET created_at=created_at-interval '31 days' WHERE request_id=$1",[first.request_id]);
+    await f.sweep();
+    assert.equal(await kept(),1);
+    assert.equal((await f.ask("other-agent",{idempotency_key:replayKey,task:lineage})).request_id,first.request_id);
+    await f.decide(first.request_id,"answer","main");
+    await f.sweep();
+    assert.equal(await kept(),0);
+  });
+  // Last: it moves the clock 31 days.
+  await check("a dedupe replay is kept 30 days after it is recorded and while its request is pending, then pruned by the sweep",async()=>{
+    const lineage=task({dedupe_key:key()}),replayKey=key();
+    const first=await f.ask("ledger-agent",{idempotency_key:key(),task:lineage});
+    assert.equal((await f.ask("other-agent",{idempotency_key:replayKey,task:lineage})).request_id,first.request_id);
+    await f.decide(first.request_id,"answer","main");
+    f.advance(29*86_400_000);await f.sweep();
+    assert.equal((await f.ask("other-agent",{idempotency_key:replayKey,task:lineage})).request_id,first.request_id);
+    f.advance(2*86_400_000);
+    const swept=await f.sweep();assert.ok(typeof swept.dedupe_replays_pruned==="number"&&swept.dedupe_replays_pruned>=1);
+    const after=await f.ask("other-agent",{idempotency_key:replayKey,task:lineage});
+    assert.notEqual(after.request_id,first.request_id);assert.notEqual(after.deduplicated,true);
   });
   return checked;
 }

@@ -379,6 +379,40 @@ test("initialize advertises the self-host server and its tools on both paths", a
     const client = await connect(t, `${env.origin}${path}`, { authorization: `Bearer ${env.accessToken}` });
     assert.equal(client.getServerVersion()?.name, "agent-relay-selfhost");
     const { tools } = await client.listTools();
+    const v3 = "ui://agent-relay/shared-sessions-v3.html";
+    const v2 = "ui://agent-relay/shared-sessions-v2.html";
+    for (const method of ["resources/list", "resources/read"]) {
+      const unauthorized = await rpc(env.origin, path, { body: { jsonrpc: "2.0", id: 10, method, params: { uri: v3 } } });
+      assert.equal(unauthorized.status, 401);
+    }
+    const listed = await client.listResources();
+    assert.deepEqual(listed.resources.map(row => row.uri), [v3, v2]);
+    assert.match(listed.resources[1]!.description!, /Deprecated v2 compatibility/);
+    let html = "";
+    for (const uri of [v3, v2]) {
+      const resource = (await client.readResource({ uri })).contents[0]!;
+      assert.equal(resource.uri, uri);
+      assert.equal(resource.mimeType, "text/html;profile=mcp-app");
+      assert.ok("text" in resource);
+      assert.ok(Buffer.byteLength(resource.text) < 64 * 1024);
+      assert.match(resource.text, /Session timeline/);
+      assert.match(resource.text, /Relationship coverage unavailable/);
+      assert.doesNotMatch(resource.text, /<script[^>]+src=/i);
+      assert.deepEqual(resource._meta?.ui, { csp: { connectDomains: [], resourceDomains: [] } });
+      if (html) assert.equal(resource.text, html);
+      html = resource.text;
+    }
+    for (const name of ["open_shared_sessions", "search_shared_sessions", "get_shared_session", "get_shared_session_context"]) {
+      const tool = tools.find(row => row.name === name)!;
+      assert.equal(tool.annotations?.readOnlyHint, true);
+      assert.deepEqual((tool._meta?.ui as { visibility: string[] }).visibility, ["model", "app"]);
+    }
+    const entrypoint = tools.find(row => row.name === "open_shared_sessions")!;
+    assert.equal((entrypoint._meta?.ui as { resourceUri: string }).resourceUri, v3);
+    assert.equal(entrypoint._meta?.["openai/outputTemplate"], v3);
+    assert.deepEqual(entrypoint._meta?.["openai/ui"], { entrypoints: [{ type: "global" }, { type: "thread" }] });
+    assert.match(entrypoint.description!, /Session relationships are not yet available/);
+
     assert.deepEqual(tools.map((tool) => tool.name).sort(), [
       "ask_customer_support",
       "ask_owner_question",
@@ -421,7 +455,7 @@ test("initialize advertises the self-host server and its tools on both paths", a
       /restricted_tools as \{ name, reason \}/);
     for (const tool of tools) {
       assert.equal(typeof tool.title, "string", tool.name);
-      assert.equal(tool._meta, undefined, tool.name);
+      if (!["open_shared_sessions", "search_shared_sessions", "get_shared_session", "get_shared_session_context"].includes(tool.name)) assert.equal(tool._meta, undefined, tool.name);
     }
   }
 

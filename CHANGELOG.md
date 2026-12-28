@@ -4,7 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
-- Skip chat (`POST /api/v1/workspaces/{ws}/skip/chat`) now calls the workspace's own provider with its selected API key: Anthropic, OpenAI, OpenRouter, xAI or Google. `SELFHOST_SKIP_CHAT_KEY` remains the fallback for a workspace without one. With neither, chat answers 409 `provider_key_missing` instead of 503 `skip_unavailable`; a key the provider refuses, or having no usable key left among those selected, answers 409 `provider_key_rejected`, and the server key is not used. No migration.
+- A verified staging shepherd reminder preserves the receipt-only instruction for status requests without repeating private evidence or permitting another send.
 - Fixed: linking or unlinking a Claude Chat destination follows personal session revocation's lock order, so simultaneous sign-out or membership removal cannot deadlock the operation. Revoked personal authentication is still refused before changing a destination. No migration.
 - Staging observer chats can opt into a private stored scan summary for the exact `shepherd status` message. Interactive status also counts sending and uncertain dispatches.
 - The offline shepherd handoff check flags missing managed closure evidence and reused assessment receipts across observers and sweeps.
@@ -19,6 +19,7 @@ assigned at release.
 - Pinned shepherd DM wakes now preserve the conversation ID supplied on the Relaycast message, so verified replies can check the original conversation. Missing or conflicting IDs keep writer replies disabled for that DM.
 - Staging observers can opt in to a private GitHub summary on the first verified DM wake for `shepherd pr status` or `shepherd run <id>`. The feature defaults off and requires the existing pinned read installation and triage scope. No migration or new send rights.
 - Repo shepherds now report draft PRs and PRs labeled `merge-train:hold` separately in `shepherd_status`. Older observations count as unknown until refreshed. The first scan can report an update for each existing PR as it records draft state. No migration or change to callback permissions.
+- Skip chat (`POST /api/v1/workspaces/{ws}/skip/chat`) now calls the workspace's own provider with its selected API key: Anthropic, OpenAI, OpenRouter, xAI or Google. `SELFHOST_SKIP_CHAT_KEY` remains the fallback for a workspace without one. With neither, chat answers 409 `provider_key_missing` instead of 503 `skip_unavailable`; a key the provider refuses, or having no usable key left among those selected, answers 409 `provider_key_rejected`, and the server key is not used. No migration.
 - MCP sends and message status now report recipient acceptance and explicit consumption separately. ACKs alone leave Read unknown.
 
 
