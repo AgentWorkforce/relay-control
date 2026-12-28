@@ -11,7 +11,8 @@ test("idle cleanup retains a linked destination while pruning an abandoned unlin
   await f.name("unlinked", "claude-delivery-test");
   const route = await f.routes.bind(f.owner, f.native);
   await f.database.query("UPDATE mcp_chat_identities SET last_seen_at=$1", [new Date(f.clock().getTime() - 31 * 86400000)]);
-  await f.database.query("UPDATE mcp_chat_identities SET created_at=$2 WHERE id=$1", [route.identity_id, f.clock()]);
+  await f.database.query(`UPDATE mcp_chat_identities SET created_at=CASE WHEN id=$1 THEN $2::timestamptz
+    ELSE $2::timestamptz-interval '1 day' END`, [route.identity_id, f.clock()]);
   const before = (await f.database.query("SELECT count(*)::int AS n FROM mcp_chat_identities")).rows[0]!.n;
   await f.database.transaction(tx => pruneChatSessions(tx, f.scope.grantId, route.participant_id, "no-current-session", f.clock()));
   assert.equal((await f.database.query("SELECT count(*)::int AS n FROM mcp_chat_identities")).rows[0]!.n, Number(before) - 1);

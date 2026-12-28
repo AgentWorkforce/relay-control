@@ -249,3 +249,10 @@ Unlink/revocation closes a live stream on its next authorization heartbeat,
 within 20 seconds; it does not confer permission during that interval. Current
 uncertain outcomes still lack a person-facing resolution UI, an explicit known
 limitation. This implementation does not claim full installed acceptance.
+
+
+Idle identity cleanup locks candidate identities with `FOR UPDATE SKIP LOCKED`
+before checking selected destinations in a fresh statement snapshot. An
+uncommitted bind is skipped rather than waited on; a committed route survives
+subsequent cleanup. The creator identity and existing wake/subscription holds
+retain their existing protection.
