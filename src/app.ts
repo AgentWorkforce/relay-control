@@ -5282,6 +5282,7 @@ finally {button.disabled=false}
     })) return;
 
     if (await handleDesktopIdentityRoutes(request, response, path, method, {
+      relaycastInternalSecret: input.relaycastInternalSecret,
       workspaceAccess,
       requestObject,
       json,

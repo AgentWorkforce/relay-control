@@ -13,6 +13,7 @@ import { nativeContextRefusalReason } from "../mcp/native-context-refusal.js";
 import {
   attestationKeyId, COPILOT_ATTESTATION_CAPABILITY, decodeBase64Url, postgresAttestationStore,
 } from "../mcp/copilot-attestation.js";
+import { OwnershipConflict, recoveryRequest, restoreDesktopOwner } from "./desktop-owner-recovery.js";
 import { MessagingHttpError } from "./http.js";
 import { createRelaycastClient, RelaycastCallError, type RelaycastClient } from "./relaycast.js";
 import { workerTable, launchReceipts, currentSpawnedNodeClaim, verifySpawnedDesktopActor } from "./spawned-desktop-actors.js";
@@ -606,6 +607,7 @@ export async function handleDesktopIdentityRoutes(
     keyring: EncryptionKeyring;
     fetchImpl?: typeof fetch;
     relaycastUrl: string;
+    relaycastInternalSecret?: string | null;
     /** Gate-only installs: relaygate's public URL; desktop identities are then verified through it. */
     relaygatePublicUrl?: string | null;
     /** True for a header bearer, or a /cloud cookie request from an allowed origin. */
@@ -690,7 +692,53 @@ export async function handleDesktopIdentityRoutes(
   if (!deps.csrfAllowed(request)) {
     throw new MessagingHttpError(403, "csrf_rejected", "Cross-origin desktop identity sync refused");
   }
-  const parsed = syncBody.safeParse(await deps.requestObject(request));
+  const body = await deps.requestObject(request);
+  // A repair is a separate operation. Never interpret one as an empty sync,
+  // reconcile the source or discard any of its historical registrations.
+  if (Object.hasOwn(body, "owner_recovery")) {
+    const parsed = recoveryRequest.safeParse(body);
+    if (!parsed.success) throw new MessagingHttpError(400, "invalid_request", "Invalid owner recovery");
+    const { workspace, principal, token } = access;
+    const { sessionId, tokenFamilyId, userId } = principal;
+    if (!token || !sessionId || !tokenFamilyId || !request.headers.authorization?.startsWith("Bearer ") || deps.relaygatePublicUrl) {
+      throw new MessagingHttpError(403, "forbidden", "An exchanged direct Desktop session is required");
+    }
+    const secret = deps.relaycastInternalSecret;
+    if (!secret) throw new MessagingHttpError(503, "upstream_unavailable", "Owner recovery is unavailable");
+    try {
+      const result = await deps.database.transaction(async tx => {
+        const live = await tx.query(`SELECT id FROM token_sessions
+          WHERE id=$1 AND user_id=$2 AND organization_id=$3 AND workspace_id=$4
+            AND token_family_id=$5 AND access_token_hash=$6 AND revoked_at IS NULL
+            AND access_token_expires_at > clock_timestamp() AND 'cli:auth'=ANY(scopes)
+          FOR SHARE`, [sessionId, userId, workspace.organizationId, workspace.id, tokenFamilyId, hashSecret(token)]);
+        if (!live.rows[0]) throw new MessagingHttpError(401, "unauthorized", "Desktop session is no longer current");
+        const { rows } = await tx.query(`SELECT ${IDENTITY_COLUMNS} FROM desktop_relay_identities i
+          WHERE workspace_id=$1 AND organization_id=$2 AND user_id=$3 AND relaycast_workspace_id=$4
+            AND source_id=$5 AND agent_remote_id=$6 FOR SHARE`,
+        [workspace.id, workspace.organizationId, userId, workspace.relaycastWorkspaceId,
+          parsed.data.source_id, parsed.data.owner_recovery.agent_id]);
+        if (rows.length !== 1 || !rows[0]) throw new OwnershipConflict();
+        const row = identityRow(rows[0]);
+        return restoreDesktopOwner({
+          request: parsed.data, userId, workspaceId: workspace.id, relayWorkspaceId: workspace.relaycastWorkspaceId,
+          history: {
+            agentId: row.agentRemoteId, name: row.agentName, address: row.address,
+            sessionKind: row.nativeSessionKind ?? null, sessionId: row.nativeSessionId ?? null,
+            token: decryptSecret(row.tokenCiphertext, deps.keyring),
+          },
+          origin: deps.relaycastUrl, secret, fetchImpl: deps.fetchImpl,
+        });
+      });
+      deps.json(response, 200, result, true);
+    } catch (error) {
+      if (error instanceof MessagingHttpError) throw error;
+      if (error instanceof OwnershipConflict) throw new MessagingHttpError(409, "identity_conflict", error.message);
+      throw new MessagingHttpError(503, "upstream_unavailable", "Owner recovery is unavailable");
+    }
+    return true;
+  }
+  const parsed = syncBody.safeParse(body);
   if (!parsed.success) throw new MessagingHttpError(400, "invalid_request", "Invalid desktop identity sync");
   const client = createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl });
   const gate = deps.relaygatePublicUrl
