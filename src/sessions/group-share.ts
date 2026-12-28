@@ -266,8 +266,6 @@ async function readJson(response: Response): Promise<unknown> {
       if (size > 1_000_000) return null;
       chunks.push(chunk.value);
     }
-  } catch {
-    return null;
   } finally {
     await reader.cancel().catch(() => {});
   }
@@ -304,7 +302,23 @@ export async function publishWorkspaceDirectory(
   options?: { leaseOnly?: boolean },
 ): Promise<DirectoryPublish> {
   const api = config.sessionReadApi;
-  if (!api?.url || !api.secret) return { outcome: "unavailable" };
+  let operation: "PUT" | "GET" = "PUT";
+  let status: number | null = null;
+  const report = (body: unknown, reason: string) => {
+    console.error("[directory] publication failed", {
+      workspaceId: snapshot.workspaceId,
+      directoryVersion: snapshot.directoryVersion,
+      operation,
+      status,
+      outcome: isRecord(body) && typeof body.outcome === "string" ? body.outcome : null,
+      errorCode: isRecord(body) && typeof body.error === "string" ? body.error : null,
+      reason,
+    });
+  };
+  if (!api?.url || !api.secret) {
+    report(null, "not_configured");
+    return { outcome: "unavailable" };
+  }
   try {
     const put = await fetch(new URL("/internal/v1/directory", api.url), {
       method: "PUT",
@@ -317,31 +331,43 @@ export async function publishWorkspaceDirectory(
       },
       body: JSON.stringify(snapshot),
     });
+    status = put.status;
     const putBody = await readJson(put);
     if (put.status === 409 && isRecord(putBody) && putBody.outcome === "stale") {
+      report(putBody, "stale");
       const version = putBody.directoryVersion;
       return { outcome: "stale", directoryVersion: typeof version === "number" && Number.isSafeInteger(version) ? version : null };
     }
     if (!put.ok || !isRecord(putBody) || (putBody.outcome !== "applied" && putBody.outcome !== "unchanged")) {
+      report(putBody, put.ok ? "invalid_response" : "http_error");
       return { outcome: "unavailable" };
     }
     if (options?.leaseOnly) return { outcome: "ok", groups: [], directoryVersion: snapshot.directoryVersion };
+    operation = "GET";
+    status = null;
     const get = await fetch(new URL(`/internal/v1/directory?workspace=${encodeURIComponent(snapshot.workspaceId)}`, api.url), {
       redirect: "error",
       signal: AbortSignal.timeout(10_000),
       headers: { authorization: `Bearer ${api.secret}`, accept: "application/json" },
     });
+    status = get.status;
     const listed = await readJson(get);
     const groups = viewOf(listed, snapshot.workspaceId);
     const directoryVersion = isRecord(listed) && Number.isSafeInteger(listed.directoryVersion) && (listed.directoryVersion as number) >= 0
       ? listed.directoryVersion as number
       : null;
-    if (!get.ok || !groups || directoryVersion === null) return { outcome: "unavailable" };
+    if (!get.ok || !groups || directoryVersion === null) {
+      report(listed, get.ok ? "invalid_response" : "http_error");
+      return { outcome: "unavailable" };
+    }
     if (directoryVersion !== snapshot.directoryVersion) {
+      report(listed, "version_mismatch");
       return { outcome: "stale", directoryVersion };
     }
     return { outcome: "ok", groups, directoryVersion };
-  } catch {
+  } catch (error) {
+    report(null, error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
+      ? "timeout" : "transport_error");
     return { outcome: "unavailable" };
   }
 }

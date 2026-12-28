@@ -279,3 +279,65 @@ is the last observed failure, not proof of current CI status. A recorded
 event cannot open another item after closure. No body, branch text, sender, proof or private
 event ID is copied. Wake access grants no general ledger operations, launches,
 assignments or provider writes.
+
+### Optional GitHub evidence on verified DMs
+
+`SELFHOST_SHEPHERD_WAKE_EVIDENCE=on` defaults off. It requires staging wake
+triage, a matching GitHub App read installation and one of the two pinned
+Control or Relay App observers. Only the first authenticated callback read
+for a verified, reply-eligible root DM can return `githubEvidence`.
+The entire stored message must match one of the following commands.
+
+- `shepherd pr status` reports open PRs, drafts, `merge-train:hold` labels,
+  conflicts, unknown mergeability and CI rollups for the observer's repo.
+  A truncated page (100 PRs or 50 labels per PR) yields only the open total.
+- `shepherd run 123` reads workflow run 123 in that repo with Actions read
+  access. Include `actions` in `SELFHOST_SHEPHERD_GITHUB_APP_OPTIONAL_READS`
+  alongside any other required entries. It reports attempt, head, state,
+  conclusion and job counts.
+  More than 100 jobs omits the counts. A changed attempt invalidates the read.
+
+Treat the timestamped result as private evidence. A complete snapshot
+does not establish merge readiness. Never infer zero from omitted fields
+on `partial` or `unavailable`. GitHub reads have a shared four-second limit.
+They run outside the grant lock, then Control checks the session, event
+and consent again. On a timeout, one fresh authorization attempt can
+recover just the DM without evidence. If still unavailable, retry the same
+`get_event` once in the same session after five seconds. Revocation or a
+changed claim still denies the read.
+No new message, sharing or landing authority is granted.
+Interactive tools are unchanged. Old callbacks keep their original rights
+on activation. Drain new callbacks before rollback because unsetting
+the flag invalidates proofs issued with it enabled.
+
+### PR label evidence
+
+For open pull requests, `shepherd_changes` reports `mergeHold`. True means GitHub
+returned the label `merge-train:hold`. False excludes only that label at scan
+time. A null or absent field means unknown. The scanner examines up to 50
+labels and stores no label text. An incomplete page can establish a hold but
+cannot clear one. Held or unknown labels exclude readiness candidates.
+An observed block invalidates readiness for the matching open review. A later
+clear scan cannot restore an earlier acceptance. Check the exact live head,
+other holds, approval scope and required checks separately before landing.
+
+### Unread GitHub review alerts
+
+A delivered callback can expire unread. On a pinned PR workflow the first
+reconciliation pass groups these stalls by PR, review or comment kind and
+GitHub object ID, including discussion after a merge. Each ten-minute interval
+can produce one observation-only alert with up to 40 references. An edit
+supersedes the prior version of the same object. Synthetic alerts carry no
+original text or callback proof. A reference can appear once more after
+30 minutes only if the original summary was delivered and expired unread on
+the current pinned route. First reports take priority. A read summary, a
+pending send and an uncertain delivery do not produce another notification.
+Keep the ten-minute minimum between batches even if a sweep starts early.
+The receipt hashes in retained alerts mean the references were queued. They
+do not establish that a human or chat read or resolved them.
+
+Use the pinned GitHub reader to inspect current reviews, inline comments or
+issue comments by ID and verify thread disposition separately. If a record
+has changed or disappeared, record the uncertainty. Never infer approval or
+replay a message from an alert. No historical content is reconstructed after
+journal retention or subscription removal.

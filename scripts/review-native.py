@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import signal
 import subprocess
@@ -65,6 +66,7 @@ def verify_dependencies(deps, lock):
 
 def run(args, folder):
     tree = review["commit"](ROOT, args.trusted_head)
+    engine = review["control_engine"](ROOT, args.trusted_head)
     src = folder / "source"
     src.mkdir()
     env = {"HOME": str(folder), "TMPDIR": str(folder), "PATH": os.environ["PATH"], "LC_ALL": "C"}
@@ -85,9 +87,11 @@ def run(args, folder):
 
     node = output("node", "--version")
     version = output(pg / "postgres", "--version")
-    if not node.startswith("v22.") or not version.startswith("postgres (PostgreSQL) 15."):
-        raise ValueError("requires Node 22 and PostgreSQL 15")
-    synthetic = output("node", "--test", "--test-concurrency=1", "test/response-policy-synthetic.test.mjs",
+    if not re.fullmatch(review["NODE_PATTERNS"][engine], node):
+        raise ValueError(f"unsupported review runtime {node} for Control engine {engine}")
+    if not version.startswith("postgres (PostgreSQL) 15."):
+        raise ValueError("requires PostgreSQL 15")
+    synthetic = output("node", "--test", "--test-reporter=tap", "--test-concurrency=1", "test/response-policy-synthetic.test.mjs",
                        "test/core-observation-enrollment.test.mjs")
     if "# skipped 0" not in synthetic or "# fail 0" not in synthetic:
         raise RuntimeError("incomplete synthetic tests")

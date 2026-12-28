@@ -77,7 +77,7 @@ test("reconciliation validates subscription, commits a bounded wake atomically, 
   const event = events.rows[0]!.payload;
   assert.equal(event.name,"relay.message");
   assert.deepEqual(event.data,{messageId:event.eventId,agent:b.agentName,from:null,shepherdWake:true,count:1,
-    summary:"Repository reconciliation alert. Call get_event and check the ledger. Do not reply."});
+    summary:"Repository reconciliation alert. Call get_event and follow its nextSteps. Do not reply."});
   assert.equal(event.detail.items.length,1);
   assert.doesNotMatch(JSON.stringify(event),/private/);
   await db.query("UPDATE mcp_chat_event_deliveries SET status='failed'");
@@ -271,7 +271,7 @@ test("the staging reconciler materializes one investigation across repeated fail
   const commit={oid:head,statusCheckRollup:{state:"FAILURE",contexts:page([{context:"lint",state:"FAILURE"}])}};
   const pull={number:11,state:"OPEN",headRefName:"feature",headRefOid:head,baseRefOid:"b".repeat(40),
     isDraft:false,mergeStateStatus:"CLEAN",mergeable:"MERGEABLE",reviewDecision:null,
-    commits:{nodes:[{commit}]},reviewRequests:page([]),reviewThreads:page([]),latestOpinionatedReviews:page([])};
+    commits:{nodes:[{commit}]},labels:{...page([]),totalCount:0},reviewRequests:page([]),reviewThreads:page([]),latestOpinionatedReviews:page([])};
   let open=false;
   const worker=new ShepherdReconciler(db,[binding],{
     token:async()=>"test-installation-token",

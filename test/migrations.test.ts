@@ -26,6 +26,7 @@ class RecordingDatabase implements Database {
     _params: unknown[] = [],
   ): Promise<SqlResult<T>> {
     this.statements.push(sql);
+    if (sql.startsWith("WITH targets AS")) return { rows: [] };
     if (sql.includes("current_user")) {
       return { rows: [{ current_user: this.currentUser }] as unknown as T[] };
     }

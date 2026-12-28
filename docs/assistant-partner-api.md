@@ -145,7 +145,8 @@ the connection is revoked and its pending requests become `cancelled`.
 ## Not done
 
 - A published SDK package. A copyable client is below.
-- Telling the customer about a new question. They open the connections page.
+- Telling the customer about a new question without `SELFHOST_SMTP_*`. They open
+  the connections page.
 - A reconnect that pins the same assistant. Today a partner starts a new setup.
 - Server-side retry of an uncertain send. The partner repeats the same request.
 - Retention limits for questions and answers. Use synthetic data until set.

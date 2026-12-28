@@ -302,6 +302,42 @@ const INITIALIZE = {
   params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "raw", version: "1" } },
 };
 
+test("MCP HTTP context-key logging is opt-in and excludes credentials, values and arguments", async t => {
+  const env = "RELAY_MCP_DIAGNOSTIC_KEYS_LOG";
+  const previous = process.env[env];
+  t.after(() => { if (previous === undefined) delete process.env[env]; else process.env[env] = previous; });
+  delete process.env[env];
+  const { origin, accessToken } = await setup(t);
+  const log = t.mock.method(console, "info", () => {});
+  for (const enabled of [undefined, "false", "1"]) {
+    if (enabled === undefined) delete process.env[env]; else process.env[env] = enabled;
+    const result = await rpc(origin, MCP_PATH, {
+      headers: { authorization: `Bearer ${accessToken}`, cookie: "private-cookie-value" },
+      body: { jsonrpc: "2.0", id: 77, method: "tools/call", params: {
+        name: "describe_capabilities", arguments: { private_argument: "private-argument-value" },
+        _meta: { chat: { id: "private-chat-value" } },
+      } },
+    });
+    assert.equal(result.status, 200);
+    const lines = log.mock.calls.map(entry => String(entry.arguments[0])).filter(line => line.includes('"mcp_request_context_keys"'));
+    assert.equal(lines.length, enabled === "1" ? 1 : 0);
+    if (enabled === "1") {
+      const line = lines[0]!;
+      const parsed = JSON.parse(line);
+      assert.ok(parsed.header_names.includes("authorization"));
+      assert.ok(parsed.header_names.includes("cookie"));
+      assert.deepEqual(parsed.meta_keys, [{ path: "chat", type: "object" }, { path: "chat.id", type: "string", string_length: 18 }]);
+      assert.equal(parsed.tool, "describe_capabilities");
+      assert.equal(parsed.oauth_connector_kind, null);
+      assert.equal(parsed.has_openai_session, false);
+      assert.equal(parsed.has_claudecode_tool_use_id, false);
+      for (const value of [accessToken, "private-cookie-value", "private-chat-value", "private_argument", "private-argument-value"]) {
+        assert.ok(!line.includes(value));
+      }
+    }
+  }
+});
+
 async function rpc(origin: string, path: string, options: {
   method?: string; headers?: Record<string, string>; body?: unknown; raw?: string;
 } = {}) {

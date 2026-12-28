@@ -62,3 +62,47 @@ History delegation and the Events pump remain later integration work. Store
 and route work waits for #20 and the multi-tenant access helpers; History uses
 the separately agreed read-only `mcp-grant` proxy contract. No deployment or
 client cutover is enabled by this slice.
+
+
+Claude Chat ACK repair reserves one row for30s without charging a retry. At most
+four sends run in one pushed first-page catch-up, within the600ms total budget,
+with500ms available before each send. Only an invoked send is charged, once,
+using the exact reserved database timestamp and prior count. Twelve charged
+attempts suspend automatic repair without removing the dispatch fence. A crash
+can lose a charge after a real send; this undercount is not permission to inject
+again. Late reservation completion never charges an unsent row.
+
+Migration startup checks effective invalidation-trigger privileges for every
+non-system authority-writer role after configured runtime grants, inside the
+same transaction. Missing route or credential-clearing privileges abort before
+COMMIT. Inherited and column-only grants are included; no role, grant or
+SECURITY DEFINER function is added by this check. Cloud0553 enforces the same
+check inside its migration transaction. Target role/lock admission and actual
+stage/installed acceptance remain separate from these source checks.
+
+ACK backlog age starts at the durable terminal settlement timestamp, rather than
+the original claim. Repair counters describe outcomes observed within the request
+budget; a receipt write that finishes after that budget is not added to that
+request’s repair counters. The durable backlog snapshot remains authoritative.
+
+
+Both invalidation functions remain SECURITY INVOKER. Their search path is pinned
+to pg_catalog, public, pg_temp, and every data relation is identifier-qualified
+from the triggering table's catalog namespace. This keeps production public and
+isolated test schemas bound to their own relations. Migration and Control role
+provisioning recheck the effective-writer privilege invariant; subsequent manual
+ACL changes require the same check and target-specific operational review.
+
+Successful certain-non-delivery deferrals emit the fixed aggregate `deferred`
+counter. There is no automatic defer cap: reaching a retry count cannot justify
+acknowledging, discarding or treating an undelivered message as uncertain. Each
+live deferral rotates the attempt and retains the 30-second backoff. Readiness
+resumes a pending finite catch-up; no standalone idle inbox polling is added.
+A persistently increasing defer rate requires operator attention before rollout.
+
+`status()` can durably change expired dispatching receipts to uncertain under
+row locks, including on a claim read/miss. This is intentional fence maintenance,
+not a permission to resend. For a legacy receipt lacking a saved upstream delivery
+ID, inline ACK preparation can perform an inbox read before the separate 2-second
+ACK network deadline. That lookup has the upstream client's own deadline; the
+2-second value is not a bound on total settlement latency.

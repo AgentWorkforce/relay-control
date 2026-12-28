@@ -359,7 +359,7 @@ test("a verified named Cursor run redeems the approval it requested", async t =>
   const polled = f.ok(await f.call("get_owner_approval_request", { request_id: asked.request_id, as: name }));
   assert.equal(polled.status, "approved");
   const redeemed = f.ok(await f.call("redeem_owner_approval", { request_id: asked.request_id, action, as: name }));
-  assert.deepEqual(redeemed, { ok: true, consumed: true, environment: "production" });
+  assert.deepEqual(redeemed, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
   assert.equal(f.ok(await f.call("redeem_owner_approval", { request_id: asked.request_id, action, as: name })).reason,
     "consumed");
 });

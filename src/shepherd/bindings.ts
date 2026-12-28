@@ -28,6 +28,8 @@ const binding = z.strictObject({
   repo: z.string().regex(/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/).max(160),
   slackChannelIds: z.array(z.string().regex(/^C[A-Z0-9]{8,}$/)).max(50).default([]),
   historySync: z.enum(["activity","messages"]).optional(),
+  wakeLedgerCounts: z.literal(true).optional(),
+  wakeStatusBrief: z.literal(true).optional(),
   coalescePrEdits: z.literal(true).optional(),
   workflow: z.enum(["pulls","branches"]).optional(),
   workerPilot: workerPilot.optional(),
@@ -42,7 +44,12 @@ const binding = z.strictObject({
     cwd: z.string().startsWith("/").max(512).refine(p => !p.split("/").includes("..")) })).max(16).default([]),
 });
 // Runtime-only scope. The strict binding JSON cannot opt into a staging capability.
-export type ShepherdBinding = z.infer<typeof binding> & { stagingEventTriageWorkspace?: string };
+export type ShepherdBinding = z.infer<typeof binding> & {
+  stagingEventTriageWorkspace?: string;
+  stagingWakeEvidence?: true;
+  stagingReplyReminder?: true;
+  stagingWriterReplies?: true;
+};
 
 export function parseShepherds(raw?: string): ShepherdBinding[] {
   if (!raw) return [];
@@ -51,7 +58,7 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
     const used = new Set<string>();
     for (const row of rows) {
       if (row.writerEpoch !== undefined && (row.mode !== "lead" || !row.wakeSubscriptionIds?.length ||
-          row.automationIdentityIds.length || row.workerPilot || row.wakeOnlyIdentityId || row.targets.length)) throw Error();
+          row.automationIdentityIds.length || row.workerPilot || row.targets.length)) throw Error();
       if (row.assignmentWorkers) {
         const ids = new Set<string>(), names = new Set<string>();
         if (!row.writerEpoch) throw Error();
@@ -63,6 +70,8 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
           names.add(name);
         }
       }
+      if (row.wakeLedgerCounts && (row.mode !== "observe" || !row.wakeSubscriptionIds?.length)) throw Error();
+      if (row.wakeStatusBrief && (!row.wakeLedgerCounts || !row.workflow || row.workerPilot)) throw Error();
       if (row.coalescePrEdits && (row.mode !== "observe" || row.workflow !== "pulls" || !row.wakeSubscriptionIds?.length)) throw Error();
       if (row.workerPilot) {
         const pilot = row.repo==="AgentWorkforce/relay-control" ? ["relay-control","pulls"] :
@@ -74,7 +83,7 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
       }
       if (row.mode === "observe" && row.targets.length) throw Error();
       if (row.wakeSubscriptionIds && row.automationIdentityIds.length) throw Error();
-      if (row.wakeOnlyIdentityId && (row.mode !== "observe" || !row.wakeSubscriptionIds)) throw Error();
+      if (row.wakeOnlyIdentityId && (!row.wakeSubscriptionIds || (row.mode !== "observe" && !row.writerEpoch))) throw Error();
       const ids = [row.identityId, ...row.automationIdentityIds, row.participantId];
       if (row.wakeOnlyIdentityId) ids.push(row.wakeOnlyIdentityId);
       for (const key of [...(row.wakeSubscriptionIds ?? []),...ids.map(value => value.toLowerCase()),

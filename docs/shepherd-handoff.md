@@ -28,7 +28,9 @@ incumbent's canonical `~/state/ledger.json` and lane-specific trackers. Record
 their revisions and the common event watermark. Independently ask the read-only
 thread and the incumbent to reconcile to that watermark. Require a fresh
 assessment receipt for each side covering every category, even where zero
-items exist. Do not copy one side's answers into the other.
+items exist. A single assessment can cover multiple categories on one side.
+Never reuse its receipt on the other side or in a later sweep, even under a
+different category. Do not copy one side's answers into the other.
 
 The following JSON illustrates a **partial** snapshot. Fill both source maps
 and item lists. Empty maps fail validation. Routes, subscriptions and timers
@@ -84,6 +86,11 @@ exactly once per side with identical state and disposition.
   Reconstruct each observed row from the thread's ledger and compare independently.
   Keep additional open tasks and commitments from other trackers too. Archive
   digests retain exact closed statuses for audit. Inspect legacy closures manually.
+  A managed archive row still blocks comparison if its dispatch is unresolved,
+  a sent message lacks an ID, or its closure lacks a matching outcome and
+  evidence. Supply an evidence reference or a nonempty list of references.
+  A failed or dropped activity can instead carry an explicit disposition note.
+  Inspect the original records before relying on the disposition.
   Resolve holds with the incumbent, including vague statuses and conflicting
   claims. For sending or uncertain dispatches reconcile the original message ID
   and receipt before any retry. Never assign a new worker to clear uncertainty.
@@ -106,6 +113,21 @@ exactly once per side with identical state and disposition.
    writer enabled. Every disappearance needs a second-sweep `closed` entry
    with the original `category`, `key` and an `evidence` receipt ID. Review
    all changes between sweeps for valid transitions. Repeat after any discrepancy.
+   Both comparison modes require each managed activity to remain in the
+   second full ledger. A closed activity keeps its archive row even when its
+   task no longer appears in the open assessment. Managed archive rows must
+   remain unchanged. Existing history stays a prefix of the new history.
+   A change of owner requires the original previous-owner and reassign events
+   for each successive delegation. Preserve any sent dispatch and its handoff
+   evidence. The checker follows new dispatch history through each generation
+   and compares the resulting state and attempt count with the recorded dispatch.
+   An uncertain attempt requires evidence before resolution. Native receipts
+   marked `in_doubt` require reconciliation. Preserve the sender, update time,
+   state and review marker. When a native task ID rotates, keep its retirement entry. Native
+   status can advance between observations, so inspect the original receipts
+   independently. The checker validates identity continuity, not the truth of
+   a reported outcome. A changed work key or missing receipt requires manual
+   reconciliation before retrying the comparison.
 2. Rehearse rollback in isolation. Compare equivalent monthly totals from
    measured host compute, storage and network against incremental thread,
    event delivery, worker, CI and retained host costs. Record region, period,

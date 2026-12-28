@@ -18,7 +18,7 @@ export type GithubReadFailure = "github_no_access" | "github_unavailable";
 
 export class GithubReadError extends Error {
   /** `step` is a fixed name, never a request path, a body or a token. */
-  constructor(readonly reason: GithubReadFailure, readonly step: string) {
+  constructor(readonly reason: GithubReadFailure, readonly step: string, readonly status?: number) {
     super(`GitHub read failed: ${step}`);
     this.name = "GithubReadError";
   }
@@ -101,7 +101,7 @@ export function createGithubReader(input: { fetchImpl: typeof fetch; token: () =
       // GitHub answers a rate limit as 403 too: that is an outage, not a missing permission.
       const limited = status === 429 || headers.get("x-ratelimit-remaining") === "0" || headers.has("retry-after");
       throw new GithubReadError(!limited && (status === 401 || status === 403 || status === 404)
-        ? "github_no_access" : "github_unavailable", step);
+        ? "github_no_access" : "github_unavailable", step, status);
     }
     try {
       return await response.json();

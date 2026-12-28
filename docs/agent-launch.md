@@ -142,7 +142,9 @@ never counts, and launches are not refused for usage.
    identity, so the node treats that chat's DMs to the worker as native
    input alongside the launcher's; OAuth and unlinked sessions omit both.
 3. `get_relay_spawn_status` until `ready` (with the agent's address),
-   `failed` or `unknown`.
+   `failed` or `unknown`. If the launcher never polls, the worker's first
+   owner-approval attest or redeem settles the launch to `ready` on the same
+   evidence. See [owner-delegates.md](owner-delegates.md), "Bindings".
 4. `release_relay_agent` stops exactly that worker by its immutable id.
 
 ## Target node input

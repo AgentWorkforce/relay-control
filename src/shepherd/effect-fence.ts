@@ -28,14 +28,17 @@ function lane(b: Lane) {
   return [uuid.parse(b.workspaceId), z.string().regex(/^[1-9][0-9]{0,19}$/).parse(b.repoId)];
 }
 function pin(b: LedgerScope) {
-  if (b.mode !== "lead" || b.workerPilot || b.wakeOnlyIdentityId) throw Error("writer_ineligible");
+  if (b.mode !== "lead" || b.workerPilot) throw Error("writer_ineligible");
   // Adding, removing or renaming an enrolled worker requires a new writer
-  // epoch. Keep the original digest for lanes without assignment authority.
+  // epoch. Bind the optional read-only transport separately so rotating
+  // it also requires a transfer. Preserve all existing writer digests.
   const workers = b.assignmentWorkers?.map(({id,name}) => JSON.stringify([id,name])).sort();
   return hashSecret(JSON.stringify(["writer-v1", ...lane(b), b.repo, b.workflow, uuid.parse(b.userId),
     uuid.parse(b.grantId), uuid.parse(b.participantId), uuid.parse(b.identityId),
     z.string().min(1).parse(b.agentId), z.string().min(1).parse(b.agentName),
-    ...(workers?.length ? [workers] : [])]));
+    ...(workers?.length ? [workers] : []),
+    ...(b.stagingWriterReplies ? ["verified-wake-reply:v1"] : []),
+    ...(b.wakeOnlyIdentityId ? ["wake-only:v1", uuid.parse(b.wakeOnlyIdentityId)] : [])]));
 }
 function params(w: { binding: LedgerScope; epoch: string }) {
   return [...lane(w.binding), z.string().regex(/^[1-9][0-9]{0,18}$/).parse(w.epoch), pin(w.binding)];
@@ -81,6 +84,21 @@ export async function dispatchWriterActive(tx: Transaction, b: LedgerScope, task
 
 export async function requireDispatchWriter(tx: Transaction, b: LedgerScope, taskId?: string) {
   if (!await dispatchWriterActive(tx, b, taskId)) throw Error("writer_fenced");
+}
+
+// Only the callback handler supplies these arguments. Use the same writer
+// fingerprint for admission and settlement, including during a freeze.
+export async function fenceWakeReply(tx: Transaction, b: ShepherdBinding, event: string, intentHash: string,
+  verifiedMessageId?: string) {
+  if (!b.stagingWriterReplies || !b.writerEpoch || b.mode !== "lead") throw Error("writer_fenced");
+  const args = [...runtimeParams({ binding: b, epoch: b.writerEpoch }), event, intentHash];
+  const result = verifiedMessageId === undefined
+    ? await tx.query<{allowed: unknown}>(`SELECT shepherd_dispatch.reserve_wake_reply(
+        $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::text,$8::text) AS allowed`, args)
+    : await tx.query<{allowed: unknown}>(`SELECT shepherd_dispatch.record_wake_reply(
+        $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::text,$8::text,$9::text) AS allowed`,
+        [...args, "relay-reply:" + z.string().regex(/^[1-9][0-9]{0,19}$/).parse(verifiedMessageId)]);
+  requireTrue(result.rows, "writer_fenced");
 }
 
 // First installation only. Never upsert, reset, or reopen a previous epoch.

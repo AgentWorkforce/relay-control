@@ -21,8 +21,13 @@ directory version. Renaming changes Control metadata only and does not advance
 the Gate directory version or alter its canonical snapshot bytes. Authority
 changing admin writes immediately publish a snapshot when the read API
 is configured; if publication fails, the write remains saved and the API returns
-503 `directory_publish_failed`, with periodic renewal as a retry. Retiring a
-group removes its assignments and publishes it as tombstoned. Relaygate only
+503 `directory_publish_failed`, with periodic renewal as a retry. A stale
+admin publish re-reads the directory and retries once, acknowledging a newer
+renewal without repeating the saved write. Other failures, including a second
+stale response, still return 503. Publication failures log the HTTP operation,
+status, Gate outcome/error code and failure reason, without credentials or
+directory contents. Retiring a group removes its assignments and publishes it
+as tombstoned. Relaygate only
 gives active group gids to users, so effective session reads through that group
 cease when the tombstone is applied (or when the prior lease expires). An old
 session ACL entry may still name the retired gid; the session share DELETE route

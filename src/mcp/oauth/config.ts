@@ -82,7 +82,21 @@ export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|u
   const shepherds = enabled && eventsEnabled && env.SELFHOST_REPO_SHEPHERDS
     ? parseShepherds(env.SELFHOST_REPO_SHEPHERDS) : undefined;
   if (flag(env, "SELFHOST_SHEPHERD_EVENT_TRIAGE", false) && stagingCiIntake) {
-    for (const b of shepherds ?? []) if (b.workspaceId === stagingCiIntake) b.stagingEventTriageWorkspace = stagingCiIntake;
+    for (const b of shepherds ?? []) if (b.workspaceId === stagingCiIntake) {
+      b.stagingEventTriageWorkspace = stagingCiIntake;
+      if (flag(env, "SELFHOST_SHEPHERD_REPLY_REMINDER", false)) b.stagingReplyReminder = true;
+      if (flag(env, "SELFHOST_SHEPHERD_WAKE_EVIDENCE", false)) b.stagingWakeEvidence = true;
+    }
+  }
+  if (stagingCiIntake && env.SELFHOST_SHEPHERD_WRITER_REPLY_WORKSPACE === stagingCiIntake) {
+    for (const b of shepherds ?? []) {
+      const control = b.repoId === "1450141592" && b.repo === "AgentWorkforce/relay-control" &&
+        b.agentName === "gpt-repo-relay-control-shepherd" && (b.workflow === "pulls" || b.workflow === "branches");
+      const app = b.repoId === "1455893451" && b.repo === "AgentWorkforce/relay-app" &&
+        b.agentName === "gpt-repo-relay-app-shepherd" && b.workflow === "branches";
+      if (b.workspaceId === stagingCiIntake && b.mode === "lead" && b.writerEpoch && (control || app))
+        b.stagingWriterReplies = true;
+    }
   }
   return {enabled,unavailable:enabled && reason?{reason,detail}:null,eventsEnabled,pumpEnabled,grokCloudCopy,grokDynamicPrompt,
     ...(stagingCiIntake ? {stagingCiIntake} : {}),
