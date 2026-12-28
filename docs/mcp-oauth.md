@@ -357,10 +357,10 @@ receives wake-ups. Keep the active callback and its sender filters unless
 the person explicitly asks to transfer delivery. Default and unbound
 callbacks cannot prove chat ownership.
 
-To measure a handoff, call `get_event` with the callback's `eventId` and
-`includeTiming: true`. The existing `timestamp` keeps its original meaning.
-The optional `callback` object gives two UTC timestamps for the same successful
-HTTP attempt, even when an earlier attempt failed.
+To measure a message handoff, call `get_event` with the callback's `eventId`
+and `includeTiming: true`. The existing `timestamp` keeps its original meaning.
+The optional `callback` object gives two UTC timestamps for the HTTP attempt
+that completed the original delivery, even when an earlier attempt failed.
 
 ```json
 {
@@ -371,16 +371,25 @@ HTTP attempt, even when an earlier attempt failed.
 }
 ```
 
-Control records `startedAt` just before sending the callback and `acceptedAt`
-when it receives an HTTP 2xx response. Compare `acceptedAt` with the client's
-thread start time using synchronized clocks. A successful response alone
-does not establish that the client started a thread or read the message.
+For that attempt, Control records `startedAt` just before sending the callback
+and `acceptedAt` when it receives an HTTP 2xx response. A successful response
+alone does not establish that the client started a thread or read the message.
+Compare `acceptedAt` with the client's thread start time using synchronized
+clocks. Exclude threads started by a Shepherd recovery resend or reply
+reminder. These reuse the original wake and its timestamps, so the interval
+would include the wait for recovery.
 
 Control records timing regardless of the flag. Omitting it or passing
-`false` leaves the response unchanged. A requested `callback` is `null`
-when no unique, completed delivery with timing is available to the caller.
-This includes older events and reads that race the HTTP response. For an
-ordinary message, a later `get_event` can retrieve the recorded timing.
+`false` leaves the response unchanged. With `includeTiming: true`, handle
+these cases separately.
+
+- Ordinary message reads return `callback: null` when the caller has no
+  unique, completed delivery with timing. For an in-flight callback, a later
+  read can retrieve the timing. Older deliveries may have no timestamps.
+- A rotating wake that is still pending returns the “Wake unavailable or
+  delivery pending” error. Retry the same `get_event` once after five seconds,
+  then stop.
+- Identity checks and notices for another agent omit `callback`.
 
 For messaging connections, pass the original `inboxId` from
 `relay_events_status` to `answer_reply_question` with the person's explicit
