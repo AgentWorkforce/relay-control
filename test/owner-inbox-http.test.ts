@@ -341,10 +341,11 @@ test("push registration requires an exact live workspace iOS device session, sep
     assert.equal(forwarded.session_id, row.id);
     assert.equal(forwarded.scope_id, grant.scope_id);
     assert.equal(forwarded.device_token, body.device_token);
+    assert.equal(forwarded.generation, init?.method === "DELETE" ? 2 : 1);
     return Response.json({ ok: true, data: { registered: init?.method === "PUT" } });
   });
   assert.deepEqual((await put(token)).body, { ok: true, data: { registered: true } });
-  assert.deepEqual((await request(env.origin, path, { method: "DELETE", token, body })).body,
+  assert.deepEqual((await request(env.origin, path, { method: "DELETE", token, body: { ...body, generation: 2 } })).body,
     { ok: true, data: { registered: false } });
   const question = await openQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: env.ownerId },
     { agentId: "requester", name: "Requester" },

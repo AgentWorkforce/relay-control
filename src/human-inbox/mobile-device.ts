@@ -1,3 +1,4 @@
+import { drainBody } from "../drain-body.js";
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { inboxRequestStatus, type InboxDeps, type InboxRow } from "./engine.js";
@@ -25,6 +26,12 @@ const error = (status: number, code: string) => ({ status, body: { ok: false, er
 const ok = (data: Record<string, boolean>) => ({ status: 200, body: { ok: true, data } });
 const denied = error(401, "unauthorized");
 const unavailable = error(503, "mobile_push_unavailable");
+
+function registrationFailure(status: number) {
+  if (status === 409) return error(409, "stale_registration");
+  if (status === 429) return error(429, "device_limit");
+  return unavailable;
+}
 
 /** A callback is authorized independently of the registration and enqueue
  * credentials. All three are sealed to the same workspace and owner. */
@@ -72,9 +79,10 @@ export async function handleMobileDevice(deps: InboxDeps, decrypt: DecryptAlertP
       headers: { Authorization: "Bearer " + grant.register, "Content-Type": "application/json" },
       body: JSON.stringify({ ...registration, session_id: sessionId, scope_id: producer.scope_id }),
     });
-    if (response.status === 409) return error(409, "stale_registration");
-    if (response.status === 429) return error(429, "device_limit");
-    if (response.status !== 200) return unavailable;
+    if (response.status !== 200) {
+      await drainBody(response, "mobile-device");
+      return registrationFailure(response.status);
+    }
     const receipt = await response.json() as {ok?: boolean;data?:{registered?: boolean}};
     const registered = input.method === "PUT";
     if (!receipt.ok || receipt.data?.registered !== registered) return unavailable;
