@@ -1,4 +1,4 @@
-import { recordFetch, timingFields, type FetchRow } from "../messaging/delivery-timing.js";
+import { recordFirstPickup, timingFields, type FetchRow } from "../messaging/delivery-timing.js";
 import { randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { hashSecret, opaqueToken, secureEqual } from "../crypto.js";
@@ -804,7 +804,7 @@ export class ConnectStore {
         FROM relay_connect_deliveries d JOIN relay_connect_messages m ON m.id=d.message_id
         JOIN relay_connect_seats s ON s.id=m.sender_seat_id
         WHERE d.room_id=$1 AND d.seat_id=$2 AND d.acknowledged_at IS NULL ORDER BY m.seq LIMIT 100`, [roomId, seat.id]);
-      await recordFetch(tx, "connect", seat.id, rows.rows, this.now());
+      await recordFirstPickup(tx, "connect", seat.id, rows.rows, this.now());
       // A seat wake can cover many deliveries. Never attribute it to a specific message.
       return { messages: rows.rows.map(row => ({ delivery_id: row.id, message_id: row.message_id,
         ...timingFields(includeTiming, "polling", null, null, row.first_fetched_at),

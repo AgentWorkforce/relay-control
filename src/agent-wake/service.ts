@@ -1,4 +1,5 @@
 import { timingFields, type CallbackTimes } from "../messaging/delivery-timing.js";
+import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { signWebhook, verifyWebhook } from "../amp/webhook.js";
 import { decryptSecret, encryptSecret, type EncryptionKeyring } from "../crypto.js";
@@ -484,13 +485,15 @@ async function forward(deps: AgentWakeDeps, row: Row, wake: NonNullable<ReturnTy
     // Timeout or network failure: retried below.
   } finally {
     // A duplicate or failed retry must never replace an accepted attempt.
-    // A telemetry failure after a successful POST must not cause a second POST.
-    await deps.database.query(`INSERT INTO agent_wake_delivery_timing(webhook_id,event_id,callback_started_at,callback_accepted_at)
+    // Give the normal write a chance to commit before returning. A slow
+    // insert can finish in the background without forcing another wake.
+    const recorded = deps.database.query(`INSERT INTO agent_wake_delivery_timing(webhook_id,event_id,callback_started_at,callback_accepted_at)
       VALUES ($1,$2,$3,$4) ON CONFLICT (webhook_id,event_id) DO UPDATE SET
         callback_started_at=excluded.callback_started_at,callback_accepted_at=excluded.callback_accepted_at
       WHERE agent_wake_delivery_timing.callback_accepted_at IS NULL AND
         (excluded.callback_accepted_at IS NOT NULL OR excluded.callback_started_at>agent_wake_delivery_timing.callback_started_at)`,
     [row.id, wake.eventId, startedAt, acceptedAt]).catch(() => console.warn("[agent-wake] delivery timing unavailable"));
+    await Promise.race([recorded, delay(100, undefined, { ref: false })]);
   }
   return { status: 503, body: { ok: false, retry: true } };
 }

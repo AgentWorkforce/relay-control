@@ -250,6 +250,34 @@ test("a failed Relaycast subscription removes the webhook and the subscriptions 
   assert.equal((await database.query("SELECT 1 FROM agent_wake_webhooks")).rows.length, 0);
 });
 
+test("a stalled timing write cannot hold the acknowledgement of a delivered wake", async t => {
+  const { database, deps, owner } = await fixture(t);
+  const { id } = await createAgentWakeWebhook(deps, owner, { agent: AGENT, url: CALLBACK, secret: secret() });
+  const query = database.query.bind(database);
+  let release!: () => void;
+  const busy = new Promise<void>(resolve => { release = resolve; });
+  let recording = false;
+  database.query = async (sql, params) => {
+    if (sql.includes("INSERT INTO agent_wake_delivery_timing")) {
+      recording = true;
+      await busy;
+      return { rows: [] };
+    }
+    return query(sql, params);
+  };
+  let timedOut = false;
+  const guard = setTimeout(() => { timedOut = true; release(); }, 2_000);
+  try {
+    const result = await deliver(deps, id, dm(AGENT));
+    assert.equal(recording, true);
+    assert.equal(timedOut, false);
+    assert.deepEqual(result, { status: 200, body: { ok: true, delivered: true } });
+  } finally {
+    clearTimeout(guard);
+    release();
+  }
+});
+
 test("a DM to the agent reaches the callback as a signed MCP Events relay.message, without the text", async (t) => {
   const { deps, owner, state } = await fixture(t);
   const callbackSecret = secret();

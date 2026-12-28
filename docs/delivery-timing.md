@@ -47,7 +47,9 @@ records have no inferred backfill.
 Most workers save the timestamps with the existing settlement. Event and
 Connect reads stamp previously unseen rows in one batch. Hosted polls use a
 batch insert keyed by participant and a hash of the realm, recipient and
-delivery ID. Forwarded agent wakes also need a local record. Those two
+delivery ID. For forwarded agent wakes, Control waits up to 100 ms for the timing write.
+A slower write continues in the background. Timing may appear shortly after
+the callback returns or remain unavailable if the write fails. Those two
 ledgers expire after 30 days in bounded sweeps or when their parent is removed.
 Other observations follow the lifetime of the underlying delivery. Asking
 for timing may add a scoped lookup. No provider request is needed to collect

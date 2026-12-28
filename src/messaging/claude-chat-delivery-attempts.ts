@@ -141,12 +141,12 @@ export class ClaudeChatDeliveryAttempts {
   }
 
   // Receipt deduplication survives route changes. Timing is private to this exact route.
-  async timing(scope: ClaudeDeliveryScope, attemptId?: string) {
+  async timing(scope: ClaudeDeliveryScope, attemptId: string) {
     return this.withScope(scope, async tx => {
       const row = (await tx.query<{ dispatch_started_at: Date | null; dispatch_accepted_at: Date | null }>(
         `SELECT dispatch_started_at,dispatch_accepted_at FROM claude_chat_delivery_attempts
-          WHERE ${KEY} AND grant_id=$9 AND participant_id=$10 AND ($11::uuid IS NULL OR attempt_id=$11)`,
-        [...receiptFields(scope), scope.grantId, scope.participantId, attemptId ?? null])).rows[0];
+          WHERE ${KEY} AND grant_id=$9 AND participant_id=$10 AND attempt_id=$11`,
+        [...receiptFields(scope), scope.grantId, scope.participantId, attemptId])).rows[0];
       return timingFields(true, "desktop", row?.dispatch_started_at, row?.dispatch_accepted_at);
     });
   }

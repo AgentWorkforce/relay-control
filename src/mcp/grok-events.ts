@@ -1,4 +1,4 @@
-import { recordFetch, timingFields, type CallbackTimes, type FetchRow } from "../messaging/delivery-timing.js";
+import { recordFirstPickup, timingFields, type CallbackTimes, type FetchRow } from "../messaging/delivery-timing.js";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import { draftRequest, draftSteps, ENDED_DRAFT_STEPS } from "../assistants/draft-request.js";
@@ -185,7 +185,7 @@ export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, gran
   }).filter(item => item.data.conversationId === conversationId).slice(0, 5).reverse()
     .map(item => ({ from: String(item.data.from ?? ""), at: item.timestamp, text: String(item.detail.text ?? item.data.summary ?? "").slice(0, 500) })) : [];
   const alreadyAnswered = event.name === RELAY_MESSAGE_EVENT && row.answered_at !== null;
-  await recordFetch(tx, "grok", grant.id, [row], now);
+  await recordFirstPickup(tx, "grok", grant.id, [row], now);
   return { ...event, ...timing(row, includeTiming), alreadyAnswered, replyMessageId: row.reply_message_id,
     earlierMessages: earlier, noteToUser: alreadyAnswered ? false : settings.noteEveryMessage, replyMode: settings.replyMode,
     trustedSender: trust.trusted, trustedSenderReason: trust.reason,
@@ -224,7 +224,7 @@ export async function recentEvents(tx: SqlExecutor, keyring: EncryptionKeyring, 
     const { detail, ...rest } = event;
     return [{ row, event: { ...rest, text: typeof detail.text === "string" ? detail.text : null } }];
   });
-  await recordFetch(tx, "grok", grant.id, visible.map(item => item.row), now);
+  await recordFirstPickup(tx, "grok", grant.id, visible.map(item => item.row), now);
   const events = visible.map(({ row, event }) => ({ ...event, ...timing(row, input.includeTiming) }));
   const last = rows.at(-1);
   return { events, cursor: last ? String(last.grant_seq) : input.since ?? null, polling_active: true, delivery_paused: false };

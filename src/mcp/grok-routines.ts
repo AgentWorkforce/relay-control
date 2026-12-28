@@ -607,9 +607,12 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
           }
           woke = true;
         }
-        await tx.query(`UPDATE grok_bot_events SET notified_at=$3,wake_sent_at=coalesce($5,wake_sent_at),
+        // Existing sender receipts use the scan time. Precise HTTP times
+        // belong only to the optional timing projection.
+        await tx.query(`UPDATE grok_bot_events SET notified_at=$3,
+            wake_sent_at=CASE WHEN $5::timestamptz IS NULL THEN wake_sent_at ELSE $3 END,
             callback_started_at=$4,callback_accepted_at=$5
-          WHERE grant_id=$1 AND event_id=$2`, [grant.id, row.event_id, acceptedAt ?? now, startedAt, acceptedAt]);
+          WHERE grant_id=$1 AND event_id=$2`, [grant.id, row.event_id, now, startedAt, acceptedAt]);
       }
     } else if (routine.delivery_mode === "polling") {
       // A schedule reads the log itself; nothing is pending a wake.

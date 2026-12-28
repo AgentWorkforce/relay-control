@@ -46,16 +46,27 @@ test("Cloud copy: a manual reply dedupes a late wake and sender receipts progres
   await f.setup("POST", { webhook_url: URL, authorization: KEY, reply_mode: "answer" });
   const sent = await f.message("sender", "answer once");
   const recipient = f.world.agents.get("fake-grok")!;
-  const receipt = () => routineWakeStatus(f.database, {
+  const receipt = (includeTiming = false) => routineWakeStatus(f.database, {
+    includeTiming,
     organizationId: f.owner.organizationId, workspaceId: f.owner.workspaceId,
     messageId: sent.message.id, recipientAgentIds: [recipient.id],
   });
 
   assert.equal((await receipt())!.state, "queued");
-  await f.routines.tick();
+  const scanAt = f.clock().toISOString();
+  const original = f.routines.options.fetchImpl!;
+  await new GrokRoutines({ ...f.routines.options, fetchImpl: (input, init) => {
+    f.advance(2_000);
+    return original(input, init);
+  } }).tick();
   const eventId = f.calls[0]!.body.eventId;
   const wakeSent = (await receipt())!;
   assert.equal(wakeSent.state, "wake_sent");
+  assert.equal(wakeSent.wake_sent_at, scanAt);
+  assert.ok(!("timing" in wakeSent));
+  assert.deepEqual((await receipt(true))?.timing, {
+    transport: "webhook", startedAt: scanAt, acceptedAt: f.clock().toISOString(), fetchedAt: null,
+  });
   assert.match(wakeSent.wake_sent_at!, /^\d{4}-\d{2}-\d{2}T/);
   assert.equal(wakeSent.attempts, 1);
   assert.equal(((await f.tool("get_event", { eventId })).structuredContent as any).alreadyAnswered, false);

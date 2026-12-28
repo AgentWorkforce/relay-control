@@ -1,4 +1,4 @@
-import { hostedDeliveryKey, hostedFetch, includeTiming, timingRequested } from "./delivery-timing.js";
+import { hostedDeliveryKey, recordHostedPickup, includeTiming, timingFields, timingRequested } from "./delivery-timing.js";
 import { acknowledgeClaudeDelivery, CLAUDE_ACK_INLINE_TIMEOUT_MS, repairClaudeAcknowledgements } from "./claude-chat-acknowledgements.js";
 import { serveClaudeChatPush } from "./claude-chat-push.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -208,7 +208,7 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
     }
     const keys = page.deliveries.map(item => hostedDeliveryKey(routeScope.relayWorkspaceId, routeScope.relayAgentId, item.delivery_id));
     const timed = timingRequested(request.url);
-    const times = await hostedFetch(deps.database, routeScope.participantId, keys, timed);
+    const times = await recordHostedPickup(deps.database, routeScope.participantId, keys, timed);
     if (timed) page.deliveries = page.deliveries.map((item, i) => ({ ...item, ...times.get(keys[i]!) }));
     // One bounded repair per pushed scan, rather than once on every page.
     if (after === 0) await repairClaudeAcknowledgements({ scope: routeScope, attempts,
@@ -254,9 +254,11 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
   };
   if (action === "settle") {
     const input = await body(settleBody);
-    if(input.outcome==="deferred"){
-      const retry=await attempts.defer(scope,input.source_id,input.attempt_id);
-      deps.json(response,200,{settled:retry!==null,acknowledged:false,acknowledgement:"not_attempted",retry_at:retry?.toISOString()??null},true);
+    if (input.outcome === "deferred") {
+      const retry = await attempts.defer(scope, input.source_id, input.attempt_id);
+      // Deferral rotates the attempt. Its replacement has not begun.
+      deps.json(response, 200, { settled: retry !== null, acknowledged: false, acknowledgement: "not_attempted",
+        retry_at: retry?.toISOString() ?? null, ...timingFields(input.includeTiming && retry !== null, "desktop") }, true);
       return true;
     }
     const settled = await attempts.settle(scope, input.source_id, input.attempt_id, input.outcome);
@@ -276,7 +278,8 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
   const previous = await attempts.status(scope);
   if (previous && ["delivered", "refused", "uncertain"].includes(previous.state)) {
     if (previous.state !== "uncertain") await acknowledge(input.after_seq);
-    deps.json(response, 200, { ...(input.includeTiming ? await attempts.timing(scope) : {}), claim: null, existing_state: previous.state, retry_at: null }, true);
+    const timing = input.includeTiming ? await attempts.timing(scope, previous.attemptId) : {};
+    deps.json(response, 200, { ...timing, claim: null, existing_state: previous.state, retry_at: null }, true);
     return true;
   }
   const inbox = await pending(input.after_seq ?? 0);
@@ -287,7 +290,9 @@ export async function handleClaudeChatDeliveryRoutes(request: IncomingMessage, r
   // A lost acknowledgement can be recovered by another opted-in Desktop,
   // using the durable success proof; it never authorizes another injection.
   if (existing?.state === "delivered" || existing?.state === "refused") await acknowledge(input.after_seq);
-  deps.json(response, 200, { ...(input.includeTiming ? await attempts.timing(scope) : {}), claim, existing_state: existing?.state ?? null,
+  const attemptId = claim?.attemptId ?? existing?.attemptId;
+  const timing = input.includeTiming && attemptId ? await attempts.timing(scope, attemptId) : {};
+  deps.json(response, 200, { ...timing, claim, existing_state: existing?.state ?? null,
     retry_at: existing?.state === "claimed" ? existing.expiresAt.toISOString() : null }, true);
   return true;
 }

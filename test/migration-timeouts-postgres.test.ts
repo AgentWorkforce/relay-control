@@ -160,5 +160,12 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
     const privileges=await observer.query("SELECT has_table_privilege($1,'human_inbox_dedupe_replays','SELECT,INSERT,UPDATE,DELETE') AS runtime_writes, has_table_privilege($1,'control_schema_migrations','SELECT') AS ledger_read",[runtimeRole]);
     assert.equal(privileges.rows[0]!.runtime_writes,true);
     assert.equal(privileges.rows[0]!.ledger_read,false);
+    for (const table of ["agent_wake_delivery_timing", "hosted_delivery_timing"]) {
+      const grants = await observer.query(`SELECT
+        has_table_privilege($1::name, $2::text, 'SELECT') AND has_table_privilege($1::name, $2::text, 'INSERT')
+        AND has_table_privilege($1::name, $2::text, 'UPDATE') AND has_table_privilege($1::name, $2::text, 'DELETE') AS allowed`,
+      [runtimeRole, table]);
+      assert.equal(grants.rows[0]!.allowed, true, table);
+    }
   });
 });

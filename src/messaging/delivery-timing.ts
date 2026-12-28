@@ -27,7 +27,7 @@ export function timingFields(enabled: boolean | undefined, transport: Transport,
 // Only pass authorized, visible rows. The original observation wins even if
 // two readers fetch the same page concurrently. Repeated polls skip the write.
 export type FetchRow = { id: string; first_fetched_at: Time };
-export async function recordFetch(tx: SqlExecutor, source: "chat" | "grok" | "connect",
+export async function recordFirstPickup(tx: SqlExecutor, source: "chat" | "grok" | "connect",
   owner: string, rows: FetchRow[], now: Date) {
   const missing = rows.filter(row => !row.first_fetched_at);
   if (!missing.length) return;
@@ -50,7 +50,7 @@ export function hostedDeliveryKey(realm: string, agent: string, delivery: string
   return hashSecret(JSON.stringify([realm, agent, delivery]));
 }
 
-export async function hostedFetch(tx: SqlExecutor, participant: string, keys: string[], enabled: boolean): Promise<Map<string, ReturnType<typeof timingFields>>> {
+export async function recordHostedPickup(tx: SqlExecutor, participant: string, keys: string[], enabled: boolean): Promise<Map<string, ReturnType<typeof timingFields>>> {
   if (!keys.length) return new Map();
   await tx.query(`INSERT INTO hosted_delivery_timing(participant_id,delivery_key,first_fetched_at)
     SELECT $1,k,statement_timestamp() FROM unnest($2::text[]) k

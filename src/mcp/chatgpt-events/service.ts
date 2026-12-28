@@ -1,4 +1,4 @@
-import { recordFetch, timingFields, type CallbackTimes, type FetchRow } from "../../messaging/delivery-timing.js";
+import { recordFirstPickup, timingFields, type CallbackTimes, type FetchRow } from "../../messaging/delivery-timing.js";
 import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { CallbackVerifier } from "./callback.js";
@@ -747,7 +747,7 @@ export class ChatEvents {
   }
 
   private async eventTiming(tx: SqlExecutor, grant: string, participant: string, events: FetchRow[], enabled?: boolean) {
-    await recordFetch(tx, "chat", grant, events, this.clock());
+    await recordFirstPickup(tx, "chat", grant, events, this.clock());
     if (!enabled || !events.length) return new Map<string, ReturnType<typeof timingFields>>();
     // A shared inbox may have several subscriptions. Only a unique accepted
     // attempt can supply the pair. Keep the inbox fetch independent of it.
@@ -866,7 +866,7 @@ export class ChatEvents {
           ${input.peer ? "AND e.payload->'data'->>'from' = $5" : ""}
       ) SELECT id, first_fetched_at, payload, received FROM messages ${input.peer ? "" : "WHERE rank = 1"} ORDER BY seq DESC LIMIT $4`,
       [grant, participant, name, input.limit, ...(input.peer ? [input.peer] : [])])).rows;
-      await recordFetch(tx, "chat", grant, rows, this.clock());
+      await recordFirstPickup(tx, "chat", grant, rows, this.clock());
       return rows.map(({ payload, received }) => ({
         event: { eventId: payload.eventId, timestamp: payload.timestamp, data: payload.data,
           text: payload.detail?.text ?? payload.data.text ?? null }, received: Number(received),

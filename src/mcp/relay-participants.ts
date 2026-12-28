@@ -1,4 +1,4 @@
-import { hostedDeliveryKey, hostedFetch, timingFields } from "../messaging/delivery-timing.js";
+import { hostedDeliveryKey, recordHostedPickup, timingFields } from "../messaging/delivery-timing.js";
 import { InboxError } from "../human-inbox/engine.js";
 import * as humanInbox from "../human-inbox/questions.js";
 import { resolveInputSchema, resolveOwnerRequest, taskLineageSchema, withTaskView, type EscalationInput, type TaskLineage } from "../human-inbox/task-ledger.js";
@@ -3094,7 +3094,7 @@ function createRelayService(context: McpContext) {
       const acknowledged = new Set(requested);
       const visible = enriched.filter(message => !acknowledged.has(message.delivery_id));
       const keys = visible.map(message => hostedDeliveryKey(hosted.row.relayWorkspaceId, hosted.row.agentRemoteId, message.delivery_id));
-      const times = await hostedFetch(database, hosted.row.id, keys, includeTiming);
+      const times = await recordHostedPickup(database, hosted.row.id, keys, includeTiming);
       return { name: hosted.name, messages: includeTiming
         ? visible.map((message, index) => ({ ...message, ...times.get(keys[index]!) })) : visible,
         trust_token_status: trust?.status,
