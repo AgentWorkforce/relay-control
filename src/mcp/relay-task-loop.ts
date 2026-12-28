@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { memberRole } from "../delegation/service.js";
+import { InboxError, type InboxActor, type InboxOwner } from "../human-inbox/engine.js";
 import { openQuestion } from "../human-inbox/questions.js";
 import type { TaskLineage } from "../human-inbox/task-ledger.js";
 import { RelaycastCallError } from "../messaging/relaycast.js";
-import { readTaskPullRequest, type TaskGithub } from "./relay-task-github.js";
+import { readTaskPullRequest, TASK_PULL_REQUEST_TIMEOUT_MS, type TaskGithub } from "./relay-task-github.js";
 import { reserveTaskPullRequestRead } from "./relay-tasks.js";
 
 /**
@@ -105,6 +106,8 @@ export type TaskLoopDeps = {
    */
   send: (workspace: { id: string; relaycastApiKey: string }, input: TaskLoopSendInput,
     authorized: (tx: SqlExecutor) => Promise<boolean>) => Promise<{ from: string } | null>;
+  /** The owner inbox, to retire the loop's own stale card when its task recovers. Without it stale cards expire on their own. */
+  inbox?: { cancel(owner: InboxOwner, id: string, actor: InboxActor): Promise<unknown> };
   /** The workspace GitHub reader. Without it there is no background pull request sync. */
   github?: TaskGithub;
   now?: () => Date;
@@ -117,14 +120,15 @@ export type TaskLoopSweep = {
   nudges: number; escalations: number; sent: number; failed: number; pruned: number;
 };
 
-type ActionKind = "nudge" | "escalation" | "resume_notice";
+type ActionKind = "nudge" | "escalation" | "resume_notice" | "retire_card";
 type ActionDetail = {
   epoch_at?: string;
   /** DM recipient address, when known; `recipient` is then its name. */
   address?: string | null;
   text?: string;
-  /** owner_inbox escalation cards only. */
+  /** owner_inbox escalation cards, and the card a retire_card action cancels. */
   owner_user_id?: string;
+  request_id?: string;
   question?: string;
   lineage?: TaskLineage;
   /** Display-only: the task's originating session, shown on the card. Grants nothing. */
@@ -139,7 +143,7 @@ type Candidate = {
   task_group_id: string | null; created_by_user_id: string; last_activity: Date | string;
   session_id: string | null; session_source: string | null;
   has_state: boolean; epoch_at: Date | string | null; stalled_at: Date | string | null; nudge_count: number | null;
-  next_action_at: Date | string | null; escalated_at: Date | string | null;
+  next_action_at: Date | string | null; escalated_at: Date | string | null; escalation_request_id?: string | null;
 };
 
 const hash = (...parts: string[]) => createHash("sha256").update(parts.join(":")).digest("hex");
@@ -148,15 +152,25 @@ const iso = (value: Date | string) => new Date(value).toISOString();
 const ms = (value: Date | string | null | undefined) => (value == null ? null : new Date(value).getTime());
 /** Reconcile states the loop may replace with `stalled`; a reconciler's blocked_on_decision or dropped stands. */
 const STALLABLE = "(t.reconcile_state IS NULL OR t.reconcile_state IN ('on_track','due_soon','overdue','unknown','stalled'))";
-/** Millisecond precision, as JavaScript stores epochs back, so an unchanged task never reads as newer than its epoch. */
-const LAST_ACTIVITY = "date_trunc('milliseconds', GREATEST(t.last_update_at, t.created_at, st.activity_at))";
+/**
+ * Last activity: the task's own writes, activity the loop observed, and the
+ * reservation of its current launch (launch sync deliberately leaves
+ * last_update_at alone, but a newly launched worker is fresh work). Millisecond
+ * precision, as JavaScript stores epochs back, so an unchanged task never
+ * reads as newer than its epoch. Needs `t`, `st` and `s` (TASK_FROM).
+ */
+const LAST_ACTIVITY = "date_trunc('milliseconds', GREATEST(t.last_update_at, t.created_at, st.activity_at, s.created_at))";
+const TASK_FROM = `relay_tasks t LEFT JOIN relay_task_loop_state st ON st.task_id=t.id
+  LEFT JOIN relay_spawns s ON s.id=t.spawn_id AND s.workspace_id=t.workspace_id`;
+/** Shepherd keeps its own watch, and binds a PR's head, CI and check time together: the loop never touches its tasks. */
+const NOT_SHEPHERD = "NOT EXISTS (SELECT 1 FROM shepherd_tasks sh WHERE sh.task_id=t.id)";
 /**
  * Work the loop watches: agent-owned todo or in-progress tasks, and unowned
  * in-progress tasks (nobody to nudge, so they escalate). Unowned todos are
  * backlog, and a person-owned task is that person's own to pace.
  */
 const WATCHED = `t.archived_at IS NULL AND ((t.owner_kind = 'agent' AND t.status IN ('todo','in_progress'))
-  OR (t.owner_kind IS NULL AND t.status = 'in_progress')) AND ${STALLABLE}`;
+  OR (t.owner_kind IS NULL AND t.status = 'in_progress')) AND ${STALLABLE} AND ${NOT_SHEPHERD}`;
 
 /** Nudge n (1-based) is followed by a wait of base * 2^(n-1). */
 export function nudgeDelayMs(config: TaskLoopConfig, nudge: number): number {
@@ -319,14 +333,15 @@ export function createTaskLoop(deps: TaskLoopDeps) {
       ci_state: string | null; epoch_at: Date | string }>(`SELECT t.id::text AS id, t.workspace_id::text AS workspace_id, t.pr_url,
         t.pr_state, t.ci_state, GREATEST(t.last_update_at, t.created_at) AS epoch_at
       FROM relay_tasks t LEFT JOIN relay_task_loop_state st ON st.task_id=t.id
-      WHERE t.pr_url IS NOT NULL AND t.archived_at IS NULL AND (t.pr_state IS NULL OR t.pr_state IN ('open','draft'))
+      WHERE t.pr_url IS NOT NULL AND t.archived_at IS NULL AND (t.pr_state IS NULL OR t.pr_state IN ('open','draft')) AND ${NOT_SHEPHERD}
         AND (t.pr_checked_at IS NULL OR t.pr_checked_at < $1) AND (st.pr_synced_at IS NULL OR st.pr_synced_at < $1)
       ORDER BY COALESCE(st.pr_synced_at, t.pr_checked_at, t.created_at), t.id LIMIT $2`, [stale, config.sweepLimit])).rows;
     const perWorkspace = new Budget(config.prSyncPerWorkspace);
     const exhausted = new Set<string>();
     let synced = 0, changed = 0;
     for (const task of candidates) {
-      if (Date.now() >= deadlineAt) break;
+      // A read can take its whole timeout: never start one that would overrun the phase's budget.
+      if (Date.now() + TASK_PULL_REQUEST_TIMEOUT_MS > deadlineAt) break;
       if (exhausted.has(task.workspace_id) || !perWorkspace.take(task.workspace_id)) continue;
       if (!(await reserveTaskPullRequestRead(deps.database, task.workspace_id))) { exhausted.add(task.workspace_id); continue; }
       const facts = await readTaskPullRequest(deps.github, task.workspace_id, task.pr_url);
@@ -369,8 +384,7 @@ export function createTaskLoop(deps: TaskLoopDeps) {
         t.task_group_id::text AS task_group_id, t.created_by_user_id::text AS created_by_user_id, t.session_id, t.session_source,
         ${LAST_ACTIVITY} AS last_activity, st.task_id IS NOT NULL AS has_state, st.epoch_at, st.stalled_at, st.nudge_count,
         st.next_action_at, st.escalated_at
-      FROM relay_tasks t LEFT JOIN relay_task_loop_state st ON st.task_id=t.id
-        LEFT JOIN relay_spawns s ON s.id=t.spawn_id AND s.workspace_id=t.workspace_id
+      FROM ${TASK_FROM}
       WHERE (st.stalled_at IS NOT NULL AND ${LAST_ACTIVITY} > st.epoch_at)
         OR (${WATCHED} AND ((st.stalled_at IS NULL AND ${LAST_ACTIVITY} <= $1) OR st.next_action_at <= $2))
       ORDER BY COALESCE(st.next_action_at, ${LAST_ACTIVITY}), t.id LIMIT $3`, [quietBefore, at, config.sweepLimit])).rows;
@@ -388,7 +402,10 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     await ensureState(tx, candidate.id, candidate.workspace_id, candidate.last_activity, at);
     const [task] = (await tx.query<Candidate & { watched: boolean }>(`SELECT t.id::text AS id, ${LAST_ACTIVITY} AS last_activity,
         ${WATCHED} AS watched, t.reconcile_state, st.epoch_at, st.stalled_at, st.nudge_count, st.next_action_at, st.escalated_at
-      FROM relay_tasks t JOIN relay_task_loop_state st ON st.task_id=t.id WHERE t.id=$1 FOR UPDATE OF st`, [candidate.id])).rows;
+        , st.escalation_request_id
+      FROM relay_tasks t JOIN relay_task_loop_state st ON st.task_id=t.id
+        LEFT JOIN relay_spawns s ON s.id=t.spawn_id AND s.workspace_id=t.workspace_id
+      WHERE t.id=$1 FOR UPDATE OF st`, [candidate.id])).rows;
     if (!task) return null;
     const lastActivity = ms(task.last_activity)!;
     const stalled = task.stalled_at !== null;
@@ -399,6 +416,12 @@ export function createTaskLoop(deps: TaskLoopDeps) {
       [task.id, task.last_activity, at]);
       await tx.query(`UPDATE relay_tasks SET reconcile_state=NULL, revision=revision+1, updated_at=$2
         WHERE id=$1 AND reconcile_state='stalled'`, [task.id, at]);
+      // The ended stall's card is stale: retire it, so the next stall's card is never deduplicated onto it.
+      if (task.escalation_request_id) {
+        await plan(tx, { id: taskLoopActionId(task.id, "retire", task.escalation_request_id), task_id: task.id,
+          workspace_id: candidate.workspace_id, kind: "retire_card", recipient: null,
+          detail: { owner_user_id: candidate.created_by_user_id, request_id: task.escalation_request_id } }, at);
+      }
       return "resumed";
     }
     if (!task.watched) {
@@ -468,15 +491,24 @@ export function createTaskLoop(deps: TaskLoopDeps) {
 
   // --- 4. Dispatch -----------------------------------------------------------------------------------
 
-  /** Still worth sending: the task is open and, for a nudge or escalation, still in the epoch it was planned for. */
+  /**
+   * Still worth sending, rechecked right before the send (inside the sender's
+   * lock for a DM): the task is open and, for a nudge or escalation, still
+   * watched, still in the stall it was planned for, with no activity since, and
+   * a nudge's recipient still owns it.
+   */
   async function stillDue(tx: SqlExecutor, action: ActionRow): Promise<boolean> {
-    const { rows } = await tx.query<{ epoch_at: Date | string | null }>(`SELECT st.epoch_at FROM relay_tasks t
-        LEFT JOIN relay_task_loop_state st ON st.task_id=t.id
+    if (action.kind === "retire_card") return true;
+    const { rows } = await tx.query<{ epoch_at: Date | string | null; stalled_at: Date | string | null; last_activity: Date | string;
+      watched: boolean; owner_agent_name: string | null }>(`SELECT st.epoch_at, st.stalled_at, ${LAST_ACTIVITY} AS last_activity,
+        ${WATCHED} AS watched, t.owner_agent_name FROM ${TASK_FROM}
       WHERE t.id=$1 AND t.workspace_id=$2 AND t.archived_at IS NULL AND t.status <> 'done'`, [action.task_id, action.workspace_id]);
     const row = rows[0];
     if (!row) return false;
     if (action.kind === "resume_notice" || !action.detail.epoch_at) return true;
-    return row.epoch_at !== null && iso(row.epoch_at) === action.detail.epoch_at;
+    if (!row.watched || row.stalled_at === null || row.epoch_at === null || iso(row.epoch_at) !== action.detail.epoch_at) return false;
+    if (ms(row.last_activity)! > ms(row.epoch_at)!) return false;
+    return action.kind !== "nudge" || row.owner_agent_name === action.recipient;
   }
 
   async function settle(id: string, outcome: string, sent: boolean, at: Date) {
@@ -484,7 +516,9 @@ export function createTaskLoop(deps: TaskLoopDeps) {
       WHERE id=$1`, [id, outcome, sent, at]);
   }
 
-  async function retry(action: ActionRow, reason: string) {
+  async function retry(action: ActionRow, reason: string, consume = true) {
+    // A full inbox (429) is waiting for capacity, not failing: it retries every sweep without spending attempts.
+    if (!consume) { log("action_deferred", { kind: action.kind, reason, attempts: action.attempts }); return; }
     const attempts = action.attempts + 1;
     await deps.database.query(`UPDATE relay_task_loop_actions SET attempts=$2, outcome=$3 WHERE id=$1`,
       [action.id, attempts, attempts >= config.actionMaxAttempts ? "failed" : null]);
@@ -500,6 +534,20 @@ export function createTaskLoop(deps: TaskLoopDeps) {
 
   async function dispatchOne(action: ActionRow): Promise<"sent" | "failed" | null> {
     const at = now();
+    if (action.kind === "retire_card") {
+      if (!deps.inbox) { await settle(action.id, "no_inbox", false, at); return null; }
+      try {
+        await deps.inbox.cancel({ workspaceId: action.workspace_id, ownerUserId: action.detail.owner_user_id! }, action.detail.request_id!,
+          { kind: "requester", agentId: TASK_LOOP_FILER.agentId, authMethod: "system", client: "relay-task-loop", authorize: async () => true });
+        await settle(action.id, "retired", true, at);
+        return "sent";
+      } catch (error) {
+        // Already answered, expired or gone: nothing is left to retire.
+        if (error instanceof InboxError && error.status < 500 && error.status !== 429) { await settle(action.id, error.code, false, at); return null; }
+        await retry(action, error instanceof Error ? error.name : "unknown");
+        return "failed";
+      }
+    }
     if (!(await stillDue(deps.database, action))) { await settle(action.id, "superseded", false, at); return null; }
     if (action.recipient === null) {
       // The owner inbox card, filed by the loop as requester with the task's lineage.
@@ -520,7 +568,8 @@ export function createTaskLoop(deps: TaskLoopDeps) {
         await settle(action.id, "filed", true, at);
         return "sent";
       } catch (error) {
-        await retry(action, error instanceof Error ? error.name : "unknown");
+        const full = error instanceof InboxError && error.status === 429;
+        await retry(action, full ? error.code : error instanceof Error ? error.name : "unknown", !full);
         return "failed";
       }
     }
@@ -570,20 +619,24 @@ export function createTaskLoop(deps: TaskLoopDeps) {
   }
 
   /** One full pass. Each phase fails alone: an outage in one never stops the others. */
+  /**
+   * One full pass. Each phase fails alone, and the two network phases have
+   * their own budgets: dispatch runs before the optional pull request sync, so
+   * a slow or failing GitHub never holds back nudges, cards or notices.
+   */
   async function sweep(): Promise<TaskLoopSweep> {
-    const deadlineAt = Date.now() + config.budgetMs;
     const result: TaskLoopSweep = { events: 0, pr_synced: 0, pr_changed: 0, resumed: 0, stalled: 0, nudges: 0, escalations: 0,
       sent: 0, failed: 0, pruned: 0 };
     const phase = async (name: string, run: () => Promise<void>) => {
       try { await run(); } catch (error) { log("phase_failed", { phase: name, type: error instanceof Error ? error.name : "unknown" }); }
     };
     await phase("outbox", async () => { result.events = await consumeOutbox(); });
+    await phase("stalls", async () => { Object.assign(result, await sweepStalls(new Budget(config.workspaceActionLimit))); });
+    await phase("dispatch", async () => { Object.assign(result, await dispatch(Date.now() + config.budgetMs)); });
     await phase("pr_sync", async () => {
-      const synced = await syncPullRequests(deadlineAt);
+      const synced = await syncPullRequests(Date.now() + config.budgetMs);
       result.pr_synced = synced.synced; result.pr_changed = synced.changed;
     });
-    await phase("stalls", async () => { Object.assign(result, await sweepStalls(new Budget(config.workspaceActionLimit))); });
-    await phase("dispatch", async () => { Object.assign(result, await dispatch(deadlineAt)); });
     await phase("prune", async () => { result.pruned = await prune(); });
     return result;
   }
@@ -600,6 +653,7 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     sweep,
     consumeOutbox,
     syncPullRequests,
+    dispatch,
     start() {
       if (timer) return;
       run();

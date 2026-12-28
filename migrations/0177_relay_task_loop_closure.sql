@@ -32,7 +32,7 @@ CREATE TABLE relay_task_loop_actions (
   id text PRIMARY KEY,
   task_id uuid NOT NULL REFERENCES relay_tasks(id) ON DELETE CASCADE,
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-  kind text NOT NULL CONSTRAINT relay_task_loop_actions_kind CHECK (kind IN ('nudge','escalation','resume_notice')),
+  kind text NOT NULL CONSTRAINT relay_task_loop_actions_kind CHECK (kind IN ('nudge','escalation','resume_notice','retire_card')),
   -- The DM recipient's agent name; NULL for the owner inbox card.
   recipient text,
   -- What to send: text and address for a DM, the question and lineage for a card. Never a secret.

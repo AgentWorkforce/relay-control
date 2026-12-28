@@ -20,6 +20,7 @@ async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSend
     database: f.db,
     now: f.clock,
     binding: async () => (options.binding === false ? null : { relaycastApiKey: "rk_test" }),
+    inbox: f.service,
     send: async (workspace, input, authorized) => {
       if (!(await f.db.transaction(tx => authorized(tx)))) return null;
       await options.send?.(input);
@@ -47,9 +48,11 @@ async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSend
   const state = async (id: string) => (await f.db.query<{ nudge_count: number; stalled_at: Date | null; escalated_at: Date | null;
     escalation_request_id: string | null; activity_at: Date | null }>("SELECT * FROM relay_task_loop_state WHERE task_id=$1", [id])).rows[0];
   const touch = (id: string) => f.db.query("UPDATE relay_tasks SET last_update_at=$2, revision=revision+1 WHERE id=$1", [id, f.clock()]);
+  const card = async (id: string) => (await f.db.query<{ cancelled_at: Date | null; answered_at: Date | null }>(
+    "SELECT cancelled_at, answered_at FROM human_inbox_questions WHERE id=$1", [id])).rows[0]!;
   const cards = async () => (await f.db.query<{ id: string; question: string; requester_agent_id: string; severity: string }>(
     "SELECT id, question, requester_agent_id, severity FROM human_inbox_questions ORDER BY created_at")).rows;
-  return { f, loop, sent, task, read, state, touch, cards, ws };
+  return { f, loop, sent, task, read, state, touch, cards, card, ws };
 }
 
 test("a quiet agent-owned task is marked stalled, nudged with backoff up to the cap, then escalated once", async t => {
@@ -282,4 +285,107 @@ test("configuration: opt-in, with positive numeric overrides only", () => {
   assert.equal(parsed.config.nudgeMax, TASK_LOOP_DEFAULTS.nudgeMax);
   assert.equal(parsed.config.nudgeBackoffMs, TASK_LOOP_DEFAULTS.nudgeBackoffMs);
   assert.deepEqual([1, 2, 3].map(n => nudgeDelayMs(TASK_LOOP_DEFAULTS, n) / MINUTE), [15, 30, 60]);
+});
+
+test("a planned nudge is dropped when the task moves before dispatch, without waiting for the next stall pass", async t => {
+  let fail = true;
+  const { f, loop, sent, task, touch } = await setup(t, { send: async () => {
+    if (fail) { fail = false; throw new RelaycastCallError(503, "unavailable", true); }
+  } });
+  const id = await task();
+  await loop.sweep();
+  assert.equal(sent.length, 0);
+  f.advance(MINUTE);
+  await touch(id);
+  await loop.dispatch(Date.now() + 5_000);
+  assert.equal(sent.length, 0);
+  assert.equal((await f.db.query<{ outcome: string }>("SELECT outcome FROM relay_task_loop_actions")).rows[0]!.outcome, "superseded");
+});
+
+test("a reassigned task never sends the previous owner's queued nudge", async t => {
+  let fail = true;
+  const { f, loop, sent, task } = await setup(t, { send: async () => {
+    if (fail) { fail = false; throw new RelaycastCallError(503, "unavailable", true); }
+  } });
+  const id = await task();
+  await loop.sweep();
+  // A direct reassignment that leaves the activity clock alone, as a launch sync would.
+  await f.db.query("UPDATE relay_tasks SET owner_agent_name='worker-2', owner_relay_address='worker-2@desk' WHERE id=$1", [id]);
+  await loop.dispatch(Date.now() + 5_000);
+  assert.equal(sent.length, 0);
+});
+
+test("dispatch runs before background PR sync, so GitHub never holds back nudges", async t => {
+  const order: string[] = [];
+  const github = { token: async () => null, fetchImpl: (async () => {
+    order.push("github");
+    return new Response("{}", { status: 502 });
+  }) as typeof fetch };
+  const { loop, task } = await setup(t, { github, send: async () => { order.push("dm"); } });
+  await task();
+  await task({ pr_url: "https://github.com/acme/web/pull/9", pr_state: "open", ci_state: "pending" }, MINUTE);
+  await loop.sweep();
+  assert.equal(order[0], "dm");
+  assert.ok(order.includes("github"));
+});
+
+test("Shepherd-managed tasks are left to Shepherd: no stall marking, nudges or PR sync", async t => {
+  let reads = 0;
+  const github = { token: async () => null, fetchImpl: (async () => { reads += 1; return new Response("{}", { status: 502 }); }) as typeof fetch };
+  const { f, loop, sent, task, read } = await setup(t, { github });
+  const id = await task({ pr_url: "https://github.com/acme/web/pull/3", pr_state: "open", ci_state: "pending" });
+  await f.db.query(`INSERT INTO shepherd_tasks (task_id, repo_id, work_key, state, details) VALUES ($1,'acme/web','pr:3','active','{}'::jsonb)`, [id]);
+  await loop.sweep();
+  assert.equal(sent.length, 0);
+  assert.equal(reads, 0);
+  assert.notEqual((await read(id)).reconcile_state, "stalled");
+});
+
+test("a newly launched worker on an old task gets a full quiet period before its first check-in", async t => {
+  const { f, loop, sent, task, ws } = await setup(t);
+  const id = await task({}, 3 * config.quietMs);
+  const spawn = randomUUID();
+  await f.db.query(`INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
+      request_hash, agent_name, cli, node_id, state, audit, created_at)
+    VALUES ($1,$2,$3,'a','ledger','actor','i','r','worker-1','codex','node','ready','[]'::jsonb,$4)`, [spawn, ws, f.owner.ownerUserId, f.clock()]);
+  await f.db.query("UPDATE relay_tasks SET spawn_id=$2, owner_spawn_id=$2 WHERE id=$1", [id, spawn]);
+  await loop.sweep();
+  assert.equal(sent.length, 0);
+  f.advance(config.quietMs + MINUTE);
+  await loop.sweep();
+  assert.equal(sent.length, 1);
+});
+
+test("a full inbox defers the escalation card without spending its attempts; it is filed once there is room", async t => {
+  const { f, loop, task, cards } = await setup(t);
+  const none = { owner_kind: null, owner_agent_name: null, owner_agent_id: null, owner_relay_address: null };
+  for (let i = 0; i < 21; i++) await task(none);
+  for (let i = 0; i < 3; i++) await loop.sweep();
+  assert.equal((await cards()).length, 20);
+  const [waiting] = (await f.db.query<{ attempts: number; outcome: string | null }>(
+    "SELECT attempts, outcome FROM relay_task_loop_actions WHERE sent_at IS NULL")).rows;
+  assert.deepEqual(waiting, { attempts: 0, outcome: null });
+  for (let i = 0; i < 6; i++) await loop.sweep();
+  assert.equal((await f.db.query<{ attempts: number }>("SELECT attempts FROM relay_task_loop_actions WHERE sent_at IS NULL")).rows[0]!.attempts, 0);
+  const [first] = await cards();
+  await answerQuestion(f.db, f.owner, first!.id, { choice_ids: ["no"] }, "test", f.clock);
+  await loop.sweep();
+  assert.equal((await cards()).length, 21);
+});
+
+test("when a stalled task recovers, its pending card is retired, and the next stall files a fresh card", async t => {
+  const { f, loop, task, touch, cards, card } = await setup(t);
+  const id = await task({ owner_kind: null, owner_agent_name: null, owner_agent_id: null, owner_relay_address: null });
+  await loop.sweep();
+  const [old] = await cards();
+  assert.equal((await card(old!.id)).cancelled_at, null);
+  f.advance(MINUTE);
+  await touch(id);
+  await loop.sweep();
+  assert.notEqual((await card(old!.id)).cancelled_at, null, "the recovered task's card leaves the owner's inbox");
+  f.advance(config.quietMs + MINUTE);
+  await loop.sweep();
+  const all = await cards();
+  assert.equal(all.length, 2);
+  assert.equal((await card(all[1]!.id)).cancelled_at, null);
 });

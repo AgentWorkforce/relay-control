@@ -156,10 +156,13 @@ phase fails alone. Defaults, with their environment overrides:
 - **Watched tasks.** Agent-owned `todo` or `in_progress` tasks, and unowned
   `in_progress` tasks, that are not archived and whose `reconcile_state` is not
   `blocked_on_decision` or `dropped`. Unowned `todo` tasks are backlog and a
-  person-owned task is that person's to pace; neither is watched.
-- **Stall.** Last activity is the latest of `last_update_at`, `created_at` and
-  activity the loop itself observed (a background pull request or CI change,
-  or a task-linked owner inbox outcome). After the quiet period the task is
+  person-owned task is that person's to pace; neither is watched. Shepherd
+  tasks are never touched (no stall marking, nudges or PR sync): Shepherd
+  keeps its own watch and binds a PR's head, CI and check time together.
+- **Stall.** Last activity is the latest of `last_update_at`, `created_at`,
+  the reservation of the task's current launch (a newly launched worker gets a
+  full quiet period) and activity the loop itself observed (a background pull
+  request or CI change, or a task-linked owner inbox outcome). After the quiet period the task is
   marked `reconcile_state: "stalled"` (a new `revision`; `last_update_at` is
   unchanged) and a stall epoch starts. Any later activity ends the epoch:
   the loop clears `stalled` (only if it is still `stalled`) and resets its
@@ -177,7 +180,12 @@ phase fails alone. Defaults, with their environment overrides:
   the task's orchestrator, if any. The card is one plain question answered with
   a swipe, `Reassign the stalled task "…"?`, with Yes/No choices and a one-line
   `Why:` (last activity and the reason); the task's originating session is its
-  display-only `source`. Escalations never go to `#owner-decisions`.
+  display-only `source`. Escalations never go to `#owner-decisions`. When the
+  task recovers, the loop cancels its still-pending card as its filer, so the
+  next stall files a fresh card instead of deduplicating onto a stale one. All
+  loop cards share one requester, so the inbox's 20 pending cards per requester
+  caps them per owner; a card refused for a full inbox waits, without spending
+  attempts, until there is room.
 - **Outbox consumer.** The loop reads `human_inbox_events` gap-free (the task
   event feed's `(xact_id, seq)` horizon) from its own cursor in
   `relay_task_outbox_cursors`, applying each event in the transaction that
@@ -194,7 +202,9 @@ phase fails alone. Defaults, with their environment overrides:
 - **Idempotency.** Every DM or card is first a `relay_task_loop_actions` row
   whose id is its Relaycast or Owner Inbox idempotency key, so retries, lost
   responses and replicas send one. An action is rechecked right before it is
-  sent and dropped when its task finished or its epoch ended. Transient
+  sent and dropped when its task finished, moved, changed owner or its epoch
+  ended. Dispatch runs before the optional pull request sync and each has its
+  own budget, so a slow GitHub never holds back nudges, cards or notices. Transient
   failures retry up to five times; settled actions are pruned after 30 days.
   A nudge, notice or card grants nothing.
 
