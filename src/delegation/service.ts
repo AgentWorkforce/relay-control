@@ -1,3 +1,4 @@
+import { currentDesktopOwner } from "../messaging/desktop-owner-policy.js";
 import { approvalFromProof } from "./private-evidence.js";
 import { delegatedDeployEnvironment, operationalReceipt, type OperationalApproval } from "./operational.js";
 import { createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto";
@@ -435,7 +436,7 @@ export async function resolveBinding(executor: SqlExecutor, workspaceId: string,
 /** Every binding row resolveBinding weighs (at most 3), for its uniqueness rule. */
 async function bindingRows(executor: SqlExecutor, workspaceId: string, relaycastWorkspaceId: string,
   agentId: string, includePerson: boolean): Promise<BindingRow[]> {
-  return (await executor.query<BindingRow>(
+  const rows = (await executor.query<BindingRow>(
     `SELECT 'desktop'::text AS source, user_id::text, agent_remote_id AS agent_id, agent_name, address, true AS verified
        FROM desktop_relay_identities
       WHERE workspace_id = $1 AND relaycast_workspace_id = $2 AND agent_remote_id = $3
@@ -459,6 +460,14 @@ async function bindingRows(executor: SqlExecutor, workspaceId: string, relaycast
      LIMIT 3`,
     [workspaceId, relaycastWorkspaceId, agentId, includePerson],
   )).rows;
+  const row = rows[0];
+  // Keep the row in the ambiguity check. An invalid receipt must not let a
+  // claim or spawn silently become the only remaining authority.
+  if (rows.length === 1 && row?.source === "desktop" && !await currentDesktopOwner({
+    workspaceId, relayWorkspaceId: relaycastWorkspaceId, userId: row.user_id, agentId: row.agent_id,
+    name: row.agent_name, address: row.address ?? "",
+  })) return [{ ...row, verified: false }];
+  return rows;
 }
 
 function bindingFrom(rows: BindingRow[]): AgentBinding | null {

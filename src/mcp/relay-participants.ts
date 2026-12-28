@@ -729,7 +729,7 @@ function createRelayService(context: McpContext) {
   /** Re-checks a stored identity with Relaycast; failures become tool errors. */
   async function verifiedDesktop(row: DesktopIdentityRow): Promise<DesktopActor> {
     try {
-      return { ...await verifyDesktopIdentity({ keyring, client, ...(gate ? { gate } : {}), relaycastApiKey: key,
+      return { ...await verifyDesktopIdentity({ workspaceId, keyring, client, ...(gate ? { gate } : {}), relaycastApiKey: key,
         userId, relaycastWorkspaceId: relayWorkspaceId, row }),
         desktop: true as const };
     } catch (error) {

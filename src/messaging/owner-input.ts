@@ -1,3 +1,4 @@
+import { currentDesktopOwner } from "./desktop-owner-policy.js";
 import { createHash } from "node:crypto";
 import { decryptSecret, type EncryptionKeyring } from "../crypto.js";
 import type { Database } from "../database.js";
@@ -63,6 +64,11 @@ export async function attestOwnerInput(deps: OwnerInputDeps, workspace: Delegati
   if (live.id !== binding.recipient_agent_id || !registeredStatus(live.status) ||
       live.metadata?.source !== "relay-desktop" || live.metadata?.owner_hash !== ownerHash ||
       (live.workspaceId && live.workspaceId !== workspace.relaycastWorkspaceId)) return refuse("recipient_identity");
+  if (!await currentDesktopOwner({
+    workspaceId: workspace.id, relayWorkspaceId: workspace.relaycastWorkspaceId, userId: binding.owner_user_id,
+    agentId: live.id, name: live.name, address: live.address ?? "", sessionKind: original.native_session_kind,
+    sessionId: original.native_session_id,
+  })) return refuse("recipient_identity");
   at("delivery");
   const message = await deps.relaycast.pendingDeliveryForMessage(token, binding.message_id);
   if (!message || message.message_id !== binding.message_id || message.workspace_id !== workspace.relaycastWorkspaceId ||

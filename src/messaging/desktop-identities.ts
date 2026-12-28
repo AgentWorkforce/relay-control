@@ -13,7 +13,8 @@ import { nativeContextRefusalReason } from "../mcp/native-context-refusal.js";
 import {
   attestationKeyId, COPILOT_ATTESTATION_CAPABILITY, decodeBase64Url, postgresAttestationStore,
 } from "../mcp/copilot-attestation.js";
-import { OwnershipConflict, recoveryRequest, restoreDesktopOwner } from "./desktop-owner-recovery.js";
+import { currentDesktopOwner } from "./desktop-owner-policy.js";
+import { desktopRecoveryApprovals, requiresDesktopBinding, OwnershipConflict, recoveryRequest, restoreDesktopOwner } from "./desktop-owner-recovery.js";
 import { MessagingHttpError } from "./http.js";
 import { createRelaycastClient, RelaycastCallError, type RelaycastClient } from "./relaycast.js";
 import { workerTable, launchReceipts, currentSpawnedNodeClaim, verifySpawnedDesktopActor } from "./spawned-desktop-actors.js";
@@ -367,6 +368,15 @@ async function verify(
       skip(item, { reason: "unverified", check: unverified });
       continue;
     }
+    // Refuse the whole snapshot before replace. Dropping an unbound identity
+    // here would also drop the historical credential needed to repair it.
+    if (!await currentDesktopOwner({
+      workspaceId: access.workspace.id, relayWorkspaceId: access.workspace.relaycastWorkspaceId,
+      userId: access.principal.userId, agentId: auth.id, name: item.name, address: item.address,
+      sessionKind: native?.kind, sessionId: native?.id,
+    }).catch(() => { throw new SyncError(503, "upstream_unavailable", "Desktop verification unavailable."); })) {
+      throw new SyncError(409, "identity_conflict", "Desktop ownership could not be established.");
+    }
     if (auth.metadata.owner_hash !== owner) {
       skip(item, { reason: "not_owned", check: "owner_hash" });
       continue;
@@ -404,7 +414,7 @@ async function replace(
     if (hasWorker) await lockUser(tx, principal.userId);
     // Serialize syncs for one owner+source.
     await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`desktop-identities:${workspace.id}:${principal.userId}:${sourceId}`]);
-    if (hasWorker) {
+    if (hasWorker || requiresDesktopBinding(workspace.id)) {
       const live = access.token && principal.sessionId && principal.tokenFamilyId &&
         (await tx.query(`SELECT id FROM token_sessions
           WHERE id=$1 AND user_id=$2 AND organization_id=$3 AND workspace_id=$4
@@ -700,11 +710,13 @@ export async function handleDesktopIdentityRoutes(
     if (!parsed.success) throw new MessagingHttpError(400, "invalid_request", "Invalid owner recovery");
     const { workspace, principal, token } = access;
     const { sessionId, tokenFamilyId, userId } = principal;
-    if (!token || !sessionId || !tokenFamilyId || !request.headers.authorization?.startsWith("Bearer ") || deps.relaygatePublicUrl) {
+    if (!token || !sessionId || !tokenFamilyId || request.headers.authorization !== "Bearer " + token || deps.relaygatePublicUrl) {
       throw new MessagingHttpError(403, "forbidden", "An exchanged direct Desktop session is required");
     }
     const secret = deps.relaycastInternalSecret;
-    if (!secret) throw new MessagingHttpError(503, "upstream_unavailable", "Owner recovery is unavailable");
+    if (!requiresDesktopBinding(workspace.id) || !secret) {
+      throw new MessagingHttpError(503, "upstream_unavailable", "Owner recovery is unavailable");
+    }
     try {
       const result = await deps.database.transaction(async tx => {
         const live = await tx.query(`SELECT id FROM token_sessions
@@ -727,7 +739,7 @@ export async function handleDesktopIdentityRoutes(
             sessionKind: row.nativeSessionKind ?? null, sessionId: row.nativeSessionId ?? null,
             token: decryptSecret(row.tokenCiphertext, deps.keyring),
           },
-          origin: deps.relaycastUrl, secret, fetchImpl: deps.fetchImpl,
+          origin: deps.relaycastUrl, secret, fetchImpl: deps.fetchImpl, approvals: desktopRecoveryApprovals(),
         });
       });
       deps.json(response, 200, result, true);
@@ -737,6 +749,10 @@ export async function handleDesktopIdentityRoutes(
       throw new MessagingHttpError(503, "upstream_unavailable", "Owner recovery is unavailable");
     }
     return true;
+  }
+  if (requiresDesktopBinding(access.workspace.id) &&
+    (deps.relaygatePublicUrl || !access.token || request.headers.authorization !== "Bearer " + access.token)) {
+    throw new MessagingHttpError(403, "forbidden", "An exchanged direct Desktop session is required");
   }
   const parsed = syncBody.safeParse(body);
   if (!parsed.success) throw new MessagingHttpError(400, "invalid_request", "Invalid desktop identity sync");
@@ -1104,8 +1120,8 @@ export async function verifyDesktopIdentity(input: {
   requireClaudeBinding?: boolean;
   /** Only the internal native Codex DM selector may authenticate this role. */
   allowCodexSender?: boolean;
-  /** Self-host workspace id, logged with a rejected gate identity when known. */
-  workspaceId?: string;
+  /** Product scope for the authenticated owner receipt. */
+  workspaceId: string;
   /** Logs each rejected gate identity ("desktop identity skipped"); never given the token. */
   log?: DesktopIdentityLog;
 }): Promise<LinkedDesktopIdentity> {
@@ -1119,6 +1135,9 @@ export async function verifyDesktopIdentity(input: {
     token = decryptSecret(row.tokenCiphertext, input.keyring);
   } catch {
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "unavailable");
+  }
+  if (input.gate && requiresDesktopBinding(input.workspaceId)) {
+    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.unverified, "invalid");
   }
   if (input.gate) {
     const reject = (message: string, cause: SkipCause): never => {
@@ -1178,7 +1197,12 @@ export async function verifyDesktopIdentity(input: {
     if (refused(error)) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.unverified, "unavailable");
   }
-  if (agent.id !== row.agentRemoteId || agent.name !== row.agentName || agent.address !== row.address ||
+  const bound = await currentDesktopOwner({
+    workspaceId: input.workspaceId, relayWorkspaceId: input.relaycastWorkspaceId, userId: input.userId,
+    agentId: row.agentRemoteId, name: row.agentName, address: row.address,
+    sessionKind: row.nativeSessionKind, sessionId: row.nativeSessionId,
+  }).catch(() => { throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.unverified, "unavailable"); });
+  if (!bound || agent.id !== row.agentRemoteId || agent.name !== row.agentName || agent.address !== row.address ||
       agent.metadata.source !== DESKTOP_SOURCE || agent.metadata.owner_hash !== ownerHash(input.userId)) {
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "invalid", "identity_changed", { id: row.agentRemoteId, name: row.agentName });
   }

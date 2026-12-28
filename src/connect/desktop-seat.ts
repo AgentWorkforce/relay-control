@@ -40,7 +40,7 @@ export async function verifyDesktopSeatOwner(store: ControlPlaneStore, deps: Mes
   const gate = deps.relaygatePublicUrl
     ? createRelaycastClient({ internalOrigin: deps.relaygatePublicUrl, fetchImpl: deps.fetchImpl }) : undefined;
   try {
-    await verifyDesktopIdentity({ keyring: deps.keyring, client, ...(gate ? { gate } : {}),
+    await verifyDesktopIdentity({ workspaceId: workspace.id, keyring: deps.keyring, client, ...(gate ? { gate } : {}),
       relaycastApiKey: workspace.relaycastApiKey, userId: input.userId,
       relaycastWorkspaceId: workspace.relaycastWorkspaceId, row });
     return { noticeSenderId: await connectSenderId(client, workspace.relaycastApiKey, workspace.id,

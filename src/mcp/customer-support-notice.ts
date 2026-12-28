@@ -32,7 +32,7 @@ export async function customerSupportDesktop(context: McpContext): Promise<strin
   if (!sessionId) return null;
   const row = await findDesktopIdentityBySession(database, context.workspace.id, common.userId,
     createHash("sha256").update(sessionId).digest("hex"));
-  return row ? (await verifyDesktopIdentity({ ...common, row })).address : null;
+  return row ? (await verifyDesktopIdentity({ ...common, workspaceId: context.workspace.id, row })).address : null;
 }
 
 export async function deliverCustomerSupportNotice(store: ControlPlaneStore, deps: MessagingDeps, raw: unknown) {
@@ -48,7 +48,7 @@ export async function deliverCustomerSupportNotice(store: ControlPlaneStore, dep
   const gate = deps.relaygatePublicUrl
     ? createRelaycastClient({ internalOrigin: deps.relaygatePublicUrl, fetchImpl: deps.fetchImpl })
     : undefined;
-  const desktop = await verifyDesktopIdentity({ keyring: deps.keyring, client, ...(gate ? { gate } : {}),
+  const desktop = await verifyDesktopIdentity({ workspaceId: workspace.id, keyring: deps.keyring, client, ...(gate ? { gate } : {}),
     relaycastApiKey: workspace.relaycastApiKey, userId: notice.userId, relaycastWorkspaceId: workspace.relaycastWorkspaceId, row });
   const id = createHash("sha256").update(JSON.stringify(["support-reply-notice-v1", notice.conversationId, notice.revision,
     notice.replyId, notice.desktopAddress])).digest("hex").slice(0, 40);
