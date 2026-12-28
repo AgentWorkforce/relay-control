@@ -687,6 +687,33 @@ test("unjoined workspace agent answers and replay stay stable across creator dep
   }
 });
 
+test("a deduplicated workspace-agent retry stays with its original recipient across departure and rejoin", async t => {
+  const env = await setup(t, { approvalsPageEnabled: true });
+  const creator = await env.addMember("creator@example.test", "admin");
+  const actor = await env.mintAgent("dedupe-bot", {}, env.workspaceId, await env.deviceToken(creator, env.workspaceId));
+  const input = { question: "Which branch?", severity: "urgent",
+    task: { task_id: "7d3f0f0e-6a53-4c0e-9d5c-0a6f3a1f7b11", dedupe_key: "departed-recipient" } };
+  const ask = async (idempotency_key: string, change: Record<string, unknown> = {}) =>
+    (await env.call(actor.accessToken, "ask_owner_question", { ...input, idempotency_key, ...change })).body.result;
+  const count = async () => (await env.database.query("SELECT id FROM human_inbox_questions")).rows.length;
+  const first = (await ask("holder")).structuredContent;
+  const hit = (await ask("branch")).structuredContent;
+  assert.equal(hit.request_id, first.request_id);
+  assert.equal(hit.deduplicated, true);
+  await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.organizationId, creator]);
+  const blocked = await ask("branch");
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /recipient_unavailable/);
+  assert.equal(await count(), 1);
+  await env.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'admin')",
+    [env.organizationId, creator]);
+  assert.deepEqual((await ask("branch")).structuredContent, hit);
+  const conflict = await ask("branch", { question: "Which tag?" });
+  assert.equal(conflict.isError, true);
+  assert.match(conflict.content[0].text, /idempotency_conflict/);
+  assert.equal(await count(), 1);
+});
+
 test("withholds an answered workspace-agent question after its recipient leaves", async t => {
   const env = await setup(t, { approvalsPageEnabled: true });
   const creator = await env.addMember("creator@example.test", "admin");

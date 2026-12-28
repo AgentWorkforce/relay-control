@@ -417,3 +417,9 @@ receipts. The disposable PostgreSQL 15 harness adds 60 catalogue objects:
 two tables, 27 columns, 18 constraints, seven indexes, five invalidation
 triggers and one function. All 4,166 prior definitions and 166 migration
 hashes are unchanged. The new tables start empty and grant no sender authority.
+
+0172 adds human_inbox_dedupe_replays for caller-scoped replay after a dedupe
+hit. Regenerated on the disposable PostgreSQL 15 harness after 0174-0176, it
+adds 16 catalogue objects (one table, eight columns, six constraints and one
+index). All 4,251 prior definitions and 167 migration hashes are unchanged.
+The migration is additive; the new table starts empty.
