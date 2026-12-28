@@ -30,6 +30,7 @@ test("the committed bundle is pinned: a section change needs a new sha, version 
     if (section.text !== null) assert.equal(rulesTextProblem(section.text), null, `${section.id} fails the secret and size lint`);
   }
   for (const audience of AGENT_RULES_AUDIENCES) {
+    assert.match(composeAgentRules(bundle, audience, null).text, /operational_approval/);
     assert.ok(bundle.sections.some(section => section.audiences.includes(audience)), `${audience} has no sections`);
   }
 });

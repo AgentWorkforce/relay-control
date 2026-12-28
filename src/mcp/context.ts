@@ -73,6 +73,8 @@ export type McpContext = {
   listingTools?: boolean;
   /** Present only after the MCP-only OAuth resolver admits its exact resource. */
   oauth?: McpOAuthConnection;
+  /** Host-bound ordinary Claude Chat context. Grants no native sender authority. */
+  claudeChat?: import("./claude-chat.js").ClaudeChatContext;
   /**
    * Present only when a workspace agent identity token was admitted
    * (authMode "agent_identity"): the identity the Relay tools act as. The

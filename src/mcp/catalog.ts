@@ -1,3 +1,5 @@
+import { CONNECT_TOOLS } from "./connect-tool-names.js";
+import { CLAUDE_CHAT_IDENTITY_TOOLS } from "./claude-chat-protocol.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import type { ProviderStatus } from "../providers/registry.js";
@@ -78,7 +80,7 @@ const EVENT_TOOLS = ["get_event", "get_recent_events", "relay_events_status", "a
   "use_relay_identity", "list_relay_identities", "release_relay_identity"] as const;
 const INBOX_APP_TOOLS = ["relay_inbox", "relay_inbox_tab", "relay_inbox_refresh", "relay_inbox_conversation"] as const;
 const EVENTS_SETTINGS_TOOLS = ["settings.read", "settings.update"] as const;
-const CONNECT_TOOLS = ["create_connect", "join_connect", "recover_connect", "connect_send", "connect_inbox", "connect_status", "leave_connect", "remove_connect_guest", "extend_connect", "connect_opt_out", "end_connect"] as const;
+
 export const OWNER_INBOX_REVIEW_TOOLS = ["list_owner_requests", "get_owner_request", "approve_owner_request", "deny_owner_request", "answer_owner_question"] as const;
 export const CAPABILITY_DISCOVERY_TOOL = "describe_capabilities";
 /** A Claude Code on the web session approving its own device sign-in (Cloud #6898/#6902). */
@@ -148,7 +150,7 @@ function enabledRelayTools(tools: readonly string[]): readonly string[] {
 }
 
 /** The self-host shared-sessions plan, in registration order. */
-export function planToolGroups(options: { providerManagement?: boolean; amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; connect?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; sessionShares?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean;
+export function planToolGroups(options: { providerManagement?: boolean; amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; connect?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; sessionShares?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean; claudeChat?: boolean;
   /** An OAuth connection whose request named a valid Claude Code on the web session (X-Agent-Relay-Web-Session). */
   deviceApproval?: boolean; ownerInboxReview?: boolean } = {}): ToolPlanEntry[] {
   // A staff read grant (docs/staff-read-grants.md) reaches the shared-session
@@ -191,7 +193,7 @@ export function planToolGroups(options: { providerManagement?: boolean; amp?: bo
   if (options.deviceApproval) groups.push("device_approval");
   if (options.ownerInboxReview) groups.push("owner_inbox_review");
   groups.push("capability_discovery");
-  return groups.map(group => ({ group, tools: group === "relay_messaging" ? enabledRelayTools(TOOL_GROUPS[group].tools) : TOOL_GROUPS[group].tools }));
+  return groups.map(group => ({ group, tools: group === "relay_messaging" ? enabledRelayTools(options.claudeChat ? [...TOOL_GROUPS[group].tools, ...CLAUDE_CHAT_IDENTITY_TOOLS] : TOOL_GROUPS[group].tools) : TOOL_GROUPS[group].tools }));
 }
 
 export type ToolPlanRegistrars = { [G in ToolGroupId]?: (entry: ToolPlanEntry) => void };
@@ -284,6 +286,8 @@ export function describeCapabilities(input: {
   agentRules?: boolean;
   /** An OAuth connection classified as Slashy (context.slashy). */
   slashy?: boolean;
+  /** Verified ordinary Claude Chat OAuth connector, without native authority. */
+  claudeChat?: boolean;
   /** The request named a valid Claude Code on the web session (context.webSessionId). */
   webSession?: boolean;
   /** Whether this connection was given the session access tools (see planToolGroups). */
@@ -303,7 +307,7 @@ export function describeCapabilities(input: {
   const planned = new Map(planToolGroups({ providerManagement: input.providerManagement, amp: input.amp, factory: input.factory, replicas: input.replicas, webhookInbox: input.webhookInbox, launch: input.launch, connect: input.connect,
     capyPermits: input.capyPermits && input.authMode === "oauth", grokRoutines: input.grokRoutines, grokEvents: input.grokEvents, agentRules: input.agentRules, sessionAccess: input.sessionAccess, sessionShares: input.sessionShares,
     staffReadGrant: input.authMode === "staff_read_grant", agentIdentity: input.authMode === "agent_identity",
-    slashy: input.slashy && input.authMode === "oauth",
+    slashy: input.slashy && input.authMode === "oauth", claudeChat: input.claudeChat && input.authMode === "oauth",
     deviceApproval: input.authMode === "oauth" && Boolean(input.webSession),
     ownerInboxReview: input.authMode === "oauth" && input.ownerInboxReview })
     .map(item => [item.group, item]));

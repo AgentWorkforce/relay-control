@@ -121,6 +121,12 @@ test("a suppressed undated edit survives " + (move ? "a move to " + move : "late
     FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id=d.event_id
     WHERE d.subscription_id=$1 AND e.payload#>>'{detail,deliveryId}'='suppressed'`, [sub.id]);
   assert.deepEqual(marker.rows, [{status:"failed",disposition:"coalesced_pr_edit",attempts:0,send_started_at:null}]);
+  // Settle the original wake before crossing the two-minute recovery
+  // threshold. Only the explicitly replayed edit should arrive below.
+  if (!move) {
+    const first = await f.get(f.callbacks[0]!.eventId, "pool");
+    assert.equal(first.detail.deliveryId, "first");
+  }
   f.advance(121_000);
   if (move) {
     // Only after unenrollment can the same named chat change participants.
@@ -136,6 +142,10 @@ test("a suppressed undated edit survives " + (move ? "a move to " + move : "late
   assert.equal(replay.id, sub.id);
   await f.worker.deliver();
   assert.equal(f.callbacks.length, move ? 1 : 2);
+  if (!move) {
+    const replayed = await f.get(f.callbacks[1]!.eventId, "pool");
+    assert.equal(replayed.detail.deliveryId, "suppressed");
+  }
   assert.deepEqual(await f.post(edit("new")), [202, {queued: 1}]);
 });
 

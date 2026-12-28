@@ -110,6 +110,20 @@ test("a signed Claude call joins and sends as the verified desktop identity; the
   assert.equal(as.body.result.isError, true, "managed calls cannot choose another actor");
 });
 
+test("a signed native call selects its own profile when another source syncs the same chat", async (t) => {
+  const { env, parent, identity, call } = await claudeDesktop(t);
+  const other = env.world.addAgent("claude-alpha", { source: "relay-desktop", owner_hash: ownerHash(env.ownerId) });
+  const synced = await request(env.origin, identitiesPath(env.workspaceId), {
+    method: "PUT", token: parent.accessToken, body: {
+      source_id: "desktop-source-alpha", identities: [{ ...identity, name: other.name,
+        address: `${other.name}@cloud-${other.id}`, agent_id: other.id, token: other.token }],
+    },
+  });
+  assert.equal(synced.status, 200);
+  const joined = await rpc(env.origin, parent.accessToken, await call("join_relay", {}));
+  assert.equal(joined.body.result.structuredContent.address, identity.address);
+});
+
 test("a sync without attestation_key keeps the registered key; null removes it; a new key replaces it", async (t) => {
   const { env, parent, signer, sourceId, identity, call } = await claudeDesktop(t);
   const keys = async () => (await env.database.query<{ kid: string }>("SELECT kid FROM desktop_attestation_keys")).rows;

@@ -3,6 +3,7 @@ import * as humanInbox from "../human-inbox/questions.js";
 import { resolveInputSchema, resolveOwnerRequest, taskLineageSchema, withTaskView, type EscalationInput, type TaskLineage } from "../human-inbox/task-ledger.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
 import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
+import { claudeChatIdentityBudget } from "./claude-chat-policy.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
 import { resolveSpawnedDesktopActor, verifySpawnedDesktopActorInTransaction, type SpawnedActorProof } from "../messaging/spawned-desktop-actors.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -831,8 +832,8 @@ function createRelayService(context: McpContext) {
         `SELECT c.client_name, c.redirect_uris, ${usedRedirectUrisSql("$2::uuid", "c.client_id")} AS used
            FROM mcp_oauth_clients c WHERE c.client_id = $1`, [oauth.access.clientId, oauth.access.grantId])).rows[0];
       const kind = row ? admissionConnectorKind({ clientName: row.client_name, redirectUris: row.redirect_uris ?? [] }, row.used ?? []) : "mcp" as const;
-      // relaygate's policy has no Slashy client: it enrols as the generic MCP client it was before.
-      return kind === "slashy" ? "mcp" as const : kind;
+      // These presentation kinds have no separate relaygate policy: retain the generic MCP ceiling.
+      return kind === "slashy" || kind === "claude-chat" ? "mcp" as const : kind;
     })();
     return clientKind;
   }
@@ -1066,7 +1067,9 @@ function createRelayService(context: McpContext) {
     const remote = released && tokenUsable ? null : proof;
     if (((!remote || (released && options.leadership)) && !allowGone) || identityChanged) {
       const reason = released && !identityChanged ? "released" : "identity_changed";
-      throw new RelayRefusalError(reason === "released" && options.leadership ? leaderReleasedGuidance(false) : "The hosted participant is no longer available. Its relay identity changed.",
+      const guidance = context.claudeChat && oauth?.chatIdentity
+        ? ` To recover, explicitly release_relay_identity with name ${JSON.stringify(row.agentName)}, then call join_relay again. Releasing affects every chat sharing that name.` : "";
+      throw new RelayRefusalError(reason === "released" && options.leadership ? leaderReleasedGuidance(false) : "The hosted participant is no longer available. Its relay identity changed." + guidance,
         reason, { id: row.agentRemoteId, name: row.agentName });
     }
     let name = row.agentName;
@@ -1282,6 +1285,42 @@ function createRelayService(context: McpContext) {
   async function conversation(token: string, name: string, peer: string, via = client) {
     return (await via.listConversations(token))
       .find(item => item.participants.length === 2 && item.participants.includes(name) && item.participants.includes(peer));
+  }
+
+  // A writer may reply only in the exact incoming DM. The conversation
+  // endpoint proves the pair, getMessage the immutable sender and thread,
+  // and the conversation page proves membership of this specific message.
+  async function wakeParent(actor: Identity, peer: { name: string; remoteId: string }, parentId: string,
+    expected: { senderId: string; conversationId: string }) {
+    if (!oauth?.chatIdentity || oauth.chatIdentity.agent_remote_id !== expected.senderId ||
+        actor.desktop || actor.factory || actor.capy || actor.spawned || peer.remoteId === expected.senderId ||
+        !expected.conversationId || !/^[1-9]\d{0,19}$/.test(parentId)) return;
+    const via = clientFor(actor);
+    const [self, pair, parent, page] = await Promise.all([
+      via.authenticatedAgent(actor.token),
+      via.listConversations(actor.token, [{ id: expected.senderId, name: actor.name }, { id: peer.remoteId, name: peer.name }]),
+      via.getMessage(actor.token, parentId),
+      via.listMessages(actor.token, expected.conversationId, { limit: 1, before: String(BigInt(parentId) + 1n) }),
+    ]);
+    if (self.id !== expected.senderId || self.name !== actor.name || self.workspaceId !== relayWorkspaceId ||
+        self.status === "released" || self.metadata.chat_grant_id !== oauth.access.grantId || !ownsRemote(self) ||
+        pair.length !== 1 || pair[0]?.id !== expected.conversationId ||
+        parent?.id !== parentId || parent.agentId !== peer.remoteId || parent.threadId !== null ||
+        !page.messages.some(m => m.id === parentId && m.sender === peer.name)) return;
+    return pair[0];
+  }
+
+  async function verifyWakeReceipt(actor: Identity, expected: { senderId: string; conversationId: string },
+    id: string, parentId: string, text: string) {
+    const unavailable = () => new RelayToolError("Wake reply outcome unknown. Do not resend.");
+    if (!/^[1-9]\d{0,19}$/.test(id) || id === parentId) throw unavailable();
+    const via = clientFor(actor);
+    const [reply, page] = await Promise.all([
+      via.getMessage(actor.token, id),
+      via.listMessages(actor.token, expected.conversationId, { limit: 1, before: String(BigInt(id) + 1n) }),
+    ]);
+    if (reply?.id !== id || reply.agentId !== expected.senderId || reply.threadId !== parentId ||
+        !page.messages.some(m => m.id === id && m.sender === actor.name && m.text === text)) throw unavailable();
   }
 
   /**
@@ -1673,14 +1712,19 @@ function createRelayService(context: McpContext) {
       const row = await findDesktopIdentityByAddress(tx, workspaceId, userId, address);
       if (!row) {
         const at = address.lastIndexOf("@");
-        const named = at > 0 ? await findDesktopIdentityByName(tx, workspaceId, userId, address.slice(0, at)) : null;
-        throw new RelayToolError(named ? desktopAliasHint(named.address) : DESKTOP_NOT_SYNCED);
+        const named = at > 0
+          ? await findDesktopIdentityByName(tx, workspaceId, userId, relayWorkspaceId, address.slice(0, at)) : null;
+        // A direct Desktop address carries the immutable relay agent ID.
+        // A similarly named registration on this endpoint is not its alias.
+        const agentId = /-(\d+)$/.exec(address.slice(at + 1))?.[1];
+        throw new RelayToolError(named && (!agentId || agentId === named.agentRemoteId)
+          ? desktopAliasHint(named.address) : DESKTOP_NOT_SYNCED);
       }
       const identity = await verifiedDesktop(row);
       const current = await findDesktopIdentityBySession(tx, workspaceId, userId, linkedSession);
       const bind = async () => {
         try {
-          await bindDesktopSession(tx, { ...owned, identityId: row.id });
+          await bindDesktopSession(tx, { ...owned, identityId: row.id, expected: row });
         } catch (error) {
           if (error instanceof DesktopIdentityUnavailable) throw new RelayToolError(error.message);
           throw error;
@@ -2277,10 +2321,10 @@ function createRelayService(context: McpContext) {
 
   async function nameChat(sessionHash: string, name: string, now: Date,
     moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>,
-    wakeOnlyIds: readonly string[] = []) {
+    wakeOnlyIds: readonly string[] = [], description?: string) {
     if (!oauth || oauth.chatIdentity) throw new RelayToolError("This connection cannot name a chat.");
     const grant = oauth.access.grantId;
-    const objective = "Hosted ChatGPT inbox";
+    const objective = description ?? (context.claudeChat ? "Hosted Claude Chat inbox" : "Hosted ChatGPT inbox");
     let enrolled: GateEnrolment | undefined;
     const needsDefaultInbox = Symbol();
     let defaultInbox: Awaited<ReturnType<typeof chatInbox>> | undefined;
@@ -2294,10 +2338,17 @@ function createRelayService(context: McpContext) {
           if (gate && enrolled && freshAtGate(enrolled)) await gate.releaseOwnAgent(enrolled.token).catch(() => {});
           throw new RelayToolError("The workspace Relaycast binding changed. Retry the request.");
         }
-        const previous = (await tx.query<{ id: string; agent_name: string }>(`SELECT i.id, p.agent_name FROM mcp_chat_identities i
+        const previous = (await tx.query<{ id: string; agent_name: string; agent_remote_id: string }>(`SELECT i.id, p.agent_name, p.agent_remote_id FROM mcp_chat_identities i
           JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1 AND i.session_hash = $2`,
           [grant, sessionHash])).rows[0];
+        const priorName = previous?.agent_name;
+        const priorId = previous?.agent_remote_id;
+        if (context.claudeChat && previous && priorName !== name && priorId
+          && await hasActiveLaunches(tx, workspaceId, priorId)) {
+          throw new RelayToolError(`Relay identity ${JSON.stringify(priorName)} still owns active launches. Keep or select that identity and use get_relay_spawn_status and release_relay_agent before changing it.`);
+        }
         if (name === oauth.access.agentName) {
+          if (context.claudeChat && !defaultInbox) return needsDefaultInbox;
           if (previous) {
             if (!defaultInbox) return needsDefaultInbox;
             const current = await tx.query(`SELECT 1 FROM hosted_relay_participants
@@ -2307,7 +2358,14 @@ function createRelayService(context: McpContext) {
             if (!current.rows.length) throw new RelayToolError("The connection inbox changed. Retry the request.");
             await moveSubscriptions(tx, grant, previous.id, defaultInbox, now, true);
           }
-          await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, sessionHash]);
+          if (context.claudeChat) {
+            // This default-actor row is excluded from named identity resolution
+            // and authority checks by chat_grant_id. It only persists the choice.
+            await tx.query(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
+              VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (grant_id, session_hash) DO UPDATE SET
+              participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at`,
+            [randomUUID(), grant, sessionHash, defaultInbox!.id, now]);
+          } else await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, sessionHash]);
           return { name, previous: previous?.agent_name, own: false };
         }
         const rows = (await tx.query<{ id: string; agent_name: string; agent_remote_id: string; token_ciphertext: string; chat_ensured_at: Date | string | null }>(
@@ -2318,8 +2376,16 @@ function createRelayService(context: McpContext) {
           FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id AND p.chat_grant_id = i.grant_id
           WHERE i.grant_id = $1 AND i.session_hash <> $2 AND p.relaycast_workspace_id = $3`,
         [grant, sessionHash, relayWorkspaceId])).rows.map(row => row.agent_name).sort();
-        if (!names.includes(name) && names.length >= MAX_CHAT_NAMES) {
-          throw new RelayToolError(`This connection already has ${MAX_CHAT_NAMES} chat identities. Reuse one of them or free a name with release_relay_identity: ${names.join(", ")}.`);
+        const budget = context.claudeChat ? claudeChatIdentityBudget(name, names, MAX_CHAT_NAMES) : { automatic: false, limit: MAX_CHAT_NAMES, names };
+        if (!names.includes(name) && budget.names.length >= budget.limit) {
+          if (budget.automatic) {
+            throw new RelayToolError(`This connection already has ${budget.limit} automatic chat identities. `
+              + "Each automatic name belongs to its own chat. Review names with list_relay_identities. "
+              + "Only if the person explicitly asks, free an unused automatic name with release_relay_identity and retry. "
+              + `They can also select a custom name or the original shared inbox ${JSON.stringify(oauth.access.agentName)} with use_relay_identity.`);
+          }
+          const examples = context.claudeChat ? budget.names.slice(0, 10).join(", ") + (budget.names.length > 10 ? ", … (list_relay_identities shows all names)" : "") : names.join(", ");
+          throw new RelayToolError(`This connection already has ${budget.limit} chat identities${context.claudeChat ? " in this name category" : ""}. Reuse one of them or free a name with release_relay_identity: ${examples}.${context.claudeChat ? ` To use the original inbox without another slot, select ${JSON.stringify(oauth.access.agentName)} with use_relay_identity.` : ""}`);
         }
         let participantId = holder?.id;
         if (!participantId) {
@@ -2425,12 +2491,17 @@ function createRelayService(context: McpContext) {
       const task = rawTask === undefined ? undefined : taskLineageSchema.safeParse(rawTask);
       if (task && !task.success) throw new RelayToolError(`invalid_request: task: ${task.error.issues[0]?.message ?? "invalid lineage"}. Nothing was requested.`);
       const identity = await requesterIdentity(as, true);
+      const { ApprovalNotifyRefused, findStoredApprovalParticipants, resolveApprovalSubscribers } = await import("../delegation/approval-subscribers.js");
       try {
+        // The requester is always told of the decision. notify adds up to 10 of this owner's own participants.
+        const subscribers = parsed.data.notify?.length ? await resolveApprovalSubscribers(parsed.data.notify,
+          ref => findStoredApprovalParticipants(database, { workspaceId, ownerUserId: owner, ref }), identity.agentId) : [];
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
           requester: { agentId: identity.agentId, name: identity.name },
           verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined,
-          request: parsed.data, origin: context.origin, task: task?.data });
+          request: parsed.data, origin: context.origin, task: task?.data, subscribers });
       } catch (error) {
+        if (error instanceof ApprovalNotifyRefused) throw new RelayToolError(`invalid_request: ${error.message}. Nothing was requested.`);
         if (error instanceof InboxError && error.code === "dedupe_kind_conflict") throw new RelayToolError(DEDUPE_KIND_CONFLICT);
         if (error instanceof InboxError && error.code === "reserved_dedupe_key") throw new RelayToolError(RESERVED_DEDUPE_KEY);
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: Too many new requests; retry after one minute. Nothing was requested.`);
@@ -2450,11 +2521,12 @@ function createRelayService(context: McpContext) {
       const ownerUserId = approvalRequestOwner();
       const identity = await existingRequesterIdentity(as, executor, true);
       // One answer for a missing id, another identity's request, or no identity yet (no existence oracle).
-      const found = identity ? await approvalRequests.readApprovalRequest(database, { workspaceId, ownerUserId, requestId,
+      // The requester reads the full request; a subscriber named with notify reads the decision only.
+      const found = identity ? await approvalRequests.readApprovalRequestOrDecision(database, { workspaceId, ownerUserId, requestId,
         requesterAgentId: identity.agentId,
         verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined }) : null;
       if (!found) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
-      return withTaskView(database, { workspaceId, ownerUserId }, found);
+      return "actions" in found ? withTaskView(database, { workspaceId, ownerUserId }, found) : found;
     },
 
     /** The same caller-owned Relay identity and server-held token used for an approval request. */
@@ -2671,6 +2743,12 @@ function createRelayService(context: McpContext) {
     },
 
     async leave(as?: string) {
+      if (context.claudeChat) {
+        if (oauth?.chatIdentity || (as && as !== oauth?.access.agentName)) {
+          throw new RelayToolError("For a Claude Chat identity, select original_agent with use_relay_identity or explicitly remove the name with release_relay_identity. The connector's shared inbox is kept.");
+        }
+        return { joined: false, already_left: true, connector_agent_unchanged: true };
+      }
       if (oauth?.chatIdentity) throw new RelayToolError("Use use_relay_identity with the connection's name to release this chat's identity.");
       if (managed) {
         await managedActorOnly(as);
@@ -3023,7 +3101,10 @@ function createRelayService(context: McpContext) {
     async send(input: { to: string; text: string; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string;
       expected_sender_mode?: "verified_native";
       owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID(),
-      authorizeWake?: (tx: SqlExecutor, peerId: string) => Promise<void>) {
+      authorizeWake?: (tx: SqlExecutor, peerId: string) => Promise<void>,
+      verifyWakeReply?: { senderId: string; conversationId: string }) {
+      if (verifyWakeReply && (!authorizeWake || !input.as || !input.reply_to || input.owner_approval))
+        throw new RelayToolError("Wake reply requires an authorized DM.");
       if (input.expected_sender_mode === "verified_native") {
         // A Desktop header alone is a routing hint, not native authority.
         if (!managed || !desktopCall.nativeSession || !(desktopCall.provider || desktopCall.nativeSourceId)) {
@@ -3045,6 +3126,7 @@ function createRelayService(context: McpContext) {
         if (identity.spawned && input.owner_approval) throw new RelayToolError("A spawned Desktop identity cannot relay owner approvals.");
         const peer = early ?? await recipient(input.to, people, directory(identity));
         const findParent = async (actor: Identity) => {
+          if (verifyWakeReply) return wakeParent(actor, peer, input.reply_to!, verifyWakeReply);
           const found = await conversation(actor.token, actor.name, peer.name, clientFor(actor));
           const page = found ? await clientFor(actor).listMessages(actor.token, found.id,
             { limit: 1, before: String(BigInt(input.reply_to!) + 1n) }) : null;
@@ -3092,6 +3174,7 @@ function createRelayService(context: McpContext) {
           if (sent.conversationId !== conv!.id) {
             throw new RelayToolError("Reply outcome could not be verified. Do not retry with a new idempotency key.");
           }
+          if (verifyWakeReply) await verifyWakeReceipt(identity, verifyWakeReply, sent.message.id, input.reply_to, input.text);
           await recordRoutineReply(identity, input.reply_to, sent.message.id);
         } else {
           sent = await clientFor(identity).sendDirectMessage({ recipientId: peer.remoteId, token: identity.token, to: peer.name,

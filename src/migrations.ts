@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { CONTROL_READ_ONLY_TABLES, CONTROL_SEQUENCES, CONTROL_TABLES } from "./control-tables.js";
 import type { Database, SqlExecutor } from "./database.js";
+import { assertClaudeChatTriggerPrivileges } from "./messaging/claude-chat-trigger-privileges.js";
 
 const LEGACY_MIGRATION_LEDGER = "selfhost_schema_migrations";
 const MIGRATION_LEDGER = "control_schema_migrations";
@@ -32,7 +33,10 @@ export async function grantRuntimeDatabaseRole(
   runtimeRole: string,
 ): Promise<void> {
   const role = quoteIdentifier(runtimeRole);
-  await database.transaction(transaction => grantRuntimePrivileges(transaction, runtimeRole, role));
+  await database.transaction(async transaction => {
+    await grantRuntimePrivileges(transaction, runtimeRole, role);
+    await assertClaudeChatTriggerPrivileges(transaction);
+  });
 }
 
 /** Runs inside the migration transaction when deploying a restricted runtime.
@@ -189,6 +193,8 @@ export async function migrate(
     if (options.runtimeRole !== undefined) {
       await grantRuntimePrivileges(transaction, options.runtimeRole, quotedRuntimeRole!);
     }
+    // Refuse before COMMIT if any existing authority writer could fail in the new invoker triggers.
+    await assertClaudeChatTriggerPrivileges(transaction);
   });
 
   return applied;

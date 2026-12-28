@@ -17,7 +17,7 @@ import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
 import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
-import { createRelaycastClient } from "../src/messaging/relaycast.js";
+import { createRelaycastClient, type WakeConversations } from "../src/messaging/relaycast.js";
 import { waitingQuestion } from "./support/draft-request.js";
 import { listen } from "./support/harness.js";
 import {
@@ -121,7 +121,7 @@ test("watch evidence committed during a GitHub read fences stale terminal states
     // The scan predates task creation, so its observations commit without a revision bump.
     await f.database.transaction(async tx => saveBatch(tx, binding, f.clock(), {
       startedAt, prior: await checkpoint(tx, binding), scan: { errors: [], wrapped: true, next: {}, items: [{
-        key: "pull:4", number: 4, branch, head: state === "closed" ? head : "b".repeat(40), base: "c".repeat(40),
+        key: "pull:4", number: 4, mergeHold: false, branch, head: state === "closed" ? head : "b".repeat(40), base: "c".repeat(40),
         ci: "failing", failedChecks: [], requested: [], unresolved: 0, stale: false, ready: false, errors: [],
       }] },
     }));
@@ -163,8 +163,18 @@ test("a configured observation chat uses only its pinned installation token, inc
       number:4, state:"closed", merged:true, draft:false, head:{sha:finalHead,ref:branch},
       base:{repo:{id:12,full_name:"example/repo"}},
     });
+    if (path === "/graphql") {
+      const variables = JSON.parse(String(init?.body)).variables;
+      assert.deepEqual(variables, {id:"R_12",n0:4});
+      const empty = {nodes:[],totalCount:0,pageInfo:{hasNextPage:false}};
+      return Response.json({data:{node:{id:"R_12",nameWithOwner:"example/repo",p0:{
+        number:4,state:"MERGED",headRefOid:finalHead,mergeCommit:{oid:"d".repeat(40)},isDraft:false,
+        reviewDecision:null,labels:empty,reviewThreads:empty,
+        commits:{nodes:[{commit:{oid:finalHead,statusCheckRollup:null}}]},
+      }}}});
+    }
     assert.equal(path, "/repositories/12");
-    return Response.json({ id: 12, full_name: "example/repo" });
+    return Response.json({ id: 12, node_id:"R_12", full_name: "example/repo" });
   }, { appId: "24", installationId: "42", allowlist, optionalReads: [],
     privateKey: generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey });
   await f.name("lead", "gpt-repo-example");
@@ -180,6 +190,14 @@ test("a configured observation chat uses only its pinned installation token, inc
   assert.deepEqual(calls, []);
   assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.id, 12);
   assert.deepEqual(calls, ["/app/installations/42/access_tokens", "/installation/repositories", "/repositories/12"]);
+
+  const args = {action:"pull_evidence",numbers:[4]};
+  assert.equal((await f.rpc("tools/call",{name:request.name,arguments:args},"other")).isError,true);
+  assert.equal(calls.length,3);
+  const observed = await f.tool(request.name,args,"lead");
+  assert.equal(observed.evidence[0].head, finalHead);
+  assert.deepEqual(observed.evidence[0].gaps, ["checks"]);
+  assert.equal(calls.filter(c=>c==="/graphql").length,1);
 
   // A final push and immediate merge leave the open-only watcher behind.
   const head = "b".repeat(40);
@@ -214,7 +232,7 @@ test("shepherd access requires an operator-pinned chat even when two chats have 
   const status=await f.tool("shepherd_status",{},"control");
   assert.equal(status.repo,row.repo);
   assert.equal(status.mode,"observe");
-  assert.deepEqual(status.ledger,{open:0,blocked:0,withoutVisibleAssignee:0,checkpointsDue:0});
+  assert.deepEqual(status.ledger,{open:0,blocked:0,withoutVisibleAssignee:0,checkpointsDue:0,sending:0,uncertain:0});
   assert.equal(status.github.coverage,"disabled");
   const input={action:"create",workKey:"test-1",source:"test",title:"Verify persistence",doneWhen:"Read by id",nextStep:"Get"};
   const created=await f.tool("shepherd_ledger",input,"control");
@@ -452,6 +470,29 @@ test("the shared capability report directs ChatGPT to the enabled Events endpoin
   assert.equal(events?.other_endpoint, chatEventsEndpoint);
   assert.equal(events?.how_to_enable, "Connect from ChatGPT to the Events endpoint with relay:events.");
   assert.ok(events?.tools.includes("release_relay_identity"));
+});
+
+test("hosted inbox keeps envelope IDs while pinned wake evidence uses only unambiguous IDs", async () => {
+  const cases = [
+    ["nested", undefined, "nested"], [undefined, "legacy", "legacy"], ["same", "same", "same"],
+    ["one", "other", null], [undefined, undefined, null], ["", "legacy", null],
+    [" ", undefined, null], ["bad\u0000id", undefined, null], [123, "legacy", null],
+  ] as const;
+  const data = cases.map(([nested, envelope], index) => ({
+    id: "delivery-" + index, seq: index + 1, conversation_id: envelope, reason: "dm", channel_id: "channel",
+    message: { id: "message-" + index, conversation_id: nested, channel_id: "channel", text: "hello" },
+  }));
+  const relay = createRelaycastClient({ internalOrigin: "https://fixture.invalid", fetchImpl: async () =>
+    Response.json({ ok: true, data }) });
+  for (const cursor of [undefined, 0]) {
+    const ordinary = await relay.readHostedInbox("fixture", undefined, cursor);
+    const wake: WakeConversations = new WeakMap();
+    const inbox = await relay.readHostedInbox("fixture", undefined, cursor, wake);
+    assert.deepEqual(inbox, ordinary);
+    assert.deepEqual(inbox.map(row => row.conversation_id), cases.map(([, envelope]) => envelope ?? null));
+    assert.ok(!JSON.stringify(inbox).includes("nested"));
+    assert.deepEqual(inbox.map(row => wake.get(row)), cases.map(([, , expected]) => expected));
+  }
 });
 
 test("cursor inbox reads reject an invalid sequence rather than silently reread the page", async () => {
@@ -1285,4 +1326,54 @@ test("workflow_run pinned Work shepherd redeems its callback as observation only
   } }, "work");
   assert.ok(reply.error?.code === -32003 || reply.result?.isError === true, "workflow callback never grants automatic reply authority");
   assert.equal(f.world.messages.size, before, "the refused automatic reply sends no message");
+});
+
+test("only the assigned branch chat can bind a snapshot to its live review head and selected base", async t => {
+  const calls: string[] = [];
+  const head = "a".repeat(40), snapshot = "b".repeat(40), tree = "c".repeat(40), base = "d".repeat(40);
+  const repo = { id: 12, node_id: "R_12", full_name: "example/repo" };
+  const allowlist: { workspaceId: string; repoId: string; repo: string }[] = [];
+  const f = await fixture(t, undefined, async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path === "/app/installations/42/access_tokens") {
+      const body = JSON.parse(String(init?.body));
+      assert.deepEqual(body.repository_ids, [12]);
+      assert.equal(body.permissions.actions, "read");
+      return Response.json({ permissions: body.permissions, token: "test-installation-credential",
+        expires_at: new Date(Date.now() + 1800000).toISOString() }, { status: 201 });
+    }
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-installation-credential");
+    if (path === "/installation/repositories") return Response.json({ total_count: 1, repositories: [{ id: 12 }] });
+    if (path === "/repositories/12") return Response.json(repo);
+    if (path === "/repositories/12/actions/runs/123") return Response.json({
+      id: 123, head_sha: snapshot, head_commit: { id: snapshot, tree_id: tree, message: "CI snapshot (flows/ci.flow.ts)" },
+      head_branch: "ci/" + snapshot.slice(0,12), repository: repo, head_repository: repo, event: "workflow_dispatch",
+      name: "Desktop CI", path: ".github/workflows/desktop-ci.yml", workflow_id: 401,
+      run_attempt: 1, status: "queued", conclusion: null,
+    });
+    assert.equal(path, "/graphql");
+    const prefix = "refs/heads/";
+    assert.deepEqual(JSON.parse(String(init?.body)).variables, {id:repo.node_id, branch:prefix+"review/app", base:prefix+"main", snapshot});
+    return Response.json({data:{node:{
+      id:repo.node_id, nameWithOwner:repo.full_name,
+      base:{prefix, name:"main", target:{oid:base}},
+      source:{prefix, name:"review/app", target:{oid:head,tree:{oid:tree}},
+        compare:{aheadBy:2,behindBy:1,headTarget:{oid:base},baseTarget:{oid:head}}},
+      snapshot:{oid:snapshot,tree:{oid:tree},parents:{totalCount:1,nodes:[{oid:head}]}},
+    }}});
+  }, {appId:"24", installationId:"42", allowlist, optionalReads:["actions"],
+    privateKey:generateKeyPairSync("rsa", {modulusLength:2048}).privateKey});
+  await f.name("lead", "gpt-repo-example");
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  const pin = {workspaceId:f.owner.workspaceId, repo:repo.full_name, repoId:"12"};
+  allowlist.push(pin);
+  f.shepherds.push(...parseShepherds(JSON.stringify([{...enrollment,...pin,workflow:"branches"}])));
+  const request = {name:"shepherd_github", arguments:{action:"review_snapshot",number:123,sha:head,branch:"review/app",baseBranch:"main"}};
+  assert.equal((await f.rpc("tools/call", request, "other")).isError, true);
+  assert.deepEqual(calls, []);
+  const {evidence} = await f.tool(request.name, request.arguments, "lead");
+  assert.equal(evidence.commitsBehind, 2);
+  assert.equal(evidence.status, "queued");
+  assert.equal(evidence.snapshot, snapshot);
 });

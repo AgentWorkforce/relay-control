@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import runpy
 import signal
 from pathlib import Path
@@ -82,8 +83,39 @@ class ReviewTest(unittest.TestCase):
             with self.assertRaisesRegex(review.Refused, "adapter_mismatch"):
                 review.parity(self.repo, self.save(), self.repo)
 
+    def test_runtime_policy_reads_exact_commit_and_matches_lock(self):
+        def manifests(engine, locked):
+            (self.repo / "package.json").write_text(json.dumps({"engines": {"node": engine}}))
+            (self.repo / "package-lock.json").write_text(json.dumps({"packages": {"": {"engines": {"node": locked}}}}))
+            return self.save()
+
+        old = manifests(">=22", ">=22")
+        new = manifests(">=24.5.0", ">=24.5.0")
+        with self.assertRaisesRegex(review.Refused, "node_engine_lock_mismatch"):
+            review.control_engine(self.repo, manifests(">=24.5.0", ">=22"))
+        for engine in (">=24", ">=22 || >=24.5.0", None, [">=22"]):
+            with self.assertRaisesRegex(review.Refused, "unsupported_node_engine"):
+                review.control_engine(self.repo, manifests(engine, engine))
+        self.assertEqual(review.control_engine(self.repo, old), ">=22")
+        self.assertEqual(review.control_engine(self.repo, new), ">=24.5.0")
+
+    def test_native_and_container_runtime_guards_agree(self):
+        with self.assertRaisesRegex(review.Refused, "invalid_lane_engine"):
+            review.command("test", IMAGE, 1, "cloud", ">=24.5.0")
+        for lane, engine in [("control", ">=22"), ("cloud", ">=22"), ("control", ">=24.5.0")]:
+            command = review.command("test", IMAGE, 1, lane, engine)
+            pattern = review.NODE_PATTERNS[engine]
+            self.assertIn("REVIEW_NODE_PATTERN=" + pattern, command)
+            guard = command[-4].split("runtime=$(node --version)", 1)[1].split("mkdir /work/", 1)[0]
+            for runtime in ["v22.23.2", "v24.4.99", "v24.5.0", "v24.20.0", "v24.5.0-rc.1", "v25.0.0", ""]:
+                allowed = runtime in (["v22.23.2"] if engine == ">=22" else ["v24.5.0", "v24.20.0"])
+                self.assertEqual(bool(re.fullmatch(pattern, runtime)), allowed)
+                result = subprocess.run(["bash", "-euc", guard],
+                                        env={"runtime": runtime, "REVIEW_NODE_PATTERN": pattern})
+                self.assertEqual(result.returncode == 0, allowed, (lane, engine, runtime))
+
     def test_container_boundary(self):
-        cmd = review.command("test", IMAGE, 3, "control")
+        cmd = review.command("test", IMAGE, 3, "control", ">=22")
         for required in ["--network=none", "--read-only", "--pull=never", "--user=1000:1000",
                          "--cpus=3", "--cap-drop=ALL", "--security-opt=no-new-privileges"]:
             self.assertIn(required, cmd)
@@ -91,16 +123,16 @@ class ReviewTest(unittest.TestCase):
         self.assertFalse({"AWS_PROFILE", "PGHOST", "GITHUB_TOKEN", "NODE_OPTIONS", "HOME", "DOCKER_HOST"} & review.ENV.keys())
         for image, jobs in [("latest", 1), (IMAGE, 0), (IMAGE, 9)]:
             with self.assertRaises(review.Refused):
-                review.command("test", image, jobs, "control")
+                review.command("test", image, jobs, "control", ">=22")
 
     def test_both_synthetic_checks_are_mandatory(self):
-        shell = review.command("test", IMAGE, 3, "control")[-4]
+        shell = review.command("test", IMAGE, 3, "control", ">=22")[-4]
         for suite in ("response-policy-synthetic", "core-observation-enrollment"):
             self.assertTrue((ROOT / "test" / (suite + ".test.mjs")).is_file())
             self.assertIn("node --test --test-concurrency=1 test/" + suite + ".test.mjs", shell.splitlines())
 
     def test_control_does_not_delegate_checks_to_package_scripts(self):
-        shell = review.command("test", IMAGE, 3, "control")[-4]
+        shell = review.command("test", IMAGE, 3, "control", ">=22")[-4]
         control = shell.split("[[ $lane = control", 1)[1]
         self.assertIn("./node_modules/.bin/tsc -p tsconfig.json --noEmit", control.splitlines())
         self.assertIn("POSTGRES_ADMIN_URL=postgres://postgres@127.0.0.1:5432/postgres "
@@ -158,7 +190,7 @@ class ReviewTest(unittest.TestCase):
         with patch.object(review, "run_bounded", side_effect=review.Refused("deadline")), \
                 patch.object(review, "snapshot"), patch.object(review.subprocess, "run") as cleanup:
             with self.assertRaisesRegex(review.Refused, "deadline"):
-                review.run_lane("control", self.repo, self.head, IMAGE, 1, time.monotonic()+10, self.folder)
+                review.run_lane("control", self.repo, self.head, IMAGE, 1, time.monotonic()+10, self.folder, ">=22")
             args = cleanup.call_args.args[0]
             self.assertEqual(args[-3:-1], ["rm", "--force"])
             self.assertRegex(args[-1], "^control-review-[0-9a-f]{32}$")

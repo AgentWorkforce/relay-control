@@ -142,11 +142,32 @@ step (§4.1, Khaliq's decision). Every owner action is audited.
 
 A delegate must be bound to its owner by exactly one Control record across
 `desktop_relay_identities`, `hosted_relay_participants`, `relay_spawns`
-(`ready` only; other states still count toward ambiguity), `person_identities`
+(`ready` and not queued for retirement only; other states still count toward
+ambiguity), `person_identities`
 and `delegation_agent_bindings` (a completed claim). This is Cloud's
 binding-uniqueness rule, with relay-control's own tables. Any duplicate means
 no binding. A claim is refused for an agent that already has any binding
 (`409 already_bound`).
+
+A launch is recorded `ready` when its launcher calls `get_relay_spawn_status`.
+An orchestrator that never polls would otherwise leave its worker unbound, and
+attest, redeem and prompt-delegates would refuse it (`recipient_binding`,
+`binding_rows=0`). When a recipient has no binding row at all and its own token
+authenticates as exactly that agent, Control settles the caller's own pending
+launch first (`settleLaunchForWorker` in `src/mcp/relay-spawn.ts`). The launch
+must be exactly one `accepted` or `unknown` launch by that name with no worker
+recorded, not retiring, and with no launch already bound to the agent id. It
+uses the same evidence as the launcher's refresh, read with the workspace key:
+a completed, spawned and ready invocation whose caller is the journaled actor
+and whose node is the journaled node, plus a roster agent correlated to that
+invocation and node that is this worker. The write happens after those reads,
+in one transaction. It holds a per-agent binding lock (claim completion takes
+the same lock), and it locks the launch row and the launcher's membership.
+Inside that transaction it re-checks that no binding appeared, the launch is
+not queued for retirement and the launcher is still a member. The binding is
+then read again under the uniqueness rule above, whatever settling answered. Nothing else changes: Desktop, hosted, claim and
+scoped spawned-actor rows are not consulted here, and other people's launches
+are never read.
 
 Claims: `POST /delegates/claims` returns `{claim_id, code, expires_at}`. The
 code is `dlg_` followed by 24 random bytes in base64url. It is valid for 10
@@ -610,7 +631,35 @@ delegates/approvals` would. The requester never mints anything.
    `owner_approval.approval_ref` and attestation. The requester self path
    checks a live grant when one exists; otherwise the owner's own-identity
    standing applies. All scope, standing, condition, expiry and single-use
-   checks run at redeem.
+   checks run at redeem. Success returns the final transaction’s `standing`
+   alongside `consumed` and `environment`. Requester self-redemption returns
+   `own_owner`. Attested redemption returns `target_owner` for a named
+   non-repository target owner, even when the prior attestation used the
+   legacy label `code_owner`. Neither case verifies GitHub CODEOWNERS
+   for a repository release. Refusals omit standing.
+
+   For a release or deployment, look for `operational_approval` on the
+   successful single-use receipt. Relay checks the grant owner's current
+   organization membership under the same lock as redemption. Only owners
+   and admins qualify, as for registered release gates. An approved human
+   request returns `source: owner` and `request_id`. An attested delegate
+   needs an explicit grant naming the literal action and target and returns
+   `source: delegate`, `grant_id` and `delegate_agent_id`. Trust rules,
+   wildcard-only grants and legacy approvers do not qualify.
+
+   Require `ok` and `consumed`, match the outer `environment`, and compare
+   the inner `workspace_id`, `action.class`, `action.target`, `source_sha`
+   and source identifiers with the intended operation and trusted workspace.
+   Deploy targets are `owner/repo:workflow.yml:environment:sha`. File
+   delegated deploys separately for each environment. Only a batch of
+   literal deploy grants for a single environment can select a different
+   environment from the issuing plane. Release
+   candidates use the existing channel, version, SHA and run ID format.
+   Bind each release channel to one workflow before dispatch. Unpinned
+   targets, manual promotions and generic standing do not authorize it.
+   A missing receipt means stop, including on older clients or servers.
+   Verify CI and the immutable revision again and never replay a receipt.
+   GitHub PR review is independent of this permission.
 
 An approval is scoped to the environment of the control plane that minted it.
 `SELFHOST_ENVIRONMENT` sets that environment (for example `staging` or
@@ -1336,3 +1385,11 @@ minted approval (`ON DELETE SET NULL`).
   - admin co-approval;
   - SIEM webhooks;
   - the dashboard's approve page for one-tap approval requests (relay-webapp).
+
+## Troubleshooting PR approvals
+
+1. **Which connection reads the PR?** Control uses the workspace GitHub connection for live PR conditions. Without one, only public reads are possible. A delegate does not need a separate GitHub login for this check. Control skips GitHub when no condition requires it. A comment approval does not post a comment or confer GitHub write access.
+2. **What access is needed?** Check repository coverage and read access to pull requests, reviews, branch protection and rules, check runs and commit statuses for the configured conditions. Use a PR number, not an issue number. A closed PR alone does not invalidate an unconditional comment approval.
+3. **What failed?** On the initial PR read, inspect the existing refusal reason and the additional `diagnostic` fields `stage` (`github_pull`), `code` and `message`. `installation_unresolved` means the configured connection could not supply a token. `pull_not_found` means GitHub returned 404, which can also mean missing access. `unavailable` covers other read failures. No action was consumed. Later checks can fail without this diagnostic.
+4. **When does authority end?** Explicit grants default to 30 days, limited by workspace policy and a 90-day maximum. Check `expires_at`. Rule-backed authority follows the live binding and its expiry. Owners or admins can revoke an explicit grant with `DELETE /delegates/{id}`. Change or remove the binding for rule-backed authority. Revocation invalidates linked unredeemed approvals and does not undo completed work.
+5. **Where is the evidence?** As the owner, query `GET /delegates/audit?grant_id=…&since=…&format=jsonl` and follow pagination. Identical approval, recipient, action and reason combinations record only the first refusal in ten minutes. Use the latest response or refusal log for the current cause.

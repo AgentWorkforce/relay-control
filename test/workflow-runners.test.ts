@@ -38,3 +38,20 @@ test("release and deploy jobs run on GitHub-hosted runners", () => {
   assert.equal(release.publish["runs-on"], "${{ vars.DEPLOY_LINUX_RUNNER || 'ubuntu-latest' }}");
   assert.equal(workflows["agent-deploy.yml"].jobs.deploy["runs-on"], "ubuntu-latest");
 });
+
+test("Agent Deploy rejects a moved dispatch ref before deployment", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const workflow = workflows["agent-deploy.yml"];
+  assert.equal(workflow.on.workflow_dispatch.inputs.source_sha.required, true);
+  assert.equal(workflow.jobs.deploy.needs, "validate");
+  const guard = workflow.jobs.validate.steps[0];
+  assert.equal(guard.if, "github.event_name == 'workflow_dispatch'");
+  assert.equal(guard.env.SOURCE_SHA, "${{ inputs.source_sha }}");
+  const check = (source: string, head: string) => spawnSync("bash", ["-c", guard.run], {
+    env: { SOURCE_SHA: source, GITHUB_SHA: head },
+  }).status;
+  const sha = "a".repeat(40);
+  assert.equal(check(sha, sha), 0);
+  assert.equal(check(sha, "b".repeat(40)), 1);
+  assert.equal(check("", ""), 1);
+});

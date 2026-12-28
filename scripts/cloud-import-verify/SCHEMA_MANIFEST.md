@@ -399,4 +399,27 @@ present at reservation. The disposable PostgreSQL 15 candidate adds three
 columns and preserves all 4,141 prior catalogue entries and 163 migration
 hashes. No old rows are backfilled or made eligible for a grant.
 
-0172 adds human_inbox_dedupe_replays for caller-scoped replay after a dedupe hit.
+0174 adds approval request subscribers and decision notices (cloud#7111's
+twin): a defaulted `notify_agents` jsonb column and two partial indexes on
+`delegation_approval_requests`, and the `delegation_approval_decision_notices`
+table. The disposable PostgreSQL 15 candidate adds 13 catalogue entries (one
+table, six columns, three constraints and three indexes). It preserves all
+4,144 prior catalogue entries and 164 migration hashes. The migration is
+additive; the new table starts empty.
+
+0175 adds shepherd_reply_watch for read diagnostics. The disposable
+PostgreSQL 15 harness adds nine objects (one table, four columns, two
+constraints and two indexes). All 4,157 previous objects and 165 migration
+hashes are unchanged.
+
+0176 adds person-selected Claude Chat delivery routes and durable dispatch
+receipts. The disposable PostgreSQL 15 harness adds 60 catalogue objects:
+two tables, 27 columns, 18 constraints, seven indexes, five invalidation
+triggers and one function. All 4,166 prior definitions and 166 migration
+hashes are unchanged. The new tables start empty and grant no sender authority.
+
+0172 adds human_inbox_dedupe_replays for caller-scoped replay after a dedupe
+hit. Regenerated on the disposable PostgreSQL 15 harness after 0174-0176, it
+adds 16 catalogue objects (one table, eight columns, six constraints and one
+index). All 4,251 prior definitions and 167 migration hashes are unchanged.
+The migration is additive; the new table starts empty.

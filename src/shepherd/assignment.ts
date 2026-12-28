@@ -22,16 +22,18 @@ export async function assignWorker(db:Database, transport:FollowUpTransport, bin
     throw new RelayTaskError(403,"assignment_disabled");
   const b = structuredClone(binding);
   const writer = {binding:b,epoch:binding.writerEpoch};
+  input = {...input};
+  const purpose = input.action === "recover" ? "assignment-recovery" : "assignment";
   const target = await transaction(tx=>assignmentTarget(tx,b,input));
   // Always address an existing worker-authored 1:1 DM. A rename or a
   // different registration bearing the same name must never redirect work.
-  const root = await dispatchRoot(db,transport,b,target,signal,"assignment");
+  const root = await dispatchRoot(db,transport,b,target,signal,purpose);
   if (!root) throw new RelayTaskError(403,"assignment_thread_unverified");
   const {conversation,via,token,row} = root;
   async function recheck(tx:SqlExecutor,now:Date) {
     signal.throwIfAborted();
     const sub = await pinnedSubscription(tx,b,now);
-    const current = sub && await authorize(tx,b,target,now,"assignment");
+    const current = sub && await authorize(tx,b,target,now,purpose);
     if (!current || current.token_ciphertext !== row.token_ciphertext ||
         current.relaycast_workspace_id !== row.relaycast_workspace_id || current.relaygate_agent_id !== row.relaygate_agent_id)
       throw new RelayTaskError(403,"assignment_unavailable");
@@ -40,13 +42,18 @@ export async function assignWorker(db:Database, transport:FollowUpTransport, bin
     await recheck(tx,now);
     // Relay Events deliberately terminates threaded exchanges. A worker
     // relying on that automation cannot acknowledge an assignment reply.
+    // Include callbacks that ChatEvents.selectNewest can restore before delivery.
     // Check only at admission so a new subscription never blocks settlement.
     if (input.action === "send" && (await tx.query(`
       SELECT 1 FROM hosted_relay_participants p
       JOIN mcp_chat_event_subscriptions s ON s.participant_id=p.id
       WHERE p.workspace_id=$1 AND p.relaycast_workspace_id=$2 AND p.agent_remote_id=$3
-        AND s.event_name='relay.message' AND s.status='active' AND NOT s.retired LIMIT 1`,
-      [b.workspaceId,row.relaycast_workspace_id,target.recipient])).rows.length)
+        AND s.event_name='relay.message' AND s.status IN ('active','superseded') AND NOT s.retired
+        AND s.refresh_before>$4 AND (s.chat_identity_id IS NULL OR EXISTS (
+          SELECT 1 FROM mcp_chat_identities i WHERE i.id=s.chat_identity_id
+            AND i.grant_id=s.grant_id AND i.participant_id=s.participant_id))
+      LIMIT 1`,
+      [b.workspaceId,row.relaycast_workspace_id,target.recipient,now])).rows.length)
       throw new RelayTaskError(409,"worker_threaded_reports_unsupported");
     const assignment = await prepareAssignment(tx,b,input,target,now);
     const effect:Effect = {kind:"assignment",id:assignment.id,generation:assignment.generation,

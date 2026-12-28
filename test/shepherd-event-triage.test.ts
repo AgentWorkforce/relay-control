@@ -271,6 +271,29 @@ test("Control review branches retain the exact observer, repository and staging 
     {...b,mode:"lead" as const}, {...b,workflow:undefined}, {...b,wakeSubscriptionIds:[]}])
     assert.equal(triageEnabled(denied),false);
 });
+for (const session of ["pool", "secondary"]) {
+  test("triaged DM reminder eligibility in " + session, async t => {
+    const app = session === "secondary";
+    const f = await pilot(t, app);
+    Object.assign(f.b, f.config("on"), { stagingReplyReminder: true });
+    if (app) {
+      f.b.wakeOnlyIdentityId = randomUUID();
+      await f.database.query(`INSERT INTO mcp_chat_identities (id,grant_id,session_hash,participant_id,created_at,last_seen_at)
+        SELECT $1,grant_id,$2,participant_id,now(),now() FROM mcp_chat_identities WHERE id=$3`,
+        [f.b.wakeOnlyIdentityId, chatSessionHash({_meta:{"openai/session":session}}, new Headers()), f.b.identityId]);
+    }
+    const triaged = await f.deliver("triaged");
+    const read = await f.get(triaged.alias, session);
+    await f.triage(session, read.eventId);
+    const pending = await f.deliver("read only");
+    await f.get(pending.alias, session);
+    f.advance(46_000);
+    await f.worker.recoverUnreadWakes(false);
+    assert.deepEqual(f.callbacks.slice(2).map(c => c.eventId).sort(),
+      app ? [pending.alias] : [triaged.alias, pending.alias].sort());
+  });
+}
+
 test("only the App primary may finish a secondary's triaged DM, once",async t=>{
   const f=await pilot(t,true);
   Object.assign(f.b,f.config("on"));

@@ -372,7 +372,7 @@ export function createRelaycastWorld(roster: unknown[]) {
       // Relaycast ackDelivery (engine/delivery.ts at ac38905): a repeat ack by
       // the owner succeeds with changed:false; 404 means absent or not owned.
       const row = deliveries.find(item => item.id === match![1] && item.agent === caller.name);
-      if (!row) return fail(404, "not_found");
+      if (!row) return fail(404, "delivery_not_found");
       const changed = !row.acked;
       row.acked = true;
       return ok({ id: row.id, acknowledged: true, changed });

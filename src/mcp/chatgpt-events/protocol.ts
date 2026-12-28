@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import type { ConnectorKind } from "../oauth/connector-kind.js";
 import { chatGptCallbackHost } from "./callback-policy.js";
 import { hashSecret } from "../../crypto.js";
 import { additionalGitHubEvent } from "./github-events.js";
@@ -60,8 +61,16 @@ export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-export function chatSessionHash(params: Record<string, unknown>, headers: Headers): string | null {
-  const fromMeta = record(params._meta)["openai/session"];
+/** Host context selects only grant-owned chat rows; never a Desktop sender. */
+export function chatSessionHash(params: Record<string, unknown>, headers: Headers, kind: ConnectorKind = "chatgpt"): string | null {
+  const meta = record(params._meta);
+  if (kind === "claude-chat") {
+    const session = meta["com.anthropic/session"];
+    return typeof session === "string" && session.length > 0 && session.length <= 512
+      ? hashSecret(`mcp-chat-identity:v1:anthropic:${session}`) : null;
+  }
+  if (kind !== "chatgpt") return null;
+  const fromMeta = meta["openai/session"];
   const session = typeof fromMeta === "string" && fromMeta ? fromMeta : headers.get("x-openai-session");
   return typeof session === "string" && session.length > 0 && session.length <= 512
     ? hashSecret(`mcp-chat-identity:v1:${session}`) : null;
@@ -183,5 +192,5 @@ export function eventHeaders(secret: string, id: string, timestamp: number, body
 // references stay in the authenticated get_event detail, off the webhook.
 export function shepherdWakeData(messageId: string, agent: string, count: number) {
   return { messageId, agent, from: null, shepherdWake: true, count,
-    summary: "Repository reconciliation alert. Call get_event and check the ledger. Do not reply." };
+    summary: "Repository reconciliation alert. Call get_event and follow its nextSteps. Do not reply." };
 }

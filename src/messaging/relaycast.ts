@@ -1,4 +1,5 @@
 import { parseSentDmDelivery, type SentDmDelivery, parseMessageDeliveries, type MessageDelivery } from "./delivery-status.js";
+export const HOSTED_INBOX_PAGE_SIZE = 100;
 
 export class RelaycastCallError extends Error {
   readonly code: string | null;
@@ -50,6 +51,10 @@ export type HostedDelivery = {
   channel_id: string | null;
   created_at: string | null;
 };
+
+// The event worker can request proof metadata keyed by the exact object it
+// received. Never add it to the hosted inbox shape returned to other callers.
+export type WakeConversations = WeakMap<HostedDelivery, string | null>;
 
 export type RelayChannel = { id: string; name: string; topic: string | null; memberCount: number; archived: boolean };
 
@@ -377,6 +382,14 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+// Relaycast joins the conversation onto the message. Preserve older envelope-only
+// deliveries, but never choose between conflicting IDs or infer one from a channel.
+function inboxConversationId(nested: unknown, envelope: unknown): string | null {
+  if (nested != null && envelope != null && nested !== envelope) return null;
+  const id = text(nested ?? envelope);
+  return id && !/[\s\p{Cc}\p{Surrogate}]/u.test(id) ? id : null;
+}
+
 function payload(parsed: unknown): unknown {
   const wrapper = record(parsed);
   if (wrapper && "data" in wrapper) return wrapper.data;
@@ -428,6 +441,7 @@ export function createRelaycastClient(input: {
     idempotencyKey?: string,
     allowNotFound = false,
     signal?: AbortSignal,
+    redirect?: RequestRedirect,
   ): Promise<unknown> {
     let response: Response;
     try {
@@ -441,6 +455,7 @@ export function createRelaycastClient(input: {
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
         ...(signal ? { signal } : {}),
+        ...(redirect ? { redirect } : {}),
       });
     } catch {
       throw new RelaycastCallError(0, "", true);
@@ -1035,9 +1050,16 @@ export function createRelaycastClient(input: {
       await labeled("heartbeat", () => call("POST", "/v1/agents/heartbeat", token, {}, undefined, false, signal));
     },
 
+    async mintDirectNodeCredential(token: string, agentId: string, signal?: AbortSignal) {
+      const data = record(await labeled("claude_push_node", () => call("POST", "/v1/agent/node-token", token, {}, undefined, false, signal, "error")));
+      const nodeId = text(data?.node_id), nodeName = text(data?.node_name), credential = text(data?.token);
+      if (nodeId !== `node_direct_${agentId}` || !nodeName || !credential || credential.length > 4096) throw new RelaycastCallError(502, "", true);
+      return { nodeId, nodeName, token: credential };
+    },
+
     /** Up to 100 unacknowledged deliveries for an agent token. */
-    async readHostedInbox(token: string, signal?: AbortSignal, afterSeq?: number): Promise<HostedDelivery[]> {
-      const query = afterSeq === undefined ? "limit=100" : `limit=100&after_seq=${afterSeq}`;
+    async readHostedInbox(token: string, signal?: AbortSignal, afterSeq?: number, wake?: WakeConversations): Promise<HostedDelivery[]> {
+      const query = afterSeq === undefined ? `limit=${HOSTED_INBOX_PAGE_SIZE}` : `limit=${HOSTED_INBOX_PAGE_SIZE}&after_seq=${afterSeq}`;
       const data = await labeled("read_inbox", () => call("GET", `/v1/deliveries?${query}`, token, undefined, undefined, false, signal));
       if (!Array.isArray(data)) throw new RelaycastCallError(200, "", true);
       return data.flatMap((item) => {
@@ -1050,7 +1072,7 @@ export function createRelaycastClient(input: {
         if (afterSeq !== undefined && (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= afterSeq)) {
           throw new RelaycastCallError(200, "", true);
         }
-        return [{
+        const itemDelivery: HostedDelivery = {
           ...(afterSeq !== undefined && typeof seq === "number" ? { seq } : {}),
           delivery_id: id,
           message_id: messageId,
@@ -1062,7 +1084,9 @@ export function createRelaycastClient(input: {
           reason: text(delivery?.reason),
           channel_id: text(delivery?.channel_id) ?? text(message?.channel_id),
           created_at: text(message?.created_at),
-        }];
+        };
+        wake?.set(itemDelivery, inboxConversationId(message?.conversation_id, delivery?.conversation_id));
+        return [itemDelivery];
       });
     },
 

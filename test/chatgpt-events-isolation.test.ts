@@ -776,11 +776,12 @@ async function reportFixture(t: test.TestContext, watch = {}) {
   return { ...f, ledger, taskId, peer, read, progress, reserve, sent, threaded };
 }
 
-async function assignmentFixture(t: test.TestContext, watch = {}) {
+async function assignmentFixture(t: test.TestContext, watch = {}, replies = false) {
   const f = await reportFixture(t,watch);
   const worker = { id: f.peer.id, name: "test-peer" };
   f.binding.writerEpoch = "1";
   f.binding.assignmentWorkers = [worker];
+  if (replies) f.binding.stagingWriterReplies = true;
   await installTestWriter(f.database, f.binding);
   const { reply, alias } = await f.deliver("Worker available. Do not quote this private request.");
   const parentId = reply.reply_to;
@@ -817,9 +818,10 @@ test("writer assignment requires an enrolled owner, a primary session and a work
   f.binding.assignmentWorkers = [f.recipient];
   const other = (await f.dm(f.agent, "Unassigned worker")).message.id;
   const otherInbox = (await f.dm("sender", "Different DM", "test-peer")).message.id;
+  const leadRoot = (await f.dm("test-peer", "Lead-authored root", f.agent)).message.id;
   const nested = (await f.tool("send_relay_message", { to: f.agent, reply_to: f.parentId, text: "Reply" }, "peer")).message_id;
   const before = f.world.messages.size;
-  for (const parentId of [other, otherInbox, nested]) await deny({ parentId });
+  for (const parentId of [other, otherInbox, nested, leadRoot]) await deny({ parentId });
   await deny({ revision: f.send.revision + 1 });
   await deny({ action: "recover" });
   await freezeWriter(f.database, { binding: f.binding, epoch: "1" });
@@ -829,13 +831,66 @@ test("writer assignment requires an enrolled owner, a primary session and a work
   assert.equal((await f.read()).revision, f.send.revision);
 });
 
+for (const afterSend of [false,true]) test("writer assignment rechecks the subscription " +
+  (afterSend ? "before settlement" : "before admission"), async t => {
+  const f = await assignmentFixture(t);
+  let expired = false;
+  f.messaging.onRequest = async () => {
+    if (expired || (afterSend && !f.responses().length)) return;
+    await f.database.query("UPDATE mcp_chat_event_subscriptions SET refresh_before=$2 WHERE id=$1",
+      [f.subscription.id,f.clock()]);
+    expired = true;
+  };
+  const result = await f.request(f.send);
+  assert.equal(expired,true);
+  if (afterSend) {
+    assert.equal(result.result.structuredContent.error,"assignment_uncertain");
+    assert.equal(f.posts().length,1);
+    assert.deepEqual(await f.effects(),[{kind:"assignment",state:"sending",evidence_id:null}]);
+    assert.equal((await f.read()).details.dispatch.state,"sending");
+  } else {
+    assert.equal(result.result.structuredContent.error,"assignment_unavailable");
+    assert.equal(f.posts().length,0);
+    assert.deepEqual(await f.effects(),[]);
+    assert.equal((await f.read()).revision,f.send.revision);
+  }
+});
+
 test("writer assignment refuses a worker whose Relay Events automation cannot answer threaded DMs", async t => {
   const f = await assignmentFixture(t);
-  await f.subscribe("worker-events",{},"peer");
+  const workerSub = await f.subscribe("worker-events",{},"peer");
   await f.deny("work","shepherd_assign",f.send);
   assert.equal(f.posts().length,0);
   assert.deepEqual(await f.effects(),[]);
   assert.equal((await f.read()).revision,f.send.revision);
+  // Active rows can outlive delivery. The exact cutoff is already expired.
+  const refresh = (delta:number) => f.database.query(
+    "UPDATE mcp_chat_event_subscriptions SET refresh_before=$2 WHERE id=$1 AND status='active' AND NOT retired",
+    [workerSub.id,new Date(+f.clock()+delta)]);
+  await refresh(1);
+  await f.deny("work","shepherd_assign",f.send);
+  assert.equal(f.posts().length,0);
+  await refresh(0);
+  const sent = await f.tool("shepherd_assign",f.send,"work");
+  assert.equal(sent.state,"sent");
+  assert.equal(f.posts().length,1);
+});
+
+test("writer assignment waits for a resumable DM automation when its replacement expires", async t => {
+  const f = await assignmentFixture(t);
+  const older = await f.subscribe("older-worker",{},"peer");
+  f.advance(1000);
+  const latest = await f.subscribe("newer-worker",{},"peer");
+  const status = async () => (await f.database.query<{status:string}>(
+    "SELECT status FROM mcp_chat_event_subscriptions WHERE id=$1",[older.id])).rows[0]!.status;
+  assert.equal(await status(),"superseded");
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET refresh_before=$2 WHERE id=$1",
+    [latest.id,f.clock()]);
+  await f.deny("work","shepherd_assign",f.send);
+  assert.equal(f.posts().length,0);
+  assert.deepEqual(await f.effects(),[]);
+  await f.worker.runOnce();
+  assert.equal(await status(),"active");
 });
 
 test("writer assignment sends once under contention and keeps reminders and progress on the original worker thread", async t => {
@@ -922,6 +977,20 @@ test("writer assignment sweep settles a lost reply during freeze and sends nothi
   assert.equal(f.posts().length,1);
 });
 
+test("a frozen staging writer can verify a lost assignment after revocation without sending", async t => {
+  const f = await assignmentFixture(t,{},true);
+  f.world.failNext("POST", "/v1/messages/" + f.parentId + "/replies", 503, { after:true });
+  assert.equal((await f.request(f.send)).result.structuredContent.error,"assignment_uncertain");
+  const writer = {binding:f.binding,epoch:"1"};
+  await freezeWriter(f.database,writer);
+  await f.consent(false);
+  const recover = {...f.send,action:"recover",revision:(await f.read()).revision};
+  const receipt = await f.tool("shepherd_assign",recover,"work");
+  assert.equal(receipt.messageId,f.responses()[0]!.id);
+  assert.equal(f.posts().length,1);
+  assert.equal(await advanceWriter(f.database,writer,f.binding),"2");
+});
+
 test("writer assignment reconciles a lost response even during freeze without repeating the send", async t => {
   const f = await assignmentFixture(t);
   const writer = { binding: f.binding, epoch: "1" };
@@ -946,6 +1015,12 @@ test("writer assignment reconciles a lost response even during freeze without re
   assert.equal((await f.request(recover)).result.structuredContent.error, "assignment_uncertain");
   assert.equal((await f.read()).details.dispatch.state, "sending");
   assignment.thread_id = f.parentId;
+  const duplicateId = String(BigInt(assignment.id)+100000n);
+  f.world.messages.set(duplicateId,{...assignment,id:duplicateId});
+  assert.equal((await f.request(recover)).result.structuredContent.error,"assignment_uncertain");
+  assert.equal((await f.read()).details.dispatch.state,"sending");
+  assert.equal(f.posts().length,1);
+  f.world.messages.delete(duplicateId);
   await f.subscribe("worker-after-send",{},"peer"); // Still allow lookup of a prior receipt.
   const receipt = await f.tool("shepherd_assign", recover, "work");
   assert.equal(receipt.state, "sent");
@@ -1352,6 +1427,35 @@ test("fenced lead recovers a previously accepted reply by reference without anot
   assert.deepEqual((await f.database.query("SELECT state,effect_id,evidence_id FROM shepherd_effects")).rows,
     [{state:"sent",effect_id:pending,evidence_id:"relay-reply:"+reply.id}]);
   assert.equal(await advanceWriter(f.database,writer,f.binding),"2");
+});
+
+test("revoking consent prevents new reminders but preserves frozen receipt recovery", async t => {
+  const f = await followUpFixture(t);
+  f.binding.writerEpoch = "1";
+  f.binding.stagingWriterReplies = true;
+  const writer = {binding:f.binding,epoch:"1"};
+  await installTestWriter(f.database,f.binding);
+  f.world.failNext("POST", "/v1/messages/"+f.parent+"/replies", 503, {after:true});
+  f.advance(15*60_000);
+  await f.run();
+  const pending = (await f.read()).details.pendingFollowUp;
+  assert.ok(pending);
+  assert.equal(f.replies().length,1);
+  await freezeWriter(f.database,writer);
+  await f.consent(false);
+  f.advance(15*60_000);
+  await f.run();
+  assert.equal((await f.read()).details.pendingFollowUp,undefined);
+  assert.deepEqual((await f.database.query("SELECT state,effect_id,evidence_id FROM shepherd_effects")).rows,
+    [{state:"sent",effect_id:pending,evidence_id:"relay-reply:"+f.replies()[0]!.id}]);
+  f.binding.writerEpoch = await advanceWriter(f.database,writer,f.binding);
+  f.advance(60*60_000);
+  await f.run();
+  const latest = await f.database.query("SELECT details->>'reason' AS reason FROM shepherd_history WHERE task_id=$1 AND action='wake' ORDER BY recorded_at DESC LIMIT 1", [f.taskId]);
+  assert.equal(latest.rows[0]!.reason,"follow_up");
+  assert.equal(f.replies().length,1);
+  assert.equal((await f.read()).details.followUps,1);
+  assert.equal((await f.database.query("SELECT count(*)::int AS n FROM shepherd_effects")).rows[0]!.n,1);
 });
 
 test("fenced lead sends a verified follow-up only under the installed writer epoch", async t => {

@@ -20,6 +20,7 @@ import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen } from "./support/harness.js";
 import { freshMigratedDatabase } from "./support/migrated-database.js";
+import { NO_FEATURES } from "../src/features.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
 
 export const ORIGIN = "https://relay.example.test";
@@ -44,7 +45,7 @@ export function assertCallbackSignatures(event: Callback, request: CallbackReque
 }
 
 export async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch,
-  shepherdReadApp?: SelfhostConfig["shepherdReadApp"], providerEventsEnabled = true, postgresUrl?: string) {
+  shepherdReadApp?: SelfhostConfig["shepherdReadApp"], providerEventsEnabled = true, postgresUrl?: string, launch = false) {
   const database = postgresUrl ? await (async () => {
     const admin = new pg.Pool({ connectionString: postgresUrl });
     const schema = `wake_recovery_${randomUUID().replaceAll("-", "")}`;
@@ -141,7 +142,8 @@ export async function fixture(t: test.TestContext, scopes = ["relay:events", "re
     mcpOAuth: { shepherds, enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: providerEventsEnabled ? PROVIDER_TOKEN : undefined, oidc: null },
   };
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
-  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, taskGithubFetch, now: () => now }));
+  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, taskGithubFetch, now: () => now,
+    ...(launch ? { features: { ...NO_FEATURES, launch: true } } : {}) }));
   const base = await listen(server);
   t.after(() => close(server));
   const requestRpc = async (method: string, params: Record<string, unknown> = {}, session?: string, serverError = false) => {
@@ -205,20 +207,23 @@ export async function fixture(t: test.TestContext, scopes = ["relay:events", "re
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
-export async function providerFixture(t: test.TestContext, postgresUrl?: string) {
-  const f = await fixture(t, undefined, undefined, undefined, true, postgresUrl);
+export async function providerFixture(t: test.TestContext, postgresUrl?: string, github?: typeof fetch) {
+  const f = await fixture(t, undefined, github, undefined, true, postgresUrl);
   const sub = (name: string, args: Record<string, unknown>, path: string, session?: string) => f.rpc("events/subscribe",
     { name, arguments: args, delivery: { url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET } }, session);
   const post = async (body: object): Promise<[number, unknown]> => {
+    // Simulated outages can leave the local socket idle between provider
+    // deliveries. Close after each POST so a stale socket cannot reset the
+    // next request. Never retry a potentially accepted delivery.
     const response = await fetch(f.base + PROVIDER_EVENTS_PATH, { method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` }, body: JSON.stringify(body) });
+      headers: { connection: "close", "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` }, body: JSON.stringify(body) });
     return [response.status, await response.json()];
   };
   return { ...f, sub, post };
 }
 
-export async function shepherdFixture(t: test.TestContext, postgresUrl?: string, agent = "gpt-repo-example") {
-  const f = await providerFixture(t, postgresUrl);
+export async function shepherdFixture(t: test.TestContext, postgresUrl?: string, agent = "gpt-repo-example", github?: typeof fetch) {
+  const f = await providerFixture(t, postgresUrl, github);
   await f.name("work", agent);
   const { enrollment } = await f.tool("relay_events_status", {}, "work");
   const [binding] = parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/repo", repoId: "42" }]));
@@ -227,8 +232,8 @@ export async function shepherdFixture(t: test.TestContext, postgresUrl?: string,
   return { ...f, agent, binding: binding!, subscription, reconciler: new ShepherdReconciler(f.database, f.shepherds) };
 }
 
-export async function rotatingWakeFixture(t: test.TestContext, postgresUrl?: string, agent?: string) {
-  const f = await shepherdFixture(t, postgresUrl, agent);
+export async function rotatingWakeFixture(t: test.TestContext, postgresUrl?: string, agent?: string, github?: typeof fetch) {
+  const f = await shepherdFixture(t, postgresUrl, agent, github);
   f.binding.wakeSubscriptionIds = [f.subscription.id];
   await f.name("peer", "test-peer");
   const consent = (reply: boolean) => f.tool("answer_reply_question", {
@@ -274,7 +279,7 @@ export async function verifyUnreadWake(t: test.TestContext, postgresUrl?: string
   const original = await receipt();
   const originalCursor = f.callbacks.at(-1)!.cursor;
   const sent = f.callbacks.length;
-  f.advance(5 * 60_000 - 1);
+  f.advance(60_000 - 1);
   await f.worker.recoverUnreadWakes();
   assert.equal(f.callbacks.length, sent);
   f.advance(1);

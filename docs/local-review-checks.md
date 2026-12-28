@@ -23,7 +23,14 @@ and the canonical suite digest. Route changes to the CI contract, verifier
 or trusted pins through separate review before using changed checks.
 
 Use two preloaded, independently reviewed Linux/amd64 images by local image
-ID. Each image needs Node 22, npm, Bash 5, tar, Python 3, Git, UID/GID
+ID. Cloud runs Node 22. Match the Control image to the exact candidate
+`engines.node` in both package.json and the lockfile root. For `>=22`
+use Node 22. For `>=24.5.0` use a stable Node 24 release at least 24.5.0.
+Other declarations, mismatches and unsupported runner versions fail closed.
+The verifier never downloads or switches images. A change to a CI workflow
+still requires independent review before using that workflow as a baseline.
+
+Each image needs npm, Bash 5, tar, Python 3, Git, UID/GID
 1000 and an offline dependency cache in `/opt/review-npm/_cacache`. The
 Control image also needs PostgreSQL 15 server and client in
 `/usr/lib/postgresql/15/bin`. Prepare each cache independently using
@@ -83,7 +90,8 @@ retiring the review ref.
 
 For an independently reviewed commit that includes both synthetic suites,
 use a trusted Control checkout and its already installed dependencies. The
-host needs Python 3.11+, Node 22, PostgreSQL 15 binaries, tar and Git. Run
+host needs Python 3.11+, the matching Control Node version above on
+`PATH`, PostgreSQL 15 binaries, tar and Git. Run
 as an unprivileged local user. No server needs to be running.
 
 ```sh

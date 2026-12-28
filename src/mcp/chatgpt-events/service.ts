@@ -115,13 +115,15 @@ export class ChatEvents {
     readonly providerEventsEnabled = false, transport?: typeof fetch, readonly shepherds: readonly ShepherdBinding[] = [], readonly historyOrigin?: string) { this.verifier = new CallbackVerifier(transport); }
   private readonly verifier: CallbackVerifier;
 
-  async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>, captureDeadline?: AbortSignal) {
+  async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>, captureDeadline?: AbortSignal, recovery?: "wake-read") {
     return this.database.transaction(async tx => {
       // A server waiting on a lock may not notice a disconnected client.
-      // Limit optional History work on the server before taking any locks.
+      // Limit optional work on the server before taking any locks. A fresh
+      // read after evidence timed out has one longer chance to authorize
+      // the already claimed message without returning any GitHub data.
       if (captureDeadline) {
-        await tx.exec("SET LOCAL lock_timeout = '250ms'");
-        await tx.exec("SET LOCAL statement_timeout = '500ms'");
+        await tx.exec(recovery ? "SET LOCAL lock_timeout = '2s'" : "SET LOCAL lock_timeout = '250ms'");
+        await tx.exec(recovery ? "SET LOCAL statement_timeout = '2250ms'" : "SET LOCAL statement_timeout = '500ms'");
       }
       await oauth.lock(tx);
       return work(tx, oauth.access.grantId, this.clock());
@@ -130,6 +132,17 @@ export class ChatEvents {
 
   async resolveSession(oauth: McpOAuthConnection, session: string, relay: string) {
     return this.withGrant(oauth, (tx, grant, now) => chatIdentityForSession(tx, grant, session, relay, now));
+  }
+
+  /** A Claude chat's explicit return to the grant actor is not a named identity. */
+  async usesOriginalSession(oauth: McpOAuthConnection, session: string, relay: string) {
+    return this.withGrant(oauth, async (tx, grant) => (await tx.query(`SELECT 1 FROM mcp_chat_identities i
+      JOIN hosted_relay_participants p ON p.id = i.participant_id
+      WHERE i.grant_id = $1 AND i.session_hash = $2 AND p.chat_grant_id IS NULL
+        AND p.workspace_id = $3 AND p.user_id = $4 AND p.relaycast_workspace_id = $5
+        AND p.agent_name = $6 AND p.agent_remote_id = $7`,
+    [grant, session, oauth.access.principal.workspaceId, oauth.access.principal.userId, relay,
+      oauth.access.agentName, oauth.access.agentRemoteId])).rows.length > 0);
   }
 
   async listIdentities(oauth: McpOAuthConnection, relay: string) {
@@ -146,7 +159,7 @@ export class ChatEvents {
     });
   }
 
-  async releaseIdentity(oauth: McpOAuthConnection, relay: string, name: string, release: (participantId: string) => Promise<void>) {
+  async releaseIdentity(oauth: McpOAuthConnection, relay: string, name: string, release: (participantId: string) => Promise<void>, original?: ChatInbox) {
     const id = await this.withGrant(oauth, async (tx, grant) => {
       const baseAgent = "The connection's own agent cannot be removed with this tool.";
       if (name === oauth.access.agentName) throw new ChatEventsError(baseAgent, -32003);
@@ -156,12 +169,28 @@ export class ChatEvents {
       [grant, oauth.access.principal.workspaceId, oauth.access.principal.userId, relay, name])).rows[0];
       if (!participant) throw new ChatEventsError("This connection has no chat identity with that name.", -32004);
       if (participant.agent_remote_id === oauth.access.agentRemoteId) throw new ChatEventsError(baseAgent, -32003);
+      if (original && (await tx.query(`SELECT 1 FROM relay_spawns WHERE workspace_id=$1 AND actor_id=$2
+        AND state NOT IN ('failed','released') LIMIT 1`, [oauth.access.principal.workspaceId, participant.agent_remote_id])).rows.length) {
+        throw new ChatEventsError(`Relay identity ${JSON.stringify(name)} still owns active launches. Select it with use_relay_identity and use get_relay_spawn_status and release_relay_agent before removing it.`, -32003);
+      }
       await retireChatCallbacks(tx, grant, participant.id);
-      await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND participant_id = $2", [grant, participant.id]);
+      if (original) {
+        const own = await tx.query(`SELECT 1 FROM hosted_relay_participants WHERE id=$1 AND chat_grant_id IS NULL
+          AND workspace_id=$2 AND user_id=$3 AND relaycast_workspace_id=$4 AND agent_name=$5 AND agent_remote_id=$6`,
+        [original.id, oauth.access.principal.workspaceId, oauth.access.principal.userId, relay, oauth.access.agentName, oauth.access.agentRemoteId]);
+        if (!own.rows.length) throw new ChatEventsError("The connection inbox changed. Retry the request.", -32003);
+        await tx.query("UPDATE mcp_chat_identities SET participant_id=$3 WHERE grant_id=$1 AND participant_id=$2", [grant, participant.id, original.id]);
+      } else await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND participant_id = $2", [grant, participant.id]);
       return participant.id;
     });
     try {
       await release(id);
+      if (original) {
+        const rebound = await this.withGrant(oauth, async (tx, grant) => (await tx.query(`SELECT 1
+          FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id=i.participant_id AND p.chat_grant_id=i.grant_id
+          WHERE i.grant_id=$1 AND p.id=$2`, [grant, id])).rows.length > 0);
+        if (rebound) return { name, status: "detached" };
+      }
       return { name, status: "removed" };
     } catch {
       return { name, status: "release_pending" };
@@ -480,6 +509,12 @@ export class ChatEvents {
       }
       if (!oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) throw new ChatEventsError("Messaging permission is required.");
       if (reply === undefined) return replyPreference(tx, grant, inbox.id);
+      // Revocation must work even while frozen. Recheck the exact named
+      // primary under the grant lock. A writer can never grant new consent.
+      const writer = this.shepherds.find(b => b.writerEpoch !== undefined && b.grantId === grant &&
+        b.participantId === inbox.id);
+      if (writer && (!writer.stagingWriterReplies || identity?.id !== writer.identityId || reply !== false))
+        throw new ChatEventsError("Only the enrolled primary may disable automatic replies.");
       await tx.query(`INSERT INTO mcp_chat_reply_preferences (grant_id, participant_id, reply, workspace_senders) VALUES ($1,$2,$3,$4)
         ON CONFLICT (grant_id, participant_id) DO UPDATE SET reply = EXCLUDED.reply, workspace_senders = EXCLUDED.workspace_senders`,
       [grant, inbox.id, Boolean(reply), reply === "workspace"]);

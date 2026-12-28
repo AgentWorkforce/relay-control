@@ -1,3 +1,4 @@
+import { unreadReviews } from "./review-gaps.js";
 import { pinnedSubscription } from "./subscription.js";
 import { assignWorker } from "./assignment.js";
 import { drainCiFailures,eligibleIntake } from "./ci-intake.js";
@@ -64,10 +65,21 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
   }
   const canContact = targets && (b.mode === "lead" || pilotOpen(b,now)) && b.wakeSubscriptionIds?.includes(subscriptionId)
     && await replyPreference(tx, b.grantId, b.participantId) === "workspace";
-  const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined, recoveryCursor);
+  // Revocation stops new reminders. Only the fenced staging lead can
+  // still gather prior, committed reminder attempts for receipt checks.
+  const outbound = canContact ? targets : undefined;
+  const sweep = await sweepLedger(tx, b, now, outbound, recoveryCursor,
+    b.stagingWriterReplies && b.writerEpoch && b.mode === "lead" ? targets : outbound);
   if (sweep.fenced) return {health:"writer_fenced",queued:0};
   if (sweep.items.length) {
     await enqueue([Math.floor(now.getTime()/PERIOD),sweep.items], sweep.items.length, sweep);
+  }
+  // The second pass after a GitHub scan must not enqueue another page.
+  if (!batch && stalled && b.workflow === "pulls" && b.wakeSubscriptionIds?.length) {
+    const gaps = await unreadReviews(tx,b,now,b.wakeSubscriptionIds);
+    if (gaps.length) await enqueue(["unread_reviews",gaps.map(g=>[g.receipt,g.round])],gaps.length,{
+      unreadReviews:gaps, guidance:"Missed GitHub reads. Verify current reviews, review_comments or comments by ID, even after merge. Observation only. Never replay or reply.",
+    });
   }
   // Alert only when this chat has not already been told about an event.
   // A shrinking set during recovery must not create fresh synthetic turns.

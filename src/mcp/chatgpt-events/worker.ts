@@ -1,16 +1,17 @@
+import { triageEnabled } from "../../shepherd/event-triage.js";
 import { redundantPrEdit } from "../../shepherd/pr-edits.js";
 import { ingestWorkerReport } from "../../shepherd/reports.js";
 import { existingWakeToken, issueWake, wakeAudiences, WAKE_RECOVERY_AFTER_MS } from "./shepherd-wake.js";
-import { EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorkspace, RELAY_WAKE_ALLOWED } from "./workspace.js";
+import { READABLE_EVENT_WORKSPACE, EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorkspace, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { enqueueHistory } from "../../shepherd/history.js";
 import { eventRecord } from "../../shepherd/history-records.js";
-import { messageSteps } from "./replies.js";
+import { messageSteps, reportLike } from "./replies.js";
 import { callbackWasNotSent, postCallback } from "./callback.js";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import { isChannelDelivery, ownerHash, HOSTED_SOURCE } from "../relay-participants.js";
-import { RelaycastCallError, type RelaycastClient } from "../../messaging/relaycast.js";
+import { RelaycastCallError, type RelaycastClient, type WakeConversations } from "../../messaging/relaycast.js";
 import { enrolHostedAtGate, freshAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
 import { deliveryAttemptLimit, isShepherdWake, SHEPHERD_MAX_DELIVERY_ATTEMPTS, deliveryRetryDelay, MAX_EVENT_BODY_BYTES, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
@@ -107,7 +108,38 @@ function callbackAllowed(bindings: readonly ShepherdBinding[], sub: CallbackScop
     (!wake || event.detail?.repoId === binding.repoId);
 }
 
+// Keep sender-controlled DM text out of the pre-read decision. The
+// authenticated event still carries the original summary and text.
+function pinnedWakeData(name: string, data: Record<string, unknown>) {
+  if (name !== "relay.message" || data.threadId != null || data.shepherdWake || data.identityCheck) return data;
+  return { ...data, summary: "Direct message. Call get_event now with this eventId before any other tool. Follow its nextSteps." };
+}
+
+// Mirror verifiedMember and ownedSenders for the current event and preference.
+// This predicate runs before LIMIT and again in the atomic reservation. Keep
+// messageSteps as the final application-level check (including draft handling).
+const REMINDER_SENDER_ALLOWED = `EXISTS (
+  SELECT 1 FROM mcp_chat_reply_preferences pref
+  JOIN (
+    SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, false AS agent FROM person_identities
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM hosted_relay_participants
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM desktop_relay_identities
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM amp_bindings WHERE state='bound'
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM capy_bindings WHERE state='bound'
+  ) sender ON true
+  WHERE pref.grant_id=e.grant_id AND pref.participant_id=e.participant_id AND pref.reply
+    AND sender.workspace_id=p.workspace_id AND sender.relaycast_workspace_id=p.relaycast_workspace_id
+    AND sender.agent_remote_id=nullif(e.payload#>>'{data,senderAgentId}', '')
+    AND jsonb_typeof(e.payload#>'{data,senderAgentId}')='string'
+    AND CASE WHEN pref.workspace_senders THEN EXISTS (
+      SELECT 1 FROM organization_memberships member
+      WHERE member.organization_id=g.organization_id AND member.user_id=sender.user_id AND member.role <> 'guest'
+    ) ELSE sender.agent AND sender.user_id=p.user_id END
+)`;
+
 const PAGE = 30;
+const RECOVERY_SCAN_MS = 15_000;
+const EARLY_PR_LIMIT = 5;
 const REQUEST_TIMEOUT_MS = 5_000;
 const SOURCE_CLOCK_SKEW_MS = 60_000;
 
@@ -288,6 +320,7 @@ export class ChatEventsWorker {
   private afterRelease: string | null = null;
   private cleanupAfter = 0;
   private wakeRecoveryAfter = 0;
+  private wakeDiagnosticsAfter = 0;
   private readonly events: ChatEvents;
 
   constructor(readonly options: { database: Database; keyring: EncryptionKeyring; client: RelaycastClient;
@@ -492,7 +525,9 @@ export class ChatEventsWorker {
     const cursor = pull && !row.chat_grant_id
       ? Number((await database.query<{ last_seq: string | number }>("SELECT last_seq FROM mcp_chat_event_pull_positions WHERE grant_id = $1 AND participant_id = $2", [pull.oauth.access.grantId, row.id])).rows[0]?.last_seq ?? 0)
       : Number(row.chat_event_cursor ?? 0);
-    const messages = await via.readHostedInbox(token, signal, cursor);
+    const pilot = this.events.shepherds.find(b => b.participantId === row.id && b.wakeSubscriptionIds?.length);
+    const wakeConversations: WakeConversations | undefined = pilot ? new WeakMap() : undefined;
+    const messages = await via.readHostedInbox(token, signal, cursor, wakeConversations);
     if (!messages.length) return;
     const channelData = new Map<string, { channel: string; channelId: string; addressed: "mention" | "bot-thread"; senderKind: string | null; replyThreadId: string }>();
     let workspaceKey: string | undefined;
@@ -593,12 +628,20 @@ export class ChatEventsWorker {
           // renewal. Persist this property separately from the public payload.
           const freshForWake = (!sub.connection_wake_after || (Boolean(delivery.created_at) && !Number.isNaN(sourceTime.getTime()) && occurredAt >= new Date(sub.connection_wake_after))) && (!sub.relay_rebound_at || occurredAt >= new Date(sub.relay_rebound_at)) && (!pull || (Boolean(sub.id) && Number(delivery.seq ?? 0) > liveCursor
             && occurredAt.getTime() >= new Date(sub.created_at).getTime() - SOURCE_CLOCK_SKEW_MS));
+          // Pin at ingress, even for a DM queued before the observer becomes a
+          // writer. Leave history-only events, worker reports and threads alone.
+          const senderMatches = !hasOtherSenderFilter(sub.sender_filter, remote.name)
+            || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter));
+          if (freshForWake && senderMatches && sub.id && sub.callback?.can_capture &&
+              pilot?.grantId === sub.grant_id && pilot.wakeSubscriptionIds?.includes(sub.id) && !channel &&
+              !delivery.thread_id && !reportLike(full.data.text)) {
+            full.data.conversationId = wakeConversations?.get(delivery) ?? null;
+          }
           const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, history_only, relay_workspace_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING RETURNING id`,
           [id, sub.grant_id, row.id, remote.name, now, full, !freshForWake, row.relaycast_workspace_id.trim()]);
           if (freshForWake && sub.id && inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
-            && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
-            || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
+            && senderMatches) {
             // The callback and durable capture become visible together. On
             // failure roll back before either callback or Relay acknowledgement.
             const binding = !channel && sub.callback?.can_capture && this.events.shepherds.find(
@@ -672,7 +715,12 @@ export class ChatEventsWorker {
     const pins = Object.fromEntries(this.events.shepherds.filter(b => b.wakeSubscriptionIds)
       .map(b => [b.participantId, b.wakeSubscriptionIds]));
     return (await tx.query<Claim>(`WITH due AS (
-      SELECT d.event_id, positions.seq::text AS event_seq, d.subscription_id, e.check_subscription_id, e.payload || jsonb_build_object('cursor',
+      SELECT CASE WHEN ($7::jsonb -> p.id::text) ? s.id::text
+        AND e.payload->>'name'='relay.message' AND e.payload#>>'{data,shepherdWake}' IS DISTINCT FROM 'true'
+        AND e.payload#>>'{data,threadId}' IS NULL AND e.check_subscription_id IS NULL
+        AND d.next_attempt_at > $1::timestamptz - interval '15 seconds'
+        THEN d.next_attempt_at - interval '15 seconds' ELSE d.next_attempt_at END AS priority_at, d.next_attempt_at AS due_at,
+        d.event_id, positions.seq::text AS event_seq, d.subscription_id, e.check_subscription_id, e.payload || jsonb_build_object('cursor',
         coalesce((SELECT (min(owed_position.seq) - 1)::text FROM mcp_chat_event_deliveries owed
           JOIN mcp_chat_event_positions owed_position ON owed_position.event_id = owed.event_id
           WHERE owed.subscription_id = s.id AND owed.status IN ('pending', 'sending')), positions.seq::text)) AS payload,
@@ -687,11 +735,13 @@ export class ChatEventsWorker {
       AND (e.check_subscription_id IS NOT NULL OR NOT ($7::jsonb ? p.id::text)
         OR ($7::jsonb -> p.id::text) ? s.id::text)
       AND (e.check_subscription_id IS NULL OR (e.check_subscription_id = s.id AND e.created_at >= s.created_at AND e.created_at > $4))
-      ORDER BY d.next_attempt_at, d.event_id LIMIT $2 FOR UPDATE OF d SKIP LOCKED
-    )
+      ORDER BY priority_at,
+        d.next_attempt_at, d.event_id LIMIT $2 FOR UPDATE OF d SKIP LOCKED
+    ), claimed AS (
     UPDATE mcp_chat_event_deliveries d SET status = 'sending', attempts = d.attempts + 1, next_attempt_at = $5
     FROM due WHERE d.event_id = due.event_id AND d.subscription_id = due.subscription_id
-    RETURNING d.event_id, d.subscription_id, d.attempts, due.event_seq, due.check_subscription_id, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext, due.chat_identity_id`,
+    RETURNING due.priority_at, due.due_at, d.event_id, d.subscription_id, d.attempts, due.event_seq, due.check_subscription_id, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext, due.chat_identity_id
+    ) SELECT * FROM claimed ORDER BY priority_at, due_at, event_id`,
     [now, PAGE, MAX_DELIVERY_ATTEMPTS, new Date(now.getTime() - CHECK_TTL_MS), new Date(now.getTime() + 60_000), SHEPHERD_MAX_DELIVERY_ATTEMPTS, JSON.stringify(pins)])).rows;
   }
 
@@ -856,7 +906,7 @@ export class ChatEventsWorker {
             await clearUnsentReceipt();
             return;
           }
-          body = JSON.stringify({ ...event, eventId:alias.token, cursor:alias.cursor ?? event.cursor, data });
+          body = JSON.stringify({ ...event, eventId:alias.token, cursor:alias.cursor ?? event.cursor, data: pinnedWakeData(event.name, data) });
           if (Buffer.byteLength(body,"utf8") > MAX_EVENT_BODY_BYTES) {
             status = "failed";
             await clearUnsentReceipt();
@@ -938,17 +988,18 @@ export class ChatEventsWorker {
       }
     });
     if (+this.now() >= this.wakeRecoveryAfter) {
-      // Check due work once a minute so a wake arriving just after a scan
-      // gets its five-minute recovery well before its ten-minute expiry.
-      this.wakeRecoveryAfter = +this.now() + 60_000;
-      await this.recoverUnreadWakes();
+      this.wakeRecoveryAfter = +this.now() + RECOVERY_SCAN_MS;
+      const diagnosticsDue = +this.now() >= this.wakeDiagnosticsAfter;
+      if (diagnosticsDue) this.wakeDiagnosticsAfter = +this.now() + 60_000;
+      await this.recoverUnreadWakes(diagnosticsDue);
     }
   }
 
   /** A callback receipt is not a read receipt. Retry its original live proof
-   * once after five minutes, without changing the delivery or extending TTL.
+   * once if still unread or explicitly enrolled for a pending reply reminder.
+   * Both share one reservation and the original session and deadline.
    * The durable reservation precedes I/O: crashes fail closed, then alert. */
-  async recoverUnreadWakes() {
+  async recoverUnreadWakes(includeDiagnostics = true) {
     const bindings = this.events.shepherds.filter(b => b.wakeSubscriptionIds?.length);
     if (!bindings.length) return;
     const { database, keyring } = this.options;
@@ -960,82 +1011,137 @@ export class ChatEventsWorker {
       `SELECT s.id,s.destination_ciphertext,${CALLBACK_SCOPE} FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX}
        AND p.id=ANY(ARRAY(SELECT jsonb_object_keys($2::jsonb))::uuid[])
        AND ($2::jsonb -> p.id::text) ? s.id::text`, [now, JSON.stringify(pins)])).rows;
-    const audiences: Record<string, { audience: [string, string?]; destination: string }> = {};
+    const audiences: Record<string, { audience: [string, string?, string?]; destination: string }> = {};
     for (const scope of scopes) {
       const binding = bindings.find(b => b.participantId === scope.participant_id);
       if (binding && callbackAllowed(bindings, scope))
         audiences[scope.id] = { audience: wakeAudiences(binding, scope.relaycast_workspace_id, scope.destination_ciphertext),
           destination: scope.destination_ciphertext };
     }
-    type Recovery = Claim & CallbackScope & { token_hash: string; audience_hash: string; cursor: string; renewal_id: string | null };
-    const eligible = `FROM shepherd_wake_claims c
-      JOIN mcp_chat_event_deliveries d USING(event_id,subscription_id)
-      JOIN mcp_chat_events e ON e.id=c.event_id
-      JOIN mcp_chat_event_positions positions ON positions.event_id=e.id
-      JOIN mcp_chat_event_subscriptions s ON s.id=c.subscription_id AND s.grant_id=e.grant_id
-      ${AVAILABLE_INBOX} ${EVENT_ORIGIN_ALLOWED}
-      AND NOT s.retired AND e.participant_id=p.id AND e.agent_name=p.agent_name
-      AND e.participant_id=ANY(ARRAY(SELECT jsonb_object_keys($2::jsonb))::uuid[])
-      AND g.scopes @> ARRAY['relay:events','relay:mcp']::text[]
-      AND ($2::jsonb -> p.id::text) ? s.id::text
-      AND d.status='delivered' AND d.attempts=c.attempt AND d.send_started_at IS NOT NULL
-      AND d.disposition IS DISTINCT FROM 'handed_over'
-      AND NOT e.history_only AND e.check_subscription_id IS NULL
-      AND e.wake_read_at IS NULL AND e.wake_reply_reserved_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM shepherd_wake_claims prior
-        WHERE prior.event_id=c.event_id AND prior.replied_at IS NOT NULL)
-      AND c.session_hash IS NULL AND c.replied_at IS NULL AND c.expires_at>$1
-      AND e.wake_started_at <= $3 AND c.dispatch_cursor IS NOT NULL
-      AND ($4::jsonb -> s.id::text -> 'audience') ? c.audience_hash
-      AND s.destination_ciphertext=($4::jsonb -> s.id::text ->> 'destination')`;
-    const due = (await database.query<Recovery>(`SELECT c.token_hash,c.audience_hash,
-      d.event_id,d.subscription_id,d.attempts,positions.seq::text AS event_seq,
-      s.destination_ciphertext,s.renewal_id,e.payload,e.check_subscription_id,${CALLBACK_SCOPE},
-      least(c.dispatch_cursor,coalesce((SELECT min(owed_position.seq)-1 FROM mcp_chat_event_deliveries owed
-        JOIN mcp_chat_event_positions owed_position ON owed_position.event_id=owed.event_id
-        WHERE owed.subscription_id=s.id AND owed.status IN ('pending','sending')),c.dispatch_cursor))::text AS cursor
-      ${eligible} AND c.recovery_attempted_at IS NULL
-      ORDER BY e.wake_started_at,e.id LIMIT $5`,
-    [now, JSON.stringify(pins), new Date(+now - WAKE_RECOVERY_AFTER_MS), JSON.stringify(audiences), PAGE])).rows;
-    await this.inBatches(due, async row => {
-      const binding = bindings.find(b => b.participantId === row.participant_id);
-      if (!binding || !callbackAllowed(bindings, row, row.payload)) return;
-      // Re-evaluate all live gates while atomically reserving this attempt.
-      // Reads keep seeing delivered throughout; no cursor or attempt rewrites.
-      const reserved = await database.query(`UPDATE shepherd_wake_claims claim SET recovery_attempted_at=$1
-        WHERE claim.token_hash=$5 AND claim.recovery_attempted_at IS NULL
-          AND claim.session_hash IS NULL AND claim.replied_at IS NULL AND claim.expires_at>$1 AND EXISTS (
-          SELECT 1 ${eligible} AND c.token_hash=claim.token_hash AND s.destination_ciphertext=$6)
-        RETURNING token_hash`, [this.now(), JSON.stringify(pins), new Date(+now - WAKE_RECOVERY_AFTER_MS), JSON.stringify(audiences), row.token_hash, row.destination_ciphertext]);
-      if (!reserved.rows.length) return;
-      const token = existingWakeToken(binding, row.relaycast_workspace_id, row, keyring);
-      if (!token) {
-        // A removed signing key is not a reason to create new authority. The
-        // reservation also prevents unreconstructable rows starving later work.
-        console.warn("[shepherd-wake] recovery proof unavailable");
-        return;
-      }
-      const { text: _text, ...data } = row.payload.data;
-      const { detail: _detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
-      const body = JSON.stringify({ ...event, eventId: token, cursor: row.cursor, data });
-      if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BODY_BYTES) return;
-      try {
-        const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as CallbackDestination;
-        const response = await postCallback(destination.url,
-          { ...destinationHeaders(destination, row.event_id, this.now(), body), "X-MCP-Subscription-Id": row.subscription_id },
-          body, this.requestSignal(), false, this.options.fetchImpl);
-        await response.body?.cancel().catch(() => {});
-        if (response.status === 410 && row.payload.name === "relay.message" && !isShepherdWake(row.payload)) {
-          await database.transaction(async tx => {
-            await tx.query("SELECT id FROM mcp_oauth_grants WHERE id=$1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
-            await this.events.stopCallback(tx, row, row.renewal_id, this.now());
-          });
+    // The five-minute fallback stays in force for transport retries and
+    // background activity. Never use another pin's earlier send for an
+    // accelerated retry. Recheck the same cutoff at atomic reservation.
+    const rootDM = `e.payload->>'name'='relay.message'
+      AND e.payload#>>'{data,threadId}' IS NULL
+      AND e.payload#>>'{data,shepherdWake}' IS DISTINCT FROM 'true'
+      AND e.payload#>>'{data,identityCheck}' IS DISTINCT FROM 'true'`;
+    const early = `d.attempts=1 AND (
+      ((${rootDM}) AND d.send_started_at <= $1::timestamptz - interval '60 seconds')
+      OR (e.payload->>'name'='github.pull_request' AND d.send_started_at <= $1::timestamptz - interval '120 seconds'))`;
+    type Recovery = Claim & CallbackScope & { early_pr: boolean; token_hash: string; audience_hash: string; cursor: string; renewal_id: string | null };
+    const reminderPins = bindings.filter(b => b.stagingReplyReminder && triageEnabled(b)).map(b => b.participantId);
+    const recover = async (reminder: boolean) => {
+      const route = reminder ? `c.session_hash IS NOT NULL AND c.session_hash NOT LIKE 'done:%'
+        AND d.attempts=1 AND (${rootDM}) AND s.event_name='relay.message'
+        AND e.wake_read_at <= $1::timestamptz - interval '45 seconds'
+        AND e.wake_reply_message_id IS NULL
+        AND e.participant_id=ANY($3::uuid[])
+        AND ${REMINDER_SENDER_ALLOWED}
+        AND ($4::jsonb -> s.id::text -> 'audience' ->> 0)=c.audience_hash
+        AND EXISTS (SELECT 1 FROM shepherd_reply_watch w
+          WHERE w.event_id=e.id AND w.subscription_id=s.id)`
+        : `c.session_hash IS NULL AND e.wake_read_at IS NULL AND (d.send_started_at <= $3 OR (${early}))`;
+      const routeParameter = reminder ? reminderPins : new Date(+now - WAKE_RECOVERY_AFTER_MS);
+      const eligible = `FROM shepherd_wake_claims c
+        JOIN mcp_chat_event_deliveries d USING(event_id,subscription_id)
+        JOIN mcp_chat_events e ON e.id=c.event_id
+        JOIN mcp_chat_event_positions positions ON positions.event_id=e.id
+        JOIN mcp_chat_event_subscriptions s ON s.id=c.subscription_id AND s.grant_id=e.grant_id
+        ${AVAILABLE_INBOX} ${EVENT_ORIGIN_ALLOWED}
+        AND NOT s.retired AND e.participant_id=p.id AND e.agent_name=p.agent_name
+        AND e.participant_id=ANY(ARRAY(SELECT jsonb_object_keys($2::jsonb))::uuid[])
+        AND g.scopes @> ARRAY['relay:events','relay:mcp']::text[]
+        AND ($2::jsonb -> p.id::text) ? s.id::text
+        AND d.status='delivered' AND d.attempts=c.attempt AND d.send_started_at IS NOT NULL
+        AND d.disposition IS DISTINCT FROM 'handed_over'
+        AND NOT e.history_only AND e.check_subscription_id IS NULL
+        AND e.wake_reply_reserved_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM shepherd_wake_claims prior
+          WHERE prior.event_id=c.event_id AND prior.replied_at IS NOT NULL)
+        AND c.replied_at IS NULL AND c.expires_at>$1
+        AND e.wake_started_at IS NOT NULL AND c.dispatch_cursor IS NOT NULL
+        AND ${route}
+        AND ($4::jsonb -> s.id::text -> 'audience') ? c.audience_hash
+        AND s.destination_ciphertext=($4::jsonb -> s.id::text ->> 'destination')`;
+      const due = (await database.query<Recovery>(`SELECT c.token_hash,c.audience_hash,
+        ${reminder ? "false" : "(d.send_started_at > $3 AND e.payload->>'name'='github.pull_request')"} AS early_pr,
+        d.event_id,d.subscription_id,d.attempts,positions.seq::text AS event_seq,
+        s.destination_ciphertext,s.renewal_id,e.payload,e.check_subscription_id,${CALLBACK_SCOPE},
+        least(c.dispatch_cursor,coalesce((SELECT min(owed_position.seq)-1 FROM mcp_chat_event_deliveries owed
+          JOIN mcp_chat_event_positions owed_position ON owed_position.event_id=owed.event_id
+          WHERE owed.subscription_id=s.id AND owed.status IN ('pending','sending')),c.dispatch_cursor))::text AS cursor
+        ${eligible} AND c.recovery_attempted_at IS NULL
+        ORDER BY early_pr, e.wake_started_at, e.id, d.subscription_id LIMIT $5`,
+      [now, JSON.stringify(pins), routeParameter, JSON.stringify(audiences), PAGE])).rows;
+      // Keep accelerated PR recovery to one concurrent batch per sweep.
+      // Older recoveries and DMs sort first and retain the full page.
+      let earlyPRs = 0;
+      let reminders = 0;
+      const selected = due.filter(row => !row.early_pr || ++earlyPRs <= EARLY_PR_LIMIT);
+      await this.inBatches(selected, async row => {
+        const binding = bindings.find(b => b.participantId === row.participant_id);
+        if (!binding || !callbackAllowed(bindings, row, row.payload)) return;
+        if (reminder) {
+          if (reminders >= 5) return;
+          // Recheck current consent before notifying. The authenticated read and
+          // the single-use send still enforce the original session and all gates.
+          const steps = await messageSteps(database, binding.grantId, binding.participantId, {
+            workspaceId: binding.workspaceId, userId: binding.userId, relaycastWorkspaceId: row.relaycast_workspace_id,
+          }, row.payload.data, true);
+          // Budget eligible callbacks, not rows. A sender who lost membership
+          // must not consume the other observer's reminder slot.
+          if (!steps.trustedSender || steps.replyMode !== "answer" || "draftRequestId" in steps) return;
+          if (reminders >= 5) return;
+          reminders++;
         }
-        console.info("[shepherd-wake] recovery", { outcome: response.ok ? "accepted_unread" : "refused" });
-      } catch {
-        console.warn("[shepherd-wake] recovery outcome unknown");
-      }
-    });
+        // Re-evaluate all live gates while atomically reserving this attempt.
+        // Reads keep seeing delivered throughout; no cursor or attempt rewrites.
+        const reserved = await database.query(`UPDATE shepherd_wake_claims claim SET recovery_attempted_at=$1
+          WHERE claim.token_hash=$5 AND claim.recovery_attempted_at IS NULL
+            AND ${reminder ? "claim.session_hash IS NOT NULL AND claim.session_hash NOT LIKE 'done:%'" : "claim.session_hash IS NULL"}
+            AND claim.replied_at IS NULL AND claim.expires_at>$1 AND EXISTS (
+            SELECT 1 ${eligible} AND c.token_hash=claim.token_hash AND s.destination_ciphertext=$6)
+          RETURNING token_hash`, [this.now(), JSON.stringify(pins), routeParameter, JSON.stringify(audiences), row.token_hash, row.destination_ciphertext]);
+        if (!reserved.rows.length) return;
+        const token = existingWakeToken(binding, row.relaycast_workspace_id, row, keyring);
+        if (!token) {
+          // A removed signing key is not a reason to create new authority. The
+          // reservation also prevents unreconstructable rows starving later work.
+          console.warn("[shepherd-wake] recovery proof unavailable");
+          return;
+        }
+        const { text: _text, ...data } = row.payload.data;
+        const { detail: _detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
+        const preview = reminder
+          ? { ...data, summary: "Previously read DM. Call get_event now with this eventId. If already handled, intentionally skipped or uncertain, stop. Otherwise follow its nextSteps. Never send manually." }
+          : pinnedWakeData(event.name, data);
+        const body = JSON.stringify({ ...event, eventId: token, cursor: row.cursor, data: preview });
+        if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BODY_BYTES) return;
+        try {
+          const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as CallbackDestination;
+          const response = await postCallback(destination.url,
+            { ...destinationHeaders(destination, row.event_id, this.now(), body), "X-MCP-Subscription-Id": row.subscription_id },
+            body, this.requestSignal(), false, this.options.fetchImpl);
+          await response.body?.cancel().catch(() => {});
+          if (response.status === 410 && row.payload.name === "relay.message" && !isShepherdWake(row.payload)) {
+            await database.transaction(async tx => {
+              await tx.query("SELECT id FROM mcp_oauth_grants WHERE id=$1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
+              await this.events.stopCallback(tx, row, row.renewal_id, this.now());
+            });
+          }
+          console.info("[shepherd-wake] recovery", { outcome: response.ok ? (reminder ? "accepted_reminder" : "accepted_unread") : "refused" });
+        } catch {
+          console.warn("[shepherd-wake] recovery outcome unknown");
+        }
+      });
+    };
+    await recover(false);
+    if (reminderPins.length) {
+      try { await recover(true); }
+      catch { console.warn("[shepherd-wake] reply_reminder_unavailable"); }
+    }
+    // Leave the larger historical sweeps at their original cadence.
+    if (!includeDiagnostics) return;
     // Event-level evidence survives subscription/claim cleanup. A later read
     // resolves the unread state, but never turns a send reservation into success.
     for (const binding of bindings) {
@@ -1047,6 +1153,30 @@ export class ChatEventsWorker {
         UPDATE mcp_chat_events e SET wake_stalled_at=$4 FROM due WHERE e.id=due.id
         RETURNING e.id`, [binding.grantId, binding.participantId, binding.agentName, now, new Date(+now - 2 * WAKE_RECOVERY_AFTER_MS), PAGE]);
       if (stalled.rows.length) console.warn("[shepherd-wake] stalled", { count: stalled.rows.length });
+    }
+    // A diagnostic outage must never prevent recovery or stalled reporting.
+    try {
+      // This is an observation, never a resend. A manual response may exist.
+      // Keep the log free of message IDs, private text and routing details.
+      const overdue = await database.query(`WITH due AS (
+        SELECT r.event_id FROM shepherd_reply_watch r
+        JOIN mcp_chat_events e ON e.id=r.event_id
+        JOIN shepherd_wake_claims c ON c.event_id=r.event_id AND c.subscription_id=r.subscription_id
+        JOIN mcp_chat_event_deliveries d ON d.event_id=r.event_id AND d.subscription_id=r.subscription_id
+        JOIN mcp_chat_event_subscriptions s ON s.id=r.subscription_id AND s.grant_id=e.grant_id
+        WHERE r.warned_at IS NULL AND r.due_at<=$1 AND r.due_at>$4 AND e.wake_read_at IS NOT NULL
+          AND e.wake_reply_reserved_at IS NULL AND e.wake_reply_message_id IS NULL
+          AND c.replied_at IS NULL AND d.status='delivered' AND d.attempts=c.attempt
+          AND s.participant_id=e.participant_id AND s.agent_name=e.agent_name
+          AND ($2::jsonb -> s.id::text -> 'audience') ? c.audience_hash
+          AND s.destination_ciphertext=($2::jsonb -> s.id::text ->> 'destination')
+          AND ${READABLE_EVENT_WORKSPACE} AND ${RELAY_WAKE_ALLOWED}
+        ORDER BY r.due_at,r.event_id LIMIT $3 FOR UPDATE OF r SKIP LOCKED)
+        UPDATE shepherd_reply_watch r SET warned_at=$1 FROM due WHERE r.event_id=due.event_id
+        AND r.warned_at IS NULL RETURNING 1`, [now,JSON.stringify(audiences),PAGE,new Date(+now-3_600_000)]);
+      if (overdue.rows.length) console.warn("[shepherd-wake] read_without_reply", { count: overdue.rows.length });
+    } catch {
+      console.warn("[shepherd-wake] reply_watch_unavailable");
     }
   }
 }

@@ -15,7 +15,7 @@ Set repository variable `LAYERED_CONTROL_AGENT_DEPLOY_ROLE_ARN` to that role.
 Provisioning this role is a separate, explicitly approved IAM operation.
 
 ```sh
-gh workflow run agent-deploy.yml --repo AgentWorkforce/relay-control --ref main
+gh workflow run agent-deploy.yml --repo AgentWorkforce/relay-control --ref main -f source_sha="$APPROVED_SHA"
 ```
 
 The host must be SSM-online first. An unreachable guest fails preflight without

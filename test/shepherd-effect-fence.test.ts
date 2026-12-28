@@ -46,8 +46,11 @@ test("writer epochs are explicit primary lead config only, never a client dispat
     assert.throws(()=>parse({writerEpoch}),/Invalid/);
   }
   for (const patch of [{mode:"observe"}, {wakeSubscriptionIds:undefined}, {automationIdentityIds:[randomUUID()]},
-    {targets:[{node:"host",harness:"test",cwd:"/test"}]}, {wakeOnlyIdentityId:randomUUID()}])
+    {targets:[{node:"host",harness:"test",cwd:"/test"}]}, {wakeOnlyIdentityId:setup.identityId}])
     assert.throws(()=>parse({...patch,writerEpoch:"1"}),/Invalid/);
+  const wakeOnlyIdentityId = randomUUID();
+  assert.equal(parse({writerEpoch:"1",wakeOnlyIdentityId}).wakeOnlyIdentityId,wakeOnlyIdentityId);
+  assert.throws(()=>parse({wakeOnlyIdentityId}),/Invalid/);
   const { dispatchInput, runShepherdDispatch } = await import("../src/shepherd/dispatch.js");
   const input = {action:"status",taskId:randomUUID(),revision:0};
   assert.equal(dispatchInput.safeParse({...input,writerEpoch:"1"}).success,false);
@@ -81,6 +84,25 @@ test("writer RPCs reject absent, ambiguous and nonboolean decisions without fall
       "SELECT shepherd_dispatch.record_assignment",
     ]);
   }
+});
+
+test("a secondary wake transport is bound to the writer even with enrolled workers", async t => {
+  const db = new PGliteDatabase();
+  t.after(() => db.close());
+  const { b, reserve } = await setup(db);
+  const primary = { ...b, assignmentWorkers: workers, writerEpoch: "1",
+    wakeSubscriptionIds: ["sub_" + "b".repeat(32)] };
+  const pinned = { ...primary, wakeOnlyIdentityId: randomUUID() };
+  await installWriter(db, pinned);
+  const w = { binding: pinned, epoch: "1" };
+  const e = operation();
+  for (const binding of [primary, { ...pinned, wakeOnlyIdentityId: randomUUID() }, { ...pinned, assignmentWorkers: undefined }])
+    await assert.rejects(reserve(e, { ...w, binding }), /writer_fenced/);
+  await reserve(e, w);
+  await freezeWriter(db, w);
+  assert.equal(await advanceWriter(db, w, primary), "2");
+  await assert.rejects(reserve(operation(), { binding: pinned, epoch: "2" }), /writer_fenced/);
+  await reserve(operation(), { binding: { ...primary, writerEpoch: "2" }, epoch: "2" });
 });
 
 test("effect fence refuses stale identities, changed intents and uncertain transfers", async t => {

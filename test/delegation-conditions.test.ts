@@ -47,7 +47,12 @@ test("a read GitHub refuses, and one it cannot answer, are told apart and never 
   const expect = async (reason: string, change: (github: ReturnType<typeof githubPull>) => void, token?: () => Promise<string | null>) => {
     const github = githubPull();
     change(github);
-    assert.deepEqual(await judge(github, ALL, token), { kind: "unavailable", reason });
+    const result = await judge(github, ALL, token);
+    assert.equal(result.kind, "unavailable");
+    assert.equal(result.reason, reason);
+    assert.equal(result.diagnostic?.stage, "github_pull");
+    assert.equal(result.diagnostic.code, github.state.status === 404 || github.state.privateToken ? "pull_not_found" : "unavailable");
+    assert.doesNotMatch(JSON.stringify(result), /ghs_|acme/);
   };
   for (const status of [401, 403, 404]) await expect("github_no_access", github => { github.state.status = status; });
   for (const status of [301, 429, 500, 503]) await expect("github_unavailable", github => { github.state.status = status; });
@@ -57,7 +62,11 @@ test("a read GitHub refuses, and one it cannot answer, are told apart and never 
   // A private repository with no connection; a connection that cannot give a token.
   await expect("github_no_access", github => { github.state.privateToken = "ghs_other"; }, async () => null);
   const broken = githubPull();
-  assert.deepEqual(await judge(broken, ALL, async () => { throw new Error("ghs_secret"); }), { kind: "unavailable", reason: "github_unavailable" });
+  const unresolved = await judge(broken, ALL, async () => { throw new Error("ghs_secret"); });
+  assert.equal(unresolved.kind, "unavailable");
+  assert.equal(unresolved.reason, "github_unavailable");
+  assert.equal(unresolved.diagnostic?.code, "installation_unresolved");
+  assert.doesNotMatch(JSON.stringify(unresolved), /ghs_secret/);
   assert.equal(broken.state.calls.length, 0, "never falls back to the public API");
   assert.doesNotMatch(lines.join("\n"), /ghs_|acme/);
   assert.match(lines.at(-1)!, /"step":"connection_token"/);
@@ -71,7 +80,10 @@ test("an incomplete answer is never read as an empty list", async () => {
   for (const path of ["/rules/branches/main", `/commits/${HEAD}/check-runs`, `/commits/${HEAD}/status`, "/pulls/7/reviews", "/pulls/7", "/branches/main"]) {
     const github = githubPull();
     pages(path)(github);
-    assert.deepEqual(await judge(github), { kind: "unavailable", reason: "github_unavailable" }, path);
+    const result = await judge(github);
+    assert.equal(result.kind, "unavailable");
+    assert.equal(result.reason, "github_unavailable");
+    assert.equal(result.diagnostic?.code, path === "/pulls/7" ? "unavailable" : undefined, path);
   }
   const hidden = githubPull();
   hidden.state.answers.set("/branches/main", () => ({ protected: true, protection: { enabled: true } }));
@@ -134,8 +146,10 @@ test("one deadline covers a GitHub that never answers", async () => {
   // Keeps the process alive: the abort timer alone does not.
   const alive = setTimeout(() => undefined, 5_000);
   try {
-    assert.deepEqual(await evaluateConditions(MERGE, ALL, () => createGithubReader({ fetchImpl: hang, token: async () => null, timeoutMs: 20 }),
-      new Date()), { kind: "unavailable", reason: "github_unavailable" });
+    const result = await evaluateConditions(MERGE, ALL, () => createGithubReader({ fetchImpl: hang, token: async () => null, timeoutMs: 20 }), new Date());
+    assert.equal(result.kind, "unavailable");
+    assert.equal(result.reason, "github_unavailable");
+    assert.equal(result.diagnostic?.code, "unavailable");
   } finally { clearTimeout(alive); }
 });
 

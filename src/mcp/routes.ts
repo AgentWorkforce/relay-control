@@ -1,3 +1,5 @@
+import { McpOAuthAccessRefused, McpOAuthActorRefused } from "./oauth/admission.js";
+import { prepareClaudeChat } from "./claude-chat.js";
 import { shepherdGithub } from "../shepherd/read-app.js";
 import { ChatEvents } from "./chatgpt-events/service.js";
 import { iosNativeSession } from "../auth/ios-native-proof.js";
@@ -7,10 +9,11 @@ import type { CursorCloudDeps } from "./cursor-cloud.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { correlateMcpResponse, instrumentMcpTransport, withMcpDiagnosticContext } from "./request-diagnostics.js";
+import { logMcpRequestContextKeys, mcpDiagnosticKeysEnabled } from "./request-context-keys.js";
 import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
 import type { ConnectStore } from "../connect/store.js";
-import { connectorKind, isGrokRoutineKind } from "./oauth/connector-kind.js";
+import { admissionConnectorKind, connectorKind, isGrokRoutineKind, usedRedirectUrisSql } from "./oauth/connector-kind.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { JSONRPCRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { AGENT_IDENTITY_SCOPE, ApiTokenStore } from "../admin/api-tokens.js";
@@ -507,6 +510,15 @@ export function createMcpHandler(input: {
       return true;
     }
     const { principal, workspace, authMode, token, provider, oauth } = admitted;
+    // Inspect the original parsed request before attestation strips any fields.
+    // Only the opt-in diagnostic queries the client here; ordinary traffic is unchanged.
+    if (mcpDiagnosticKeysEnabled()) {
+      const client = oauth ? (await store.database.query<{ client_name: string | null; redirect_uris: string[] }>(
+        "SELECT client_name,redirect_uris FROM mcp_oauth_clients WHERE client_id=$1", [oauth.access.clientId])).rows[0] : null;
+      logMcpRequestContextKeys(request.headers, body, oauth
+        ? client ? connectorKind({ clientName: client.client_name, redirectUris: client.redirect_uris }) : "mcp"
+        : null);
+    }
     const agentIdentity = "agentIdentity" in admitted ? admitted.agentIdentity : undefined;
     // Before any server is built: a staff read grant reaches only its allowlist.
     const staffGrant = authMode === "staff_read_grant";
@@ -739,9 +751,23 @@ export function createMcpHandler(input: {
       return true;
     }
     if (oauth) {
-      const client = (await store.database.query<{ client_name: string | null; redirect_uris: string[] }>(
-        "SELECT client_name,redirect_uris FROM mcp_oauth_clients WHERE client_id=$1", [oauth.access.clientId])).rows[0];
+      const client = (await store.database.query<{ client_name: string | null; redirect_uris: string[]; used: string[] }>(
+        `SELECT c.client_name, c.redirect_uris, ${usedRedirectUrisSql("$2::uuid", "c.client_id")} AS used
+          FROM mcp_oauth_clients c WHERE c.client_id=$1`, [oauth.access.clientId, oauth.access.grantId])).rows[0];
       const kind = client ? connectorKind({ clientName: client.client_name, redirectUris: client.redirect_uris }) : "mcp";
+      const admittedKind = client ? admissionConnectorKind({ clientName: client.client_name, redirectUris: client.redirect_uris }, client.used) : "mcp";
+      if (admittedKind === "claude-chat" && principal.scopes.includes("relay:mcp")) {
+        if (Array.isArray(body)) {
+          rpcError(response, 400, -32600, "Claude Chat requires one JSON-RPC request per call.");
+          return true;
+        }
+        try { await prepareClaudeChat(context, body, headers); }
+        catch (error) {
+          if (!(error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused)) throw error;
+          rpcError(response, 403, -32003, error.message);
+          return true;
+        }
+      }
       if (input.grokRoutines && isGrokRoutineKind(kind)) context.grokRoutines = input.grokRoutines;
       // Slashy's reminder setup and owner-verified inbox senders (docs/slashy.md).
       if (kind === "slashy") context.slashy = true;

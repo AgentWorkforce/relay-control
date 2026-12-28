@@ -107,3 +107,52 @@ test("PostgreSQL wake History times out a locked outbox without losing the read 
   await f.get(alias, "fresh-wake");
   assert.equal((await f.database.query("SELECT 1 FROM shepherd_history_outbox")).rows.length, 0);
 });
+
+for (const mode of ["recover", "retry", "revoked"]) test("PostgreSQL wake evidence lock timeout: " + mode, {
+  skip: !postgresUrl, timeout: 30_000,
+}, async t => {
+  const { pilot } = await import("./shepherd-wake-evidence.fixture.js");
+  const f = await pilot(t, false, postgresUrl);
+  const { alias, reply } = await f.deliver("shepherd pr status");
+  let release!: () => void;
+  let locked!: () => void;
+  const ready = new Promise<void>(resolve => { locked = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let holding: Promise<void> | undefined;
+  f.state.after = async () => {
+    holding = f.database.transaction(async tx => {
+      await tx.query("SELECT id FROM mcp_oauth_grants WHERE id=$1 FOR UPDATE", [f.binding.grantId]);
+      locked();
+      if (mode === "retry") await gate;
+      else await delay(1500);
+      if (mode === "revoked") await tx.query("UPDATE mcp_oauth_grants SET revoked_at=$2 WHERE id=$1", [f.binding.grantId, f.clock()]);
+    });
+    await Promise.race([ready, holding]);
+  };
+  const response = await Promise.race([
+    f.requestRpc("tools/call", { name:"get_event", arguments:{eventId:alias} }, "pool"),
+    delay(5000, undefined, { ref: false }).then(() => assert.fail("read blocked by grant")),
+  ]).finally(async () => {
+    release();
+    await holding;
+  });
+  assert.ok(holding);
+  if (mode === "revoked") {
+    assert.equal(response.result.isError, true);
+    assert.doesNotMatch(JSON.stringify(response), /shepherd pr status|githubEvidence|Retry/);
+    return;
+  }
+  if (mode === "retry") {
+    assert.equal(response.result.isError, true);
+    assert.match(response.result.content[0].text, /Retry this same get_event once in this session/);
+    assert.doesNotMatch(JSON.stringify(response), /shepherd pr status|githubEvidence/);
+    await f.deny("other", "get_event", { eventId: alias });
+  }
+  const event = mode === "retry" ? await f.get(alias, "pool") : response.result.structuredContent;
+  assert.equal(event.data.text, "shepherd pr status");
+  assert.equal(event.githubEvidence, undefined);
+  assert.equal((await f.get(alias, "pool")).githubEvidence, undefined);
+  const args = { ...reply, automatic_event_id: event.eventId };
+  await f.tool("send_relay_message", args, "pool");
+  await f.deny("pool", "send_relay_message", args);
+});

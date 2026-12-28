@@ -4,12 +4,15 @@ import type { ShepherdBinding } from "./bindings.js";
 import { lockLedger, recordTriageFailure, runLedger } from "./ledger.js";
 import type { WatchItem } from "./watch.js";
 
+export const controlIntakeRepo = Object.freeze({ repoId: "1450141592", repo: "AgentWorkforce/relay-control" });
+export const appIntakeRepo = Object.freeze({ repoId: "1455893451", repo: "AgentWorkforce/relay-app" });
+
 export function eligibleIntake(b:ShepherdBinding, workspace?:string) {
   return workspace===b.workspaceId && b.mode==="observe" && !b.workerPilot &&
     !!b.wakeSubscriptionIds?.length && b.agentName==="gpt-repo-"+b.repo.split("/")[1]+"-shepherd" &&
-    ((b.repoId==="1450141592" && b.repo==="AgentWorkforce/relay-control" &&
+    ((b.repoId===controlIntakeRepo.repoId && b.repo===controlIntakeRepo.repo &&
       (b.workflow==="pulls" || b.workflow==="branches")) ||
-     (b.repoId==="1455893451" && b.repo==="AgentWorkforce/relay-app" && b.workflow==="branches"));
+     (b.repoId===appIntakeRepo.repoId && b.repo===appIntakeRepo.repo && b.workflow==="branches"));
 }
 
 export function actionable(i:WatchItem,b:ShepherdBinding){

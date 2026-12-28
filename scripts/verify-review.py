@@ -45,6 +45,28 @@ def commit(repo, sha):
     return git(repo, "rev-parse", sha + "^{tree}").decode().strip()
 
 
+# Trusted runner policy, shared with review-native.py. These patterns use
+# only syntax common to Python re and Bash ERE. Never execute a candidate's
+# version selector or forward its engine string into a command.
+NODE_PATTERNS = {
+    ">=22": r"^v22[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$",
+    ">=24.5.0": r"^v24[.]([5-9]|[1-9][0-9]+)[.](0|[1-9][0-9]*)$",
+}
+
+
+def control_engine(repo, head):
+    try:
+        manifest = json.loads(git(repo, "cat-file", "blob", head + ":package.json"))
+        lock = json.loads(git(repo, "cat-file", "blob", head + ":package-lock.json"))
+        engine = manifest["engines"]["node"]
+        locked = lock["packages"][""]["engines"]["node"]
+    except (KeyError, TypeError, ValueError):
+        raise Refused("invalid_node_engine") from None
+    require(isinstance(engine, str) and engine in NODE_PATTERNS, "unsupported_node_engine")
+    require(locked == engine, "node_engine_lock_mismatch")
+    return engine
+
+
 def parity(repo, head, cloud):
     def read(source, ref, name):
         return git(source, "cat-file", "blob", ref + ":" + name)
@@ -98,9 +120,10 @@ def snapshot(repo, sha, archive):
     archive.seek(0)
 
 
-def command(name, image, jobs, lane):
+def command(name, image, jobs, lane, engine):
     require(re.fullmatch("sha256:[0-9a-f]{64}", image), "pinned_image_required")
     require(1 <= jobs <= 8 and lane in ("control", "cloud"), "invalid_runner")
+    require(engine in NODE_PATTERNS and (lane == "control" or engine == ">=22"), "invalid_lane_engine")
     shell = (ROOT / "scripts/review-checks.sh").read_text()
     return ["docker", "--host", "unix:///var/run/docker.sock", "run", "--name", name,
             "--pull=never", "--rm", "--init", "--network=none", "--read-only",
@@ -110,6 +133,7 @@ def command(name, image, jobs, lane):
             "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777",
             "--workdir=/work", "--entrypoint=/usr/bin/env", "-i", image, "-i",
             "PATH=/usr/lib/postgresql/15/bin:/usr/local/bin:/usr/bin:/bin", "HOME=/work/home",
+            "REVIEW_NODE_PATTERN=" + NODE_PATTERNS[engine],
             "CI=true", "npm_config_offline=true", "npm_config_cache=/work/npm",
             "bash", "-euo", "pipefail", "-c", shell, "review", lane, str(jobs)]
 
@@ -136,9 +160,9 @@ def run_bounded(cmd, archive, stream, deadline):
                 proc.kill()
 
 
-def run_lane(lane, repo, sha, image, jobs, deadline, logs):
+def run_lane(lane, repo, sha, image, jobs, deadline, logs, engine):
     name = "control-review-" + uuid.uuid4().hex
-    cmd = command(name, image, jobs, lane)
+    cmd = command(name, image, jobs, lane, engine)
     with tempfile.TemporaryFile() as archive:
         snapshot(repo, sha, archive)
         remaining = deadline - time.monotonic()
@@ -174,12 +198,14 @@ def verify(args, record, logs):
                 and approved == (ROOT / path).read_bytes(), "ci_contract_changed")
     require((ROOT / ".github/workflows/owner-inbox-parity.yml").read_text().count("ref: " + PEER) == 1,
             "refresh_trusted_peer_pin")
+    record["controlEngine"] = control_engine(ROOT, args.head)
     record["cloudTree"] = commit(args.cloud, PEER)
     record["parity"] = parity(ROOT, args.head, args.cloud)
     for lane, repo, sha, image in [("cloud", args.cloud, PEER, args.cloud_image),
                                    ("control", ROOT, args.head, args.control_image)]:
         record["checks"][lane] = "running"
-        run_lane(lane, repo, sha, image, args.jobs, deadline, logs)
+        run_lane(lane, repo, sha, image, args.jobs, deadline, logs,
+                 ">=22" if lane == "cloud" else record["controlEngine"])
         record["checks"][lane] = "passed"
 
 

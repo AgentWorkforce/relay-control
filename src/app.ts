@@ -1,7 +1,9 @@
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
+import type { WagIntrospectionCredentials } from "./wag/introspection-credentials.js";
 import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
+import type { WorkloadRevocation } from "./wag/store.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -183,6 +185,7 @@ import {
   UUID,
 } from "./auth/desktop-mcp-credentials.js";
 import { handleDesktopIdentityRoutes } from "./messaging/desktop-identities.js";
+import { handleClaudeChatDeliveryRoutes } from "./messaging/claude-chat-delivery-http.js";
 import { DesktopSeatClaim, verifyDesktopSeatOwner } from "./connect/desktop-seat.js";
 import { handleChiefRoutes, type ChiefBackend } from "./chief/routes.js";
 import { handleProviderRoutes } from "./providers/routes.js";
@@ -496,7 +499,9 @@ export function createApp(input: {
    */
   sessionAudienceEngine?: AudienceEngine | null;
   workloadOAuth?: WagOAuth;
+  workloadIntrospectionCredentials?: WagIntrospectionCredentials;
   workloadSpawnBroker?: WagSpawnBroker;
+  revokeWorkloadSpawn?: (input: WorkloadRevocation) => Promise<boolean>;
   config: SelfhostConfig;
   store: ControlPlaneStore;
   flows?: FlowsStore | (() => FlowsStore);
@@ -1066,6 +1071,7 @@ export function createApp(input: {
     },
   }) : null;
   const DESKTOP_MCP_RATE = { limit: 30, windowMs: 60_000 };
+  const WORKLOAD_REVOKE_RATE = { limit: 60, windowMs: 60_000 };
   const AGENT_NAMES_RATE = { limit: 60, windowMs: 60_000 };
   function rateLimit(
     response: ServerResponse,
@@ -2544,7 +2550,7 @@ export function createApp(input: {
     if (method === "POST" && publicPath === INTROSPECT_PATH) {
       const outcome = await handleIntrospection(
         config, store, request, undefined, admin?.apiTokens, flowRelayfileCredentials, relayLaunchCredentialStore, introspectionHold,
-        relayHostedCredentialStore, input.workloadOAuth?.authority,
+        relayHostedCredentialStore, input.workloadOAuth?.authority, input.workloadIntrospectionCredentials,
       );
       if (outcome.status === 200) json(response, 200, outcome.body, true);
       else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);
@@ -2621,6 +2627,41 @@ export function createApp(input: {
         console.warn("[selfhost-api] workload grant unavailable", error instanceof TypeError ? "TypeError" : "Error");
         return json(response, 503, { error: "temporarily_unavailable" }, true);
       }
+    }
+
+    const workloadSpawn = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/workloads\/by-spawn\/([^/]+)$/);
+    if (workloadSpawn && method === "DELETE" && input.revokeWorkloadSpawn) {
+      const header = bearer(request);
+      if (!header && !(publicPath.startsWith("/cloud/") && controlSessionToken(request.headers.cookie))) {
+        throw new HttpError(401, "unauthorized", "Authentication required");
+      }
+      if (!header && !cookieDeleteAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      // Session authentication supplies the current workspace and role. The
+      // Relaycast-key reader can provision a binding, which a revoke never needs.
+      const auth = await authenticate(request);
+      if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
+      const { principal } = auth;
+      if (principal.workspaceId !== workloadSpawn[0]!) {
+        throw new HttpError(404, "workspace_not_found", "Workspace not found");
+      }
+      if (principal.role !== "owner" && principal.role !== "admin") {
+        throw new HttpError(403, "forbidden", "Workspace admin role required");
+      }
+      if (!principal.scopes.includes(ACCOUNT_SCOPE) || principal.pendingHandoff || principal.handoff || principal.provisionedByTokenId || principal.nonPersonalSignIn) {
+        throw new HttpError(403, "insufficient_scope", "A human account session is required to revoke workload authorization");
+      }
+      rateLimit(response, `workload-revoke:${principal.workspaceId}:${principal.userId}`, WORKLOAD_REVOKE_RATE, "rate_limited", "Workload revocation rate limited");
+      const spawnId = workloadSpawn[1]!;
+      if (!isUuid(spawnId) || !await input.revokeWorkloadSpawn({
+        workspaceId: principal.workspaceId, organizationId: principal.organizationId, actorUserId: principal.userId, spawnId,
+      })) {
+        throw new HttpError(404, "workload_not_found", "Workload spawn not found");
+      }
+      response.writeHead(204, { "cache-control": "no-store" });
+      response.end();
+      return;
     }
 
     // Relay node broker (docs/relay-node-credential.md): a relay-node token
@@ -5233,6 +5274,12 @@ finally {button.disabled=false}
         throw error;
       }
     }
+
+    if (await handleClaudeChatDeliveryRoutes(request, response, path, method, {
+      workspaceAccess, requestObject, json, database: store.database, keyring: config.encryptionKeyring,
+      relaycastUrl: config.relaycastUrl, relaygatePublicUrl: config.relaygatePublicUrl,
+      fetchImpl: input.messagingFetch, bearer,
+    })) return;
 
     if (await handleDesktopIdentityRoutes(request, response, path, method, {
       workspaceAccess,
