@@ -5026,6 +5026,7 @@ paths:
         "400": { description: Invalid request. }
         "401": { description: Missing or invalid bearer. }
         "403": { description: Device access refused. }
+        "409": { description: Stale or conflicting registration. Advance the installation generation on each operation. }
         "413": { description: Body exceeds 4096 bytes. }
         "429": { description: Too many requests. }
         "503": { description: Mobile transport unavailable. }
@@ -5046,6 +5047,7 @@ paths:
         "400": { description: Invalid request. }
         "401": { description: Missing or invalid bearer. }
         "403": { description: Device access refused. }
+        "409": { description: Stale or conflicting registration. Advance the installation generation on each operation. }
         "413": { description: Body exceeds 4096 bytes. }
         "429": { description: Too many requests. }
         "503": { description: Mobile transport unavailable. }
