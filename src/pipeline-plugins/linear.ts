@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { Database } from "../database.js";
 import type { EncryptionKeyring } from "../crypto.js";
 import { openQuestion } from "../human-inbox/questions.js";
-import { controlBearer, protocol, renderComment, sha256, tenant, type Operation, type Tenant } from "./linear-contract.js";
+import { controlBearer, erasureRewriteRule, protocol, renderComment, sha256, tenant, type Operation, type Tenant } from "./linear-contract.js";
 import { LinearPluginError, linearProvider, wireIssue } from "./linear-provider.js";
 import { configInput, installationInput, linearPluginStore, personalInput } from "./linear-store.js";
 
@@ -85,7 +85,7 @@ export function linearPlugin(deps: { db: Database; encryption: EncryptionKeyring
           return deps.db.transaction(async (tx) => {
             const current = await store.authorize(scope, bearer.data, tx, true);
             if (!await store.binding(tx, scope, value.issueId, value.commentId)) return { present: false };
-            const found = await client(current).find(value.issueId, value.commentId, current.row.provider_actor_id);
+            const found = await client(current).find(value.issueId, value.commentId, current.row.provider_actor_id, current.row.provider_org_id);
             return found.present ? { present: true, digest: found.digest } : { present: false };
           });
         }
@@ -104,7 +104,7 @@ export function linearPlugin(deps: { db: Database; encryption: EncryptionKeyring
             if (!binding || binding.retired || !live(current)) throw denied();
             await allowedIssue(current, value.issueId);
             const provider = client(current);
-            const prior = await provider.find(value.issueId, value.commentId, current.row.provider_actor_id);
+            const prior = await provider.find(value.issueId, value.commentId, current.row.provider_actor_id, current.row.provider_org_id);
             if (!prior.present) await provider.create(value.issueId, value.commentId, value.aggregate);
             else if (prior.digest !== sha256(renderComment(value.aggregate))) throw refused();
             return accepted;
@@ -121,13 +121,11 @@ export function linearPlugin(deps: { db: Database; encryption: EncryptionKeyring
               await allowedIssue(current, value.issueId);
             }
             const provider = client(current);
-            const prior = await provider.find(value.issueId, value.commentId, current.row.provider_actor_id);
+            const prior = await provider.find(value.issueId, value.commentId, current.row.provider_actor_id, current.row.provider_org_id);
             if (!prior.present) throw refused();
             if (prior.digest === sha256(renderComment(value.aggregate))) return accepted;
-            if (value.erasure) {
-              const original = /^Agent Relay work-group update: ([1-9][0-9]*) completed sessions?\. Latest completion: (\d{4}-\d{2}-\d{2})\.$/u.exec(prior.body);
-              if (!original || value.aggregate.sessions >= Number(original[1]) || value.aggregate.lastCompletedOn > original[2]!) throw denied();
-            }
+            if (value.erasure && erasureRewriteRule(prior.body, value.aggregate) !== "allow")
+              throw new LinearPluginError(409, "linear_plugin_erase_rewrite_requires_delete");
             await provider.update(value.issueId, value.commentId, value.aggregate);
             return accepted;
           });
@@ -145,7 +143,7 @@ export function linearPlugin(deps: { db: Database; encryption: EncryptionKeyring
             const current = await store.authorize(scope, bearer.data, tx, true);
             if (!(await store.binding(tx, scope, value.issueId, value.commentId))?.retired) throw denied();
             const provider = client(current);
-            const prior = await provider.find(value.issueId, value.commentId, current.row.provider_actor_id);
+            const prior = await provider.find(value.issueId, value.commentId, current.row.provider_actor_id, current.row.provider_org_id);
             if (prior.present) await provider.delete(value.commentId);
             return accepted;
           });

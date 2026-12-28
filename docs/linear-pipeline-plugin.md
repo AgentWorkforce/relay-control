@@ -29,4 +29,6 @@ The scoped credential cannot supply a provider query, URL, or comment body.
 
 Comment IDs are registered before calling Linear. Existing comments can be
 rewritten or retired with the erasure path while the installation is disabled.
+A confirmed issue-not-found response counts as absence after Control rechecks
+the provider identity. Provider or credential failures leave cleanup pending.
 Keep the credential valid until external erasure receipts have been verified.

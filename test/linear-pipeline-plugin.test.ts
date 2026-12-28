@@ -43,6 +43,7 @@ async function setup(t: TestContext) {
   }));
   const comments = new Map<string, string>();
   const operations: string[] = [];
+  const flags: { issueLookup: "live" | "missing" | "auth" | "forbidden" | "outage" | "network" | "mixed" | "wrong-identity" } = { issueLookup: "live" };
   const linearPluginFetch = (async (url: string, init: RequestInit) => {
     assert.equal(url, "https://api.linear.app/graphql");
     assert.equal(new Headers(init.headers).get("authorization"), token);
@@ -53,13 +54,24 @@ async function setup(t: TestContext) {
     operations.push(operation);
     const respond = (data: unknown) => Response.json({ data });
     switch (operation) {
-      case "PluginViewer": return respond({ viewer: { id: providerActor, organization: { id: providerOrg } } });
+      case "PluginViewer": return respond({ viewer: { id: providerActor,
+        organization: { id: flags.issueLookup === "wrong-identity" ? randomUUID() : providerOrg } } });
       case "PluginList":
       case "PluginIssue":
       case "PluginIssueId":
         return respond({ issues: { nodes: variables.id === unknownIssue || variables.key === "OTH-1" ? [] : [fixture], pageInfo: pages } });
       case "PluginPullRequest": return respond({ attachmentsForURL: { nodes: [{ issue: fixture }], pageInfo: pages } });
       case "PluginFindComment": {
+        const missing = { message: "Entity not found: Issue", path: ["issue"], extensions: { code: "ENTITY_NOT_FOUND" } };
+        switch (flags.issueLookup) {
+          case "missing":
+          case "wrong-identity": return Response.json({ data: null, errors: [missing] });
+          case "auth": return Response.json({ data: null, errors: [missing] }, { status: 401 });
+          case "forbidden": return Response.json({ data: null, errors: [{ ...missing, extensions: { code: "FORBIDDEN" } }] });
+          case "outage": return Response.json({ data: null, errors: [missing] }, { status: 503 });
+          case "mixed": return Response.json({ data: null, errors: [missing, { message: "upstream unavailable" }] });
+          case "network": throw new Error("provider connection lost");
+        }
         const body = comments.get(variables.id);
         return respond({ issue: { id: variables.issue,
           comments: { nodes: body ? [{ id: variables.id, body, user: { id: providerActor } }] : [], pageInfo: pages } } });
@@ -89,7 +101,7 @@ async function setup(t: TestContext) {
   const scope = { orgId: org.id, workspaceId: ws.id };
   const run = (operation: string, input: unknown, workspaceId = ws.id, bearer = runner) =>
     request(origin, `${LINEAR_PLUGIN_PATH}/${operation}`, { method: "POST", token: bearer, body: { scope: { ...scope, workspaceId }, input } });
-  return { db, origin, admin, run, installed, other, ownerId: org.owner.id, comments, operations };
+  return { db, origin, admin, run, installed, other, ownerId: org.owner.id, comments, operations, flags };
 }
 
 test("fixed ops enforce tenant, dry run, provider custody, idempotency and disabled erasure", async (t) => {
@@ -116,7 +128,14 @@ test("fixed ops enforce tenant, dry run, provider custody, idempotency and disab
   assert.equal((await f.run("findComment", comment)).body.digest, sha256(renderComment(aggregate)));
 
   await f.admin("", { ...active, enabled: false, dryRun: true });
-  assert.equal((await f.run("updateComment", { ...comment, aggregate: { ...aggregate, sessions: 3 }, erasure: true })).status, 403);
+  const grows = await f.run("updateComment", { ...comment, aggregate: { ...aggregate, sessions: 3 }, erasure: true });
+  assert.equal(grows.status, 409);
+  assert.equal(grows.body.error, "linear_plugin_erase_rewrite_requires_delete");
+  for (const lastCompletedOn of ["2026-12-29", "2026-12-27"]) {
+    const rewrite = { ...aggregate, lastCompletedOn };
+    assert.equal((await f.run("updateComment", { ...comment, aggregate: rewrite, erasure: true })).status, 200);
+    assert.equal((await f.run("findComment", comment)).body.digest, sha256(renderComment(rewrite)));
+  }
   assert.equal((await f.run("updateComment", { ...comment, aggregate: { ...aggregate, sessions: 1 }, erasure: true })).status, 200);
   assert.equal((await f.run("deleteComment", { ...comment, erasure: true })).status, 200);
   assert.deepEqual((await f.run("findComment", comment)).body, { present: false });
@@ -159,4 +178,27 @@ test("signed webhook stores only issue identifiers and titles; suggestions stay 
   await f.admin("/opt-out", { optedOut: true });
   assert.equal((await f.run("publishSuggestion", { ...suggestion, dedupeKey: sha256("after opt-out") })).status, 403);
   assert.equal(f.comments.size, 0);
+});
+
+test("B3 erased issue confirms comment absence while provider or credential failure stays retryable", async (t) => {
+  const f = await setup(t);
+  assert.equal((await f.admin("", active)).status, 200);
+  const comment = { issueId, commentId: randomUUID() };
+  assert.equal((await f.run("createComment", { ...comment, aggregate: { sessions: 1, lastCompletedOn: "2026-12-28" } })).status, 200);
+
+  for (const failure of ["auth", "forbidden", "outage", "network", "mixed", "wrong-identity"] as const) {
+    f.flags.issueLookup = failure;
+    const find = await f.run("findComment", comment);
+    assert.equal(find.status, 502, failure);
+    assert.equal(find.body.error, "linear_upstream_unavailable");
+  }
+
+  f.comments.clear();
+  f.flags.issueLookup = "missing";
+  await f.admin("", { ...active, enabled: false, dryRun: true });
+  assert.deepEqual((await f.run("findComment", comment)).body, { present: false });
+  assert.equal((await f.run("deleteComment", { ...comment, erasure: true })).status, 200);
+  assert.deepEqual((await f.run("findComment", comment)).body, { present: false });
+  assert(f.operations.includes("PluginViewer"));
+  assert(!f.operations.includes("PluginDeleteComment"));
 });

@@ -67,3 +67,10 @@ export function renderComment({ sessions, lastCompletedOn }: Aggregate): string 
   const label = sessions === 1 ? "session" : "sessions";
   return `Agent Relay work-group update: ${sessions} completed ${label}. Latest completion: ${lastCompletedOn}.`;
 }
+
+/** Cleanup can change the completion date, but can never increase the visible session count. */
+export function erasureRewriteRule(priorBody: string, aggregate: Aggregate): "allow" | "growth" | "unrecognized" {
+  const original = /^Agent Relay work-group update: ([1-9][0-9]*) completed sessions?\. Latest completion: (\d{4}-\d{2}-\d{2})\.$/u.exec(priorBody);
+  if (!original) return "unrecognized";
+  return aggregate.sessions > Number(original[1]) ? "growth" : "allow";
+}

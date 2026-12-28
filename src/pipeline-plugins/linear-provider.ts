@@ -17,6 +17,17 @@ const response = z.object({
   errors: z.array(z.unknown()).optional(),
   data: z.unknown().optional(),
 });
+const missingIssue = z.object({
+  message: z.literal("Entity not found: Issue"),
+  path: z.tuple([z.literal("issue")]).optional(),
+  extensions: z.object({
+    code: z.enum(["ENTITY_NOT_FOUND", "INVALID_INPUT", "INPUT_ERROR"]).optional(),
+    type: z.enum(["invalid input", "entity not found"]).optional(),
+  }).optional(),
+});
+function confirmedMissingIssue(wrapped: z.infer<typeof response>): boolean {
+  return wrapped.data === null && wrapped.errors?.length === 1 && missingIssue.safeParse(wrapped.errors[0]).success;
+}
 const pageInfo = z.object({ hasNextPage: z.boolean(), endCursor: z.string().max(1024).nullable() });
 const issueQuery = z.object({ issues: z.object({ nodes: z.array(providerIssue).max(100), pageInfo }) });
 const attachmentsQuery = z.object({
@@ -31,7 +42,9 @@ const mutationPayload = z.object({ success: z.literal(true) });
 const commentCreated = mutationPayload.extend({ comment: z.object({ id: issueId, issue: z.object({ id: issueId }) }) });
 
 export function linearProvider(token: string, fetcher: typeof fetch = globalThis.fetch) {
-  async function query<T>(operation: string, variables: Record<string, unknown>, shape: z.ZodType<T>): Promise<T> {
+  async function query<T>(
+    operation: string, variables: Record<string, unknown>, shape: z.ZodType<T>, absent?: () => T,
+  ): Promise<T> {
     try {
       const result = await fetcher(endpoint, {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(6_000),
@@ -41,7 +54,10 @@ export function linearProvider(token: string, fetcher: typeof fetch = globalThis
       if (result.status === 429) throw new LinearPluginError(503, "linear_rate_limited");
       if (!result.ok) throw upstream();
       const wrapped = response.parse(await result.json());
-      if (wrapped.errors?.length) throw upstream();
+      if (wrapped.errors?.length) {
+        if (absent && confirmedMissingIssue(wrapped)) return absent();
+        throw upstream();
+      }
       return shape.parse(wrapped.data);
     } catch (error) {
       if (error instanceof LinearPluginError) throw error;
@@ -49,10 +65,12 @@ export function linearProvider(token: string, fetcher: typeof fetch = globalThis
     }
   }
 
+  async function identity() {
+    return (await query("query PluginViewer { viewer { id organization { id } } }", {}, identityQuery)).viewer;
+  }
+
   return {
-    async identity() {
-      return (await query("query PluginViewer { viewer { id organization { id } } }", {}, identityQuery)).viewer;
-    },
+    identity,
     async page(teams: string[], cursor: string | null) {
       const { issues } = await query(`query PluginList($teams:[ID!]!, $after:String) {
         issues(first:100, after:$after, filter:{team:{id:{in:$teams}}}) {
@@ -90,12 +108,18 @@ export function linearProvider(token: string, fetcher: typeof fetch = globalThis
       }`, { teams, id }, issueQuery);
       return issues.nodes.find((record) => record.id === id && teams.includes(record.team.id));
     },
-    async find(issue: string, id: string, actor: string) {
-      const result = await query(`query PluginFindComment($issue:String!,$id:ID!) {
+    async find(issue: string, id: string, actor: string, organization: string) {
+      const result = await query<z.infer<typeof commentQuery> | undefined>(`query PluginFindComment($issue:String!,$id:ID!) {
         issue(id:$issue) { id comments(first:1, filter:{id:{eq:$id}}) {
           nodes { id body user { id } } pageInfo { hasNextPage endCursor }
         } }
-      }`, { issue, id }, commentQuery);
+      }`, { issue, id }, commentQuery, () => undefined);
+      if (!result) {
+        // Reconfirm the credential before accepting an issue-level absence.
+        const viewer = await identity();
+        if (viewer.id !== actor || viewer.organization.id !== organization) throw upstream();
+        return { present: false } as const;
+      }
       if (result.issue.id !== issue || result.issue.comments.pageInfo.hasNextPage) throw upstream();
       const found = result.issue.comments.nodes[0];
       if (!found) return { present: false } as const;
