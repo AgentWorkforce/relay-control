@@ -267,6 +267,7 @@ const delegationRetention = createDelegationRetention({
 });
 // Owner approval requests: expire due ones and wake each requester and subscriber when one is decided or expires.
 const approvalDecisionNotifier = createApprovalDecisionNotifier({
+  privateNotices: identityConfig.relaycastPrivateNotices,
   database: store.database,
   relaycastUrl: config.relaycastUrl,
   internalSecret: identityConfig.relaycastInternalSecret,

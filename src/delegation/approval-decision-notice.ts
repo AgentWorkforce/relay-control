@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { approvalNoticeTransport, privateApprovalNotice, type ApprovalDecisionFields } from "./private-approval-notice.js";
 import type { Database } from "../database.js";
 import { expireDueApprovalRequests, mintedApprovalExpiry, owedApprovalDecisions, type ApprovalRequestRecord } from "./approval-requests.js";
 import { logUnavailable } from "./observe.js";
@@ -13,11 +14,8 @@ import { onApprovalDecision } from "./approval-decision-wake.js";
  * When the owner approves or denies a request (the dashboard route or the
  * "Needs your input" inbox), or it expires, its requester (always subscribed)
  * and each `notify` subscriber get one private DM in their running session
- * through Relaycast's internal route (relaycast#773, engine 14.1.0):
- *
- *   POST {relaycast}/internal/workspaces/{relay workspace id}/owner-approval-decisions
- *
- * with RELAYCAST_INTERNAL_SECRET. The requester's approved notice names
+ * through Relaycast's private notices route. Existing requests keep their
+ * original approval endpoint and secret. The requester's approved notice names
  * approval_id and approval_expires_at so it can redeem at once; a
  * subscriber's notice names neither. No notice carries the note, the actions
  * or any secret, and a notice grants nothing: get_owner_approval_request
@@ -25,8 +23,8 @@ import { onApprovalDecision } from "./approval-decision-wake.js";
  *
  * Delivery is durable: one notifier sweeps every few seconds and is woken as
  * soon as a decision commits. It expires due requests, then sends every
- * notice still owed for a decision made within the last hour (Relaycast's DM
- * idempotency window), least recently tried first, within a time budget.
+ * notice still owed for a decision made within the last hour, least recently
+ * tried first, inside the 24-hour Relaycast DM retry window.
  */
 const APPROVAL_NOTICE_RETRY_MS = APPROVAL_DEFAULT_MS;
 const APPROVAL_NOTICE_INTERVAL_MS = 15_000;
@@ -54,8 +52,9 @@ function approvalNoticeRecipients(request: ApprovalRequestRecord): Recipient[] {
 }
 
 /** The notice body: the requester's approved notice adds the approval id and its expiry; nothing else names either. */
-function approvalNoticeBody(request: ApprovalRequestRecord, recipient: Recipient): Record<string, unknown> {
-  const body: Record<string, unknown> = { recipient_agent_id: recipient.agentId, request_id: request.id, decision: request.status,
+function approvalNoticeBody(request: ApprovalRequestRecord, recipient: Recipient): ApprovalDecisionFields {
+  const body: ApprovalDecisionFields = {
+    recipient_agent_id: recipient.agentId, request_id: request.id, decision: request.status,
     decided_at: request.decidedAt?.toISOString() ?? null };
   if (recipient.requester && request.status === "approved" && request.approvalId) {
     body.approval_id = request.approvalId;
@@ -83,7 +82,8 @@ function routeMissing(envelope: unknown): boolean {
 export type ApprovalDecisionNotifierDeps = {
   database: Database;
   relaycastUrl: string;
-  /** RELAYCAST_INTERNAL_SECRET. Without it nothing is sent, and requesters poll. */
+  privateNotices?: string;
+  /** Only used by the legacy route. */
   internalSecret: string | null;
   relaycastBinding: (workspaceId: string) => Promise<{ relaycastWorkspaceId: string } | null>;
   fetchImpl?: typeof fetch;
@@ -122,8 +122,7 @@ export function createApprovalDecisionNotifier(deps: ApprovalDecisionNotifierDep
   /** Sends one decided request's owed notices until `deadlineAt`. Recipients not reached stay owed. */
   async function notify(request: ApprovalRequestRecord, deadlineAt = Number.POSITIVE_INFINITY): Promise<void> {
     const recipients = approvalNoticeRecipients(request);
-    const secret = deps.internalSecret;
-    if (!recipients.length || !secret) return;
+    if (!recipients.length || (!deps.internalSecret && !deps.privateNotices)) return;
     const status = request.status as NoticeStatus;
     // No binding, or an owner who left the workspace: nobody can be woken. Recorded as done, so it is not selected again.
     const binding = await deps.relaycastBinding(request.workspaceId);
@@ -133,7 +132,9 @@ export function createApprovalDecisionNotifier(deps: ApprovalDecisionNotifierDep
       }
       return;
     }
-    const url = `${base}/internal/workspaces/${encodeURIComponent(binding.relaycastWorkspaceId)}/owner-approval-decisions`;
+    const transport = approvalNoticeTransport(deps.privateNotices, binding.relaycastWorkspaceId, request.createdAt, deps.internalSecret);
+    if (!transport) return;
+    const url = `${base}/internal/workspaces/${encodeURIComponent(binding.relaycastWorkspaceId)}/${transport.path}`;
     // Never-tried recipients first, then the least recently tried, so one that keeps timing out cannot spend
     // every pass's budget ahead of the others.
     const tried = new Map((await deps.database.query<{ recipient_agent_id: string; claimed_at: Date | string }>(
@@ -145,10 +146,11 @@ export function createApprovalDecisionNotifier(deps: ApprovalDecisionNotifierDep
     for (const recipient of ordered) {
       if (Date.now() >= deadlineAt) return;
       if (await claim(request.id, recipient.agentId, status) === "sent") continue;
+      const body = approvalNoticeBody(request, recipient);
       const init: RequestInit = { method: "POST", redirect: "manual",
-        headers: { authorization: `Bearer ${secret}`, "content-type": "application/json",
+        headers: { authorization: `Bearer ${transport.secret}`, "content-type": "application/json",
           "idempotency-key": `owner-approval-decision:${request.id}:${recipient.agentId}:${status}` },
-        body: JSON.stringify(approvalNoticeBody(request, recipient)) };
+        body: JSON.stringify(transport.path === "notices" ? privateApprovalNotice(body) : body) };
       // A lost response can follow a committed send; the same key replays the same receipt.
       const send = () => fetchImpl(url, { ...init, signal: AbortSignal.timeout(NOTICE_ATTEMPT_TIMEOUT_MS) }).catch(() => null);
       const response = await send() ?? (Date.now() < deadlineAt ? await send() : null);
@@ -168,7 +170,7 @@ export function createApprovalDecisionNotifier(deps: ApprovalDecisionNotifierDep
   async function sweep(): Promise<{ expired: number; notified: number }> {
     const at = now();
     const expired = await expireDueApprovalRequests(deps.database, at, NOTICE_SWEEP_LIMIT);
-    if (!deps.internalSecret) return { expired, notified: 0 };
+    if (!deps.internalSecret && !deps.privateNotices) return { expired, notified: 0 };
     const owed = await owedApprovalDecisions(deps.database, new Date(at.getTime() - APPROVAL_NOTICE_RETRY_MS), NOTICE_SWEEP_LIMIT);
     const deadlineAt = Date.now() + NOTICE_SWEEP_BUDGET_MS;
     let notified = 0;
