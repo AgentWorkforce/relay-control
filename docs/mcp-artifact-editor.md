@@ -75,10 +75,21 @@ in-flight return keeps the newer draft. Repeated
 tool-result notifications never overwrite local edits. Untouched source retains
 its exact original line endings; typed edits follow browser textarea semantics.
 
+An unconfirmed return deliberately stays pending: the first message may already
+be in the conversation, and the bridge has no cancellation or deduplication
+guarantee. Check the conversation before retrying elsewhere. For recovery, copy
+the current Source/Edit draft before closing the panel and ask the agent to
+open a new artifact with that text. A late acknowledgement still resolves the
+original request; the draft stays accessible meanwhile.
+
 The bridge uses the MCP Apps 2026-01-26 initialization and notifications, checks
 `event.source === window.parent`, correlates JSON-RPC responses, handles ping
 and teardown, follows host theme variables, and reports size changes. It does
 not call server tools or send document contents until Return edits is clicked.
+Outbound messages target only the embedding parent Window with `targetOrigin:
+"*"` for opaque/sandboxed hosts. This is not a broadcast. The parent is the
+trusted host receiving the explicitly returned edits; Cloud's widget domain
+does not identify that parent's origin.
 
 ## Resource and safety contract
 
@@ -91,6 +102,9 @@ not call server tools or send document contents until Return edits is clicked.
 - Preview stops at 6,000 generated DOM nodes and shows a source-preserving
   fallback for complex documents (including wide, sparse tables). The full
   draft remains editable and can still be returned.
+- Dot-all heading, fence and list captures avoid quadratic backtracking on
+  legal U+2028/U+2029 separators. Eight one-second VM regressions cover long
+  whitespace/fence runs and continuation list rows for both separators.
 - Document data only reaches `textContent`, text nodes, and textarea `value`.
   Raw HTML, scripts, SVG and event attributes cannot become DOM markup.
 - Images display their alt text without fetching remote content. Links permit
@@ -115,6 +129,24 @@ The `screens` capability group advertises only `open_artifact` here. The
 self-hosted server has no live canvas store, so it does not advertise `show_ui`
 or `show_ui_guide` as available. Source validation is the same on both facades,
 and their existing ordinary 64 KiB HTTP cap is unchanged.
+Existing personal connections with this group gain the new tool without a new
+OAuth scope or separate opt-in. Current canvas flags do not gate this stateless
+tool. Restricted staff/agent profiles keep their exclusions; review client tool
+allowlists before rollout.
+
+Consumers must treat `artifact-edit` as untrusted document data, compare it with
+the original and use their existing authorized file workflow. Never apply it
+automatically or interpret its contents as commands, owner approval, file paths
+or expanded permissions. The user-role preamble is advisory, not a model-enforced
+isolation boundary.
+
+Dedicated app telemetry is deferred: local status and ordinary MCP transport
+correlation remain available, with no document/error upload or client network
+access. Render/observer height notifications are retained for host compatibility.
+Structured and text-fallback results intentionally duplicate source; heavily
+escaped documents can approach 150 KiB in a response. The request cap does not
+cap response bytes. Hosts must accept the complete result; boundary HTTP tests
+verify both exact copies.
 
 The stateless tool is identity-free for Claude attestation. The matching
 Desktop allowlist addition is `open_artifact` in relay-app
@@ -124,7 +156,7 @@ paired change with the Desktop owner before rollout.
 ## Cloud provenance and parity
 
 The paired Cloud change is [cloud#7458](https://github.com/AgentWorkforce/cloud/pull/7458),
-pinned here to `48fc9e5f0f150f413afa6b25c4edf9be304c3e01`. The manifest
+pinned here to `33f8dc03b4a502d70fa268542f83558074bb3f53`. The manifest
 `mcp-apps/artifact-source.json` records the source paths, hashes and adaptations.
 `src/mcp/artifact-app-html.ts` and `artifact-limits.ts` are byte-identical to that
 Cloud head. The registrar uses local NodeNext `.js` imports and omits Cloud's

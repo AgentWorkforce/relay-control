@@ -379,6 +379,36 @@ describe("artifact Markdown safety", () => {
     assert.equal(app.element("rendered").all("h1")[0]!.textContent, label);
   });
 
+  for (const separator of ["\u2028", "\u2029"]) {
+    for (const [name, tag, content] of [
+      ["heading", "h1", "# " + " ".repeat(48_000) + separator],
+      ["list", "li", "- " + " ".repeat(48_000) + separator],
+      ["fence", "pre", "~~~" + "~".repeat(48_000) + separator],
+    ] as const) it(`bounds ${name} parsing with U+${separator.charCodeAt(0).toString(16)}`, async () => {
+      assert.ok(artifactSourceBytes(content) < ARTIFACT_MAX_CONTENT_JSON_BYTES);
+      const app = boot(); await settle();
+      // load() has a 1 s VM timeout; tag assertions also catch old parsing on faster engines.
+      app.load(content);
+      assert.equal(app.element("rendered").all(tag).length, 1);
+      app.element("source").fire("click");
+      assert.equal(app.element("editor").value, content);
+      app.element("return").fire("click"); await settle();
+      assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+    });
+
+    it(`bounds a later list row with U+${separator.charCodeAt(0).toString(16)}`, async () => {
+      const content = "- First item\n- " + " ".repeat(48_000) + separator;
+      assert.ok(artifactSourceBytes(content) < ARTIFACT_MAX_CONTENT_JSON_BYTES);
+      const app = boot(); await settle(); app.load(content);
+      assert.equal(app.element("rendered").all("li").length, 2);
+      assert.equal(app.element("rendered").all("li")[0]!.textContent, "First item");
+      app.element("source").fire("click");
+      assert.equal(app.element("editor").value, content);
+      app.element("return").fire("click"); await settle();
+      assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+    });
+  }
+
   for (const [index, pattern] of ["[a](", "`a", "**a"].entries()) it(`bounds repeated unclosed inline delimiter ${index}`, async () => {
     const app = boot(); await settle();
     app.load(pattern.repeat(Math.floor(ARTIFACT_MAX_CONTENT_CHARS / pattern.length)));

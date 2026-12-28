@@ -1,5 +1,7 @@
 // Self-contained MCP App. Document data only reaches textContent / textarea.value;
 // the renderer creates a fixed allowlist of DOM elements and never parses HTML.
+// Line captures use dot-all: CR/LF splitting leaves U+2028/U+2029 in a line,
+// where a dot that excludes them can make greedy prefixes backtrack quadratically.
 export const ARTIFACT_EDITOR_HTML = String.raw`<!doctype html>
 <html lang="en">
 <head>
@@ -99,7 +101,7 @@ function cells(line){
   return parts;
 }
 function tableRule(line){var parts=cells(line);return parts.length>0&&parts.every(function(cell){return /^:?-{3,}:?$/.test(cell);});}
-function fenceStart(line){var match=/^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(line);return match&&!(match[1].charAt(0)==="\x60"&&match[2].indexOf("\x60")!==-1)?match:null;}
+function fenceStart(line){var match=/^ {0,3}(\x60{3,}|~{3,})(.*)$/s.exec(line);return match&&!(match[1].charAt(0)==="\x60"&&match[2].indexOf("\x60")!==-1)?match:null;}
 function startsBlock(line){return Boolean(fenceStart(line))||/^ {0,3}(?:#{1,6}[ \t]+|>|[-+*][ \t]+|\d+[.)][ \t]+|(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(line);}
 function blocks(parent,lines,depth){
   var i=0;
@@ -111,12 +113,12 @@ function blocks(parent,lines,depth){
       while(i<lines.length&&!close.test(lines[i]))code.push(lines[i++]);if(i<lines.length)i++;
       var pre=el("pre");pre.appendChild(el("code",code.join("\n")));parent.appendChild(pre);continue;
     }
-    if((match=/^ {0,3}(#{1,6})[ \t]+(.*)$/.exec(line))){var heading=el("h"+match[1].length), headingText=match[2].trimEnd(), end=headingText.length;while(end>0&&headingText.charAt(end-1)==="#")end--;if(end===0||/[ \t]/.test(headingText.charAt(end-1)))headingText=headingText.slice(0,end).trimEnd();inline(heading,headingText,0);parent.appendChild(heading);i++;continue;}
+    if((match=/^ {0,3}(#{1,6})[ \t]+(.*)$/s.exec(line))){var heading=el("h"+match[1].length), headingText=match[2].trimEnd(), end=headingText.length;while(end>0&&headingText.charAt(end-1)==="#")end--;if(end===0||/[ \t]/.test(headingText.charAt(end-1)))headingText=headingText.slice(0,end).trimEnd();inline(heading,headingText,0);parent.appendChild(heading);i++;continue;}
     if(/^ {0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)){parent.appendChild(el("hr"));i++;continue;}
     if(depth<4&&/^ {0,3}> ?/.test(line)){var quote=el("blockquote"), quoted=[];while(i<lines.length&&/^ {0,3}> ?/.test(lines[i]))quoted.push(lines[i++].replace(/^ {0,3}> ?/,""));blocks(quote,quoted,depth+1);parent.appendChild(quote);continue;}
-    if((match=/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/.exec(line))){
+    if((match=/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/s.exec(line))){
       var ordered=/\d/.test(match[1]), list=el(ordered?"ol":"ul");if(ordered)list.start=Math.min(1000000,parseInt(match[1],10));
-      while(i<lines.length&&(match=/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/.exec(lines[i]))&&/\d/.test(match[1])===ordered){var item=el("li");inline(item,match[2].replace(/^\[ \] /,"☐ ").replace(/^\[[xX]\] /,"☑ "),0);list.appendChild(item);i++;}parent.appendChild(list);continue;
+      while(i<lines.length&&(match=/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/s.exec(lines[i]))&&/\d/.test(match[1])===ordered){var item=el("li");inline(item,match[2].replace(/^\[ \] /,"☐ ").replace(/^\[[xX]\] /,"☑ "),0);list.appendChild(item);i++;}parent.appendChild(list);continue;
     }
     if(i+1<lines.length&&line.indexOf("|")!==-1&&tableRule(lines[i+1])){
       var wrap=el("div"), table=el("table"), head=el("thead"), row=el("tr"), columns=cells(line);wrap.className="table-wrap";
