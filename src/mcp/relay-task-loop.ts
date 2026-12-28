@@ -127,6 +127,8 @@ type ActionDetail = {
   owner_user_id?: string;
   question?: string;
   lineage?: TaskLineage;
+  /** Display-only: the task's originating session, shown on the card. Grants nothing. */
+  source?: { harness: string; session_id?: string };
 };
 type ActionRow = { id: string; task_id: string; workspace_id: string; kind: ActionKind; recipient: string | null;
   attempts: number; detail: ActionDetail };
@@ -135,6 +137,7 @@ type Candidate = {
   owner_kind: string | null; owner_agent_id: string | null; owner_agent_name: string | null; owner_address: string | null;
   orchestrator_agent_id: string | null; orchestrator_agent_name: string | null; orchestrator_address: string | null;
   task_group_id: string | null; created_by_user_id: string; last_activity: Date | string;
+  session_id: string | null; session_source: string | null;
   has_state: boolean; epoch_at: Date | string | null; stalled_at: Date | string | null; nudge_count: number | null;
   next_action_at: Date | string | null; escalated_at: Date | string | null;
 };
@@ -170,6 +173,32 @@ function nudgeText(task: Candidate, nudge: number, config: TaskLoopConfig, quiet
 function escalationReason(task: Candidate, nudges: number): string {
   if (task.owner_kind === "agent") return `its agent ${task.owner_agent_name ?? "owner"} did not respond to ${nudges} check-in${nudges === 1 ? "" : "s"}`;
   return "it has no owner to nudge";
+}
+
+/** The loop's escalation card is one yes/no question, so the owner swipes instead of typing. */
+export const ESCALATION_CHOICES = [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] as const;
+const shortTitle = (title: string) => (title.length > 80 ? `${title.slice(0, 79)}…` : title);
+
+/** One plain question answerable in a word, then a concise Why. */
+export function escalationQuestion(title: string, since: string, reason: string): string {
+  return `Reassign the stalled task "${shortTitle(title)}"?\nWhy: no activity since ${since.slice(0, 16).replace("T", " ")} UTC; ${reason}.`;
+}
+
+/**
+ * The resume notice for an answered or resolved escalation. For the loop's
+ * own yes/no card it carries the chosen answer (a fixed choice id); it never
+ * carries free text the owner typed.
+ */
+async function resumeText(tx: SqlExecutor, requestId: string, outcome: string, task: { id: string; title: string }): Promise<string> {
+  const base = `Relay task update on "${shortTitle(task.title)}" (task ${task.id}): `;
+  const tail = " Continue, hand it off, or update it with update_relay_task.";
+  if (outcome !== "answered") return `${base}the owner resolved the stalled-task escalation.${tail}`;
+  const [card] = (await tx.query<{ requester_agent_id: string; choice_ids: unknown }>(
+    "SELECT requester_agent_id, choice_ids FROM human_inbox_questions WHERE id=$1", [requestId])).rows;
+  const choice = card?.requester_agent_id === TASK_LOOP_FILER.agentId && Array.isArray(card.choice_ids) ? card.choice_ids[0] : null;
+  if (choice === "yes") return `${base}the owner answered Yes: reassign it.${tail}`;
+  if (choice === "no") return `${base}the owner answered No: keep the current owner on it.${tail}`;
+  return `${base}the owner answered the stalled-task escalation.${tail}`;
 }
 
 /** One sweep's working set: a per-workspace planning budget shared by every phase. */
@@ -254,8 +283,7 @@ export function createTaskLoop(deps: TaskLoopDeps) {
         await tx.query(`UPDATE relay_task_loop_state SET activity_at=GREATEST(activity_at, $2::timestamptz), updated_at=$3
           WHERE task_id=$1`, [task.id, event.occurred_at, at]);
         if (kind !== "escalation" || at.getTime() - new Date(event.occurred_at).getTime() > NOTICE_HORIZON_MS) continue;
-        const text = `Relay task update: the owner ${outcome === "answered" ? "answered" : "resolved"} the escalation about ` +
-          `"${task.title}" (task ${task.id}). Check the task and continue, or update it with update_relay_task.`;
+        const text = await resumeText(tx, event.request_id, outcome!, task);
         const recipients = new Map<string, string | null>();
         if (task.owner_kind === "agent" && task.owner_agent_name) recipients.set(task.owner_agent_name, task.owner_address);
         if (task.orchestrator_agent_name && !recipients.has(task.orchestrator_agent_name)) {
@@ -338,7 +366,7 @@ export function createTaskLoop(deps: TaskLoopDeps) {
         COALESCE(t.orchestrator_agent_id, s.orchestrator->>'agent_id') AS orchestrator_agent_id,
         COALESCE(t.orchestrator_agent_name, s.orchestrator->>'name') AS orchestrator_agent_name,
         COALESCE(t.orchestrator_relay_address, s.orchestrator->'agent_ref'->>'relayAddress') AS orchestrator_address,
-        t.task_group_id::text AS task_group_id, t.created_by_user_id::text AS created_by_user_id,
+        t.task_group_id::text AS task_group_id, t.created_by_user_id::text AS created_by_user_id, t.session_id, t.session_source,
         ${LAST_ACTIVITY} AS last_activity, st.task_id IS NOT NULL AS has_state, st.epoch_at, st.stalled_at, st.nudge_count,
         st.next_action_at, st.escalated_at
       FROM relay_tasks t LEFT JOIN relay_task_loop_state st ON st.task_id=t.id
@@ -416,8 +444,7 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     await tx.query("UPDATE relay_task_loop_state SET escalated_at=$2, next_action_at=NULL, updated_at=$2 WHERE task_id=$1", [task.id, at]);
     const reason = escalationReason(task, nudges);
     const since = iso(task.last_activity);
-    const question = `Relay task "${task.title}" (task ${task.id}) has stalled: no recorded activity since ${since}, and ${reason}. ` +
-      "Reassign it, check on its agent, or close it.";
+    const question = escalationQuestion(task.title, since, reason);
     const lineage: TaskLineage = {
       task_id: task.id,
       ...(task.task_group_id ? { task_group_id: task.task_group_id } : {}),
@@ -426,7 +453,9 @@ export function createTaskLoop(deps: TaskLoopDeps) {
       dedupe_key: `stalled_task:${task.id}`,
     };
     await plan(tx, { id: taskLoopActionId(task.id, epoch, "escalation", "owner_inbox"), task_id: task.id, workspace_id: task.workspace_id,
-      kind: "escalation", recipient: null, detail: { epoch_at: epoch, owner_user_id: task.created_by_user_id, question, lineage } }, at);
+      kind: "escalation", recipient: null, detail: { epoch_at: epoch, owner_user_id: task.created_by_user_id, question, lineage,
+        ...(task.session_source ? { source: { harness: task.session_source.slice(0, 32),
+          ...(task.session_id ? { session_id: task.session_id.slice(0, 128) } : {}) } } : {}) } }, at);
     if (task.orchestrator_agent_name && task.orchestrator_agent_name !== task.owner_agent_name) {
       await plan(tx, { id: taskLoopActionId(task.id, epoch, "escalation", task.orchestrator_agent_name), task_id: task.id,
         workspace_id: task.workspace_id, kind: "escalation", recipient: task.orchestrator_agent_name,
@@ -482,6 +511,7 @@ export function createTaskLoop(deps: TaskLoopDeps) {
       try {
         const card = await openQuestion(deps.database, { workspaceId: action.workspace_id, ownerUserId }, TASK_LOOP_FILER,
           { question: action.detail.question!, severity: "urgent", idempotency_key: action.id, inbox_version: 1,
+            choices: [...ESCALATION_CHOICES], ...(action.detail.source ? { source: action.detail.source } : {}),
             expires_in_minutes: config.escalationExpiresMinutes }, now,
           { task: action.detail.lineage!, escalation: { kind: "stalled_task", filedByAgentId: TASK_LOOP_FILER.agentId,
             filedByName: TASK_LOOP_FILER.name } });

@@ -172,14 +172,18 @@ phase fails alone. Defaults, with their environment overrides:
 - **Escalation.** Once the nudges are spent (or at once when the task has no
   agent owner, or its agent is unknown to Relaycast), the loop files one
   `stalled_task` escalation per epoch into the task creator's Owner Inbox
-  (urgent, 24 hour expiry, dedupe key `stalled_task:{task_id}`, filed by the
-  loop as `agent-relay-tasks`) and DMs the task's orchestrator, if any.
+  ("Needs your input"; urgent, 24 hour expiry, dedupe key
+  `stalled_task:{task_id}`, filed by the loop as `agent-relay-tasks`) and DMs
+  the task's orchestrator, if any. The card is one plain question answered with
+  a swipe, `Reassign the stalled task "…"?`, with Yes/No choices and a one-line
+  `Why:` (last activity and the reason); the task's originating session is its
+  display-only `source`. Escalations never go to `#owner-decisions`.
 - **Outbox consumer.** The loop reads `human_inbox_events` gap-free (the task
   event feed's `(xact_id, seq)` horizon) from its own cursor in
   `relay_task_outbox_cursors`, applying each event in the transaction that
   advances the cursor. An answered or resolved escalation is activity and sends
-  a resume notice to the task's agent and orchestrator (never the owner's
-  answer); a dismissed or expired one is not activity, so the same stall is not
+  a resume notice to the task's agent and orchestrator, carrying the owner's
+  Yes or No for the loop's own card and never free text; a dismissed or expired one is not activity, so the same stall is not
   refiled. Question and approval outcomes are activity only (their requesters
   are already told).
 - **Background PR/CI sync.** Tasks with an open, draft or unknown `pr_url`

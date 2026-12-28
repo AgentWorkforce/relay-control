@@ -54,7 +54,8 @@ async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSend
 
 test("a quiet agent-owned task is marked stalled, nudged with backoff up to the cap, then escalated once", async t => {
   const { f, loop, sent, task, read, state, cards } = await setup(t);
-  const id = await task({ orchestrator_agent_name: "lead", orchestrator_relay_address: "lead@desk", orchestrator_agent_id: "agent-lead" });
+  const id = await task({ orchestrator_agent_name: "lead", orchestrator_relay_address: "lead@desk", orchestrator_agent_id: "agent-lead",
+    session_source: "claude", session_id: "sess-1" });
   const before = await read(id);
 
   let result = await loop.sweep();
@@ -88,7 +89,14 @@ test("a quiet agent-owned task is marked stalled, nudged with backoff up to the 
   assert.equal(filed.length, 1);
   assert.equal(filed[0]!.requester_agent_id, TASK_LOOP_FILER.agentId);
   assert.equal(filed[0]!.severity, "urgent");
-  assert.match(filed[0]!.question, /did not respond to 3 check-ins/);
+  // One plain yes/no question and a concise Why, rendered as a swipe card, tied to the task's session.
+  assert.match(filed[0]!.question, /^Reassign the stalled task "Ship the widget"\?\nWhy: no activity since .* UTC; .*did not respond to 3 check-ins\.$/);
+  const shape = (await f.db.query<{ choices: unknown; source: unknown; multi_select: boolean; allow_other: boolean }>(
+    "SELECT choices, source, multi_select, allow_other FROM human_inbox_questions WHERE id=$1", [filed[0]!.id])).rows[0]!;
+  assert.deepEqual(shape.choices, [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }]);
+  assert.deepEqual(shape.source, { harness: "claude", session_id: "sess-1" });
+  assert.equal(shape.multi_select, false);
+  assert.equal(shape.allow_other, false);
   const link = (await f.db.query<{ escalation_kind: string; dedupe_key: string; task_id: string; orchestrator_id: string }>(
     "SELECT escalation_kind, dedupe_key, task_id::text AS task_id, orchestrator_id FROM human_inbox_task_links WHERE request_id=$1",
     [filed[0]!.id])).rows[0]!;
@@ -143,8 +151,9 @@ test("only watched work is swept: unowned in-progress escalates at once; backlog
   assert.equal(sent.length, 0);
   const filed = await cards();
   assert.equal(filed.length, 1);
-  assert.match(filed[0]!.question, new RegExp(unowned));
   assert.match(filed[0]!.question, /no owner to nudge/);
+  assert.equal((await f.db.query<{ task_id: string }>("SELECT task_id::text AS task_id FROM human_inbox_task_links WHERE request_id=$1",
+    [filed[0]!.id])).rows[0]!.task_id, unowned);
   for (const id of [backlog, person, blocked, done, archived, fresh]) assert.notEqual((await read(id)).reconcile_state, "stalled");
 });
 
@@ -202,13 +211,12 @@ test("the outbox consumer turns an answered escalation into activity and resume 
   assert.ok(card);
   const before = sent.length;
   f.advance(MINUTE);
-  await answerQuestion(f.db, f.owner, card.id, "Reassign it to worker-2", "test", f.clock);
+  await answerQuestion(f.db, f.owner, card.id, { choice_ids: ["yes"] }, "test", f.clock);
   const result = await loop.sweep();
   assert.equal(result.events, 1);
   const notices = sent.slice(before);
   assert.deepEqual(notices.map(message => message.to).sort(), ["lead", "worker-1"]);
-  assert.ok(notices.every(message => /answered the escalation/.test(message.text)));
-  assert.ok(notices.every(message => !message.text.includes("Reassign it to worker-2")), "the owner's answer is never forwarded");
+  assert.ok(notices.every(message => /the owner answered Yes: reassign it/.test(message.text)));
   assert.ok((await state(id))!.activity_at);
   // The answer counts as activity: the stall is cleared on this or the next pass, and nothing is consumed twice.
   await loop.sweep();
