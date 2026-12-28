@@ -30,6 +30,7 @@ import { registerDeviceApprovalTool } from "./device-approval.js";
 import { registerConnectTools } from "./connect-tools.js";
 import { registerOwnerInboxReview } from "./human-inbox.js";
 import { MCP_HISTORY_SCOPE } from "./oauth/protocol.js";
+import { registerArtifactApp } from "./artifact-app.js";
 
 const OWNER_INBOX_GUIDANCE =
   "When waiting for your owner to decide, first put the request in their inbox. Use ask_owner_question for a question or request_owner_approval for exact actions. Keep the returned request ID. Use blocking severity when dependent work has stopped. ";
@@ -120,6 +121,7 @@ export function buildMcpServer(context: McpContext): McpServer {
     customer_support: () => registerCustomerSupportTool(server, context),
     connect: () => registerConnectTools(server, context),
     capability_discovery: () => registerCapabilityDiscovery(server, context),
+    screens: () => registerArtifactApp(server),
     owner_inbox_review: () => registerOwnerInboxReview(server, context),
     grok_routines: () => registerGrokRoutineTools(server, context),
     grok_events: () => registerGrokEventTools(server, context),

@@ -281,6 +281,7 @@ export const CLAUDE_IDENTITY_FREE_TOOLS: ReadonlySet<string> = new Set([
   "list_relay_agents",
   "get_relay_agent_card",
   "open_shared_sessions",
+  "open_artifact",
   "search_shared_sessions",
   "get_shared_session",
   "get_shared_session_context",

@@ -53,6 +53,8 @@ Included:
   capability discovery tool groups. `ask_customer_support` provides private
   support for all current members through the configured support service,
   independently of Cloud; see [the support contract](customer-support-mcp.md).
+  MCP Apps hosts can review and return edited Markdown inline with
+  `open_artifact`; see [the artifact editor contract](mcp-artifact-editor.md).
   `join_relay desktop_address` (the direct
   `name@machine` address Desktop syncs, as shown by `GET /whoami` on the local
   relay socket or an injected `[reply: ...]` hint; an alias address is refused

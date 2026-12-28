@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ApiTokenStore } from "../src/admin/api-tokens.js";
+import { StaffReadGrants } from "../src/admin/staff-read-grants.js";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { ControlPlaneStore } from "../src/store.js";
@@ -287,6 +288,7 @@ async function setup(t: TestContext, telemetry?: TelemetryModule, shares = false
 
 const MCP_PATH = "/api/v1/mcp/shared-sessions";
 const CLOUD_MCP_PATH = `/cloud${MCP_PATH}`;
+const ARTIFACT_URI = "ui://agent-relay/artifact-editor-v1.html";
 
 async function connect(t: TestContext, url: string, headers: Record<string, string>) {
   const client = new Client({ name: "mcp-test", version: "1.0.0" });
@@ -386,7 +388,7 @@ test("initialize advertises the self-host server and its tools on both paths", a
       assert.equal(unauthorized.status, 401);
     }
     const listed = await client.listResources();
-    assert.deepEqual(listed.resources.map(row => row.uri), [v3, v2]);
+    assert.deepEqual(listed.resources.map(row => row.uri), [v3, v2, ARTIFACT_URI]);
     assert.match(listed.resources[1]!.description!, /Deprecated v2 compatibility/);
     let html = "";
     for (const uri of [v3, v2]) {
@@ -435,6 +437,7 @@ test("initialize advertises the self-host server and its tools on both paths", a
       "list_session_summaries",
       "list_session_timings",
       "list_team_activity",
+      "open_artifact",
       "open_shared_sessions",
       "post_relay_channel",
       "read_relay_channel",
@@ -455,7 +458,7 @@ test("initialize advertises the self-host server and its tools on both paths", a
       /restricted_tools as \{ name, reason \}/);
     for (const tool of tools) {
       assert.equal(typeof tool.title, "string", tool.name);
-      if (!["open_shared_sessions", "search_shared_sessions", "get_shared_session", "get_shared_session_context"].includes(tool.name)) assert.equal(tool._meta, undefined, tool.name);
+      if (!["open_artifact", "open_shared_sessions", "search_shared_sessions", "get_shared_session", "get_shared_session_context"].includes(tool.name)) assert.equal(tool._meta, undefined, tool.name);
     }
   }
 
@@ -464,6 +467,132 @@ test("initialize advertises the self-host server and its tools on both paths", a
     headers: { authorization: `Bearer ${env.accessToken}`, "mcp-session-id": "client-chosen_1" },
   });
   assert.equal(echoed.headers.get("mcp-session-id"), "client-chosen_1");
+});
+
+test("artifact tools and resources have the inline MCP App contract on both authenticated paths", async t => {
+  const env = await setup(t);
+  const participants = async () => Number((await env.database.query<{ count: string }>(
+    "SELECT count(*) FROM hosted_relay_participants")).rows[0]!.count);
+  assert.equal(await participants(), 0);
+  for (const path of [MCP_PATH, CLOUD_MCP_PATH]) {
+    const client = await connect(t, env.origin + path, { authorization: `Bearer ${env.accessToken}` });
+    const tool = (await client.listTools()).tools.find(row => row.name === "open_artifact")!;
+    assert.ok(tool, "open_artifact must be discoverable");
+    assert.equal((tool._meta?.ui as { resourceUri: string }).resourceUri, ARTIFACT_URI);
+    assert.equal(tool._meta?.["openai/outputTemplate"], ARTIFACT_URI);
+    assert.deepEqual(tool.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    assert.equal((tool.inputSchema.properties?.content as { maxLength: number }).maxLength, 49_150);
+    const listed = (await client.listResources()).resources.find(row => row.uri === ARTIFACT_URI)!;
+    assert.equal(listed.mimeType, "text/html;profile=mcp-app");
+    const resource = (await client.readResource({ uri: ARTIFACT_URI })).contents[0]!;
+    assert.equal(resource.uri, ARTIFACT_URI);
+    assert.equal(resource.mimeType, "text/html;profile=mcp-app");
+    assert.ok("text" in resource);
+    assert.ok(Buffer.byteLength(resource.text, "utf8") < 64 * 1024);
+    assert.match(resource.text, /<title>Artifact editor<\/title>/);
+    assert.match(resource.text, /textContent/);
+    assert.doesNotMatch(resource.text, /<script[^>]+src=/i);
+    assert.deepEqual(resource._meta?.ui, { prefersBorder: true, csp: { connectDomains: [], resourceDomains: [] } });
+    assert.deepEqual(resource._meta?.["openai/ui"], { preferredDisplayMode: "inline", availableDisplayModes: ["inline", "fullscreen"] });
+    const report = structured(await client.callTool({ name: "describe_capabilities", arguments: {} }));
+    const screens = report.groups.find((group: any) => group.id === "screens");
+    assert.equal(screens.status, "available");
+    assert.ok(screens.tools.includes("open_artifact"));
+    const served = (await client.listTools()).tools.map(row => row.name);
+    assert.ok(screens.tools.every((name: string) => served.includes(name)), "capabilities must name served tools");
+    for (const method of ["resources/read", "tools/call"]) {
+      const denied = await rpc(env.origin, path, { body: { jsonrpc: "2.0", id: 9, method,
+        params: method === "resources/read" ? { uri: ARTIFACT_URI } : { name: "open_artifact", arguments: { title: "Private", content: "private" } } } });
+      assert.equal(denied.status, 401);
+      assert.equal(denied.body.result, undefined);
+    }
+  }
+  assert.equal(await participants(), 0, "discovery and artifact reads must not create a Relay participant");
+  assert.equal(env.relay.calls.length, 0, "the artifact app must not call Relaycast");
+});
+
+test("artifact HTTP calls preserve source at the JSON byte budget and reject excess without raising the transport cap", async t => {
+  const env = await setup(t);
+  const encodings = [
+    { name: "ASCII", unit: "a", count: 49_150 },
+    { name: "CJK", unit: "界", count: 16_383 },
+    { name: "escaped quotes", unit: '"', count: 24_575 },
+    { name: "escaped controls", unit: "\u0000", count: 8_191 },
+  ];
+  for (const path of [MCP_PATH, CLOUD_MCP_PATH]) {
+    for (const { name, unit, count } of encodings) {
+      for (const oversized of [false, true]) await t.test(`${path}: ${name} ${oversized ? "over" : "at"} budget`, async () => {
+        const artifact = { title: "Review near the encoded source budget", artifact_id: "http-review", format: "markdown", content: unit.repeat(count + Number(oversized)) };
+        const sourceBytes = Buffer.byteLength(JSON.stringify(artifact.content), "utf8");
+        if (oversized) assert.ok(sourceBytes > 48 * 1024);
+        else { assert.ok(sourceBytes <= 48 * 1024); assert.ok(sourceBytes > 48 * 1024 - 6); }
+        const raw = JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: {
+          name: "open_artifact", arguments: artifact, _meta: { "test/artifact-boundary": "m".repeat(8 * 1024) },
+        } });
+        assert.ok(Buffer.byteLength(raw, "utf8") < 64 * 1024, "the complete actual wire envelope must fit");
+        const response = await rpc(env.origin, path, { headers: { authorization: `Bearer ${env.accessToken}` }, raw });
+        assert.equal(response.status, 200);
+        assert.equal(response.body.id, 7);
+        assert.equal(response.body.error, undefined);
+        const result = response.body.result;
+        if (oversized) {
+          assert.equal(result.isError, true);
+          assert.equal(result.structuredContent, undefined);
+          assert.match(JSON.stringify(result.content), /content/);
+          assert.match(JSON.stringify(result.content), /48 KiB|49150/);
+        } else {
+          assert.notEqual(result.isError, true);
+          assert.deepEqual(result.structuredContent.artifact, artifact);
+          assert.deepEqual(JSON.parse(result.content[0].text).artifact, artifact);
+        }
+      });
+    }
+    const raw = JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/list", params: { _meta: { "test/ordinary": "m".repeat(64 * 1024) } } });
+    assert.ok(Buffer.byteLength(raw, "utf8") > 64 * 1024);
+    const response = await rpc(env.origin, path, { headers: { authorization: `Bearer ${env.accessToken}` }, raw });
+    assert.equal(response.status, 413);
+    assertCorrelatedRpcError(response, -32600, "MCP request body is too large.");
+  }
+  assert.equal(Number((await env.database.query<{ count: string }>("SELECT count(*) FROM hosted_relay_participants")).rows[0]!.count), 0);
+  assert.equal(env.relay.calls.length, 0);
+});
+
+test("artifact tools and resources stay unavailable to staff grants and workspace agent identities", async t => {
+  const env = await setup(t);
+  const grants = new StaffReadGrants(env.database, env.store.tenancy);
+  const staff = await grants.staff(env.ownerId);
+  assert.ok(staff, "fixture owner must pass the live operator staff rule");
+  const grant = await grants.mint({ workspaceId: env.workspaceId, organizationId: env.orgId, staff,
+    reason: "Artifact access restriction test", expiresInDays: 1 });
+  const agent = await new ApiTokenStore(env.database).create({
+    workspaceId: env.workspaceId, organizationId: env.orgId, label: "artifact-test-agent", purpose: "agent-identity",
+    agentName: "artifact-test-agent", expiryDays: 1, neverExpires: undefined, actor: { kind: "user", userId: env.ownerId },
+  });
+  for (const [mode, token] of [["staff_read_grant", grant.accessToken], ["agent_identity", agent.accessToken]]) {
+    for (const path of [MCP_PATH, CLOUD_MCP_PATH]) {
+      const client = await connect(t, env.origin + path, { authorization: `Bearer ${token}` });
+      assert.ok(!(await client.listTools()).tools.some(row => row.name === "open_artifact"));
+      const report = structured(await client.callTool({ name: "describe_capabilities", arguments: {} }));
+      assert.equal(report.connection.auth_mode, mode, "refusal must be tested with an admitted restricted credential");
+      const screens = report.groups.find((group: any) => group.id === "screens");
+      assert.equal(screens.status, "unavailable");
+      assert.ok(screens.tools.includes("open_artifact"));
+      for (const [method, params] of [
+        ["tools/call", { name: "open_artifact", arguments: { title: "Denied", content: "private source" } }],
+        ["resources/list", {}], ["resources/read", { uri: ARTIFACT_URI }],
+      ] as const) {
+        const denied = await rpc(env.origin, path, { headers: { authorization: `Bearer ${token}` },
+          body: { jsonrpc: "2.0", id: 7, method, params } });
+        assert.equal(denied.status, 403);
+        assert.equal(denied.body.error.code, -32003);
+        assert.match(denied.body.error.message, mode === "staff_read_grant" ? /staff read grant/ : /agent identity token/);
+        assert.equal(denied.body.result, undefined);
+        assert.ok(!JSON.stringify(denied.body).includes("private source"));
+      }
+    }
+  }
+  assert.equal(Number((await env.database.query<{ count: string }>("SELECT count(*) FROM hosted_relay_participants")).rows[0]!.count), 0);
+  assert.equal(env.relay.calls.length, 0);
 });
 
 function assertCorrelatedRpcError(response: { headers: Headers; body: any }, code: number, message: string) {
@@ -652,7 +781,7 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   assert.equal(data.endpoint.url, `${PUBLIC_ORIGIN}${MCP_PATH}`);
   assert.equal(data.other_endpoint, undefined);
   const available = data.groups.filter((group: any) => group.status === "available").map((group: any) => group.id);
-  assert.deepEqual(available.sort(), ["agent_rules", "capability_discovery", "relay_messaging", "relayfacts", "shared_session_reads", "team_activity"]);
+  assert.deepEqual(available.sort(), ["agent_rules", "capability_discovery", "relay_messaging", "relayfacts", "screens", "shared_session_reads", "team_activity"]);
   const messaging = data.groups.find((group: any) => group.id === "relay_messaging");
   assert.equal(messaging.status, "available");
   assert.equal(messaging.tools.length, 23);

@@ -448,7 +448,8 @@ test("a miss on an identity-free tool never waits, even for a declared family", 
   const value = await fixture();
   const handoffs = memoryHandoffs();
   await handoffs.declareAsync(auth);
-  assert.equal(CLAUDE_IDENTITY_FREE_TOOLS.size, 12);
+  assert.equal(CLAUDE_IDENTITY_FREE_TOOLS.size, 13);
+  assert.ok(CLAUDE_IDENTITY_FREE_TOOLS.has("open_artifact"));
   for (const tool of CLAUDE_IDENTITY_FREE_TOOLS) {
     const clock = fakeClock();
     assert.equal(await claudeAttestationFor(plainCall(tool), desktopHeaders, auth, value.store, undefined,
