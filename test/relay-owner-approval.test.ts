@@ -89,8 +89,9 @@ test("send fills the signed-in owner into owner_approval and refuses a bad one w
   const env = await startFactoryEnv(t);
   const binding = await connectAndBind(env);
   const name = binding.agent.name;
-  const peer = { id: "ag-peer", name: "peer-agent", address: null, kind: "agent", persona: null, status: "online", lastSeen: null, metadata: {} };
+  const peer = { id: "ag-peer", name: "peer-agent", address: "peer-agent@laptop", kind: "agent", persona: null, status: "online", lastSeen: null, metadata: {} };
   const sent: unknown[] = [];
+  const requests: unknown[] = [];
   const client = {
     listAgents: async () => [peer],
     findAgentsByNames: async (_key: string, names: string[]) => [peer].filter(agent => names.includes(agent.name)),
@@ -98,6 +99,7 @@ test("send fills the signed-in owner into owner_approval and refuses a bad one w
     getRosterAgent: async () => peer,
     heartbeat: async () => undefined,
     sendDirectMessage: async (input: { ownerApproval?: unknown }) => {
+      requests.push(input);
       sent.push(input.ownerApproval);
       return { message: { id: String(sent.length) }, conversationId: "conv-1" };
     },
@@ -117,6 +119,34 @@ test("send fills the signed-in owner into owner_approval and refuses a bad one w
   await assert.rejects(relayService(context).send({ to: "peer-agent", text: "x", as: name,
     owner_approval: { actions: [{ class: "merge", target: "acme/web" }] } }), /actions\[0\] is not a valid merge action/);
   assert.equal(sent.length, 1);
+  const original = process.env.RELAY_APPROVAL_EVIDENCE_TARGETS;
+  t.after(() => {
+    if (original === undefined) delete process.env.RELAY_APPROVAL_EVIDENCE_TARGETS;
+    else process.env.RELAY_APPROVAL_EVIDENCE_TARGETS = original;
+  });
+  const target = { workspace_id: env.workspaceId, relay_workspace_id: "rc-primary", agent_id: peer.id, address: peer.address };
+  const input = { to: peer.address, text: "approve", as: name, owner_approval: { actions }, idempotency_key: "arpe1_ag-peer_1234567890abcdef" };
+  const service = relayService(context);
+  for (const invalid of ["", "not-json", JSON.stringify([{ ...target, workspace_id: "other" }]),
+    JSON.stringify([{ ...target, agent_id: "reused" }]), JSON.stringify([{ ...target, address: "peer-agent@old" }])]) {
+    process.env.RELAY_APPROVAL_EVIDENCE_TARGETS = invalid;
+    await assert.rejects(service.send(input), /Private evidence is unavailable/);
+  }
+  process.env.RELAY_APPROVAL_EVIDENCE_TARGETS = JSON.stringify([target]);
+  await assert.rejects(service.send({ ...input, to: peer.name }), /Private evidence is unavailable/);
+  await assert.rejects(service.send({ ...input, owner_approval: undefined }), /Private evidence requires/);
+  await assert.rejects(service.postChannel({ ...input, channel: "swarm" }), /unavailable for channel posts/);
+  assert.equal(requests.length, 1);
+  await service.send(input);
+  await service.send(input);
+  assert.deepEqual(requests[1], requests[2]);
+  assert.equal((requests[1] as { approvalTransport?: string }).approvalTransport, "private_evidence");
+  assert.equal((requests[1] as { recipientId: string }).recipientId, peer.id);
+  await service.send({ ...input, idempotency_key: "legacy-retry" });
+  assert.equal(Object.hasOwn(requests[3] as object, "approvalTransport"), false);
+  delete process.env.RELAY_APPROVAL_EVIDENCE_TARGETS;
+  await assert.rejects(service.send(input), /Private evidence is unavailable/);
+  assert.equal(requests.length, 4);
 });
 
 test("Relaycast's invalid_owner_approval reads as nothing sent, not an unknown outcome", (t) => {

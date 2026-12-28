@@ -1,3 +1,4 @@
+import { approvalEvidenceReady, requestsApprovalEvidence } from "./approval-evidence-rollout.js";
 import { InboxError } from "../human-inbox/engine.js";
 import * as humanInbox from "../human-inbox/questions.js";
 import { resolveInputSchema, resolveOwnerRequest, taskLineageSchema, withTaskView, type EscalationInput, type TaskLineage } from "../human-inbox/task-ledger.js";
@@ -3112,6 +3113,10 @@ function createRelayService(context: McpContext) {
         }
         await desktop();
       }
+      const evidence = requestsApprovalEvidence(input.idempotency_key);
+      if (evidence && (!input.owner_approval || gate)) {
+        throw new RelayToolError("Private evidence requires a new approval DM to a verified runtime.");
+      }
       const ownerApproval = prepareOwnerApproval(input.owner_approval, input.reply_to ? "reply_to" : null, approvalOwner);
       if (input.as_person && input.as) throw new RelayToolError("Choose either as_person or as, not both.");
       await managedActorOnly(input.as, Boolean(input.as_person));
@@ -3125,6 +3130,10 @@ function createRelayService(context: McpContext) {
       return hostedActor(input.as, async (identity, original) => {
         if (identity.spawned && input.owner_approval) throw new RelayToolError("A spawned Desktop identity cannot relay owner approvals.");
         const peer = early ?? await recipient(input.to, people, directory(identity));
+        if (evidence && !approvalEvidenceReady({
+          key: input.idempotency_key, workspaceId, relayWorkspaceId,
+          agentId: peer.remoteId, address: peer.address, to: input.to,
+        })) throw new RelayToolError("Private evidence is unavailable for this recipient or runtime. Keep the same key for retries.");
         const findParent = async (actor: Identity) => {
           if (verifyWakeReply) return wakeParent(actor, peer, input.reply_to!, verifyWakeReply);
           const found = await conversation(actor.token, actor.name, peer.name, clientFor(actor));
@@ -3179,6 +3188,7 @@ function createRelayService(context: McpContext) {
         } else {
           sent = await clientFor(identity).sendDirectMessage({ recipientId: peer.remoteId, token: identity.token, to: peer.name,
             ...(input.to === peer.address ? { address: input.to } : {}), text: input.text, idempotencyKey,
+            ...(evidence ? { approvalTransport: "private_evidence" as const } : {}),
             ...(ownerApproval ? { ownerApproval } : {}) });
         }
         const recipientWake = await routineWakeStatus(database, {
@@ -3330,6 +3340,7 @@ function createRelayService(context: McpContext) {
 
     async postChannel(input: ChannelInput & { channel: string; text: string; thread_id?: string; idempotency_key?: string;
       owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID()) {
+      if (requestsApprovalEvidence(input.idempotency_key)) throw new RelayToolError("Private evidence is unavailable for channel posts.");
       const ownerApproval = prepareOwnerApproval(input.owner_approval, input.thread_id ? "thread_id" : null, approvalOwner);
       const channel = normalizeChannelName(input.channel);
       // Posting requires a subscription, so no identity is created here.
