@@ -554,9 +554,10 @@ describe("artifact delimiter and list fidelity", () => {
     assert.equal(app.requests("tools/call").length, 0);
   }
   for (const content of [
+    "**/*.ts", "src/**/*.ts", "***x***",
     "2 * 3 * 4", "a ** b ** c", "*.ts and *.js", "( _ x _ )", "a ~~ b ~~ c",
     "a _\tword_ b", "a *word\u00a0* b", "a ~~\u2028word~~ b",
-  ]) it(`keeps whitespace-delimited operators literal: ${JSON.stringify(content)}`, async () => {
+  ]) it(`keeps literal operator and delimiter-run examples: ${JSON.stringify(content)}`, async () => {
     await roundtrip(content, preview => {
       assert.equal(preview.textContent, content);
       for (const tag of ["em", "strong", "del"]) assert.equal(preview.all(tag).length, 0);
@@ -620,10 +621,38 @@ describe("artifact delimiter and list fidelity", () => {
   for (const [content, tag, text] of [
     ["# Learn C #", "h1", "Learn C"], ["C:\\_dir", "p", "C:_dir"], ["__init__", "strong", "init"],
   ] as const) it(`retains formatted syntax in source: ${JSON.stringify(content)}`, async () => {
-    await roundtrip(content, preview => assert.equal(preview.all(tag!)[0]!.textContent, text));
+    await roundtrip(content, preview => assert.equal(preview.all(tag)[0]!.textContent, text));
   });
   it("explains that Preview formats syntax and Source contains the exact text", () => {
     assert.ok(ARTIFACT_EDITOR_HTML.includes("Markdown formatting can hide"));
     assert.ok(ARTIFACT_EDITOR_HTML.includes("Use Source to review exact text"));
   });
+  it("keeps supported emphasis beside punctuation", async () => {
+    await roundtrip("(*ready*) and [**set**]", preview => {
+      assert.equal(preview.textContent, "(ready) and [set]");
+      assert.equal(preview.all("em")[0]!.textContent, "ready");
+      assert.equal(preview.all("strong")[0]!.textContent, "set");
+    });
+  });
+  it("retains exact source for unspaced arithmetic that is valid Markdown", async () => {
+    await roundtrip("2*3*4 and x**2**y", preview => {
+      assert.equal(preview.textContent, "234 and x2y");
+      assert.equal(preview.all("em")[0]!.textContent, "3");
+      assert.equal(preview.all("strong")[0]!.textContent, "2");
+    });
+  });
+  it("retains exact source for separated path globs that are valid Markdown", async () => {
+    await roundtrip("src/*/lib/*.ts", preview => {
+      assert.equal(preview.textContent, "src//lib/.ts");
+      assert.equal(preview.all("em")[0]!.textContent, "/lib/");
+    });
+  });
+  it("allows a zero-padded numeric start of one to interrupt a paragraph", async () => {
+    await roundtrip("Intro\n01. First", preview => {
+      assert.equal(preview.all("p")[0]!.textContent, "Intro");
+      assert.equal(preview.all("ol")[0]!.start, 1);
+      assert.equal(preview.all("li")[0]!.textContent, "First");
+    });
+  });
+
 });

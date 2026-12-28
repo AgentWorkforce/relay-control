@@ -98,23 +98,25 @@ source character. Its visible note directs reviewers to **Source** for the
 exact text before returning edits. Source and returned content remain exact
 for every case below; returning content never applies file changes.
 
-- Spaced operators and globs such as `2 * 3 * 4`, `*.ts and *.js`,
-  `( _ x _ )` and `a ~~ b ~~ c` stay literal. Emphasis/strikethrough require
-  non-whitespace just inside both delimiters. Rejected delimiters stay in a
-  coalesced literal run, and later valid Markdown can still render.
+- Literal examples `2 * 3 * 4`, `*.ts and *.js`, `**/*.ts`,
+  `src/**/*.ts`, `( _ x _ )` and `a ~~ b ~~ c` retain their markers.
+  Emphasis/strikethrough require non-whitespace just inside both delimiters.
+  Asterisks inside adjacent delimiter runs are not partially consumed;
+  unsupported triple runs such as `***x***` remain literal. Rejected delimiters
+  stay in a coalesced text run, and later valid Markdown can still render.
 - Ordered markers contain at most nine digits and retain their original
   starting value, including values above one million. Longer numeric prefixes
-  remain literal. Only a marker beginning at `1` interrupts a paragraph;
+  remain literal. Only a numeric start of one interrupts a paragraph (including `01.`);
   `The total was\n2000000. Then more` remains one paragraph.
 - Fence information strings are Markdown metadata, not code text. Link
   destinations remain in Source while Preview shows labels; images use text
   placeholders. Ordered list items render consecutive numbers from the first
   marker. Closing heading hashes, escaping backslashes and valid emphasis
-  markers are formatting syntax. These are accepted Markdown transformations,
+  markers are formatting syntax. Unspaced arithmetic such as `2*3*4` and
+  separated path patterns such as `src/*/lib/*.ts` can also be valid emphasis;
+  use inline code or text format for a literal Preview. These are Markdown transformations,
   with exact-source/return regressions; Preview is not a source diff.
 
-This addresses promotion review A and B and explicitly accepts C–F from
-[review8160578176](https://github.com/AgentWorkforce/cloud/pull/7477#issuecomment-8160578176).
 The existing node-budget fallback remains visible and preserves all source.
 
 ## Resource and safety contract
@@ -190,7 +192,7 @@ paired change with the Desktop owner before rollout.
 
 The original paired feature is [cloud#7458](https://github.com/AgentWorkforce/cloud/pull/7458).
 The preview fidelity repair is [cloud#7477](https://github.com/AgentWorkforce/cloud/pull/7477),
-pinned here to `d804e67a407e9b36aed3bba3954abfd095c63d80`. The manifest
+pinned here to `2f9a21ddbce02f04a05234338f8ed27d28d02842`. The manifest
 `mcp-apps/artifact-source.json` records the source paths, hashes and adaptations.
 `src/mcp/artifact-app-html.ts` and `artifact-limits.ts` are byte-identical to that
 Cloud head. The registrar uses local NodeNext `.js` imports and omits Cloud's

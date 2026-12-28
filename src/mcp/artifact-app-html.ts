@@ -1,11 +1,8 @@
-// Self-contained MCP App. Document data only reaches textContent / textarea.value;
-// the renderer creates a fixed allowlist of DOM elements and never parses HTML.
-// Line captures use dot-all: CR/LF splitting leaves U+2028/U+2029 in a line,
-// where a dot that excludes them can make greedy prefixes backtrack quadratically.
-// Rejected emphasis openers resume after one character. Table detection shares
-// one column-count check across block starts and paragraph lookahead.
-// Overwide rows end the table; rejected delimiters stay in one pending text run.
-// Emphasis requires non-whitespace inside; bounded list starts never clamp numbers.
+// Self-contained MCP App: document data reaches only fixed safe DOM and textarea.
+// Dot-all line captures prevent U+2028/U+2029 greedy-prefix backtracking.
+// Rejected delimiters rescan from index+1 and stay in the pending text run.
+// Table starts require equal header/rule widths; overwide rows stay visible.
+// Bounded ordered markers preserve their start and interrupt prose only at one.
 export const ARTIFACT_EDITOR_HTML = String.raw`<!doctype html>
 <html lang="en">
 <head>
@@ -85,8 +82,8 @@ function inline(parent,text,depth){
         else node=el("span",value);
       }else node=textNode(value);
     }else{
-      var double=value.slice(0,2)==="**"||value.slice(0,2)==="__"||value.slice(0,2)==="~~", width=double?2:1;
-      if(/\s/.test(value.charAt(width))||/\s/.test(value.charAt(value.length-width-1))||(value.charAt(0)==="_"&&(/[\p{L}\p{N}_]/u.test(text.charAt(match.index-1))||/[\p{L}\p{N}_]/u.test(text.charAt(token.lastIndex))))){token.lastIndex=match.index+1;continue;}
+      var marker=value.charAt(0), double=value.slice(0,2)==="**"||value.slice(0,2)==="__"||value.slice(0,2)==="~~", width=double?2:1;
+      if((marker==="*"&&(text.charAt(match.index-1)===marker||text.charAt(token.lastIndex)===marker))||/\s/.test(value.charAt(width))||/\s/.test(value.charAt(value.length-width-1))||(value.charAt(0)==="_"&&(/[\p{L}\p{N}_]/u.test(text.charAt(match.index-1))||/[\p{L}\p{N}_]/u.test(text.charAt(token.lastIndex))))){token.lastIndex=match.index+1;continue;}
       node=el(value.slice(0,2)==="~~"?"del":double?"strong":"em");inline(node,value.slice(width,-width),depth+1);
     }
     if(match.index>at)parent.appendChild(textNode(text.slice(at,match.index)));
@@ -109,7 +106,7 @@ function cells(line){
 }
 function startsTable(header,rule){if(header.indexOf("|")===-1)return false;var columns=cells(header),rules=cells(rule);return columns.length>0&&columns.length===rules.length&&rules.every(function(cell){return /^:?-{3,}:?$/.test(cell);});}
 function fenceStart(line){var match=/^ {0,3}(\x60{3,}|~{3,})(.*)$/s.exec(line);return match&&!(match[1].charAt(0)==="\x60"&&match[2].indexOf("\x60")!==-1)?match:null;}
-function startsBlock(line,inParagraph){var ordered=/^ {0,3}(\d{1,9})[.)][ \t]+/.exec(line);return Boolean(fenceStart(line))||/^ {0,3}(?:#{1,6}[ \t]+|>|[-+*][ \t]+|(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(line)||Boolean(ordered&&(!inParagraph||ordered[1]==="1"));}
+function startsBlock(line,inParagraph){var ordered=/^ {0,3}(\d{1,9})[.)][ \t]+/.exec(line);return Boolean(fenceStart(line))||/^ {0,3}(?:#{1,6}[ \t]+|>|[-+*][ \t]+|(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(line)||Boolean(ordered&&(!inParagraph||parseInt(ordered[1],10)===1));}
 function blocks(parent,lines,depth){
   var i=0;
   while(i<lines.length){
