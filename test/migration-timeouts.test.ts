@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type pg from "pg";
 import { EventEmitter } from "node:events";
+import { spawnSync } from "node:child_process";
 import { PostgresDatabase, type SqlExecutor } from "../src/database.js";
 import { migrationTimeoutsEnabled, prepareMigrationTimeouts } from "../src/migration-timeouts.js";
 
@@ -11,6 +12,21 @@ test("migration timeout mode is explicit and rejects misspellings", () => {
   for (const args of [["true"], ["--bounded-timeouts=true"], [" --bounded-timeouts"], ["--bounded-timeouts", "--bounded-timeouts"]]) {
     assert.throws(() => migrationTimeoutsEnabled(args), /optional --bounded-timeouts flag/);
   }
+});
+
+test("PG17 CI cannot skip a missing dedicated target or inherit the generic database", () => {
+  const env: NodeJS.ProcessEnv={...process.env,REQUIRE_MIGRATION_PG17:"true",TEST_DATABASE_URL:"postgres://127.0.0.1:1/unused"};
+  // This is a new runner, not a worker of the current test process.
+  delete env.NODE_TEST_CONTEXT;
+  delete env.MIGRATION_TIMEOUT_TEST_DATABASE_URL;
+  const args=["--import","tsx","--test","--test-reporter=tap","test/migration-timeouts-postgres.test.ts"];
+  const required=spawnSync(process.execPath,args,{env,encoding:"utf8",timeout:10_000});
+  assert.equal(required.status,1);
+  assert.match(required.stdout+required.stderr,/needs MIGRATION_TIMEOUT_TEST_DATABASE_URL/);
+  delete env.REQUIRE_MIGRATION_PG17;
+  const optional=spawnSync(process.execPath,args,{env,encoding:"utf8",timeout:10_000});
+  assert.equal(optional.status,0);
+  assert.match(optional.stdout,/# skipped 1/);
 });
 
 function connection(settings: Record<string, number>, ignoreWrites = false): SqlExecutor {

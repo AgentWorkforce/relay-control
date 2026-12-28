@@ -11,7 +11,12 @@ import { PostgresDatabase } from "../src/database.js";
 import { defaultMigrationsDirectory, migrate } from "../src/migrations.js";
 import { prepareMigrationTimeouts } from "../src/migration-timeouts.js";
 
-const url = process.env.TEST_DATABASE_URL;
+// This suite creates roles and commits a full schema. Never inherit the
+// generic URL used by other suites; require an explicitly disposable target.
+const url = process.env.MIGRATION_TIMEOUT_TEST_DATABASE_URL;
+if (process.env.REQUIRE_MIGRATION_PG17 === "true" && !url) {
+  throw new Error("Required PG17 verification needs MIGRATION_TIMEOUT_TEST_DATABASE_URL");
+}
 const pending = ["0172_human_inbox_dedupe_replays.sql", "0177_relay_task_loop_closure.sql", "0178_human_inbox_dedupe_replays_created.sql"];
 
 test("bounded migration batch: PostgreSQL 17 contention, rollback and exact staging upgrade", {skip:!url, timeout:90_000}, async t => {
@@ -29,6 +34,8 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
     t.skip("transaction_timeout needs PostgreSQL 17; the dedicated required CI step runs it");
     return;
   }
+  const existing=await observer.query("SELECT count(*)::int AS objects FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'");
+  assert.equal(existing.rows[0]!.objects,0,"Migration timeout suite requires an empty disposable database");
   const directory = await mkdtemp(join(tmpdir(), "control-migration-bounds-"));
   t.after(() => rm(directory, {recursive:true, force:true}));
   const baseline = join(directory, "baseline");

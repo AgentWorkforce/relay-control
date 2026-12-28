@@ -46,3 +46,12 @@ with all 167 baseline checksums unchanged. Refresh this expectation, the target
 preflight, backup/capacity receipts, replacement Job identity, trusted plan and
 exact approval whenever source or deployment inputs change. Live use still
 requires the executing operator's authorized reconciliation path.
+
+## Disposable test database
+
+The PostgreSQL 17 regression suite requires its own
+`MIGRATION_TIMEOUT_TEST_DATABASE_URL`; it ignores generic `TEST_DATABASE_URL`.
+It refuses a nonempty public schema before creating any role or applying SQL.
+Use only a fresh disposable database. CI creates a separate PostgreSQL 17
+container for this step and sets `REQUIRE_MIGRATION_PG17=true`, which refuses
+to silently skip a missing target or unsupported server.
