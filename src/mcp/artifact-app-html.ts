@@ -4,6 +4,7 @@
 // where a dot that excludes them can make greedy prefixes backtrack quadratically.
 // Rejected emphasis openers resume after one character. Table detection shares
 // one column-count check across block starts and paragraph lookahead.
+// Overwide rows end the table; rejected underscores stay in one pending text run.
 export const ARTIFACT_EDITOR_HTML = String.raw`<!doctype html>
 <html lang="en">
 <head>
@@ -70,7 +71,6 @@ function inline(parent,text,depth){
   if(depth>6){parent.appendChild(textNode(text));return;}
   var token=/\\[\\\x60*_[\]{}()#+.!>~|-]|\x60[^\x60\n]+\x60|!?\[[^\[\]\n]*\]\(|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|_[^_\n]+_/g, match, at=0;
   while((match=token.exec(text))){
-    if(match.index>at)parent.appendChild(textNode(text.slice(at,match.index)));
     var value=match[0], node=null;
     if(value.charAt(0)==="\\"){node=textNode(value.slice(1));}
     else if(value.charAt(0)==="\x60"){node=text.charAt(match.index-1)==="\x60"||text.charAt(token.lastIndex)==="\x60"?textNode(value):el("code",value.slice(1,-1));}
@@ -83,8 +83,9 @@ function inline(parent,text,depth){
         else if(url){node=el("button");node.type="button";node.className="md-link";inline(node,label,depth+1);node.addEventListener("click",function(target){return function(){request("ui/open-link",{url:target}).catch(function(error){status(error.message);});};}(url));}
         else node=el("span",value);
       }else node=textNode(value);
-    }else if(value.charAt(0)==="_"&&(/[\p{L}\p{N}_]/u.test(text.charAt(match.index-1))||/[\p{L}\p{N}_]/u.test(text.charAt(token.lastIndex)))){node=textNode("_");token.lastIndex=match.index+1;}
+    }else if(value.charAt(0)==="_"&&(/[\p{L}\p{N}_]/u.test(text.charAt(match.index-1))||/[\p{L}\p{N}_]/u.test(text.charAt(token.lastIndex)))){token.lastIndex=match.index+1;continue;}
     else{var double=value.slice(0,2)==="**"||value.slice(0,2)==="__"||value.slice(0,2)==="~~", width=double?2:1;node=el(value.slice(0,2)==="~~"?"del":double?"strong":"em");inline(node,value.slice(width,-width),depth+1);}
+    if(match.index>at)parent.appendChild(textNode(text.slice(at,match.index)));
     parent.appendChild(node);at=token.lastIndex;
   }
   if(at<text.length)parent.appendChild(textNode(text.slice(at)));
@@ -125,7 +126,7 @@ function blocks(parent,lines,depth){
     if(i+1<lines.length&&startsTable(line,lines[i+1])){
       var wrap=el("div"), table=el("table"), head=el("thead"), row=el("tr"), columns=cells(line);wrap.className="table-wrap";
       columns.forEach(function(cell){var th=el("th");th.scope="col";inline(th,cell,0);row.appendChild(th);});head.appendChild(row);table.appendChild(head);i+=2;var body=el("tbody");
-      while(i<lines.length&&lines[i].trim()&&lines[i].indexOf("|")!==-1&&!startsBlock(lines[i])){var values=cells(lines[i++]), tr=el("tr");columns.forEach(function(_,n){var td=el("td");inline(td,values[n]||"",0);tr.appendChild(td);});body.appendChild(tr);}table.appendChild(body);wrap.appendChild(table);parent.appendChild(wrap);continue;
+      while(i<lines.length&&lines[i].trim()&&lines[i].indexOf("|")!==-1&&!startsBlock(lines[i])){var values=cells(lines[i]);if(values.length>columns.length)break;i++;var tr=el("tr");columns.forEach(function(_,n){var td=el("td");inline(td,values[n]||"",0);tr.appendChild(td);});body.appendChild(tr);}table.appendChild(body);wrap.appendChild(table);parent.appendChild(wrap);continue;
     }
     var paragraph=[line];i++;
     while(i<lines.length&&lines[i].trim()&&!startsBlock(lines[i])&&!(i+1<lines.length&&startsTable(lines[i],lines[i+1])))paragraph.push(lines[i++]);

@@ -314,11 +314,12 @@ describe("artifact editor MCP Apps bridge", () => {
 
 describe("artifact Markdown safety", () => {
   for (const [index, rule] of ["---", "--- | --- | ---"].entries()) {
-    for (const prefix of ["", "Intro\n"]) it(`keeps mismatched table columns literal ${index}/${prefix.length}`, async () => {
+    for (const prefix of ["", "Intro\n"]) it(`keeps mismatched table columns literal ${index}: ${rule} (${prefix ? "after paragraph" : "at document start"})`, async () => {
       const content = prefix + "A | B\n" + rule + "\nUse A | B | C";
       const app = boot(); await settle(); app.load(content);
       const preview = app.element("rendered");
       assert.equal(preview.all("table").length, 0);
+      if (rule === "---") assert.equal(preview.all("hr").length, 1);
       assert.ok(preview.textContent.includes("Use A | B | C"));
       assert.ok(preview.all("p")[0]!.textContent.includes(prefix + "A | B"));
       app.element("source").fire("click");
@@ -354,6 +355,44 @@ describe("artifact Markdown safety", () => {
     assert.equal(app.element("editor").value, content);
     app.element("return").fire("click"); await settle();
     assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+  });
+
+  for (const [index, table, row] of [
+    [0, "A | B\n--- | ---\n", "Use A | B | C"],
+    [1, "| A | B |\n| --- | --- |\n| one | two |\n", "| Use A | B | C |"],
+  ] as const) it(`keeps overwide body rows visible after a valid table ${index}`, async () => {
+    const content = table + row;
+    const app = boot(); await settle(); app.load(content);
+    const preview = app.element("rendered");
+    assert.equal(preview.all("table").length, 1);
+    assert.ok(preview.all("p").some(node => node.textContent === row));
+    app.element("source").fire("click");
+    assert.equal(app.element("editor").value, content);
+    app.element("return").fire("click"); await settle();
+    assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+  });
+
+  it("keeps dense identifier prose inside the preview node budget", async () => {
+    const content = "Set max_retry_count and min_delay_ms in cfg. ".repeat(1000);
+    assert.ok(artifactSourceBytes(content) < ARTIFACT_MAX_CONTENT_JSON_BYTES);
+    const app = boot(); await settle(); app.load(content);
+    assert.equal(app.element("rendered").all("p").length, 1);
+    assert.equal(app.element("rendered").textContent, content);
+    app.element("source").fire("click");
+    assert.equal(app.element("editor").value, content);
+    app.element("return").fire("click"); await settle();
+    assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+  });
+
+  it("parses later Markdown inside rejected underscore spans without opening links automatically", async () => {
+    const app = boot(); await settle();
+    app.load("snake_case *x* and `code` [docs](https://example.com/docs) more_");
+    const preview = app.element("rendered");
+    assert.deepEqual(plain(preview.all("em").map(node => node.textContent)), ["x"]);
+    assert.deepEqual(plain(preview.all("code").map(node => node.textContent)), ["code"]);
+    assert.equal(app.requests("ui/open-link").length, 0);
+    preview.all("button")[0]!.fire("click"); await settle();
+    assert.deepEqual(plain(app.requests("ui/open-link")[0]!.params), { url: "https://example.com/docs" });
   });
 
   it("preserves escaped pipes in table cells and at their boundaries", async () => {

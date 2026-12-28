@@ -11,7 +11,7 @@ import { ARTIFACT_MAX_CONTENT_CHARS, ARTIFACT_MAX_CONTENT_JSON_BYTES, artifactSo
 
 test("Artifact UI retains its pinned Cloud source and packaged byte budget", async () => {
   const manifest = JSON.parse(await readFile(new URL("../mcp-apps/artifact-source.json", import.meta.url), "utf8"));
-  assert.equal(manifest.source_sha, "1672e4ab2550a444fe14bf011569aaa9b680c037");
+  assert.equal(manifest.source_sha, "f9cc5b296331682b779931217a89e67bf199cfe1");
   for (const name of ["artifact-app-html.ts", "artifact-limits.ts"]) {
     assert.equal(manifest.vendored_sha256["src/mcp/" + name], manifest.source_sha256["packages/web/lib/mcp-events/" + name]);
   }

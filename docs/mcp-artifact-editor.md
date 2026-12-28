@@ -105,6 +105,10 @@ does not identify that parent's origin.
 - Table parsing requires matching header/separator column counts, including
   paragraph lookahead. Identifier underscores stay literal without consuming
   later emphasis. Source and returned content retain the exact draft.
+  Body rows wider than their table header end the table and render normally
+  afterward, keeping excess cell text visible. Rejected underscore candidates
+  share a plain-text run to preserve the node budget for technical prose;
+  later emphasis, code and clicked safe links in those spans render normally.
 - Dot-all heading, fence and list captures avoid quadratic backtracking on
   legal U+2028/U+2029 separators. Eight one-second VM regressions cover long
   whitespace/fence runs and continuation list rows for both separators.
@@ -160,7 +164,7 @@ paired change with the Desktop owner before rollout.
 
 The original paired feature is [cloud#7458](https://github.com/AgentWorkforce/cloud/pull/7458).
 The preview fidelity repair is [cloud#7477](https://github.com/AgentWorkforce/cloud/pull/7477),
-pinned here to `1672e4ab2550a444fe14bf011569aaa9b680c037`. The manifest
+pinned here to `f9cc5b296331682b779931217a89e67bf199cfe1`. The manifest
 `mcp-apps/artifact-source.json` records the source paths, hashes and adaptations.
 `src/mcp/artifact-app-html.ts` and `artifact-limits.ts` are byte-identical to that
 Cloud head. The registrar uses local NodeNext `.js` imports and omits Cloud's
