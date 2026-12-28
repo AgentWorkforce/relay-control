@@ -17,6 +17,8 @@ type Message = {
   conversation_id: string | null; channel_id: string | null; thread_id: string | null;
   /** Relaycast's immutable, server-stored owner_approval (relay owner-trusted-delegates §16.2). */
   owner_approval?: unknown;
+  private_evidence?: unknown;
+  updated_at?: string | null;
   /** The send time the by-message proof reports as `created_at` (null: not reported). */
   sent_at?: string | null;
 };
@@ -366,6 +368,7 @@ export function createRelaycastWorld(roster: unknown[]) {
       return ok({ message_id: row.message.id, sender_agent_id: row.message.agent_id, workspace_id: deliveryWorkspace.id,
         channel_id: row.message.channel_id ?? row.message.conversation_id, delivery_reason: row.reason,
         owner_approval: row.message.owner_approval ?? null,
+        private_evidence: row.message.private_evidence, updated_at: row.message.updated_at,
         ...(row.message.sent_at ? { created_at: row.message.sent_at } : {}) });
     }
     if ((match = /^\/v1\/deliveries\/([^/]+)\/ack$/.exec(path)) && method === "POST" && caller) {
@@ -479,10 +482,12 @@ export function createRelaycastWorld(roster: unknown[]) {
      * null reports none). `id` gives the message a chosen id (a snowflake).
      */
     sendApprovalAs(from: string, to: string, text: string, ownerApproval: unknown,
-      options: { createdAt?: string | null; id?: string } = {}) {
+      options: { createdAt?: string | null; id?: string; evidence?: unknown; updatedAt?: string | null } = {}) {
       const sent = directMessage(agents.get(from)!, to, text);
       const stored = messages.get(sent.message.id)!;
       stored.owner_approval = ownerApproval;
+      stored.private_evidence = options.evidence;
+      stored.updated_at = options.updatedAt ?? null;
       stored.sent_at = options.createdAt === undefined ? new Date().toISOString() : options.createdAt;
       if (options.id) {
         messages.delete(stored.id);

@@ -1,3 +1,4 @@
+import { approvalAttachment } from "../delegation/private-evidence.js";
 import { parseSentDmDelivery, type SentDmDelivery, parseMessageDeliveries, type MessageDelivery } from "./delivery-status.js";
 export const HOSTED_INBOX_PAGE_SIZE = 100;
 
@@ -691,18 +692,21 @@ export function createRelaycastClient(input: {
       address?: string;
       text: string;
       idempotencyKey: string;
-      /** A delegate's owner_approval, sent beside the text exactly as given; Relaycast validates it. */
+      /** Only set for a verified compatible destination, including every member of a channel. */
+      approvalTransport?: "private_evidence";
       ownerApproval?: Record<string, unknown>;
     }): Promise<{ conversationId: string; message: DirectMessage; delivery?: SentDmDelivery | null }> {
+      if (input.approvalTransport && !input.recipientId) throw new TypeError("Evidence requires the verified recipient ID");
       const data = record(await labeled("send_dm", () => call(
         "POST",
-        "/v1/dm",
+        input.approvalTransport ? "/v1/dm/with-evidence" : "/v1/dm",
         input.token,
         // Presence selects the exact-address contract, including invalid/empty addresses.
         {
           ...(input.address !== undefined ? { address: input.address } : { to: input.to }),
           text: input.text,
-          ...(input.ownerApproval ? { owner_approval: input.ownerApproval } : {}),
+          ...(input.approvalTransport ? { expected_recipient_id: input.recipientId } : {}),
+          ...approvalAttachment(input),
         },
         input.idempotencyKey,
       )));
@@ -1030,6 +1034,7 @@ export function createRelaycastClient(input: {
      */
     async pendingDeliveryForMessage(token: string, messageId: string): Promise<{
       message_id: string; sender_agent_id: string | null; workspace_id: string; channel_id: string;
+      private_evidence?: unknown; updated_at?: unknown;
       owner_approval: unknown; created_at: string | null;
     } | null> {
       const data = await labeled("delivery_by_message", () =>
@@ -1042,6 +1047,9 @@ export function createRelaycastClient(input: {
       if (!row || id !== messageId || !workspace || !channel) throw new RelaycastCallError(502, "", true);
       return {
         message_id: id, sender_agent_id: text(row.sender_agent_id), workspace_id: workspace, channel_id: channel,
+        ...(row.private_evidence === undefined ? {} : {
+          private_evidence: row.private_evidence, updated_at: row.updated_at,
+        }),
         owner_approval: row.owner_approval ?? null, created_at: text(row.created_at),
       };
     },
@@ -1172,12 +1180,13 @@ export function createRelaycastClient(input: {
     },
 
     async postChannelMessage(input: { token: string; channel: string; text: string; idempotencyKey: string;
-      /** A delegate's owner_approval, sent beside the text exactly as given; Relaycast validates it. */
+      /** Only set for a verified compatible destination, including every member of a channel. */
+      approvalTransport?: "private_evidence";
       ownerApproval?: Record<string, unknown> }):
       Promise<{ id: string; createdAt: string | null }> {
       const data = record(await labeled("post_channel", () => call(
-        "POST", `/v1/channels/${encodeURIComponent(input.channel)}/messages`, input.token,
-        { text: input.text, ...(input.ownerApproval ? { owner_approval: input.ownerApproval } : {}) }, input.idempotencyKey,
+        "POST", `/v1/channels/${encodeURIComponent(input.channel)}/messages${input.approvalTransport ? "/with-evidence" : ""}`, input.token,
+        { text: input.text, ...approvalAttachment(input) }, input.idempotencyKey,
       )));
       const id = text(data?.id);
       if (!id) throw new RelaycastCallError(200, "", true);

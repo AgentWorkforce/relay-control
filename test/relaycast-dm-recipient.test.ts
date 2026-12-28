@@ -83,3 +83,20 @@ test("every agent@machine reading of an address is a candidate, as the engine sp
   assert.equal(addressNamesAgent({ name: "pat", kind: PERSON_AGENT_KIND, address: "pat@node-1" }, "pat@home@direct"), true);
   assert.equal(addressNamesAgent({ name: "pat@home", kind: PERSON_AGENT_KIND, address: "pat@home@node-1" }, "pat@home@direct"), true);
 });
+
+test("private evidence uses one guarded route, preserves application keys, and never downgrades", async () => {
+  const { calls, client } = fixture();
+  const payload = { v: 1, owner_id: "user", actions: [{ class: "merge", target: "acme/web#7" }] };
+  const input = { token: "test", to: "bot", text: "review", recipientId: "agent_1", idempotencyKey: "send-1",
+    ownerApproval: { ...payload, quote: "signed off" }, approvalTransport: "private_evidence" as const };
+  await client.sendDirectMessage(input);
+  assert.ok(calls[0]!.url.endsWith("/v1/dm/with-evidence"));
+  assert.deepEqual(calls[0]!.body, { to: "bot", text: "review", expected_recipient_id: "agent_1",
+    private_evidence: { kind: "agentrelay.owner_approval", version: 1, payload, excerpt: "signed off" } });
+  await assert.rejects(client.sendDirectMessage({ ...input, recipientId: undefined }));
+  await assert.rejects(client.sendDirectMessage({ ...input, ownerApproval: { ...payload, actions: [] } }));
+  assert.equal(calls.length, 1);
+  const old = fixture(404);
+  await assert.rejects(old.client.sendDirectMessage(input));
+  assert.equal(old.calls.length, 1);
+});
