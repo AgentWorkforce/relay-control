@@ -291,6 +291,81 @@ async function mintIosNative(env: Awaited<ReturnType<typeof copilotDesktopSetup>
   return redeemed.body as Record<string, any>;
 }
 
+test("push registration requires an exact live workspace iOS device session, separately from gateway proof", async t => {
+  const env = await copilotDesktopSetup(t);
+  const browser = await env.browserSession();
+  const issued = await mintIosNative(env, browser, "push-device");
+  const token = String(issued.access_token);
+  const inboxOnly = await mintIosNative(env, browser, "push-inbox", { legacyPageSubmission: true });
+  const path = `/api/v1/workspaces/${env.workspaceId}/mobile/push-device`;
+  const body = { installation_id: "cc53323f-c97c-4a61-9d48-bcbb578f4858", generation: 1,
+    environment: "sandbox", device_token: "a".repeat(64), apns_topic: "com.agentworkforce.relayipad.alpha",
+    consent: "owner_inbox_push_v1" };
+  const put = (token: string, target = path) => request(env.origin, target, { method: "PUT", body, token });
+  assert.equal((await put(await env.deviceLogin())).status, 403);
+  assert.equal((await put(String(inboxOnly.access_token))).status, 403);
+  assert.equal((await put(token, path.replace(env.workspaceId, env.otherWorkspaceId))).status, 403);
+  assert.equal((await request(env.origin, path, { method: "PUT", cookie: browser, body })).status, 401);
+  assert.equal((await request(env.origin, path, { method: "POST", token, body })).status, 401);
+  assert.equal((await request(env.origin, path, { method: "PUT", token, body: { ...body, consent: undefined } })).status, 400);
+  assert.equal((await request(env.origin, path, { method: "PUT", token, body: { ...body, session_id: "spoofed" } })).status, 400);
+  assert.equal((await request(env.origin, path, { method: "PUT", token, body: { padding: "x".repeat(4096) } })).status, 413);
+  const noGrant = await put(token);
+  assert.equal(noGrant.status, 503, noGrant.raw);
+  assert.equal(noGrant.headers.get("cache-control"), "no-store");
+  assert.equal((await request(env.origin, path, { method: "DELETE", token, body: { ...body, consent: undefined } })).status, 503);
+
+  const { isLiveIosPushSession } = await import("../src/auth/ios-native-proof.js");
+  const row = (await env.database.query<{ id: string; user_id: string }>(
+    "SELECT id, user_id FROM token_sessions WHERE 'owner-inbox:access'=ANY(scopes) AND 'cli:auth'=ANY(scopes)")).rows[0]!;
+  const live = (workspace = env.workspaceId) => isLiveIosPushSession(env.database, workspace, row.user_id, row.id);
+  assert.equal(await live(), true);
+  assert.equal(await live(env.otherWorkspaceId), false);
+  const { encryptSecret } = await import("../src/crypto.js");
+  const grant = {
+    version: 2, workspace_id: env.workspaceId, owner_user_id: env.ownerId, scope_id: "mobile_v2_demo",
+    gateway_origin: "https://push.test", credential: "mpa_live_" + "a".repeat(43),
+    register: "mpd_live_" + "b".repeat(43), verify: "mpv_live_" + "c".repeat(43),
+  };
+  await env.database.query(`INSERT INTO human_inbox_alert_producers
+    (workspace_id, owner_user_id, scope_id, gateway_origin, encrypted_credential, expires_at)
+    VALUES ($1, $2, $3, $4, $5, clock_timestamp()+interval '1 hour')`,
+    [env.workspaceId, env.ownerId, grant.scope_id, grant.gateway_origin,
+      encryptSecret(JSON.stringify(grant), env.config.encryptionKeyring.active)]);
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    if (!String(input).startsWith(grant.gateway_origin)) return fetch(input, init);
+    assert.equal(String(input), "https://push.test/v2/mobile/push-device");
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer " + grant.register);
+    const forwarded = JSON.parse(String(init?.body));
+    assert.equal(forwarded.session_id, row.id);
+    assert.equal(forwarded.scope_id, grant.scope_id);
+    assert.equal(forwarded.device_token, body.device_token);
+    return Response.json({ ok: true, data: { registered: init?.method === "PUT" } });
+  });
+  assert.deepEqual((await put(token)).body, { ok: true, data: { registered: true } });
+  assert.deepEqual((await request(env.origin, path, { method: "DELETE", token, body })).body,
+    { ok: true, data: { registered: false } });
+  const question = await openQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: env.ownerId },
+    { agentId: "requester", name: "Requester" },
+    { question: "Which branch?", severity: "urgent", idempotency_key: "push-fixture" });
+  const outbox = (await env.database.query<{ id: string }>(`UPDATE human_inbox_outbox
+    SET transport_scope_id=$1, transport_expires_at=clock_timestamp()+interval '5 minutes', delivered_at=clock_timestamp()
+    WHERE request_id=$2 AND destination='mobile' RETURNING id`, [grant.scope_id, question.request_id])).rows[0]!;
+  const verify = (secret: string, sessionId = row.id) => request(env.origin, path, { method: "POST", token: secret,
+    body: { scope_id: grant.scope_id, session_id: sessionId, owner_user_id: row.user_id,
+      request_id: question.request_id, idempotency_key: outbox.id } });
+  assert.equal((await verify(grant.credential)).status, 401);
+  assert.equal((await verify(grant.register)).status, 401);
+  assert.equal((await verify("mpv_live_" + "x".repeat(43))).status, 401);
+  assert.deepEqual((await verify(grant.verify)).body, { ok: true, data: { eligible: true } });
+  assert.deepEqual((await verify(grant.verify, env.otherWorkspaceId)).body, { ok: true, data: { eligible: false } });
+  await env.database.query("UPDATE token_sessions SET revoked_at=clock_timestamp() WHERE id=$1", [row.id]);
+  assert.deepEqual((await verify(grant.verify)).body, { ok: true, data: { eligible: false } });
+  assert.equal(await live(), false);
+  assert.equal((await put(token)).status, 401);
+});
+
 // Contract: a consented ios_native S256 session is a full device session (the
 // Alpha iOS app's workspace, messaging and work-groups routes), while the
 // Owner Inbox still demands the exact native proof for its own workspace.

@@ -5003,6 +5003,79 @@ paths:
                   approval_id: { type: string, pattern: "^apv_[A-Za-z0-9]{8,64}$" }
         "400": { description: "`invalid_request` or `invalid_expiry`" }
         "403": { description: "`forbidden`, `not_enabled`, `out_of_scope` (class not allowed by policy) or `csrf_rejected`" }
+  /api/v1/workspaces/{workspaceId}/mobile/push-device:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    put:
+      operationId: registerMobilePushDevice
+      tags: [Owner delegates]
+      description: Register for owner inbox alerts using the approved workspace's native iOS device bearer. The service derives the exact owner and session from that bearer.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/MobilePushDevice"
+                - type: object
+                  required: [consent]
+      responses:
+        "200": { description: Registration acknowledged with data.registered true. }
+        "400": { description: Invalid request. }
+        "401": { description: Missing or invalid bearer. }
+        "403": { description: Device access refused. }
+        "413": { description: Body exceeds 4096 bytes. }
+        "429": { description: Too many requests. }
+        "503": { description: Mobile transport unavailable. }
+    delete:
+      operationId: unregisterMobilePushDevice
+      tags: [Owner delegates]
+      description: Remove a registration for the authenticated iOS session. No new consent is required.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MobilePushDevice"
+      responses:
+        "200": { description: Removal acknowledged with data.registered false. }
+        "400": { description: Invalid request. }
+        "401": { description: Missing or invalid bearer. }
+        "403": { description: Device access refused. }
+        "413": { description: Body exceeds 4096 bytes. }
+        "429": { description: Too many requests. }
+        "503": { description: Mobile transport unavailable. }
+    post:
+      operationId: verifyMobilePushEligibility
+      tags: [Owner delegates]
+      description: Recheck a pending notice and its verified device session. Only the gateway verification credential is accepted.
+      security:
+        - mobileVerification: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [scope_id, owner_user_id, session_id, request_id, idempotency_key]
+              properties:
+                scope_id: { type: string }
+                owner_user_id: { type: string }
+                session_id: { type: string }
+                request_id: { type: string }
+                idempotency_key: { type: string }
+      responses:
+        "200": { description: data.eligible reports whether this exact notice may be delivered. }
+        "400": { description: Invalid request. }
+        "401": { description: Missing or invalid bearer. }
+        "413": { description: Body exceeds 4096 bytes. }
+        "429": { description: Too many requests. }
+        "503": { description: Mobile transport unavailable. }
   /api/v1/workspaces/{workspaceId}/delegates/inbox:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -14229,6 +14302,10 @@ paths:
         "503": { description: connect_unavailable or connect_busy; retry }
 components:
   securitySchemes:
+    mobileVerification:
+      type: http
+      scheme: bearer
+      description: Dedicated gateway eligibility credential bound to one workspace and owner.
     flowBrokerAuth:
       type: http
       scheme: bearer
@@ -14448,6 +14525,17 @@ components:
       description: A declared `expected_assets[].name`; one path segment.
       schema: { type: string, maxLength: 255, pattern: "^[A-Za-z0-9][A-Za-z0-9_+-]*(?:\\.[A-Za-z0-9_+-]+)*$" }
   schemas:
+    MobilePushDevice:
+      type: object
+      additionalProperties: false
+      required: [installation_id, generation, device_token, environment, apns_topic]
+      properties:
+        installation_id: { type: string, format: uuid }
+        generation: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        device_token: { type: string, pattern: "^[0-9a-f]{64,256}$" }
+        environment: { type: string, enum: [production, sandbox] }
+        apns_topic: { type: string, enum: [com.agentworkforce.relayipad, com.agentworkforce.relayipad.alpha] }
+        consent: { type: string, const: owner_inbox_push_v1 }
     FlowRepositoryApproval:
       type: object
       required: [owner, repo]

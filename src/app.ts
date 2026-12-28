@@ -1,5 +1,7 @@
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
-import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
+import { ownerInbox } from "./human-inbox/requests.js";
+import { handleMobileDevice } from "./human-inbox/mobile-device.js";
+import { isLiveIosPushSession, IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
 import type { WagIntrospectionCredentials } from "./wag/introspection-credentials.js";
 import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
@@ -38,7 +40,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { delegationQuoteSecret, SELFHOST_API_VERSION, type SelfhostConfig } from "./config.js";
 import { browserOriginsFor } from "./site-origins.js";
-import { hashSecret, secureEqual } from "./crypto.js";
+import { decryptSecret, hashSecret, secureEqual } from "./crypto.js";
 import type { SqlExecutor } from "./database.js";
 import { adminErrorResponse, type AdminModule } from "./admin/routes.js";
 import { ApiTokenStore, ENROLLMENT_KEY_PREFIX, type AgentIdentityRosterCheck } from "./admin/api-tokens.js";
@@ -1819,6 +1821,35 @@ export function createApp(input: {
     const method = request.method ?? "GET";
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
+
+    const pushDevice = /^\/api\/v1\/workspaces\/([^/]+)\/mobile\/push-device$/.exec(path);
+    if (pushDevice) {
+      response.setHeader("cache-control", "no-store");
+      if (!["PUT", "DELETE", "POST"].includes(method)) return json(response, 405, { error: "method_not_allowed" }, true);
+      const token = bearer(request);
+      if (!token || (method === "POST" && !token.startsWith("mpv_live_"))) {
+        return json(response, 401, { error: "unauthorized" }, true);
+      }
+      rateLimit(response, `push-device:${method}:${limiterKey(clientIp(request))}`,
+        { limit: method === "POST" ? 600 : 60, windowMs: 60_000 }, "rate_limited", "Too many push device requests");
+      const workspaceId = pushDevice[1]!;
+      let owner: { userId: string; sessionId: string } | undefined;
+      if (method !== "POST") {
+        const principal = await personSession(request);
+        if (workspaceId !== principal.workspaceId || !iosNativeSession(principal.scopes) ||
+          !principal.scopes.includes("cli:auth") || principal.handoff || principal.provisionedByTokenId) {
+          return json(response, 403, { error: "forbidden" }, true);
+        }
+        owner = { userId: principal.userId, sessionId: principal.sessionId };
+      }
+      const body = await requestObject(request, 4096);
+      const result = await handleMobileDevice(ownerInbox(store.database, config.publicBaseUrl).deps,
+        value => decryptSecret(value, config.encryptionKeyring), {
+          workspaceId, method, body, owner, bearer: method === "POST" ? token : "",
+          sessionLive: (userId, sessionId) => isLiveIosPushSession(store.database, workspaceId, userId, sessionId),
+        });
+      return json(response, result.status, result.body, true);
+    }
 
     const taskRoute = /^\/api\/v1\/workspaces\/([^/]+)\/(spawn-targets|tasks(?:\/([^/]+)(\/(?:spawn|release))?)?)$/.exec(path);
     if (features.launch && taskRoute) {

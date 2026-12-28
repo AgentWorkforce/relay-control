@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import type { SqlExecutor } from "../database.js";
 
 export const IOS_NATIVE_INBOX_SCOPE = "owner-inbox:access";
 export const IOS_NATIVE_CLIENT = "ios_native";
@@ -56,4 +57,25 @@ export function matchesIosDeviceVerifier(challenge: string | null, verifier: unk
   if (!challenge || !CHALLENGE.test(challenge) || typeof verifier !== "string" || !VERIFIER.test(verifier)) return false;
   const actual = createHash("sha256").update(verifier).digest("base64url");
   return timingSafeEqual(Buffer.from(challenge), Buffer.from(actual));
+}
+
+/** Recheck the exact consented session before changing a device or dispatching an alert. */
+export async function isLiveIosPushSession(
+  db: SqlExecutor, workspaceId: string, userId: string, sessionId: string,
+): Promise<boolean> {
+  const result = await db.query(
+    `SELECT d.id FROM token_sessions s
+       JOIN device_authorizations d ON d.api_token_session_id = s.id
+         AND d.approved_by_user_id = s.user_id AND d.workspace_id = s.workspace_id
+         AND d.organization_id = s.organization_id
+      WHERE s.id = $1 AND s.workspace_id = $2 AND s.user_id = $3
+        AND s.revoked_at IS NULL AND s.access_token_expires_at > clock_timestamp()
+        AND s.desktop_exchange_challenge IS NULL AND s.provisioned_by_token_id IS NULL
+        AND 'cli:auth' = ANY(s.scopes) AND $4 = ANY(s.scopes) AND NOT ('mcp:desktop' = ANY(s.scopes))
+        AND d.client_kind = $5 AND d.status = 'consumed' AND d.approved_by_oauth_grant_id IS NULL
+        AND d.ios_code_challenge IS NOT NULL AND d.ios_consented_at IS NOT NULL AND d.ios_verified_at IS NOT NULL
+        AND (d.requested_workspace_id IS NULL OR d.requested_workspace_id = s.workspace_id)`,
+    [sessionId, workspaceId, userId, IOS_NATIVE_INBOX_SCOPE, IOS_NATIVE_CLIENT],
+  );
+  return result.rows.length === 1;
 }
