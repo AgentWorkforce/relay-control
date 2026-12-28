@@ -139,6 +139,61 @@ days in the requested IANA timezone; completed tasks have both flags false.
 Create and patch responses compute flags in UTC. List/get accept `timezone`,
 defaulting to UTC.
 
+## Loop closure
+
+A background worker (`src/mcp/relay-task-loop.ts`, migration 0177; the twin of
+Cloud's relay task loop) closes the loop on quiet tasks. It runs only with the
+launch feature and `RELAY_TASK_LOOP_ENABLED=true`, once a minute, and every
+phase fails alone. Defaults, with their environment overrides:
+
+| Setting | Default | Override |
+| --- | --- | --- |
+| Quiet period before a task is stalled | 60 min | `RELAY_TASK_LOOP_QUIET_MINUTES` |
+| Nudges per stall | 3 | `RELAY_TASK_LOOP_NUDGE_MAX` |
+| Wait after the first nudge (doubles each time: 15, 30, 60 min) | 15 min | `RELAY_TASK_LOOP_NUDGE_BACKOFF_MINUTES` |
+| Background pull request re-read | every 5 min | `RELAY_TASK_LOOP_PR_SYNC_MINUTES` |
+
+- **Watched tasks.** Agent-owned `todo` or `in_progress` tasks, and unowned
+  `in_progress` tasks, that are not archived and whose `reconcile_state` is not
+  `blocked_on_decision` or `dropped`. Unowned `todo` tasks are backlog and a
+  person-owned task is that person's to pace; neither is watched.
+- **Stall.** Last activity is the latest of `last_update_at`, `created_at` and
+  activity the loop itself observed (a background pull request or CI change,
+  or a task-linked owner inbox outcome). After the quiet period the task is
+  marked `reconcile_state: "stalled"` (a new `revision`; `last_update_at` is
+  unchanged) and a stall epoch starts. Any later activity ends the epoch:
+  the loop clears `stalled` (only if it is still `stalled`) and resets its
+  nudges and escalation.
+- **Nudges.** An agent-owned task's agent gets a DM from the workspace's
+  `agent-relay-tasks` system sender (registered and owned by Control, like the
+  support sender) at the stall and after each backoff, at most the cap per
+  epoch. At most 10 actions are planned per workspace per sweep and 100 tasks
+  per sweep, so a backlog never becomes a storm.
+- **Escalation.** Once the nudges are spent (or at once when the task has no
+  agent owner, or its agent is unknown to Relaycast), the loop files one
+  `stalled_task` escalation per epoch into the task creator's Owner Inbox
+  (urgent, 24 hour expiry, dedupe key `stalled_task:{task_id}`, filed by the
+  loop as `agent-relay-tasks`) and DMs the task's orchestrator, if any.
+- **Outbox consumer.** The loop reads `human_inbox_events` gap-free (the task
+  event feed's `(xact_id, seq)` horizon) from its own cursor in
+  `relay_task_outbox_cursors`, applying each event in the transaction that
+  advances the cursor. An answered or resolved escalation is activity and sends
+  a resume notice to the task's agent and orchestrator (never the owner's
+  answer); a dismissed or expired one is not activity, so the same stall is not
+  refiled. Question and approval outcomes are activity only (their requesters
+  are already told).
+- **Background PR/CI sync.** Tasks with an open, draft or unknown `pr_url`
+  are re-read at most every sync period, spending the same 30 reads a minute
+  workspace budget as explicit refreshes (at most 10 per workspace per sweep).
+  A change is written with a new `revision` and counts as activity; an
+  unreadable read changes nothing.
+- **Idempotency.** Every DM or card is first a `relay_task_loop_actions` row
+  whose id is its Relaycast or Owner Inbox idempotency key, so retries, lost
+  responses and replicas send one. An action is rechecked right before it is
+  sent and dropped when its task finished or its epoch ended. Transient
+  failures retry up to five times; settled actions are pruned after 30 days.
+  A nudge, notice or card grants nothing.
+
 ## Routes and input
 
 Under `/api/v1/workspaces/{ws}`:
