@@ -80,6 +80,9 @@ import { recordTeamsView, teamsAudit, teamsReport } from "./usage/teams.js";
 import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
 import { readWorkGroups, workGroupsCursor, workGroupsError, workGroupsUnsupported, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
+import { isLinearOperation, linearPlugin } from "./pipeline-plugins/linear.js";
+import { LINEAR_PLUGIN_PATH } from "./pipeline-plugins/linear-contract.js";
+import { LinearPluginError } from "./pipeline-plugins/linear-provider.js";
 import { safeRequestError, safeRequestTarget } from "./request-target.js";
 export { safeRequestPath } from "./request-target.js";
 import { sessionShareDashboardUrl, sessionShareLinkOrigins } from "./sessions/share-origins.js";
@@ -352,7 +355,7 @@ export function normalizeRoutePath(path: string): string {
 const DEFAULT_BODY_LIMIT_BYTES = 1024 * 1024;
 
 /** Reads the body, refusing it (413) as soon as the streamed bytes pass `maxBytes`. */
-async function bodyText(request: IncomingMessage, maxBytes = DEFAULT_BODY_LIMIT_BYTES): Promise<string> {
+async function bodyBytes(request: IncomingMessage, maxBytes = DEFAULT_BODY_LIMIT_BYTES): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
@@ -367,7 +370,11 @@ async function bodyText(request: IncomingMessage, maxBytes = DEFAULT_BODY_LIMIT_
     }
     chunks.push(buffer);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
+}
+
+async function bodyText(request: IncomingMessage, maxBytes?: number): Promise<string> {
+  return (await bodyBytes(request, maxBytes)).toString("utf8");
 }
 
 async function requestObject(request: IncomingMessage, maxBytes?: number): Promise<JsonObject> {
@@ -577,6 +584,7 @@ export function createApp(input: {
   capy?: McpContext["capy"];
   /** Test hook: the GitHub fetch behind GET /api/v1/desktop/releases. */
   desktopReleasesFetch?: typeof fetch;
+  linearPluginFetch?: typeof fetch;
   /** Desktop feed overrides for tests; the feed itself is on only when config.desktopFeed is set. */
   desktopFeed?: {
     signer?: DesktopFeedSigner;
@@ -600,6 +608,16 @@ export function createApp(input: {
     | "deviceRequestTimeoutMs" | "signOutRevokeTimeoutMs" | "warn">;
 }): AppHandler {
   const { config, store, admin, telemetry, identity } = input;
+  const linear = linearPlugin({ db: store.database, encryption: config.encryptionKeyring, fetcher: input.linearPluginFetch });
+  async function linearReply(response: ServerResponse, work: () => Promise<unknown>) {
+    try {
+      json(response, 200, await work(), true);
+    } catch (error) {
+      if (error instanceof LinearPluginError) json(response, error.status, { error: error.code }, true);
+      else if (error instanceof z.ZodError) json(response, 400, { error: "linear_plugin_invalid_request" }, true);
+      else throw error;
+    }
+  }
   const audienceEngine = input.sessionAudienceEngine !== undefined
     ? input.sessionAudienceEngine
     : sessionAudienceEngine(config, store.database, { log: (event, fields) => console.error(`[session-audience] ${event}`, fields) });
@@ -2575,6 +2593,21 @@ export function createApp(input: {
       return;
     }
 
+    if (method === "POST" && publicPath.startsWith(LINEAR_PLUGIN_PATH + "/")) {
+      const operation = publicPath.slice(LINEAR_PLUGIN_PATH.length + 1);
+      if (!isLinearOperation(operation)) throw new HttpError(404, "not_found", "Route not found");
+      await linearReply(response, async () => linear.run(operation, bearer(request) ?? undefined, await requestObject(request, 16 * 1024)));
+      return;
+    }
+
+    const linearWebhook = routeMatch(publicPath, /^\/webhooks\/pipeline-plugins\/linear\/([^/]+)$/);
+    if (method === "POST" && linearWebhook) {
+      const signature = request.headers["linear-signature"];
+      await linearReply(response, async () => linear.webhook(linearWebhook[0]!, typeof signature === "string" ? signature : undefined,
+        await bodyBytes(request, 128 * 1024)));
+      return;
+    }
+
     // Internal only, like introspection: never reachable through the /cloud alias.
     if (await handleFlowsBroker(request, response, method, publicPath, {
       secret: config.relayfileControlBrokerSecret,
@@ -4397,6 +4430,23 @@ finally {button.disabled=false}
 
     // Who may message my agents (docs/messaging-scope.md). Settings only;
     // nothing enforces them yet. Guests are refused (guestRouteAllowed).
+    const linearConfig = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/pipeline-plugins\/linear(?:\/(install|opt-out))?$/);
+    if (linearConfig && (method === "GET" || method === "PUT")) {
+      const option = linearConfig[1];
+      if (method === "GET" && option) throw new HttpError(404, "not_found", "Route not found");
+      const personal = option === "opt-out";
+      const { principal, workspace } = await workspaceAccess(request, linearConfig[0]!, !personal);
+      if (principal.pendingHandoff || iosNativeSession(principal.scopes))
+        throw new HttpError(403, "insufficient_scope", "An exchanged workspace sign-in is required");
+      if (method === "PUT" && !bearer(request) && !cookieRequestAllowed(request, browserOrigins))
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      const action = method === "GET" ? "read" : personal ? "optOut" : option === "install" ? "install" : "config";
+      await linearReply(response, async () => linear.adminAction(action, {
+        orgId: workspace.organizationId, workspaceId: workspace.id,
+      }, method === "PUT" ? await requestObject(request, 32 * 1024) : {}, principal.userId));
+      return;
+    }
+
     const messagingScopeMe = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/messaging-scope\/me$/);
     if (messagingScopeMe && (method === "GET" || method === "PUT")) {
       const { principal, workspace } = await workspaceAccess(request, messagingScopeMe[0]!);

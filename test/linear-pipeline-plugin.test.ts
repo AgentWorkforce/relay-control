@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { createHmac, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import test, { type TestContext } from "node:test";
+import { createApp } from "../src/app.js";
+import type { SelfhostConfig } from "../src/config.js";
+import { migrate } from "../src/migrations.js";
+import { LINEAR_PLUGIN_PATH, renderComment, sha256 } from "../src/pipeline-plugins/linear-contract.js";
+import { ControlPlaneStore } from "../src/store.js";
+import { close, listen, PGliteDatabase, request } from "./support/harness.js";
+
+const token = "synthetic-provider-credential";
+const webhookSecret = "synthetic-webhook-key";
+const providerOrg = randomUUID();
+const providerActor = randomUUID();
+const teamId = randomUUID();
+const issueId = randomUUID();
+const unknownIssue = randomUUID();
+const fixture = { id: issueId, identifier: "ENG-123", title: "Repair timeout", team: { id: teamId },
+  updatedAt: new Date().toISOString(), description: "provider description must never cross Control" };
+const active = { enabled: true, dryRun: false, suggestions: true, optedOutTeams: [], optedOutIssues: [] };
+const pages = { hasNextPage: false, endCursor: null };
+
+async function setup(t: TestContext) {
+  const db = new PGliteDatabase();
+  await migrate(db);
+  const config: SelfhostConfig = {
+    databaseUrl: "unused", publicBaseUrl: "https://control.example.test",
+    relaycastUrl: "http://relaycast.internal", relaycastPublicUrl: "https://relay.example.test",
+    relayhistoryUrl: "http://history.internal", relayhistoryPublicUrl: "https://history.example.test",
+    sessionReadApi: { url: "http://history.internal", publicUrl: "https://history.example.test", secret: "fixture-read-key" },
+    bootstrapToken: "fixture-bootstrap-key",
+    encryptionKeyring: { active: { id: "test", key: Buffer.alloc(32, 5) } },
+    internalServiceToken: "fixture-service-key", port: 3000, host: "127.0.0.1",
+    oauthRedirectUrl: "https://control.example.test/callback", dashboardUrl: "https://app.example.test",
+  };
+  const store = new ControlPlaneStore(db, config.encryptionKeyring, 0, { tenancy: "multi" });
+  const org = await store.createOrganization({ name: "Fixture tenant", ownerEmail: "owner@example.test", ownerName: "Owner" });
+  const ws = await store.createWorkspace({ organizationId: org.id, name: "Fixture workspace", relaycastApiKey: "fixture-relay-key" });
+  const other = await store.createWorkspace({ organizationId: org.id, name: "Other workspace", relaycastApiKey: "fixture-other-key" });
+  const session = await db.transaction((tx) => store.issueBrowserSession(tx, {
+    userId: org.owner.id, organizationId: org.id, workspaceId: ws.id, label: "linear-plugin-test",
+  }));
+  const comments = new Map<string, string>();
+  const operations: string[] = [];
+  const linearPluginFetch = (async (url: string, init: RequestInit) => {
+    assert.equal(url, "https://api.linear.app/graphql");
+    assert.equal(new Headers(init.headers).get("authorization"), token);
+    assert.equal(init.redirect, "error");
+    const { query, variables } = JSON.parse(String(init.body));
+    assert.doesNotMatch(query, /description|issueUpdate/u);
+    const operation = query.match(/(?:query|mutation) (\w+)/u)?.[1];
+    operations.push(operation);
+    const respond = (data: unknown) => Response.json({ data });
+    switch (operation) {
+      case "PluginViewer": return respond({ viewer: { id: providerActor, organization: { id: providerOrg } } });
+      case "PluginList":
+      case "PluginIssue":
+      case "PluginIssueId":
+        return respond({ issues: { nodes: variables.id === unknownIssue || variables.key === "OTH-1" ? [] : [fixture], pageInfo: pages } });
+      case "PluginPullRequest": return respond({ attachmentsForURL: { nodes: [{ issue: fixture }], pageInfo: pages } });
+      case "PluginFindComment": {
+        const body = comments.get(variables.id);
+        return respond({ issue: { id: variables.issue,
+          comments: { nodes: body ? [{ id: variables.id, body, user: { id: providerActor } }] : [], pageInfo: pages } } });
+      }
+      case "PluginCreateComment":
+        comments.set(variables.input.id, variables.input.body);
+        return respond({ commentCreate: { success: true, comment: { id: variables.input.id, issue: { id: variables.input.issueId } } } });
+      case "PluginUpdateComment":
+        comments.set(variables.id, variables.input.body);
+        return respond({ commentUpdate: { success: true, comment: { id: variables.id, issue: { id: issueId } } } });
+      case "PluginDeleteComment":
+        comments.delete(variables.id);
+        return respond({ commentDelete: { success: true } });
+      default: throw new Error("unexpected GraphQL operation");
+    }
+  }) as typeof fetch;
+  const server = createServer(createApp({ config, store, linearPluginFetch, sessionAudienceEngine: null }));
+  const origin = await listen(server);
+  t.after(async () => { await close(server); await db.close(); });
+  const adminPath = `/api/v1/workspaces/${ws.id}/pipeline-plugins/linear`;
+  const admin = (suffix: string, body?: unknown) => request(origin, adminPath + suffix, {
+    method: body ? "PUT" : "GET", token: session.accessToken, body,
+  });
+  const installed = await admin("/install", { token, webhookSecret, teamIds: [teamId] });
+  assert.equal(installed.status, 200, installed.raw);
+  const runner = installed.body.runnerBearer as string;
+  const scope = { orgId: org.id, workspaceId: ws.id };
+  const run = (operation: string, input: unknown, workspaceId = ws.id, bearer = runner) =>
+    request(origin, `${LINEAR_PLUGIN_PATH}/${operation}`, { method: "POST", token: bearer, body: { scope: { ...scope, workspaceId }, input } });
+  return { db, origin, admin, run, installed, other, ownerId: org.owner.id, comments, operations };
+}
+
+test("fixed ops enforce tenant, dry run, provider custody, idempotency and disabled erasure", async (t) => {
+  const f = await setup(t);
+  const aggregate = { sessions: 2, lastCompletedOn: "2026-12-28" };
+  const comment = { issueId, commentId: randomUUID() };
+  assert(!f.installed.raw.includes(token));
+  const sealed = (await f.db.query<{ encrypted_credentials: string }>("SELECT encrypted_credentials FROM linear_plugin_installs")).rows[0];
+  assert(sealed && !sealed.encrypted_credentials.includes(token));
+  assert.equal((await f.run("getConfig", {})).body.dryRun, true);
+  assert.equal((await f.run("getConfig", {}, f.other.id)).status, 403);
+  assert.equal((await f.run("getConfig", {}, undefined, token)).status, 401);
+  assert.equal((await f.run("issueUpdate", {})).status, 404);
+  assert.equal((await f.run("createComment", { ...comment, aggregate })).status, 403);
+  assert.equal((await f.admin("", active)).status, 200);
+  const page = await f.run("listIssues", { cursor: null });
+  assert.deepEqual(page.body, { issues: [{ id: issueId, key: "ENG-123", title: fixture.title }], cursor: null });
+  assert.deepEqual((await f.run("getIssue", { pullRequest: "https://github.com/example/repo/pull/12" })).body, { issues: page.body.issues });
+
+  assert.equal((await f.run("createComment", { ...comment, aggregate })).status, 200);
+  assert.equal((await f.run("createComment", { ...comment, aggregate })).status, 200);
+  assert.equal(f.operations.filter((operation) => operation === "PluginCreateComment").length, 1);
+  assert.equal((await f.run("updateComment", { ...comment, issueId: unknownIssue, aggregate, erasure: false })).status, 403);
+  assert.equal((await f.run("findComment", comment)).body.digest, sha256(renderComment(aggregate)));
+
+  await f.admin("", { ...active, enabled: false, dryRun: true });
+  assert.equal((await f.run("updateComment", { ...comment, aggregate: { ...aggregate, sessions: 3 }, erasure: true })).status, 403);
+  assert.equal((await f.run("updateComment", { ...comment, aggregate: { ...aggregate, sessions: 1 }, erasure: true })).status, 200);
+  assert.equal((await f.run("deleteComment", { ...comment, erasure: true })).status, 200);
+  assert.deepEqual((await f.run("findComment", comment)).body, { present: false });
+  const absent = { ...comment, commentId: randomUUID() };
+  assert.equal((await f.run("deleteComment", { ...absent, erasure: true })).status, 200);
+  await f.admin("", active);
+  assert.equal((await f.run("createComment", { ...absent, aggregate })).status, 403);
+  assert.equal(f.comments.size, 0);
+});
+
+test("signed webhook stores only issue identifiers and titles; suggestions stay in the owner inbox", async (t) => {
+  const f = await setup(t);
+  const path = `/webhooks/pipeline-plugins/linear/${f.installed.body.webhookId}`;
+  const webhook = (timestamp: number, action = "create", bad = false) => {
+    const rawBody = JSON.stringify({
+      organizationId: providerOrg, webhookTimestamp: timestamp, type: "Issue", action, data: { ...fixture, teamId },
+    });
+    const signature = createHmac("sha256", webhookSecret).update(rawBody).digest("hex");
+    return request(f.origin, path, { method: "POST", rawBody, headers: { "linear-signature": bad ? "a".repeat(64) : signature } });
+  };
+  assert.equal((await webhook(Date.now(), "create", true)).status, 401);
+  assert.equal((await webhook(Date.now() - 120_000)).status, 401);
+  const current = Date.now();
+  assert.equal((await webhook(current)).status, 200);
+  assert.deepEqual((await f.db.query("SELECT issue_id, issue_key, title FROM linear_plugin_issue_intake")).rows,
+    [{ issue_id: issueId, issue_key: fixture.identifier, title: fixture.title }]);
+  assert.equal((await webhook(current + 1, "remove")).status, 200);
+  assert.equal((await webhook(current)).status, 200);
+  assert.deepEqual((await f.db.query("SELECT issue_key, title FROM linear_plugin_issue_intake")).rows,
+    [{ issue_key: null, title: null }]);
+
+  await f.admin("", active);
+  const suggestion = { ownerId: f.ownerId, issueId, dedupeKey: sha256("fixture"), score: 0.75 };
+  assert.equal((await f.run("publishSuggestion", suggestion)).status, 200);
+  assert.equal((await f.run("publishSuggestion", suggestion)).status, 200);
+  const inbox = await f.db.query<{ question: string }>("SELECT question FROM human_inbox_questions");
+  assert.equal(inbox.rows.length, 1);
+  assert.match(inbox.rows[0]!.question, /ENG-123/u);
+  assert(!inbox.rows[0]!.question.includes(fixture.description));
+  await f.admin("/opt-out", { optedOut: true });
+  assert.equal((await f.run("publishSuggestion", { ...suggestion, dedupeKey: sha256("after opt-out") })).status, 403);
+  assert.equal(f.comments.size, 0);
+});
