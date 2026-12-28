@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { lockUser } from "../tenancy.js";
-import { admissionConnectorKind, usedRedirectUrisSql } from "../mcp/oauth/connector-kind.js";
+import { admissionConnectorKind } from "../mcp/oauth/connector-kind.js";
 import type { ClaudeDeliveryScope } from "./claude-chat-delivery-attempts.js";
 import { MessagingHttpError } from "./http.js";
 
@@ -17,9 +17,14 @@ export type ClaudeChatRoute = Record<string, unknown> & {
   native_organization_id: string; native_session_id: string;
 };
 const forbidden = () => new MessagingHttpError(403, "claude_route_unavailable", "This Claude Chat delivery route is unavailable. Select the chat again in Desktop.");
+// Read one overflow sentinel so a truncated callback set never gains admission.
+export const MAX_CLAUDE_CALLBACK_URIS = 32;
 const targetSql = `SELECT i.id AS identity_id, p.id AS participant_id, g.id AS grant_id,
   p.agent_name, p.agent_remote_id AS relay_agent_id, p.relaycast_workspace_id AS relay_workspace_id,
-  c.client_name, c.redirect_uris, ${usedRedirectUrisSql("g.id", "g.client_id")} AS used_redirect_uris
+  c.client_name, c.redirect_uris,
+  ARRAY(SELECT DISTINCT code.redirect_uri FROM mcp_oauth_authorization_codes code
+    WHERE code.grant_id=g.id AND code.client_id=g.client_id AND code.consumed_at IS NOT NULL
+    LIMIT ${MAX_CLAUDE_CALLBACK_URIS + 1}) AS used_redirect_uris
   FROM mcp_oauth_grants g JOIN mcp_oauth_clients c ON c.client_id=g.client_id
   JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
   JOIN organization_memberships m ON m.organization_id=w.organization_id AND m.user_id=g.user_id AND m.role<>'guest'
@@ -27,7 +32,10 @@ const targetSql = `SELECT i.id AS identity_id, p.id AS participant_id, g.id AS g
     AND p.relaycast_workspace_id=w.relaycast_workspace_id
   JOIN mcp_chat_identities i ON i.grant_id=g.id AND i.participant_id=p.id
   WHERE g.user_id=$1 AND g.workspace_id=$2 AND g.revoked_at IS NULL AND 'relay:mcp'=ANY(g.scopes)`;
-const isClaude = (target: Target) => admissionConnectorKind({ clientName: target.client_name, redirectUris: target.redirect_uris }, target.used_redirect_uris) === "claude-chat";
+const isClaude = (target: Target) => Array.isArray(target.used_redirect_uris)
+  && target.used_redirect_uris.length <= MAX_CLAUDE_CALLBACK_URIS
+  && target.used_redirect_uris.every(uri => typeof uri === "string")
+  && admissionConnectorKind({ clientName: target.client_name, redirectUris: target.redirect_uris }, target.used_redirect_uris) === "claude-chat";
 
 /** Person-selected delivery destinations only. These rows confer no sender authority. */
 export class ClaudeChatRoutes {
