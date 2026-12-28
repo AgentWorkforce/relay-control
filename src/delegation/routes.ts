@@ -4,7 +4,8 @@ import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE } from "../auth/ios-native-pr
 import { choiceIdSchema } from "../human-inbox/choices.js";
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
 import { ownerInbox, inboxClientBinding } from "../human-inbox/requests.js";
-import { ackInputSchema, claimInputSchema, claimTaskEvents, ackTaskEvents, dismissInputSchema, feedInputSchema, feedTaskEvents,
+import { ackWithTiming, claimWithTiming, timedAckSchema, timedClaimSchema } from "../human-inbox/task-delivery-timing.js";
+import { dismissInputSchema, feedInputSchema, feedTaskEvents,
   controllerOwners, escalationInputSchema, grantTaskController, listTaskControllers, replayInputSchema, replayTaskEvents, resolveInputSchema,
   resolveOwnerRequest, revokeTaskController, taskControllerInputSchema, type TaskActor } from "../human-inbox/task-ledger.js";
 import { InboxError, INBOX_REQUEST_ID, INBOX_CONFIRMATION_ID, type InboxActor } from "../human-inbox/engine.js";
@@ -1328,8 +1329,8 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
           const feed = parse(feedInputSchema, { ...(query.has("after") ? { after: query.get("after") } : {}),
             ...(query.has("limit") ? { limit: Number(query.get("limit")) } : {}) }, "Invalid event feed query");
           json(200, await feedTaskEvents(deps, { workspaceId, actor }, feed));
-        } else if (action === "claim") json(200, await claimTaskEvents(deps, workspaceId, actor, parse(claimInputSchema, await readJson(request), "Invalid claim")));
-        else if (action === "ack") json(200, await ackTaskEvents(deps, workspaceId, actor, parse(ackInputSchema, await readJson(request), "Invalid acknowledgement")));
+        } else if (action === "claim") json(200, await claimWithTiming(deps, workspaceId, actor, parse(timedClaimSchema, await readJson(request), "Invalid claim")));
+        else if (action === "ack") json(200, await ackWithTiming(deps, workspaceId, actor, parse(timedAckSchema, await readJson(request), "Invalid acknowledgement")));
         else json(200, await replayTaskEvents(deps, { workspaceId, actor }, parse(replayInputSchema, await readJson(request), "Invalid replay")));
       } catch (error) { if (error instanceof InboxError) fail(error.code, error.message, error.status); throw error; }
       return true;

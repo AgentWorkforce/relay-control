@@ -139,16 +139,17 @@ test("claiming task events locks membership before the agent's credential (cloud
   // Refused after the membership lock: the same not-found, and nothing is leased.
   await assert.rejects(claimTaskEvents(deps, f.owner.workspaceId, actor(false)), { code: "not_found", status: 404 });
   assert.deepEqual(order.splice(0), ["membership", "credential"]);
-  const claimed = await claimTaskEvents(deps, f.owner.workspaceId, actor(true), { includeTiming: true });
-  assert.ok(claimed.deliveries[0]?.timing?.fetchedAt);
+  const { claimWithTiming, ackWithTiming } = await import("../src/human-inbox/task-delivery-timing.js");
+  const claimed = await claimWithTiming(deps, f.owner.workspaceId, actor(true));
+  assert.ok(!("timing" in claimed.deliveries[0]!));
   assert.deepEqual(order.splice(0), ["membership", "credential"]);
   assert.equal(claimed.deliveries.length, 1);
   assert.equal(claimed.deliveries[0]!.attempt, 1);
-  const { ackTaskEvents } = await import("../src/human-inbox/task-ledger.js");
-  const ack = await ackTaskEvents(deps, f.owner.workspaceId, actor(true), { lease_id: claimed.lease_id!,
+  f.advance(1_000);
+  const ack = await ackWithTiming(deps, f.owner.workspaceId, actor(true), { lease_id: claimed.lease_id!,
     delivery_ids: [claimed.deliveries[0]!.delivery_id], outcome: "delivered", includeTiming: true });
-  assert.equal(ack.deliveries?.[0]?.timing?.fetchedAt, claimed.deliveries[0]?.timing?.fetchedAt);
-  assert.ok(ack.deliveries?.[0]?.timing?.acceptedAt);
+  const timing = ack.deliveries?.[0]?.timing;
+  assert.ok(timing?.fetchedAt && timing.acceptedAt && timing.fetchedAt < timing.acceptedAt);
   assert.deepEqual(order.splice(0), ["credential"]);
   // Nothing due: the credential is still checked.
   await assert.rejects(claimTaskEvents(deps, f.owner.workspaceId, actor(false)), { code: "not_found", status: 404 });
@@ -168,7 +169,9 @@ test("a claim locks a bounded number of owners in id order and leaves the rest f
   const first = await claimTaskEvents(deps, f.owner.workspaceId, actor, { limit: 100 });
   assert.deepEqual(locked.splice(0), oldest.map(owner => owner.id).sort());
   assert.deepEqual(first.deliveries.map(row => row.delivery_id), oldest.map(owner => owner.delivery));
-  const second = await claimTaskEvents(deps, f.owner.workspaceId, actor, { limit: 100 });
+  const { claimWithTiming } = await import("../src/human-inbox/task-delivery-timing.js");
+  const second = await claimWithTiming(deps, f.owner.workspaceId, actor, { limit: 100, includeTiming: true });
+  assert.ok(second.deliveries.every(row => row.timing?.fetchedAt && row.timing.acceptedAt === null));
   assert.deepEqual(locked, rest.map(owner => owner.id).sort());
   assert.deepEqual(second.deliveries.map(row => row.delivery_id), rest.map(owner => owner.delivery));
 });

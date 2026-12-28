@@ -1,4 +1,3 @@
-import { includeTiming, timingFields } from "../messaging/delivery-timing.js";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { INBOX_REQUEST_ID, InboxError, inboxRequestStatus, OwnerInbox, type InboxActor, type InboxDatabase, type InboxDeps,
@@ -599,12 +598,10 @@ export async function resolveOwnerRequest(deps: TaskLedgerDeps, owner: InboxOwne
 
 export const TASK_EVENT_MAX_ATTEMPTS = 10;
 export const claimInputSchema = z.object({
-  includeTiming,
   limit: z.number().int().min(1).max(100).optional(),
   lease_seconds: z.number().int().min(30).max(600).optional(),
 }).strict();
 export const ackInputSchema = z.object({
-  includeTiming,
   lease_id: z.string().regex(/^ile_[a-f0-9]{32}$/u),
   delivery_ids: z.array(z.string().regex(/^hid_[a-f0-9]{48}$/u)).min(1).max(100),
   outcome: z.enum(["delivered", "retry"]),
@@ -622,7 +619,7 @@ export const feedInputSchema = z.object({
   limit: z.number().int().min(1).max(500).optional(),
 }).strict();
 
-type DeliveryRow = { first_fetched_at: Date | null; id: string; event_id: string; workspace_id: string; owner_user_id: string; attempts: number; seq: string;
+type DeliveryRow = { id: string; event_id: string; workspace_id: string; owner_user_id: string; attempts: number; seq: string;
   task_group_id: string | null; payload: Record<string, unknown> };
 const backoffSeconds = (attempts: number) => Math.min(900, 2 ** Math.min(attempts, 10));
 /** A controller's deliveries are live only while one of its grants for that owner and group still receives events. */
@@ -663,7 +660,7 @@ export async function claimTaskEvents(deps: TaskLedgerDeps, workspaceId: string,
     const now = await ledgerNow(deps, tx);
     const owners = JSON.stringify([...members.keys()]);
     const leaseId = `ile_${randomBytes(16).toString("hex")}`, leaseExpires = new Date(now.getTime() + lease * 1000);
-    const deliveries: Array<ReturnType<typeof timingFields> & { delivery_id: string; attempt: number; seq: number; event: Record<string, unknown> }> = [];
+    const deliveries: Array<{ delivery_id: string; attempt: number; seq: number; event: Record<string, unknown> }> = [];
     const deadLettered: string[] = [];
     const deadLetter = async (row: DeliveryRow, owner: InboxOwner, reason: "max_attempts" | "owner_not_member") => {
       await tx.query("UPDATE human_inbox_event_deliveries SET dead_lettered_at=$2, lease_id=NULL, lease_expires_at=NULL WHERE id=$1", [row.id, now]);
@@ -674,7 +671,7 @@ export async function claimTaskEvents(deps: TaskLedgerDeps, workspaceId: string,
     // Every fetched row is leased (due again only later) or dead-lettered, so each round reads past the last; bounded anyway.
     for (let round = 0; round < 10 && deliveries.length < limit; round++) {
       const want = limit - deliveries.length;
-      const rows = (await tx.query<DeliveryRow>(`SELECT d.id, d.first_fetched_at, d.event_id, d.workspace_id::text AS workspace_id,
+      const rows = (await tx.query<DeliveryRow>(`SELECT d.id, d.event_id, d.workspace_id::text AS workspace_id,
           d.owner_user_id::text AS owner_user_id, d.attempts, e.seq::text AS seq, e.task_group_id::text AS task_group_id, e.payload
         ${DUE_DELIVERIES}
           AND d.owner_user_id::text IN (SELECT jsonb_array_elements_text($5::jsonb))
@@ -684,10 +681,9 @@ export async function claimTaskEvents(deps: TaskLedgerDeps, workspaceId: string,
         if (!members.get(owner.ownerUserId)) { await deadLetter(row, owner, "owner_not_member"); continue; }
         if (row.attempts >= TASK_EVENT_MAX_ATTEMPTS) { await deadLetter(row, owner, "max_attempts"); continue; }
         await tx.query(`UPDATE human_inbox_event_deliveries SET attempts=attempts+1, lease_id=$2, lease_expires_at=$3,
-          next_attempt_at=$4, first_fetched_at=coalesce(first_fetched_at,$5) WHERE id=$1`, [row.id, leaseId, leaseExpires,
-          new Date(leaseExpires.getTime() + backoffSeconds(row.attempts + 1) * 1000), now]);
-        deliveries.push({ delivery_id: row.id, ...timingFields(input.includeTiming, "polling", null, null, row.first_fetched_at ?? now),
-          attempt: row.attempts + 1, seq: Number(row.seq), event: row.payload });
+          next_attempt_at=$4 WHERE id=$1`, [row.id, leaseId, leaseExpires,
+          new Date(leaseExpires.getTime() + backoffSeconds(row.attempts + 1) * 1000)]);
+        deliveries.push({ delivery_id: row.id, attempt: row.attempts + 1, seq: Number(row.seq), event: row.payload });
       }
       if (rows.length < want) break;
     }
@@ -707,20 +703,17 @@ export async function ackTaskEvents(deps: TaskLedgerDeps, workspaceId: string, a
     if (!await actor.authorize(tx)) throw new InboxError("not_found", 404);
     const now = await ledgerNow(deps, tx);
     const changed = input.outcome === "delivered"
-      ? (await tx.query<{ id: string; first_fetched_at: Date | null; delivered_at: Date | null }>(`UPDATE human_inbox_event_deliveries SET delivered_at=$5, lease_id=NULL, lease_expires_at=NULL
+      ? (await tx.query<{ id: string }>(`UPDATE human_inbox_event_deliveries SET delivered_at=$5, lease_id=NULL, lease_expires_at=NULL
           WHERE workspace_id=$1 AND subscriber_kind='controller' AND subscriber_id=$2 AND id IN (SELECT jsonb_array_elements_text($3::jsonb)) AND delivered_at IS NULL
-            AND dead_lettered_at IS NULL AND (lease_id=$4 OR lease_expires_at<=$5) RETURNING id, first_fetched_at, delivered_at`,
+            AND dead_lettered_at IS NULL AND (lease_id=$4 OR lease_expires_at<=$5) RETURNING id`,
         [workspaceId, actor.agentId, JSON.stringify(input.delivery_ids), input.lease_id, now])).rows
-      : (await tx.query<{ id: string; first_fetched_at: Date | null; delivered_at: Date | null }>(`UPDATE human_inbox_event_deliveries
+      : (await tx.query<{ id: string }>(`UPDATE human_inbox_event_deliveries
           SET lease_id=NULL, lease_expires_at=NULL, next_attempt_at=$5::timestamptz + (LEAST(900, power(2, LEAST(attempts, 10)))::integer * interval '1 second')
           WHERE workspace_id=$1 AND subscriber_kind='controller' AND subscriber_id=$2 AND id IN (SELECT jsonb_array_elements_text($3::jsonb)) AND delivered_at IS NULL
-            AND dead_lettered_at IS NULL AND lease_id=$4 AND lease_expires_at>$5 RETURNING id, first_fetched_at, delivered_at`,
+            AND dead_lettered_at IS NULL AND lease_id=$4 AND lease_expires_at>$5 RETURNING id`,
         [workspaceId, actor.agentId, JSON.stringify(input.delivery_ids), input.lease_id, now])).rows;
     const accepted = new Set(changed.map(row => row.id));
-    return { outcome: input.outcome, acknowledged: [...accepted],
-      ...(input.includeTiming && { deliveries: changed.map(row => ({ delivery_id: row.id,
-        ...timingFields(true, "polling", null, row.delivered_at, row.first_fetched_at) })) }),
-      ignored: input.delivery_ids.filter(id => !accepted.has(id)) };
+    return { outcome: input.outcome, acknowledged: [...accepted], ignored: input.delivery_ids.filter(id => !accepted.has(id)) };
   });
 }
 
