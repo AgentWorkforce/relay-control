@@ -169,12 +169,13 @@ test("dense catalogs stay within the 100-edge budget", async () => {
 // Exercise both real authenticated reader implementations, including the new
 // selected-backend catalog route. Every fetch must carry exactly the mint's tenant.
 for (const mode of ["workspace", "selected"] as const) {
-  for (const failure of ["foreign-attestation", "missing-attestation", "fenced", "403", "foreign-catalog"] as const) {
+  for (const failure of ["foreign-attestation", "missing-attestation", "fenced", "403", "foreign-catalog", "oversize", "oversize-catalog"] as const) {
     test(`${mode} HTTP transport withholds related sessions for ${failure}`, async t => {
       const identity: HistoryIdentity = {userId: "user", organizationId: "org", workspaceId: "workspace", role: "owner", callerToken: "caller", readerKind: "mcp"};
       const config = {publicBaseUrl: "https://control.test", relayhistoryUrl: "https://reader.test", sessionReadMcpReads: true,
         sessionReadApi: {url: "https://reader.test", publicUrl: "https://reader.test", secret: "s".repeat(40)}} as SelfhostConfig;
       const reads: string[] = [];
+      let cancelled = false;
       t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init: RequestInit) => {
         const url = new URL(String(input));
         if (init.method === "POST") {
@@ -192,12 +193,23 @@ for (const mode of ["workspace", "selected"] as const) {
         if (current === "child" && failure === "missing-attestation") delete headers["x-relayhistory-workspace-id"];
         if (current === "child" && failure === "fenced") headers["x-sessions-read-fenced"] = "session_fenced";
         const body = url.pathname.endsWith("/catalog") ? {...catalog(current), ...(current === "child" && failure === "foreign-catalog" ? {workspaceId: "foreign"} : {})} : transcript(current);
+        if (current === "child" && (failure === "oversize" || (failure === "oversize-catalog" && url.pathname.endsWith("/catalog")))) {
+          Object.assign(body, {ignored: "x".repeat(2 * 1024 * 1024)});
+          return new Response(new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+              controller.enqueue(new TextEncoder().encode("\n"));
+            },
+            pull(controller) { controller.close(); },
+            cancel() { cancelled = true; },
+          }), {headers});
+        }
         return Response.json(body, {headers, status: current === "child" && failure === "403" ? 403 : 200});
       });
       const result = await readSessionLineage({workspaceId: "workspace", source: "codex", sessionId: "root", read: async path => {
         const url = new URL(path, "https://reader.test");
-        const value = mode === "workspace" ? await readWorkspaceHistory(config, identity, url.pathname, url.searchParams, {timeoutMs: 8000})
-          : await readViaSessionRead(config, identity, url.pathname, url.searchParams, "reader-marker", {timeoutMs: 8000});
+        const value = mode === "workspace" ? await readWorkspaceHistory(config, identity, url.pathname, url.searchParams, {timeoutMs: 8000, maxBytes: 2 * 1024 * 1024})
+          : await readViaSessionRead(config, identity, url.pathname, url.searchParams, "reader-marker", {timeoutMs: 8000, maxBytes: 2 * 1024 * 1024});
         assert.ok(value, "catalog selection must never fall back to another backend");
         if (value.status !== "ok") throw new Error("unsupported");
         return value.body;
@@ -205,6 +217,7 @@ for (const mode of ["workspace", "selected"] as const) {
       assert.deepEqual(result, {coverage: "partial", nodes: [{source: "codex", session_id: "root"}], relationships: []});
       assert.doesNotMatch(JSON.stringify(result), /child|foreign|spawn-result|recorded-call/);
       assert.ok(reads.includes("/v1/sessions/root/catalog"));
+      if (failure.startsWith("oversize")) assert.equal(cancelled, true, "oversized streams must be cancelled before JSON parsing");
     });
   }
 }

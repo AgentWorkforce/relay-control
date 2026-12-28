@@ -314,8 +314,9 @@ export function historyReader(
       // caller token to Control, and an mcp_at_ token must never leave here.
       // readViaSessionRead decides selection (SESSION_READ_API_MCP_READS, or
       // the one-workspace point-summary override) and answers null otherwise.
-      const result = (staffGrant || desktopGrant || oauthGrant ? null : await readViaSessionRead(config, identity, url.pathname, url.searchParams, marker, options))
-        ?? await readWorkspaceHistory(config, identity, url.pathname, url.searchParams, options);
+      const readOptions = {...options, maxBytes: 2 * 1024 * 1024};
+      const result = (staffGrant || desktopGrant || oauthGrant ? null : await readViaSessionRead(config, identity, url.pathname, url.searchParams, marker, readOptions))
+        ?? await readWorkspaceHistory(config, identity, url.pathname, url.searchParams, readOptions);
       if (result.status === "unsupported") {
         throw new BackendUnsupportedError(result.reason);
       }

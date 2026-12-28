@@ -1,3 +1,4 @@
+import {readResponseJson} from "./read-json.js";
 import { normalizeReadIncomplete, READ_INCOMPLETE_HEADER } from "./read-incomplete.js";
 import { createHash } from "node:crypto";
 import { DEFAULT_SESSION_READ_TIMEOUT_MS, type SelfhostConfig } from "../config.js";
@@ -195,12 +196,12 @@ const RETRY_SECONDS = /^\d{1,6}$/u;
  * seconds are kept; nothing else from the body leaves here. Any other status
  * releases the body and carries only its status.
  */
-export async function upstreamReadFailure(response: Response, signal?: AbortSignal): Promise<UpstreamError> {
+export async function upstreamReadFailure(response: Response, signal?: AbortSignal, maxBytes?: number): Promise<UpstreamError> {
   if (response.status !== 503) {
     await response.body?.cancel().catch(() => {});
     return new UpstreamError("read", response.status);
   }
-  const code = await unsupportedReason(response, signal);
+  const code = await unsupportedReason(response, signal, false, maxBytes);
   const retryAfter = response.headers.get("retry-after")?.trim() ?? "";
   return new UpstreamError(
     "read",
@@ -212,8 +213,9 @@ export async function upstreamReadFailure(response: Response, signal?: AbortSign
   );
 }
 
-export async function unsupportedReason(response: Response, signal?: AbortSignal, requireNestedContractReason = false): Promise<string> {
-  const body: unknown = await response.json().catch((error: unknown) => {
+export async function unsupportedReason(response: Response, signal?: AbortSignal, requireNestedContractReason = false, maxBytes?: number): Promise<string> {
+  const body: unknown = await readResponseJson(response, maxBytes, signal).catch((error: unknown) => {
+    if (error instanceof UpstreamError) throw error;
     if (signal && readTimedOut(error, signal)) throw new UpstreamError("read", undefined, undefined, true);
     return null;
   });
@@ -260,7 +262,7 @@ export async function readWorkspaceHistory(
   identity: HistoryIdentity,
   path: string,
   params: URLSearchParams,
-  options: { allowNotFound?: boolean; agentFilter?: boolean; requireNestedContractReason?: boolean; timeoutMs?: number } = {},
+  options: { allowNotFound?: boolean; agentFilter?: boolean; requireNestedContractReason?: boolean; timeoutMs?: number; maxBytes?: number } = {},
 ): Promise<HistoryRead> {
   const query = new URLSearchParams(params);
   query.delete("workspace");
@@ -307,10 +309,10 @@ export async function readWorkspaceHistory(
     }
     if (response.status === 501) {
       // json() consumes the body (or fails, which releases it).
-      return { status: "unsupported", reason: await unsupportedReason(response, signal, options.requireNestedContractReason) };
+      return { status: "unsupported", reason: await unsupportedReason(response, signal, options.requireNestedContractReason, options.maxBytes) };
     }
     if (response.status === 400 && options.agentFilter) {
-      const code = await unsupportedReason(response, signal);
+      const code = await unsupportedReason(response, signal, false, options.maxBytes);
       if (code.startsWith("agent_")) return { status: "agent_rejected", code };
       throw new UpstreamError("read", response.status);
     }
@@ -322,13 +324,14 @@ export async function readWorkspaceHistory(
         await response.body?.cancel().catch(() => {});
         throw new ReadCursorExpiredError();
       }
-      throw await upstreamReadFailure(response, signal);
+      throw await upstreamReadFailure(response, signal, options.maxBytes);
     }
     if (response.headers.get(WORKSPACE_ATTESTATION_HEADER) !== identity.workspaceId) {
       await response.body?.cancel().catch(() => {});
       throw new UpstreamError("read", response.status, "RelayHistory did not attest the workspace");
     }
-    const body: unknown = await response.json().catch((error: unknown) => {
+    const body: unknown = await readResponseJson(response, options.maxBytes, signal).catch((error: unknown) => {
+      if (error instanceof UpstreamError) throw error;
       if (readTimedOut(error, signal)) throw new UpstreamError("read", undefined, undefined, true);
       return null;
     });
