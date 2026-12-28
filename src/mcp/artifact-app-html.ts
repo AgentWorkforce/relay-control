@@ -2,6 +2,8 @@
 // the renderer creates a fixed allowlist of DOM elements and never parses HTML.
 // Line captures use dot-all: CR/LF splitting leaves U+2028/U+2029 in a line,
 // where a dot that excludes them can make greedy prefixes backtrack quadratically.
+// Rejected emphasis openers resume after one character. Table detection shares
+// one column-count check across block starts and paragraph lookahead.
 export const ARTIFACT_EDITOR_HTML = String.raw`<!doctype html>
 <html lang="en">
 <head>
@@ -81,7 +83,7 @@ function inline(parent,text,depth){
         else if(url){node=el("button");node.type="button";node.className="md-link";inline(node,label,depth+1);node.addEventListener("click",function(target){return function(){request("ui/open-link",{url:target}).catch(function(error){status(error.message);});};}(url));}
         else node=el("span",value);
       }else node=textNode(value);
-    }else if(value.charAt(0)==="_"&&(/[\p{L}\p{N}_]/u.test(text.charAt(match.index-1))||/[\p{L}\p{N}_]/u.test(text.charAt(token.lastIndex)))){node=textNode(value);}
+    }else if(value.charAt(0)==="_"&&(/[\p{L}\p{N}_]/u.test(text.charAt(match.index-1))||/[\p{L}\p{N}_]/u.test(text.charAt(token.lastIndex)))){node=textNode("_");token.lastIndex=match.index+1;}
     else{var double=value.slice(0,2)==="**"||value.slice(0,2)==="__"||value.slice(0,2)==="~~", width=double?2:1;node=el(value.slice(0,2)==="~~"?"del":double?"strong":"em");inline(node,value.slice(width,-width),depth+1);}
     parent.appendChild(node);at=token.lastIndex;
   }
@@ -100,7 +102,7 @@ function cells(line){
   if(last>=0&&last===text.length-1)parts.pop();
   return parts;
 }
-function tableRule(line){var parts=cells(line);return parts.length>0&&parts.every(function(cell){return /^:?-{3,}:?$/.test(cell);});}
+function startsTable(header,rule){if(header.indexOf("|")===-1)return false;var columns=cells(header),rules=cells(rule);return columns.length>0&&columns.length===rules.length&&rules.every(function(cell){return /^:?-{3,}:?$/.test(cell);});}
 function fenceStart(line){var match=/^ {0,3}(\x60{3,}|~{3,})(.*)$/s.exec(line);return match&&!(match[1].charAt(0)==="\x60"&&match[2].indexOf("\x60")!==-1)?match:null;}
 function startsBlock(line){return Boolean(fenceStart(line))||/^ {0,3}(?:#{1,6}[ \t]+|>|[-+*][ \t]+|\d+[.)][ \t]+|(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(line);}
 function blocks(parent,lines,depth){
@@ -120,13 +122,13 @@ function blocks(parent,lines,depth){
       var ordered=/\d/.test(match[1]), list=el(ordered?"ol":"ul");if(ordered)list.start=Math.min(1000000,parseInt(match[1],10));
       while(i<lines.length&&(match=/^\s{0,3}([-+*]|\d+[.)])\s+(.+)$/s.exec(lines[i]))&&/\d/.test(match[1])===ordered){var item=el("li");inline(item,match[2].replace(/^\[ \] /,"☐ ").replace(/^\[[xX]\] /,"☑ "),0);list.appendChild(item);i++;}parent.appendChild(list);continue;
     }
-    if(i+1<lines.length&&line.indexOf("|")!==-1&&tableRule(lines[i+1])){
+    if(i+1<lines.length&&startsTable(line,lines[i+1])){
       var wrap=el("div"), table=el("table"), head=el("thead"), row=el("tr"), columns=cells(line);wrap.className="table-wrap";
       columns.forEach(function(cell){var th=el("th");th.scope="col";inline(th,cell,0);row.appendChild(th);});head.appendChild(row);table.appendChild(head);i+=2;var body=el("tbody");
       while(i<lines.length&&lines[i].trim()&&lines[i].indexOf("|")!==-1&&!startsBlock(lines[i])){var values=cells(lines[i++]), tr=el("tr");columns.forEach(function(_,n){var td=el("td");inline(td,values[n]||"",0);tr.appendChild(td);});body.appendChild(tr);}table.appendChild(body);wrap.appendChild(table);parent.appendChild(wrap);continue;
     }
     var paragraph=[line];i++;
-    while(i<lines.length&&lines[i].trim()&&!startsBlock(lines[i])&&!(i+1<lines.length&&lines[i].indexOf("|")!==-1&&tableRule(lines[i+1])))paragraph.push(lines[i++]);
+    while(i<lines.length&&lines[i].trim()&&!startsBlock(lines[i])&&!(i+1<lines.length&&startsTable(lines[i],lines[i+1])))paragraph.push(lines[i++]);
     var p=el("p");inline(p,paragraph.join("\n"),0);parent.appendChild(p);
   }
 }

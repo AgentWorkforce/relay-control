@@ -102,6 +102,9 @@ does not identify that parent's origin.
 - Preview stops at 6,000 generated DOM nodes and shows a source-preserving
   fallback for complex documents (including wide, sparse tables). The full
   draft remains editable and can still be returned.
+- Table parsing requires matching header/separator column counts, including
+  paragraph lookahead. Identifier underscores stay literal without consuming
+  later emphasis. Source and returned content retain the exact draft.
 - Dot-all heading, fence and list captures avoid quadratic backtracking on
   legal U+2028/U+2029 separators. Eight one-second VM regressions cover long
   whitespace/fence runs and continuation list rows for both separators.
@@ -155,8 +158,9 @@ paired change with the Desktop owner before rollout.
 
 ## Cloud provenance and parity
 
-The paired Cloud change is [cloud#7458](https://github.com/AgentWorkforce/cloud/pull/7458),
-pinned here to `33f8dc03b4a502d70fa268542f83558074bb3f53`. The manifest
+The original paired feature is [cloud#7458](https://github.com/AgentWorkforce/cloud/pull/7458).
+The preview fidelity repair is [cloud#7477](https://github.com/AgentWorkforce/cloud/pull/7477),
+pinned here to `1672e4ab2550a444fe14bf011569aaa9b680c037`. The manifest
 `mcp-apps/artifact-source.json` records the source paths, hashes and adaptations.
 `src/mcp/artifact-app-html.ts` and `artifact-limits.ts` are byte-identical to that
 Cloud head. The registrar uses local NodeNext `.js` imports and omits Cloud's

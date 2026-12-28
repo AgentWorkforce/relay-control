@@ -1,18 +1,18 @@
 {
   "source_repo": "AgentWorkforce/cloud",
-  "source_pr": 7458,
-  "source_sha": "33f8dc03b4a502d70fa268542f83558074bb3f53",
+  "source_pr": 7477,
+  "source_sha": "1672e4ab2550a444fe14bf011569aaa9b680c037",
   "source_sha256": {
     "packages/web/lib/mcp-events/artifact-app.ts": "10a7ecc237c9085167a004e6694c4441fe753a700a0b6c5c40699b8d68d5f08e",
-    "packages/web/lib/mcp-events/artifact-app-html.ts": "c6e0fdc0b652c29a3f9be14232c368fb8ecc76a0bc56644470252757ffe71fa8",
+    "packages/web/lib/mcp-events/artifact-app-html.ts": "d25a1569cea04e1fef05c30f593a23d92f5a024499198595accf3c08b1892164",
     "packages/web/lib/mcp-events/artifact-limits.ts": "03a41e4e88879b86a523f25b07043e491d193d957deda5008559b7c51c4bfd29"
   },
   "vendored_sha256": {
     "src/mcp/artifact-app.ts": "a8df5e5a7f9f15fc61f54fb4f2a00eafc6c1095cf670413220b7ffc4d4246d0d",
-    "src/mcp/artifact-app-html.ts": "c6e0fdc0b652c29a3f9be14232c368fb8ecc76a0bc56644470252757ffe71fa8",
+    "src/mcp/artifact-app-html.ts": "d25a1569cea04e1fef05c30f593a23d92f5a024499198595accf3c08b1892164",
     "src/mcp/artifact-limits.ts": "03a41e4e88879b86a523f25b07043e491d193d957deda5008559b7c51c4bfd29"
   },
-  "html_sha256": "6b6d88dd3885b4e08b4d3074dc378ed55543c91cf6948f11ac9b7671751e4c6f",
+  "html_sha256": "f90680e633289a1e256676af82550b5d709b38eddbb5f0d04fc2f8242ea217ff",
   "adaptations": [
     "Registrar imports use NodeNext .js extensions.",
     "The Cloud-only verified openai/widgetDomain is omitted; the self-hosted app uses the host sandbox like the existing inbox. UI HTML and source limits are byte-identical."

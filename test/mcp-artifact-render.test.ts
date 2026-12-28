@@ -313,6 +313,49 @@ describe("artifact editor MCP Apps bridge", () => {
 });
 
 describe("artifact Markdown safety", () => {
+  for (const [index, rule] of ["---", "--- | --- | ---"].entries()) {
+    for (const prefix of ["", "Intro\n"]) it(`keeps mismatched table columns literal ${index}/${prefix.length}`, async () => {
+      const content = prefix + "A | B\n" + rule + "\nUse A | B | C";
+      const app = boot(); await settle(); app.load(content);
+      const preview = app.element("rendered");
+      assert.equal(preview.all("table").length, 0);
+      assert.ok(preview.textContent.includes("Use A | B | C"));
+      assert.ok(preview.all("p")[0]!.textContent.includes(prefix + "A | B"));
+      app.element("source").fire("click");
+      assert.equal(app.element("editor").value, content);
+      app.element("return").fire("click"); await settle();
+      assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+    });
+  }
+
+  for (const [index, prefix, delimiter, tag] of [
+    [0, "Set user_id to ", "_", "em"],
+    [1, "Set user__id to ", "__", "strong"],
+    [2, "Set Δ_名 to ", "_", "em"],
+    [3, "Use _word_id and ", "_", "em"],
+  ] as const) it(`keeps identifier underscores from consuming later emphasis ${index}`, async () => {
+    const content = prefix + delimiter + "required" + delimiter + ".";
+    const app = boot(); await settle(); app.load(content);
+    const preview = app.element("rendered");
+    assert.equal(preview.textContent, prefix + "required.");
+    assert.deepEqual(plain(preview.all(tag).map(node => node.textContent)), ["required"]);
+    app.element("source").fire("click");
+    assert.equal(app.element("editor").value, content);
+    app.element("return").fire("click"); await settle();
+    assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+  });
+
+  it("bounds rescanning after a rejected identifier delimiter near the source limit", async () => {
+    const content = "name_" + " ".repeat(48_000) + "_required_";
+    assert.ok(artifactSourceBytes(content) < ARTIFACT_MAX_CONTENT_JSON_BYTES);
+    const app = boot(); await settle(); app.load(content);
+    assert.equal(app.element("rendered").all("em")[0]!.textContent, "required");
+    app.element("source").fire("click");
+    assert.equal(app.element("editor").value, content);
+    app.element("return").fire("click"); await settle();
+    assert.equal(returned(app.requests("ui/message")[0]!).artifact.content, content);
+  });
+
   it("preserves escaped pipes in table cells and at their boundaries", async () => {
     const app = boot(); await settle();
     app.load("| Expression | Meaning |\n| --- | --- |\n| A \\| B | Bitwise OR |\n| \\|start | end\\| |");
