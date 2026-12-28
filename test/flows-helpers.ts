@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
+import { createAdminModule } from "../src/admin/routes.js";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { defaultFlowsConfig, type FlowsConfig } from "../src/flows/config.js";
@@ -65,6 +66,8 @@ export async function startControlPlane(
   configOverrides: Partial<SelfhostConfig> = {},
   features: SelectedFeatures = testFeatures(),
   skipProvider?: import("../src/skip/desktop.js").SkipProvider,
+  /** Adds the admin routes, such as provider keys. */
+  withAdmin = false,
 ) {
   const database = new PGliteDatabase();
   await migrate(database);
@@ -92,7 +95,10 @@ export async function startControlPlane(
     defaultFlowsConfig({ queuePollMs: 25, queuePingMs: 200, ...flowsOverrides }),
     config.relaycastPublicUrl,
   );
-  const server = createServer(createApp({ config, store, flows, chief, features, skipProvider }));
+  const server = createServer(createApp({
+    config, store, flows, chief, features, skipProvider,
+    ...(withAdmin ? { admin: createAdminModule({ config, database, keyring: config.encryptionKeyring }) } : {}),
+  }));
   const origin = await listen(server);
   const api = apiClient(origin);
   return {
