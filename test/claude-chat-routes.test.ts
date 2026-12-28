@@ -2,6 +2,39 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { routesFixture } from "./claude-chat-routes.fixture.js";
+import { MAX_CLAUDE_CALLBACK_URIS } from "../src/messaging/claude-chat-routes.js";
+import { pruneChatSessions } from "../src/mcp/chatgpt-events/identities.js";
+
+test("idle cleanup retains a linked destination while pruning an abandoned unlinked sibling", async t => {
+  const f = await routesFixture(t);
+  await f.name("first", "claude-delivery-test");
+  await f.name("unlinked", "claude-delivery-test");
+  const route = await f.routes.bind(f.owner, f.native);
+  await f.database.query("UPDATE mcp_chat_identities SET last_seen_at=$1", [new Date(f.clock().getTime() - 31 * 86400000)]);
+  await f.database.query("UPDATE mcp_chat_identities SET created_at=$2 WHERE id=$1", [route.identity_id, f.clock()]);
+  const before = (await f.database.query("SELECT count(*)::int AS n FROM mcp_chat_identities")).rows[0]!.n;
+  await f.database.transaction(tx => pruneChatSessions(tx, f.scope.grantId, route.participant_id, "no-current-session", f.clock()));
+  assert.equal((await f.database.query("SELECT count(*)::int AS n FROM mcp_chat_identities")).rows[0]!.n, Number(before) - 1);
+  assert.equal((await f.routes.list(f.owner))[0]!.id, route.id);
+});
+
+test("route admission deduplicates consumed callbacks and refuses an overflowing distinct set", async t => {
+  const f = await routesFixture(t);
+  const insert = async (count: number, variants: boolean) => f.database.query(`INSERT INTO mcp_oauth_authorization_codes
+    (code_hash,client_id,user_id,organization_id,workspace_id,agent_name,redirect_uri,code_challenge,scopes,resource,grant_id,expires_at,consumed_at)
+    SELECT md5(random()::text)||md5(random()::text),g.client_id,g.user_id,g.organization_id,g.workspace_id,g.agent_name,
+      'https://claude.ai/api/mcp/auth_callback'||CASE WHEN $3 THEN '?variant='||n ELSE '' END,
+      'challenge',g.scopes,g.resource,g.id,now()+interval '1 hour',now()
+    FROM mcp_oauth_grants g CROSS JOIN generate_series(1,$2::int) n WHERE g.id=$1`, [f.scope.grantId, count, variants]);
+  await insert(2000, false);
+  assert.equal((await f.routes.targets(f.owner)).length, 1);
+  const route = await f.routes.bind(f.owner, f.native);
+  await insert(MAX_CLAUDE_CALLBACK_URIS, true);
+  assert.deepEqual(await f.routes.targets(f.owner), []);
+  assert.deepEqual(await f.routes.list(f.owner), []);
+  await assert.rejects(f.routes.read(f.owner, route.id), /unavailable/);
+  await assert.rejects(f.routes.bind(f.owner, f.native), /unavailable/);
+});
 
 
 test("Claude destination links require personal selection, live Claude admission and unique Relay/native destinations", async t => {

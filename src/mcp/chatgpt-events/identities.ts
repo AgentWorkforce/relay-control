@@ -78,6 +78,8 @@ export async function pruneChatSessions(tx: SqlExecutor, grant: string, particip
       -- Explicit wake-only identities have no subscription of their own.
       -- Exclude them before both the age and idle-count eviction rules.
       AND NOT (i.id = ANY($8::uuid[]))
+      -- A selected native destination must survive idle identity cleanup.
+      AND NOT EXISTS (SELECT 1 FROM claude_chat_routes r WHERE r.identity_id = i.id)
       AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_subscriptions s WHERE s.chat_identity_id = i.id AND s.refresh_before > $7
         AND s.status IN ('active', 'superseded'))
       AND i.id <> (SELECT first.id FROM mcp_chat_identities first WHERE first.grant_id = $1 AND first.participant_id = $2

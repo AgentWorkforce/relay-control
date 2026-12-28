@@ -5,6 +5,15 @@ receipts for the Desktop consumer. The paired macOS/GTK destination picker
 and push consumer are developed in relay-app; Cloud parity is tracked in cloud#7343.
 This server change alone does not provide installed end-to-end delivery.
 
+Idle identity cleanup preserves rows with a selected Claude delivery route.
+Admission classifies at most 32 distinct consumed callback URIs per grant; it
+reads one overflow sentinel and refuses a larger set rather than admitting a
+truncated set. Repeated uses of one callback consume one entry. Control's
+existing launch reservation calls the OAuth grant lock before committing its
+intent, and each direct-token mint gets a fresh ten-second abort timeout.
+Reservation commit authorizes one dispatch; a later revocation does not cancel
+that committed intent or terminate the worker. No database lock spans dispatch.
+
 Enable this path only with both `CLAUDE_CHAT_IDENTITIES_ENABLED=true` and
 `CLAUDE_CHAT_DELIVERY_ENABLED=true`. See the
 [rollout notes](../claude-chat-delivery-rollout.md) for defaults and limits.
