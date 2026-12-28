@@ -169,8 +169,8 @@ paths:
         "200": {description: JSON answer with message, proposed actions, references and toolCalls}
         "400": {description: Invalid request}
         "403": {description: Interactive person credential required}
-        "409": {description: "The workspace has no usable provider API key. `code` is `provider_key_missing` (none selected and no server key) or `provider_key_rejected` (the selected key failed)."}
-        "502": {description: The model provider failed or returned an invalid answer}
+        "409": {description: "The workspace has no usable provider API key. `code` is `provider_key_missing` (none selected and no server key) or `provider_key_rejected` (no selected key works).", content: {application/json: {schema: {type: object, required: [error, code], properties: {error: {type: string}, code: {type: string, enum: [provider_key_missing, provider_key_rejected]}}}}}}
+        "502": {description: The model provider failed or returned an invalid answer, content: {application/json: {schema: {type: object, required: [error, code], properties: {error: {type: string}, code: {type: string, enum: [skip_upstream, skip_invalid_response]}}}}}}
         "503": {description: Chat provider unavailable}
   /api/v1/workspaces/{workspaceId}/voice/live-sessions:
     parameters:

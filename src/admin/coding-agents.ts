@@ -725,9 +725,12 @@ export class CodingAgentStore {
         });
         continue;
       }
-      await this.database.query("UPDATE coding_agent_credentials SET last_used_at = now() WHERE id = $1", [row.id]);
-      await recordAudit(this.database, {
-        workspaceId, actor, action: "coding_agent.model_call", target: `${provider.id}:${row.id}`,
+      // Records the attempt: the provider has not been called yet.
+      await this.database.transaction(async (tx) => {
+        await tx.query("UPDATE coding_agent_credentials SET last_used_at = now() WHERE id = $1", [row.id]);
+        await recordAudit(tx, {
+          workspaceId, actor, action: "coding_agent.model_call", target: `${provider.id}:${row.id}`,
+        });
       });
       return { status: "ready", provider: provider.id, key };
     }
