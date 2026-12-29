@@ -371,6 +371,17 @@ The trial is separate from the hosted two-worker observation pilot.
    Preserve audit history, restore observer bindings and privileges, and
    verify no open dispatch before resuming intake.
 
+Run [the assignment-only access check](../scripts/check-shepherd-trial-access.sql)
+on a disposable clone first, then through the approved diagnostic path as
+the exact runtime role before admitting a trial. It reads catalogs only.
+The required permissions are schema usage and execution of `check_writer`,
+`reserve_assignment` and `record_assignment`. Reminder and wake functions
+must stay unavailable. A failure keeps the trial closed. Review role
+memberships, installer provenance, enrolled lanes and the resolved binding
+separately. The check cannot verify transport consent or constrain a different
+role. After draining and reconciling, restore the captured prior privileges
+under separate authorization and verify the prior denials again.
+
 During this rehearsal ordinary task edits, memory edits, GitHub watch
 updates and reminder sweeps for the trial lead are suspended. Account for
 the gap when restoring normal operation. Existing named siblings retain
