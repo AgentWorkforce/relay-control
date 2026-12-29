@@ -91,7 +91,10 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     ...(pilotOpen(b,now)?{workerPilot:{...b.workerPilot,workKeys:pilotKeys(b)}}:{}),
     repo:b.repo,repoId:b.repoId,mode:b.mode,agent:b.agentName,targets:context.launch && !context.relay.gateClient?b.targets:[],
     ...(b.assignmentWorkers ? {assignmentWorkers:b.assignmentWorkers} : {}),
-    guidance:b.assignmentWorkers?.length
+    ...(b.assignmentTrial ? {assignmentTrial:b.assignmentTrial} : {}),
+    guidance:b.assignmentTrial
+      ? "Synthetic trial only. Use shepherd_assign once with the pinned task and root. Verify the ACK before closing. Recover only, never resend."
+      : b.assignmentWorkers?.length
       ? "Use shepherd_assign on assigned tasks only. Verify recipient and task contents. Recover uncertain deliveries without resending."
       : b.writerEpoch !== undefined
       ? "Writer fence enabled. No manual dispatch, direct assignments by chat, native workers or manual delivery settlement. Inspect any uncertain follow-up with the operator."

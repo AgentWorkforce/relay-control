@@ -341,3 +341,39 @@ The focused suite exercises the migration in PGlite. With TEST_DATABASE_URL
 set to a new disposable PostgreSQL database, it additionally tests concurrent
 writers, an in-flight freeze, process restart and conflicting evidence. The
 existing PostgreSQL suite runner includes the test automatically.
+
+## One synthetic assignment on staging
+
+An installed repository writer normally covers every task in its lane. For a
+bounded rehearsal, set `assignmentTrial` on one staging lead with a fresh
+writer epoch and exactly one enrolled `assignmentWorkers` entry. Use the
+staging CI intake workspace and leave the writer reply workspace unset.
+The trial is separate from the hosted two-worker observation pilot.
+
+1. Before changing the writer, prepare a fresh, standalone task owned by
+   the test agent. Use a unique work key starting with `assignment-trial:`,
+   title `Synthetic assignment trial` and synthetic instructions only.
+   Omit links, dependencies, project, deadlines, extra claims, branch and PR.
+   Verify the worker sent a new root message directly to the intended lead.
+2. Pin the task UUID in `taskId` and the decimal worker root message ID in
+   `parentId`. Set `startsAt` and `expiresAt` to UTC timestamps ending in
+   `.000Z`, at most two hours apart. These four fields enter the writer
+   fingerprint. Apply the same drain, installation and rollback controls
+   as for any writer. This setting grants no database rights.
+3. Check the pin in `shepherd_status`. The server admits one new send
+   inside the window. Only a fixed synthetic request and acknowledgment
+   format leave the service. The worker replies on its original thread.
+   The verified sequence-one done report moves the task to review. Confirm
+   the receipt independently before closing with evidence.
+4. The window limits admission. Receipt recovery, processing that ACK and
+   closing the trial remain possible after expiry. A freeze still blocks
+   ledger changes. An uncertain delivery must be reconciled without retry.
+   Preserve audit history, restore observer bindings and privileges, and
+   verify no open dispatch before resuming intake.
+
+During this rehearsal ordinary task edits, memory edits, GitHub watch
+updates and reminder sweeps for the trial lead are suspended. Account for
+the gap when restoring normal operation. Existing named siblings retain
+their own rights subject to the shared-grant restrictions above. The
+restriction is enforced by Control with the configuration bound to the
+writer hash. It does not change SQL grants or constrain older binaries.
