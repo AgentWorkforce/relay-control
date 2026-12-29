@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
@@ -411,6 +412,49 @@ async function restrictedRuntime(db: Database, b: ShepherdBinding, other: Shephe
       "CREATE TABLE shepherd_dispatch.extra(id int)","SELECT title FROM public.relay_tasks"])
       await denied(()=>tx.exec(sql));
     await tx.exec("RESET ROLE");
+    await asRuntime();
+    await denied(()=>requireDispatchWriter(tx,pin));
+    // Rehearse an assignment-only lane independently of reminder and wake grants.
+    const trialCheck = readFileSync(new URL("../scripts/check-shepherd-trial-access.sql",import.meta.url),"utf8");
+    await tx.exec(`RESET ROLE; SAVEPOINT trial_access;
+      GRANT USAGE ON SCHEMA shepherd_dispatch TO ${runtime}`);
+    await asRuntime();
+    await denied(()=>tx.exec(trialCheck),"P0001");
+    await tx.exec(`RESET ROLE;
+      GRANT EXECUTE ON FUNCTION shepherd_dispatch.check_writer(uuid,text,bigint,text,uuid,text,uuid),
+        shepherd_dispatch.reserve_assignment(uuid,text,bigint,text,uuid,text,uuid,uuid,integer,text,text),
+        shepherd_dispatch.record_assignment(uuid,text,bigint,text,uuid,text,uuid,uuid,integer,text,text,text) TO ${runtime}`);
+    const trial = operation();
+    await allowLane(tx,b);
+    await assignmentTask(tx,b,trial);
+    await asRuntime();
+    await tx.exec(trialCheck);
+    await denied(()=>admitFollowUp(tx,w,reminder));
+    await requireDispatchWriter(tx,pin,trial.taskId);
+    await admitAssignment(tx,w,trial);
+    await assert.rejects(admitAssignment(tx,w,trial),/effect_denied/);
+    await tx.exec("RESET ROLE; UPDATE public.shepherd_writers SET frozen=true");
+    await assignmentReceipt(tx,b,trial,"45");
+    await asRuntime();
+    await assert.rejects(requireDispatchWriter(tx,pin),/writer_fenced/);
+    await recordVerifiedAssignment(tx,w,trial,"45");
+    const version = (await tx.query("SHOW server_version_num")).rows[0]!.server_version_num;
+    for (const grant of [
+      `SELECT(epoch) ON public.shepherd_writers TO ${runtime}`,
+      `EXECUTE ON FUNCTION shepherd_dispatch.reserve_reminder TO ${runtime}`,
+      `CREATE ON SCHEMA shepherd_dispatch TO ${runtime}`,
+      `USAGE ON SCHEMA shepherd_dispatch TO ${runtime} WITH GRANT OPTION`,
+      `EXECUTE ON FUNCTION shepherd_dispatch.check_writer TO ${runtime} WITH GRANT OPTION`,
+      "USAGE ON SCHEMA shepherd_dispatch TO PUBLIC",
+      "EXECUTE ON FUNCTION shepherd_dispatch.check_writer TO PUBLIC",
+      ...(Number(version)>=170000 ? [`MAINTAIN ON public.shepherd_writers TO ${runtime}`] : []),
+    ]) {
+      await tx.exec(`RESET ROLE; SAVEPOINT excess; GRANT ${grant}`);
+      await asRuntime();
+      await denied(()=>tx.exec(trialCheck),"P0001");
+      await tx.exec("ROLLBACK TO SAVEPOINT excess; RELEASE SAVEPOINT excess");
+    }
+    await tx.exec("ROLLBACK TO SAVEPOINT trial_access; RELEASE SAVEPOINT trial_access");
     await asRuntime();
     await denied(()=>requireDispatchWriter(tx,pin));
     await tx.exec(`RESET ROLE; GRANT USAGE ON SCHEMA shepherd_dispatch TO ${runtime}`);
