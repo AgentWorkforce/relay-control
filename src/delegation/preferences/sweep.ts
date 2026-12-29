@@ -1,5 +1,5 @@
 import type { Database, SqlExecutor } from "../../database.js";
-import { actionSchema } from "../scope.js";
+import { actionSchema, approvalEnvironment } from "../scope.js";
 import { PREFERENCE_MODEL_VERSION, preferenceThresholds, thresholdsHash, type PreferenceThresholds } from "./config.js";
 import { actionFeatures, patternKeys } from "./features.js";
 import { floorReason, patternCaveats } from "./floors.js";
@@ -18,7 +18,7 @@ export class PreferenceWorkspaceMismatch extends Error {
 export const HUMAN_DECIDE_METHODS = ["session", "desktop_bearer", "ios_native_bearer"];
 const HISTORY_LIMIT = 5000;
 export function preferenceCursorName(hash: string, workspaceId: string): string {
-  return `shadow:v${PREFERENCE_MODEL_VERSION}:${hash}:${workspaceId}`;
+  return `shadow:v${PREFERENCE_MODEL_VERSION}:${hash}:${workspaceId.toLowerCase()}`;
 }
 type Source = {
   id: string; workspace_id: string; owner_user_id: string; actions: unknown;
@@ -54,7 +54,7 @@ export async function runPreferenceSweep(db: Database, input: { orgId: string; w
       requester_agent_name,environment,status,decided_auth_method,cancelled_at,created_at::text,decided_at::text
       FROM delegation_approval_requests WHERE workspace_id=$1 AND status IN ('approved','denied','expired')
       AND decided_at <= clock_timestamp() - interval '2 minutes'
-      AND (decided_at,id) > ($2::timestamptz,$3) ORDER BY decided_at,id LIMIT $4`,
+      AND (decided_at,id) > ($2::timestamptz,$3) ORDER BY delegation_approval_requests.decided_at,id LIMIT $4`,
     [input.workspaceId,cursor.decided_at,cursor.request_id,limit])).rows;
     const result = { active: false, config_hash: hash, ingested: 0, skipped: 0, malformed: 0, caught_up: rows.length < limit };
     for (const row of rows) {
@@ -78,7 +78,7 @@ async function processRow(tx: SqlExecutor, row: Source, actions: Parameters<type
   const outcome: PreferenceOutcome = row.status === "expired" ? "ignored" : row.status as "approved" | "denied";
   const judged = actions.map(action => {
     const features = actionFeatures(action, { requesterAgentId: row.requester_agent_id,
-      requesterAgentName: row.requester_agent_name, requesterOauthGrantId: null, environment: row.environment });
+      requesterAgentName: row.requester_agent_name, requesterOauthGrantId: null, environment: approvalEnvironment(row.environment) });
     return { features, keys: patternKeys(features), floor: floorReason(features), caveats: patternCaveats(features) };
   });
   // Floored approvals never train; floored denials still veto. Read only this
