@@ -157,6 +157,36 @@ test("an override role with nothing to remove gets the same object back", () => 
   assert.equal(workspacePolicyForCaller(v2, "owner", deployment), v2);
 });
 
+test("an upload-control override role is served neither upload_control nor the oops window", () => {
+  const deployment = sharingDeployment({ uploadControlOverrideRoles: ["owner"] });
+  for (const stored of [{ upload_control: "operator" }, { upload_control: "operator", oops_window_seconds: 60 }]) {
+    const source = row({ ...stored, sharing_mode: "new" }, SINCE);
+    const v1 = capturePolicyFromRow(source);
+    const v2 = workspacePolicyFromRow(source);
+    const owner = capturePolicyForCaller(v1, "owner", deployment);
+    // The sharing mode has its own list, so it stays locked here.
+    assert.deepEqual(owner, { ...v1, settings: { sharing_mode: "new" } });
+    assert.deepEqual(workspacePolicyForCaller(v2, "owner", deployment).sections.capture,
+      { locked: { sharing_mode: "new" }, defaults: {} });
+    for (const role of ["admin", "member", "guest", "Owner", undefined, null]) {
+      assert.equal(capturePolicyForCaller(v1, role, deployment), v1, String(role));
+      assert.equal(workspacePolicyForCaller(v2, role, deployment), v2, String(role));
+    }
+    assert.equal(v1.settings.upload_control, "operator");
+  }
+});
+
+test("both override lists together leave an owner unlocked and members locked", () => {
+  const deployment = sharingDeployment({ sharingModeOverrideRoles: ["owner"], uploadControlOverrideRoles: ["owner"] });
+  const source = row({ sharing_mode: "new", upload_control: "operator" }, SINCE);
+  assert.deepEqual(capturePolicyForCaller(capturePolicyFromRow(source), "owner", deployment),
+    { version: 1, revision: 4, settings: {} });
+  assert.deepEqual(workspacePolicyForCaller(workspacePolicyFromRow(source), "owner", deployment).sections.capture,
+    { locked: {}, defaults: { sharing_mode: "new" } });
+  assert.deepEqual(capturePolicyForCaller(capturePolicyFromRow(source), "member", deployment).settings,
+    { sharing_mode: "new", upload_control: "operator", oops_window_seconds: 900 });
+});
+
 // ---- HTTP ----
 
 async function setup(t: TestContext, deployment: Pick<SelfhostConfig, "defaultSharingMode" | "sharingModeOverrideRoles">) {

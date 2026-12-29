@@ -207,6 +207,7 @@ import {
   readOrganizationCapturePolicy,
   CAPTURE_POLICY_REVISION_HEADER,
   sharingDeployment,
+  sharingDeploymentConfigured,
   uploadPolicyVerdict,
   writeCapturePolicy,
 } from "./capture-policy.js";
@@ -1591,7 +1592,7 @@ export function createApp(input: {
 
   // Deployment sharing-mode values (docs/capture-policy.md), applied per caller.
   const sharing = sharingDeployment(config);
-  const sharingConfigured = sharing.defaultSharingMode !== undefined || sharing.overrideRoles !== undefined;
+  const sharingConfigured = sharingDeploymentConfigured(sharing);
 
   // Desktop feed (docs/desktop-feed.md): off, so every route 404s, unless
   // both SELFHOST_DESKTOP_FEED_SIGNER and _STORAGE are configured.
@@ -3649,8 +3650,9 @@ finally {button.disabled=false}
         // first launch is right before the first access/me refresh.
         managed: result.managed,
         policy_revision: result.policyRevision,
-        // Served to the bound user (SELFHOST_DEFAULT_SHARING_MODE and
-        // SELFHOST_SHARING_MODE_OVERRIDE_ROLES); the role is read only when
+        // Served to the bound user (SELFHOST_DEFAULT_SHARING_MODE,
+        // SELFHOST_SHARING_MODE_OVERRIDE_ROLES and
+        // SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES); the role is read only when
         // one of them is configured.
         workspace_policy: workspacePolicyForCaller(
           await readWorkspacePolicy(store.database, result.organizationId, {

@@ -215,6 +215,12 @@ export type SelfhostConfig = {
    */
   sharingModeOverrideRoles?: readonly ("owner" | "admin")[];
   /**
+   * SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES (docs/capture-policy.md): the
+   * organization roles never served `upload_control` or `oops_window_seconds`,
+   * so they pause and resume their own uploads. Absent: no role is exempt.
+   */
+  uploadControlOverrideRoles?: readonly ("owner" | "admin")[];
+  /**
    * SELFHOST_EVENTS_SHIM_RELAY_ORIGINS (docs/events-shim.md): the Relaycast
    * origins an events-shim inbox may forward wake posts to. Null or absent:
    * the origin of relaycastPublicUrl.
@@ -719,6 +725,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     capturePolicyUploads: loadCapturePolicyUploads(env),
     ...optionalField("defaultSharingMode", loadDefaultSharingMode(env)),
     ...optionalField("sharingModeOverrideRoles", loadSharingModeOverrideRoles(env)),
+    ...optionalField("uploadControlOverrideRoles", loadUploadControlOverrideRoles(env)),
     eventsShimRelayOrigins: loadEventsShimRelayOrigins(env),
     agentWakeCallbackOrigins: loadHttpsOrigins(env, "SELFHOST_AGENT_WAKE_CALLBACK_ORIGINS"),
     assistantWebhookOrigins: loadHttpsOrigins(env, "SELFHOST_ASSISTANT_WEBHOOK_ORIGINS"),
@@ -1755,7 +1762,7 @@ function optionalField<K extends string, V>(key: K, value: V | undefined): { [P 
 }
 
 const SHARING_MODES = ["all", "new", "selected"] as const;
-const SHARING_MODE_OVERRIDE_ROLES = ["owner", "admin"] as const;
+const OVERRIDE_ROLES = ["owner", "admin"] as const;
 
 /** SELFHOST_DEFAULT_SHARING_MODE: unset or empty is no deployment default. */
 export function loadDefaultSharingMode(env: Env = process.env): "all" | "new" | "selected" | undefined {
@@ -1772,12 +1779,21 @@ export function loadDefaultSharingMode(env: Env = process.env): "all" | "new" | 
  * `admin`, trimmed, duplicates collapsed. Unset or empty: no role is exempt.
  */
 export function loadSharingModeOverrideRoles(env: Env = process.env): readonly ("owner" | "admin")[] | undefined {
-  const entries = (env.SELFHOST_SHARING_MODE_OVERRIDE_ROLES ?? "").split(",").map((entry) => entry.trim()).filter(Boolean);
+  return loadOverrideRoles(env, "SELFHOST_SHARING_MODE_OVERRIDE_ROLES");
+}
+
+/** SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES: same format as SELFHOST_SHARING_MODE_OVERRIDE_ROLES. */
+export function loadUploadControlOverrideRoles(env: Env = process.env): readonly ("owner" | "admin")[] | undefined {
+  return loadOverrideRoles(env, "SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES");
+}
+
+function loadOverrideRoles(env: Env, name: string): readonly ("owner" | "admin")[] | undefined {
+  const entries = (env[name] ?? "").split(",").map((entry) => entry.trim()).filter(Boolean);
   if (entries.length === 0) return undefined;
   const roles = new Set<"owner" | "admin">();
   for (const entry of entries) {
-    if (!(SHARING_MODE_OVERRIDE_ROLES as readonly string[]).includes(entry)) {
-      throw new Error("SELFHOST_SHARING_MODE_OVERRIDE_ROLES must list only owner and/or admin");
+    if (!(OVERRIDE_ROLES as readonly string[]).includes(entry)) {
+      throw new Error(`${name} must list only owner and/or admin`);
     }
     roles.add(entry as "owner" | "admin");
   }

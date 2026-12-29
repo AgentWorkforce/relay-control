@@ -107,6 +107,8 @@ exactly what is stored.
   none. The organization-saved mode always wins.
 - A caller whose organization role is in the override list never gets `sharing_mode` in `capture.locked`; when an
   effective mode exists it is served in `capture.defaults.sharing_mode`, the initial value the person may change.
+- A caller whose role is in `SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES` gets neither `upload_control` nor
+  `oops_window_seconds` in `capture.locked`.
 - Every other caller (members, roles not listed, missing or unknown roles) gets the effective mode in
   `capture.locked.sharing_mode`, and `capture.defaults` stays empty.
 - Served on `access/me` and the enrollment key exchange (by the bound user's role). The organization route shows only
