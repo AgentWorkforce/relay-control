@@ -1,4 +1,4 @@
-import { expectedHistoryOrigin } from "../sessions/gated-organizations.js";
+import { configForOrganization, expectedHistoryOrigin } from "../sessions/gated-organizations.js";
 import { introspectionPeer } from "../auth/introspection-peer.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
@@ -15,34 +15,48 @@ import { deliveryRequest, historyReceiptId, validReceipt, type RelayHistoryRecor
 
 export const HISTORY_CHECK = "/internal/v1/auth/shepherd-history-introspect";
 
+export type HistoryRouting = string | ((org: string, stored: string | null) => string | null);
+
+// Direct readers must still match the installation. A gated organization
+// uses its own configured audience regardless of an imported direct URL.
+function historyAudience(config: SelfhostConfig, org: string, stored: string | null) {
+  const expected = expectedHistoryOrigin(config, org, stored);
+  const configured = canonicalRelayhistoryOrigin(configForOrganization(config, org).relayhistoryPublicUrl);
+  return expected === configured ? configured : null;
+}
+
+export function shepherdHistoryRouting(config: SelfhostConfig): HistoryRouting {
+  return (org, stored) => historyAudience(config, org, stored);
+}
+
 export async function enqueueHistory(
   tx: SqlExecutor,
   b: ShepherdBinding,
   records: RelayHistoryRecord[],
   now: Date,
   keys: EncryptionKeyring,
-  historyOrigin: string | undefined,
+  historyOrigin: HistoryRouting | undefined,
   relay: string,
 ) {
   // Pin the realm observed by the producer. A rebind between reading the
   // original message and enqueue must not relabel it with the new realm.
   if (!b.historySync || !relay?.trim()) return;
-  const configured = canonicalRelayhistoryOrigin(historyOrigin ?? "");
   const workspace = (
-    await tx.query<{ origin: string | null }>(
-      `SELECT w.relayhistory_origin AS origin FROM workspaces w
+    await tx.query<{ org: string; origin: string | null }>(
+      `SELECT w.organization_id AS org, w.relayhistory_origin AS origin FROM workspaces w
        JOIN hosted_relay_participants p ON p.workspace_id=w.id AND p.relaycast_workspace_id=w.relaycast_workspace_id
        WHERE w.id=$1 AND w.relaycast_workspace_id=$2 AND p.id=$3 AND p.user_id=$4 AND p.chat_grant_id=$5
          AND p.agent_remote_id=$6 AND p.agent_name=$7 FOR SHARE OF w,p`,
       [b.workspaceId, relay, b.participantId, b.userId, b.grantId, b.agentId, b.agentName],
     )
   ).rows[0];
-  if (
-    !workspace ||
-    !configured?.startsWith("https://") ||
-    canonicalRelayhistoryOrigin(workspace.origin ?? configured) !== configured
-  )
-    return;
+  if (!workspace) return;
+  const configured = typeof historyOrigin === "function"
+    ? historyOrigin(workspace.org, workspace.origin)
+    : canonicalRelayhistoryOrigin(historyOrigin ?? "");
+  if (typeof historyOrigin === "string" && workspace.origin !== null &&
+      canonicalRelayhistoryOrigin(workspace.origin) !== configured) return;
+  if (!configured?.startsWith("https://")) return;
   for (const record of records) {
     await tx.query(
       `INSERT INTO shepherd_history_outbox
@@ -154,10 +168,9 @@ async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
     )
   ).rows[0];
   if (!current) return;
-  const origin = expectedHistoryOrigin(config, current.org, current.origin);
+  const origin = historyAudience(config, current.org, current.origin);
   if (
     !origin?.startsWith("https://") ||
-    origin !== canonicalRelayhistoryOrigin(config.relayhistoryPublicUrl) ||
     !config.relayhistoryAudiences?.includes(origin) ||
     origin !== row.audience
   )

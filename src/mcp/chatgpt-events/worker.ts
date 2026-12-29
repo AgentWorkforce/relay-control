@@ -4,7 +4,7 @@ import { ingestWorkerReport } from "../../shepherd/reports.js";
 import { existingWakeToken, issueWake, wakeAudiences, WAKE_RECOVERY_AFTER_MS } from "./shepherd-wake.js";
 import { READABLE_EVENT_WORKSPACE, EVENT_WORKSPACE, PROVIDER_WITHHELD, WORKSPACE_RECHECK_MS, deliveryWorkspace, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
-import { enqueueHistory } from "../../shepherd/history.js";
+import { enqueueHistory, type HistoryRouting } from "../../shepherd/history.js";
 import { eventRecord } from "../../shepherd/history-records.js";
 import { messageSteps, REMINDER_SENDER_ALLOWED, reportLike } from "./replies.js";
 import { callbackWasNotSent, postCallback } from "./callback.js";
@@ -302,7 +302,7 @@ export class ChatEventsWorker {
   private readonly events: ChatEvents;
 
   constructor(readonly options: { database: Database; keyring: EncryptionKeyring; client: RelaycastClient;
-    historyOrigin?: string; shepherds?: readonly ShepherdBinding[]; gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean }) {
+    historyOrigin?: HistoryRouting; shepherds?: readonly ShepherdBinding[]; gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean }) {
     this.events = new ChatEvents(options.database, options.keyring, options.now, false, undefined, options.shepherds);
   }
 
