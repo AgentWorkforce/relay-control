@@ -56,9 +56,16 @@ runtime privileges and cleanup index required by this upgrade. It does not
 read migration history or attest checksums. A missing object, unavailable
 database, or failed tenancy check causes startup to exit with an error.
 A new replica that starts before the migration transaction commits may
-therefore restart. Keep old replicas serving while the approved Job runs.
-The process supervisor may restart the API. Never retry the migration Job
-based on API readiness.
+therefore restart. Never retry the migration Job based on API readiness.
+
+For a single-replica `Recreate` deployment, expect an outage from old pod
+termination through successful API startup. Allow for image pull, migration
+time and Kubernetes restart backoff even after a successful commit. Before
+the rollout, verify an operator can inspect the Job, reconcile the ledger
+and invoke the separately approved recovery workflow without access to the
+Control API. If startup remains blocked, use that independent path. Confirm
+the committed state before any rollback or retry. Do not change the
+deployment strategy or run overlapping workers to bypass the gate.
 
 After startup, `/readyz` repeats the check. Removing schema or grants while
 workers are running is unsupported. Fence the workers before rollback.
