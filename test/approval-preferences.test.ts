@@ -146,3 +146,44 @@ test("floored approvals do not train; floored denials veto; failed batches roll 
   await f.db.query("DELETE FROM workspaces WHERE id=$1",[f.workspaceId]);
   assert.equal((await f.db.query("SELECT * FROM approval_preference_cursors")).rows.length,0);
 });
+
+test("legacy null environments use the issuing plane and share explicit staging patterns",async t=>{
+  const previous=process.env.SELFHOST_ENVIRONMENT;
+  t.after(()=>{if(previous===undefined)delete process.env.SELFHOST_ENVIRONMENT;else process.env.SELFHOST_ENVIRONMENT=previous;});
+  process.env.SELFHOST_ENVIRONMENT="staging";
+  const f=await fixture(t);
+  const deploy={class:"deploy",target:"acme/web:staging"};
+  const legacy=await f.source({actions:[deploy]});
+  await f.source({actions:[deploy]});
+  await f.db.query("UPDATE delegation_approval_requests SET environment=NULL WHERE id=$1",[legacy]);
+  await f.sweep();
+  const rows=(await f.db.query("SELECT features,key_l0,floor_reason FROM approval_preference_observations ORDER BY request_id")).rows;
+  assert.equal(rows.length,2);
+  assert.equal((rows[0]!.features as {environment:string}).environment,"staging");
+  assert.equal(rows[0]!.key_l0,rows[1]!.key_l0);
+  assert.equal(rows[0]!.floor_reason,null);
+  assert.equal(PREFERENCE_MODEL_VERSION,3,"changed features and replay ordering need a fresh generation");
+});
+
+test("recommendation eligibility uses raw counts while displayed approval share stays rounded",async t=>{
+  const f=await fixture(t);
+  for(let n=0;n<49;n++)await f.source();
+  await f.sweep();
+  await f.db.query(`UPDATE approval_preference_shadow SET predicted=CASE WHEN request_id IN
+    (SELECT request_id FROM approval_preference_shadow ORDER BY request_id LIMIT 44) THEN 'approve' ELSE 'abstain' END`);
+  const report=(minimum:number)=>getPreferenceReport(f.db,{workspaceId:f.workspaceId,ownerUserId:f.ownerId,
+    thresholds:{...thresholds,recommendMinApproveShare:minimum},now});
+  const roundedUp=await report(0.898);
+  const pattern=roundedUp.patterns.find(p=>p.level==="l2")!;
+  assert.equal(pattern.shadow_matches,44);assert.equal(pattern.shadow_requests,49);
+  assert.equal(pattern.shadow_approve_share,0.898);
+  assert.equal(pattern.model_verdict,"approve");
+  assert.equal(roundedUp.recommendations.length,0,"44/49 is below 0.898 despite its rounded display");
+  assert.ok((await report(0.8979)).recommendations.some(p=>p.level==="l2"));
+  // A display rounded down must not reject a genuinely passing raw quotient.
+  await f.db.query(`UPDATE approval_preference_shadow SET predicted=CASE WHEN request_id IN
+    (SELECT request_id FROM approval_preference_shadow ORDER BY request_id LIMIT 42) THEN 'approve' ELSE 'abstain' END`);
+  const roundedDown=await report(0.85712);
+  assert.equal(roundedDown.patterns.find(p=>p.level==="l2")!.shadow_approve_share,0.8571);
+  assert.ok(roundedDown.recommendations.some(p=>p.level==="l2"));
+});

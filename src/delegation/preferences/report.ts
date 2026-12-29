@@ -224,7 +224,7 @@ export async function getPreferenceReport(db: SqlExecutor, input: { workspaceId:
   // `recommendMinApproveShare` of them; and no false approval ever (lifetime, current generation).
   const recommendations = views.filter(pattern => !pattern.floor && pattern.level !== "l1" && pattern.model_verdict === "approve"
     && pattern.shadow_matches >= thresholds.recommendMinMatches && pattern.shadow_false_approvals === 0
-    && (pattern.shadow_approve_share ?? 0) >= thresholds.recommendMinApproveShare)
+    && pattern.shadow_matches / pattern.shadow_requests >= thresholds.recommendMinApproveShare)
     .map(pattern => ({ ...pattern, active: false as const }));
 
   return {

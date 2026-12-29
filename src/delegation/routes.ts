@@ -862,6 +862,8 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const token = bearer(request);
       if (!token || !secureEqual(token, secret)) return fail("unauthorized", "Unauthorized", 401);
       const body = parse(preferenceSweepBody, await readJson(request), "Invalid request");
+      body.workspace_id = body.workspace_id.toLowerCase();
+      body.org_id = body.org_id.toLowerCase();
       if (!preferenceWorkspaceAllowed(body.workspace_id)) return fail("not_found", "Route not found", 404);
       input.rateLimit(response, `approval-preference-sweep:${body.workspace_id}`, { limit: 12, windowMs: 60_000 });
       // Tenant verification lives inside the bounded transaction, with every
@@ -1049,11 +1051,13 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     const json = (status: number, body: unknown) => input.json(response, status, body, true);
 
     if (sub === "approval-preferences") {
+      workspaceId = workspaceId.toLowerCase();
       if (!preferenceReportEnabled() || !preferenceWorkspaceAllowed(workspaceId)) return fail("not_found", "Route not found", 404);
       if (method !== "GET") fail("method_not_allowed", "Method not allowed", 405);
-      const caller = await human(request, publicPath, workspaceId, { write: false, allowIosNative: true });
-      input.rateLimit(response, `approval-preference-report:${caller.principal.userId}`, { limit: 30, windowMs: 60_000 });
-      json(200, await getPreferenceReport(input.database, { workspaceId, ownerUserId: caller.principal.userId }));
+      const { principal } = await humanPrincipal(request, publicPath, { write: false, allowIosNative: true });
+      await memberWorkspaceId(principal, workspaceId);
+      input.rateLimit(response, `approval-preference-report:${principal.userId}`, { limit: 30, windowMs: 60_000 });
+      json(200, await getPreferenceReport(input.database, { workspaceId, ownerUserId: principal.userId }));
       return true;
     }
 

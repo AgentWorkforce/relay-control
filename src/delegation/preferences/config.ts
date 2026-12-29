@@ -8,8 +8,9 @@ import { z } from "zod";
  * PREFERENCE_MODEL_VERSION whenever features or keys change: derived rows are
  * keyed by it, so a new version re-runs the backfill beside the old one.
  */
-// Control generation: also accepts the locally verified iOS human auth method.
-export const PREFERENCE_MODEL_VERSION = 2;
+// v3 resolves legacy environments through Control's issuing-plane semantics
+// and replays history after fixing native-timestamp pagination across DST.
+export const PREFERENCE_MODEL_VERSION = 3;
 
 export type PreferenceThresholds = {
   /** Decayed decisions a pattern needs before the model judges it. */

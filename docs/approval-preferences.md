@@ -53,8 +53,10 @@ and flag changes remain separate approved operations.
 
 The model preserves the vetted floors, decay/Wilson threshold, denial veto,
 distinct-request support, creation-time history cutoff, threshold generations
-and uncapped lifetime false-approval SQL gate. Version 2 identifies Control's
-human-label allowlist, which also accepts its verified `ios_native_bearer`.
+and uncapped lifetime false-approval SQL gate. Version 3 replays history with
+native-timestamp ordering across DST and resolves legacy null environments to
+the issuing Control plane, matching approval authority. Control's human-label
+allowlist also accepts its verified `ios_native_bearer`.
 Unknown, automated, connector and reviewer decision methods cannot train or
 serve as ground truth. Expiry is `ignored`; cancelled requests are excluded.
 Unsupported Control action classes are skipped. The port uses Control's own

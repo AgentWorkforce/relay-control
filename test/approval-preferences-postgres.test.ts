@@ -51,4 +51,24 @@ test("PostgreSQL: overlapping pipeline sweeps serialize and preserve exact sourc
   await assert.rejects(runPreferenceSweep(delayed,args), (error: unknown) => (error as Error).name === "TimeoutError");
   assert.equal(cancelled?.aborted,true);
   assert.equal((await runPreferenceSweep(env.database,args)).ingested,0,"pool remains usable after a deadline abort");
+  await t.test("paged sweeps use native instants through a repeated DST hour",async()=>{
+    const localZone=new PostgresDatabase(url!,{beforeBegin:async tx=>{await tx.exec("SET TIME ZONE 'America/New_York'");}});
+    try {
+      await env.database.query(`INSERT INTO delegation_approval_requests(id,workspace_id,owner_user_id,requester_agent_id,
+        requester_agent_name,actions,single_use,status,created_at,decided_at,decided_auth_method,expires_at,environment)
+        VALUES ('apq_dst_earlier',$1,$2,'agent','worker','[{"class":"merge","target":"acme/web#1"}]',
+          true,'approved','2026-10-31','2026-11-01 01:50:00.123456-04','session','2026-12-02','staging'),
+        ('apq_dst_later',$1,$2,'agent','worker','[{"class":"merge","target":"acme/web#1"}]',
+          true,'approved','2026-10-31','2026-11-01 01:05:00.123457-05','session','2026-12-02','staging')`,
+      [env.otherWorkspaceId,env.ownerId]);
+      const page={orgId:env.orgId,workspaceId:env.otherWorkspaceId,limit:1};
+      assert.equal((await runPreferenceSweep(localZone,page)).ingested,1);
+      assert.deepEqual((await env.database.query("SELECT request_id FROM approval_preference_shadow WHERE workspace_id=$1",[env.otherWorkspaceId])).rows,
+        [{request_id:"apq_dst_earlier"}],"native earlier instant must be first, even when its local text sorts later");
+      assert.equal((await runPreferenceSweep(localZone,page)).ingested,1);
+      assert.equal((await runPreferenceSweep(localZone,page)).ingested,0);
+      assert.equal((await env.database.query(`SELECT count(*)::int n FROM approval_preference_observations o
+        JOIN delegation_approval_requests r ON r.id=o.request_id WHERE o.workspace_id=$1 AND o.decided_at=r.decided_at`,[env.otherWorkspaceId])).rows[0]!.n,2);
+    } finally {await localZone.close();}
+  });
 });
