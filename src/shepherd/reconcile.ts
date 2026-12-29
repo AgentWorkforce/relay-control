@@ -1,3 +1,4 @@
+import { retainPriorFailures } from "./prior-runs.js";
 import { expiredReplyWatches } from "./reply-gaps.js";
 import { unreadReviews } from "./review-gaps.js";
 import { pinnedSubscription } from "./subscription.js";
@@ -120,7 +121,8 @@ export class ShepherdReconciler {
 
   private async poll(b:ShepherdBinding, at:Date, cycleStartedAt:Date): Promise<Result | undefined> {
     if (b.assignmentTrial) return;
-    const github=typeof this.github === "function" ? this.github(b) : this.github;
+    const scoped=typeof this.github === "function" ? this.github(b) : undefined;
+    const github=scoped ?? (typeof this.github === "function" ? undefined : this.github);
     if(!github || !b.workflow) return;
     const prior=await checkpoint(this.database,b);
     // One cadence for every repository. Completion and per-binding start
@@ -173,7 +175,18 @@ export class ShepherdReconciler {
     // A reminder may become due while scanning GitHub. Both passes must
     // collect and deliver due targets before advancing to another cycle.
     const checkedAt=new Date(Math.max(+at,Date.now()));
-    return this.sweep(b,checkedAt,undefined,{prior,scan,closures,startedAt:at,cycleStartedAt,stagingCiIntake:this.stagingCiIntake});
+    const result=await this.sweep(b,checkedAt,undefined,{prior,scan,closures,startedAt:at,cycleStartedAt,stagingCiIntake:this.stagingCiIntake});
+    // Reuse the scoped reader only. An unavailable history supplement must
+    // never undo the current scan or prevent normal failure intake.
+    if (prior?.completed_at && result.health==="ok" && scan.wrapped && !scan.errors.length &&
+        scoped) {
+      try {
+        const signal=AbortSignal.any([this.controller.signal,AbortSignal.timeout(4000)]);
+        await retainPriorFailures(this.database,b,this.stagingCiIntake,{...scoped,...client},
+          ()=>new Date(Math.max(+checkedAt,Date.now())),signal);
+      } catch { console.warn("[shepherd] prior_ci_history_unavailable"); }
+    }
+    return result;
   }
 
   private async sweep(binding:ShepherdBinding, at:Date, now?:Date, batch?:WatchBatch):Promise<Result> {

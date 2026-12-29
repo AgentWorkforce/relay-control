@@ -358,3 +358,30 @@ issue comments by ID and verify thread disposition separately. If a record
 has changed or disappeared, record the uncertainty. Never infer approval or
 replay a message from an alert. No historical content is reconstructed after
 journal retention or subscription removal.
+
+### Failed runs on other commits
+
+A run can fail and the ref can move before the next scan. After an established
+staging observer completes a scan, CI intake with event triage and an
+Actions-enabled, allowlisted shepherd GitHub App also checks up to 25 failed
+runs from the first result page. This uses the same scoped token and a
+separate four-second budget. There is no workspace credential fallback.
+Only completed failures updated in the last hour are considered.
+
+Look in the existing triage task's history for `prior_ci_failure`. Its
+`head` is the run's own commit. GitHub can update the PR association's head
+after a new push. For same-repository PRs that association must identify
+one PR and match the current observed branch and SHA. For review branches
+the push must match the repository and branch of an unlanded observation.
+The observed SHA must differ from the run's, and the same unassigned
+triage task must have existed by the run's start.
+
+The receipt identifies the run and attempt. Check that attempt and any
+successor independently. A receipt establishes neither ancestry nor a
+current blocker. Repeated scans preserve one entry per task, run and
+attempt. They do not create work, change the current CI observation,
+schedule a wake or assign a worker. A missing entry cannot establish
+success. The first page can omit runs, associations can be ambiguous,
+and a later rerun can replace an earlier failure in the provider listing.
+A failed supplemental read logs `prior_ci_history_unavailable` without
+provider details. Normal current-head intake proceeds independently.
