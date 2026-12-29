@@ -324,9 +324,16 @@ test("shares: a reader without the share route pauses only its own organizations
   assert.deepEqual([await preview(w.listed), await preview(w.other)], ["share_unsupported", "ok"]);
   assert.deepEqual([await verify(w.listed), await verify(w.other), await verify(w.listed)], ["unsupported", "refused", "unsupported"]);
   assert.deepEqual(reads, ["gate", "direct", "gate", "direct"], "the paused reader is not asked again, and previews pause apart");
-  assert.equal(check.available(), true);
+  // What signed-in people are offered follows their own organization's reader.
+  const app = createServer(createApp({ config: w.config, store: new ControlPlaneStore(w.database, w.config.encryptionKeyring, 0, { tenancy: "multi" }),
+    sessionSharesEnabled: true, shareCheck: check }));
+  const origin = await listen(app);
+  t.after(() => close(app));
+  const offered = async (who: typeof w.listed) => (await request(origin, "/api/v1/capabilities", { token: who.token })).body.capabilities.session_shares;
+  assert.deepEqual([await offered(w.listed), await offered(w.other), check.available()], [false, true, true]);
   missing.gate = false; missing.direct = true; now += 60_001;
   assert.deepEqual([await verify(w.other), await verify(w.listed)], ["unsupported", "refused"]);
+  assert.deepEqual([await offered(w.listed), await offered(w.other), check.available()], [true, false, true]);
   missing.gate = true;
   assert.equal(await verify(w.listed), "unsupported");
   assert.equal(check.available(), false, "no reader left");

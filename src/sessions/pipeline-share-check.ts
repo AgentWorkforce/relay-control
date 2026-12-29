@@ -70,8 +70,9 @@ export class PipelineShareCheck implements SessionShareCheck {
   constructor(private readonly config: SelfhostConfig, private readonly store: ControlPlaneStore,
     private readonly fetchImpl: typeof fetch = fetch, private readonly now: () => number = Date.now) {}
 
-  /** Whether any of the installation's readers can serve shares. */
-  available(): boolean {
+  /** Whether this organization's reader can serve shares; without one (readiness), whether any reader can. */
+  available(organizationId?: string): boolean {
+    if (organizationId !== undefined) return this.serves(configForOrganization(this.config, organizationId));
     return this.serves(this.config) || this.serves(audienceEngineConfig(this.config));
   }
 
