@@ -52,3 +52,27 @@ test("runtime readiness keeps single versus multi organization checks", async (t
   assert.equal(!refused.ready && refused.reason, "tenancy_mismatch");
   assert.deepEqual(await multi.readiness(), { ready: true });
 });
+
+test("the runtime rechecks rollout schema and effective privileges on every readiness probe", async t => {
+  const db = await runtime(t);
+  const store = new ControlPlaneStore(db, keyring);
+  for (const change of [
+    "ALTER TABLE human_inbox_dedupe_replays DROP COLUMN terms_fingerprint",
+    "ALTER TABLE relay_task_loop_state DROP COLUMN nudge_count",
+    "ALTER TABLE relay_task_loop_actions DROP COLUMN recipient",
+    "ALTER TABLE relay_task_outbox_cursors DROP COLUMN xact_id",
+    "DROP INDEX human_inbox_dedupe_replays_created",
+    "DROP INDEX human_inbox_dedupe_replays_created; CREATE INDEX human_inbox_dedupe_replays_created ON human_inbox_dedupe_replays(request_id)",
+    "DROP INDEX human_inbox_dedupe_replays_created; CREATE INDEX human_inbox_dedupe_replays_created ON human_inbox_dedupe_replays USING hash (created_at)",
+    "ALTER TABLE approval_preference_observations DROP COLUMN features",
+    "ALTER TABLE approval_preference_shadow DROP COLUMN explanation",
+    "ALTER TABLE approval_preference_cursors DROP COLUMN updated_at",
+    `REVOKE INSERT ON human_inbox_dedupe_replays FROM ${role}`,
+  ]) {
+    assert.equal(await store.ready(), true);
+    await db.exec(`BEGIN; RESET ROLE; ${change}; SET ROLE ${role}`);
+    try { assert.equal(await store.ready(), false, change); }
+    finally { await db.exec("ROLLBACK"); }
+  }
+  assert.equal(await store.ready(), true);
+});

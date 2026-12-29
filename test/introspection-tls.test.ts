@@ -96,7 +96,7 @@ test("Control rejects a TLS bind conflict and drains a slow request and handshak
   await new Promise<void>(resolve => reserve.close(() => resolve()));
   const introspectSecret = randomBytes(32).toString("hex");
   function boot(port: number) {
-    const child = spawn(process.execPath, ["--import", "tsx", "src/server.ts"], {
+    const child = spawn(process.execPath, ["--import", "tsx", "test/support/tls-server.ts"], {
       env: {
         ...pair, PATH: process.env.PATH, HOST: host, PORT: String(port),
         DATABASE_URL: "postgres://test@127.0.0.1:1/control",
