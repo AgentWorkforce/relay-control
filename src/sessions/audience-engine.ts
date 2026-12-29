@@ -135,6 +135,17 @@ export class AudienceEngine {
     }
 
     const send = await whileCurrent(this.#deps.db, obligationId, async (tx) => {
+      // Recheck after directory publication, including on a directory retry.
+      if (frozen !== undefined) {
+        const eligible = await tx.query(
+          `SELECT 1 FROM organization_memberships WHERE organization_id=$1 AND user_id=$2
+            AND role IN ('member','admin') FOR SHARE`, [key.orgId, userId]);
+        if (!eligible.rows.length) {
+          await setIntentState(tx, key, "private", "creator_role_changed");
+          await supersede(tx, obligationId, "creator_role_changed");
+          return false;
+        }
+      }
       const { rows } = await tx.query(
         `UPDATE session_audience_obligations SET sent_at = now(), attempts = attempts + 1, last_error = $2,
             proof_policy = NULL

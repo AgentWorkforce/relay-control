@@ -108,6 +108,7 @@ export async function decideAsOf(
   const teamIds = teams.rows.map((r) => r.team_id);
   inputs.teamsAt = teamIds;
   if (row.default_audience === "all_teams") {
+    if (then.rows[0].role === "owner" || now.rows[0].role === "owner") return privately("owner_private");
     if (process.env.CONTROL_ALL_TEAMS !== "true") return privately("all_teams_unavailable");
     const groups = await memberGroups(tx, input.workspaceId, input.userId, row.team_sync, at);
     const groupIds = groups.filter(g => !g.team_id || teamIds.includes(g.team_id)).map(g => g.group_id);

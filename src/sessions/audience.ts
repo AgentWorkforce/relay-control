@@ -214,6 +214,10 @@ export async function setSessionAudience(deps: AudienceDeps, sessionId: string, 
 export async function defaultAudienceFor(db: Database, workspaceId: string, userId: string): Promise<AudienceRequest | { audience: "groups"; groupIds: string[] }> {
   const settings = await workspaceAudienceSettings(db, workspaceId);
   if (settings.defaultAudience === "all_teams" && process.env.CONTROL_ALL_TEAMS === "true") {
+    const eligible = await db.query(
+      `SELECT 1 FROM organization_memberships o JOIN workspaces w ON w.organization_id=o.organization_id
+        WHERE w.id=$1 AND o.user_id=$2 AND o.role IN ('member','admin')`, [workspaceId, userId]);
+    if (!eligible.rows.length) return { audience: "private" };
     const groupIds = (await memberGroups(db, workspaceId, userId, settings.teamSync)).map(g => g.group_id);
     return groupIds.length && groupIds.length <= 64 ? { audience: "groups", groupIds } : { audience: "private" };
   }

@@ -955,3 +955,42 @@ test("all_teams freezes manual memberships, including without team sync", async 
   await w.deliver(second);
   assert.deepEqual(policyOf(w.gate, second.canonical_session_id).acl, [{ gid: 1000022, perm: "r" }]);
 });
+
+test("all_teams keeps owners private at acceptance, decision and write, preserving manual sharing", async t => {
+  const w = await world(t);
+  const prior = process.env.CONTROL_ALL_TEAMS;
+  t.after(() => { if (prior === undefined) delete process.env.CONTROL_ALL_TEAMS; else process.env.CONTROL_ALL_TEAMS = prior; });
+  process.env.CONTROL_ALL_TEAMS = "true";
+  await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "all_teams" });
+  const user = w.people.dana!;
+  const role = async (value: string) => {
+    await w.db.query("UPDATE organization_memberships SET role=$3 WHERE organization_id=$1 AND user_id=$2", [w.org, user, value]);
+    await new Promise(resolve => setTimeout(resolve, 6));
+  };
+  const event = () => {
+    const e = w.event();
+    w.gate.create(e.canonical_session_id, w.ws);
+    return e;
+  };
+  await role("owner");
+  const { defaultAudienceFor } = await import("../src/sessions/audience.js");
+  assert.deepEqual(await defaultAudienceFor(w.db, w.ws, user), { audience: "private" });
+  const wasOwner = event();
+  await role("member");
+  assert.equal((await w.deliver(wasOwner)).body.decision, "private");
+  const promoted = event();
+  const armed = event();
+  const result = await acceptSessionCreated(w.db, armed);
+  assert.ok(result.armed !== undefined);
+  await role("owner");
+  assert.equal((await w.deliver(promoted)).body.decision, "private");
+  await w.engine.driveDefault(result.armed);
+  assert.equal((await w.intent(w.keyOf(armed)))?.state, "private");
+  assert.equal(w.gate.writes.length, 0);
+  await w.patch(w.manual(user), armed.canonical_session_id, {
+    expectedVersion: 0, mode: "600", acl: [{ gid: w.designGid, perm: "r" }], users: [],
+  });
+  assert.deepEqual(policyOf(w.gate, armed.canonical_session_id).acl, [{ gid: w.designGid, perm: "r" }]);
+  await role("admin");
+  assert.equal((await w.deliver(event())).body.decision, "teams");
+});

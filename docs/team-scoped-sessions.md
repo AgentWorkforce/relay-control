@@ -282,6 +282,12 @@ new from a missing audience or a first upload claim.
 
 ### Opt-in directory group defaults
 
+Owners stay private under this policy if they were owners at upload acceptance,
+at decision time or at the final Control write reservation. Manual sharing is
+unchanged. Members and admins remain eligible. RelayGate must independently
+check current eligibility at mutation time because the remote write follows
+the Control transaction.
+
 With CONTROL_ALL_TEAMS=true an owner can select all_teams. This includes active
 manual directory groups even with team sync off, plus eligible synced teams
 when sync is on. The automatic workspace group is excluded. Assignments must
