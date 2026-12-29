@@ -164,7 +164,8 @@ export function linearPlugin(deps: {
             await store.authorize(scope, bearer.data, tx, true);
             return store.retire(tx, scope, value.issueId, value.commentId);
           });
-          if (!binding.custody_token || binding.erased) return accepted;
+          if (!binding.custody_token) return accepted;
+          // A prior read can report absence before an uncertain create appears in Linear.
           return deps.db.transaction(async (tx) => {
             const current = await store.authorize(scope, bearer.data, tx, true);
             const currentBinding = await store.binding(tx, scope, value.issueId, value.commentId);

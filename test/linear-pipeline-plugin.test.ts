@@ -47,7 +47,7 @@ async function setup(t: TestContext) {
   const comments = new Map<string, string>();
   const replies = new Map<string, string[]>();
   const operations: string[] = [];
-  const flags: { loseCreateResponse?: boolean; issueLookup: "live" | "missing" | "auth" | "forbidden" | "outage" | "network" | "mixed" | "wrong-identity" } = { issueLookup: "live" };
+  const flags: { loseCreateResponse?: boolean; hideComments?: boolean; issueLookup: "live" | "missing" | "auth" | "forbidden" | "outage" | "network" | "mixed" | "wrong-identity" } = { issueLookup: "live" };
   const linearPluginFetch = (async (url: string, init: RequestInit) => {
     assert.equal(url, "https://api.linear.app/graphql");
     assert.equal(new Headers(init.headers).get("authorization"), token);
@@ -76,7 +76,7 @@ async function setup(t: TestContext) {
           case "mixed": return Response.json({ data: null, errors: [missing, { message: "upstream unavailable" }] });
           case "network": throw new Error("provider connection lost");
         }
-        const body = comments.get(variables.id);
+        const body = flags.hideComments ? undefined : comments.get(variables.id);
         return respond({ issue: { id: variables.issue,
           comments: { nodes: body ? [{ id: variables.id, body, user: { id: providerActor } }] : [], pageInfo: pages } } });
       }
@@ -358,4 +358,30 @@ test("erasure retracts plugin text without deleting human replies or replaying a
   assert.equal((await f.run("deleteComment", { ...comment, erasure: true })).status, 200);
   assert.equal(f.operations.filter((op) => op === "PluginUpdateComment").length, 1);
   assert(!f.operations.includes("PluginDeleteComment"));
+});
+
+test("C7 a repeated erasure retracts a plugin comment that became visible late", async (t) => {
+  const f = await setup(t);
+  await f.admin("", active);
+  const comment = { issueId, commentId: randomUUID() };
+  const erase = () => f.run("deleteComment", { ...comment, erasure: true });
+  f.flags.hideComments = true;
+  f.flags.loseCreateResponse = true;
+  assert.equal((await f.run("createComment", { ...comment, aggregate })).status, 502);
+  assert.match(f.comments.get(comment.commentId)!, /Agent Relay reference:/u);
+  assert.equal((await erase()).status, 200);
+  assert.deepEqual((await f.run("findComment", comment)).body, { present: false });
+  assert(!f.operations.includes("PluginUpdateComment"));
+
+  f.flags.hideComments = false;
+  f.replies.set(comment.commentId, ["Human reply"]);
+  assert.deepEqual((await f.run("findComment", comment)).body, { present: true, digest: sha256(renderComment(aggregate)) });
+  assert.equal((await erase()).status, 200);
+  assert.match(f.comments.get(comment.commentId)!, /^Agent Relay removed its work-group update\./u);
+  assert.deepEqual(f.replies.get(comment.commentId), ["Human reply"]);
+  assert.deepEqual((await f.run("findComment", comment)).body, { present: false });
+  const operations = f.operations.length;
+  assert.equal((await erase()).status, 200);
+  assert.deepEqual(f.operations.slice(operations), ["PluginFindComment"]);
+  assert.equal(f.operations.filter((op) => op === "PluginUpdateComment").length, 1);
 });

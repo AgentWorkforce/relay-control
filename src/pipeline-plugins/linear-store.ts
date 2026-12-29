@@ -21,7 +21,7 @@ type Installation = {
   team_ids: string[]; enabled: boolean; dry_run: boolean; suggestions: boolean;
   opted_out_teams: string[]; opted_out_issues: string[];
 };
-type Binding = { custody_token: string | null; retired: boolean; erased: boolean };
+type Binding = { custody_token: string | null; retired: boolean };
 const scopeKey = ({ orgId, workspaceId }: Tenant) => [workspaceId, orgId];
 const missing = () => new LinearPluginError(404, "linear_plugin_unavailable");
 const denied = () => new LinearPluginError(403, "linear_plugin_refused");
@@ -150,16 +150,16 @@ export function linearPluginStore(db: Database, keyring: EncryptionKeyring) {
     },
     async binding(tx: SqlExecutor, scope: Tenant, issueId: string, commentId: string) {
       return (await tx.query<Binding>(`
-        SELECT custody_token, retired, erased FROM linear_plugin_comment_bindings
+        SELECT custody_token, retired FROM linear_plugin_comment_bindings
          WHERE workspace_id=$1 AND issue_id=$2 AND comment_id=$3 FOR UPDATE`, [scope.workspaceId, issueId, commentId])).rows[0];
     },
     async retire(tx: SqlExecutor, scope: Tenant, issueId: string, commentId: string) {
       const result = await tx.query<Binding>(`
         INSERT INTO linear_plugin_comment_bindings AS b (workspace_id,issue_id,comment_id,retired)
           VALUES ($1,$2,$3,true)
-        ON CONFLICT (comment_id) DO UPDATE SET retired=true
+        ON CONFLICT (comment_id) DO UPDATE SET retired=true, erased=false
           WHERE b.workspace_id=excluded.workspace_id AND b.issue_id=excluded.issue_id
-        RETURNING custody_token, retired, erased`, [scope.workspaceId, issueId, commentId]);
+        RETURNING custody_token, retired`, [scope.workspaceId, issueId, commentId]);
       const binding = result.rows[0];
       if (!binding) throw denied();
       return binding;
