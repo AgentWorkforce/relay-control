@@ -43,6 +43,9 @@ export const runtimeSchemaPresent = `
     WHERE i.indexrelid = to_regclass('public.human_inbox_dedupe_replays_created')
       AND i.indrelid = to_regclass('public.human_inbox_dedupe_replays')
       AND i.indisready AND i.indisvalid AND i.indpred IS NULL AND i.indnkeyatts = 1
+      -- Retention scans ordered ranges. A hash index cannot supply that
+      -- access path. Restricted runtimes may not read pg_am directly.
+      AND pg_catalog.pg_index_column_has_property(i.indexrelid, 1, 'orderable') IS TRUE
       AND a.attname = 'created_at' AND NOT a.attisdropped
   )
 `;

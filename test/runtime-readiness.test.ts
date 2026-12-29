@@ -63,6 +63,7 @@ test("the runtime rechecks rollout schema and effective privileges on every read
     "ALTER TABLE relay_task_outbox_cursors DROP COLUMN xact_id",
     "DROP INDEX human_inbox_dedupe_replays_created",
     "DROP INDEX human_inbox_dedupe_replays_created; CREATE INDEX human_inbox_dedupe_replays_created ON human_inbox_dedupe_replays(request_id)",
+    "DROP INDEX human_inbox_dedupe_replays_created; CREATE INDEX human_inbox_dedupe_replays_created ON human_inbox_dedupe_replays USING hash (created_at)",
     "ALTER TABLE approval_preference_observations DROP COLUMN features",
     "ALTER TABLE approval_preference_shadow DROP COLUMN explanation",
     "ALTER TABLE approval_preference_cursors DROP COLUMN updated_at",
