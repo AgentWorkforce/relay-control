@@ -35,7 +35,7 @@ import { relayLaunchCheck } from "./relay-launch-check.js";
 import { providerStatuses, type ProviderProbes } from "../providers/registry.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
 import { workspaceAudienceSettings } from "../teams/directory-sync.js";
-import { AGENT_IDENTITY_TOOLS, MCP_FACADE, STAFF_READ_GRANT_TOOLS, type McpAuthMode } from "./catalog.js";
+import { AGENT_IDENTITY_TOOLS, MCP_FACADE, RELAYFACTS_TOOLS, SHARED_SESSION_READ_TOOLS, STAFF_READ_GRANT_TOOLS, type McpAuthMode } from "./catalog.js";
 import { hasProviderManagementProfile, PROVIDER_MANAGEMENT_PROFILE } from "./provider-management-profile.js";
 import { readerSessionVisibility } from "./relay-task-visibility.js";
 import { historyReadable, historyReader, sessionAccessDeps, type McpContext, type McpMember, type McpWorkspace } from "./context.js";
@@ -48,7 +48,7 @@ import { auditUnhandledReadCalls } from "./read-audit.js";
 import { buildMcpServer } from "./server.js";
 import { admitMcpOAuthBearer, type McpOAuthConnection } from "./oauth/admission.js";
 import type { McpOAuthSessions } from "./oauth/sessions.js";
-import { MCP_EVENTS_SCOPE, MCP_RELAY_SCOPE, type McpOAuthResourcePath } from "./oauth/protocol.js";
+import { MCP_EVENTS_SCOPE, MCP_HISTORY_SCOPE, MCP_RELAY_SCOPE, type McpOAuthResourcePath } from "./oauth/protocol.js";
 import { sendCustomerSupport } from "./customer-support.js";
 import { customerSupportDesktop } from "./customer-support-notice.js";
 import { ownerLockFetch } from "./owner-lock-deadline.js";
@@ -65,6 +65,7 @@ import { sessionShareDashboardUrl, sessionShareLinkOrigins } from "../sessions/s
  */
 
 const MAX_BODY_BYTES = 64 * 1024;
+const HISTORY_SCOPE_TOOLS = new Set<string>([...SHARED_SESSION_READ_TOOLS, ...RELAYFACTS_TOOLS]);
 /** Copilot calls carry a signed proof of the exact arguments, so their cap is larger (Cloud's limit). */
 const COPILOT_MAX_BODY_BYTES = 128 * 1024;
 const MCP_SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -511,6 +512,23 @@ export function createMcpHandler(input: {
       return true;
     }
     const { principal, workspace, authMode, token, provider, oauth } = admitted;
+    // Discovery keeps its baseline grant. An explicit read asks an OAuth
+    // client to obtain separate history consent through the standard HTTP
+    // insufficient_scope flow, before any tool in this request can execute.
+    // The root resource cannot issue history, so never challenge it for it.
+    if (oauth && resourceFor(rawPath) === MCP_FACADE.path && !principal.scopes.includes(MCP_HISTORY_SCOPE)) {
+      const messages = Array.isArray(body) ? body : [body];
+      for (const message of messages) {
+        const parsed = JSONRPCRequestSchema.safeParse(message);
+        if (!parsed.success || parsed.data.method !== "tools/call") continue;
+        const name = parsed.data.params?.name;
+        if (typeof name !== "string" || !HISTORY_SCOPE_TOOLS.has(name)) continue;
+        rpcError(response, 403, -32003, "Shared session reads need separate relay:history consent.", parsed.data.id, {
+          "www-authenticate": challenge(rawPath, false, [MCP_RELAY_SCOPE, MCP_HISTORY_SCOPE]),
+        });
+        return true;
+      }
+    }
     // Inspect the original parsed request before attestation strips any fields.
     // Only the opt-in diagnostic queries the client here; ordinary traffic is unchanged.
     if (mcpDiagnosticKeysEnabled()) {

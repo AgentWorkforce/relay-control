@@ -197,15 +197,25 @@ An OAuth connection reads shared sessions only when the client explicitly
 requested `relay:history` on the shared-sessions resource and the person
 approved it. The consent page lists it as its own line ("Read this
 workspace's shared session history on your behalf"); approving `relay:mcp`
-never implies it, and an omitted scope never includes it. The root and
-relay-events resources never carry it.
+never implies it, and an omitted scope never includes it. The root resource
+cannot carry it.
+
+An explicit shared-session or Relayfacts read on the shared-sessions resource
+without this scope returns HTTP 403 with a `WWW-Authenticate` challenge naming
+`relay:mcp relay:history` and `error="insufficient_scope"`. A client supporting
+scope step-up can start a fresh authorization request and show the separate
+history permission. No tool in a mixed batch executes before this challenge.
+Discovery, capability checks and messaging do not request history permission;
+the challenge does not change an existing grant. The root resource does not
+challenge for a scope it cannot issue. Clients that ignore a scope challenge
+still need an explicit combined-scope reconnect; native client acceptance
+must be verified independently.
 
 Reads run on the person's behalf through the server-side History reader: a
 read session is minted for exactly that person, organization and workspace
 with reader kind `mcp`, in both read API modes. The OAuth access token is
 never forwarded to History or the session-read route and never gains
-`rth:read`. Without the scope every shared-session tool answers "Session reads
-need the relay:history scope on this OAuth connection.", and capability
+`rth:read`. The reader still refuses every read without the scope, and capability
 discovery reports `shared_session_reads` as restricted with how to enable it.
 Relay messaging on the same connection is unaffected either way.
 

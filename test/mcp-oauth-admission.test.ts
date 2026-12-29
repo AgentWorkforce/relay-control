@@ -1,4 +1,4 @@
-import { describeCapabilities } from "../src/mcp/catalog.js";
+import { describeCapabilities, RELAYFACTS_TOOLS, SHARED_SESSION_READ_TOOLS } from "../src/mcp/catalog.js";
 import { ownerInboxReview } from "../src/mcp/human-inbox.js";
 import { openQuestion } from "../src/human-inbox/questions.js";
 import assert from "node:assert/strict";
@@ -257,6 +257,86 @@ async function fixture(t:test.TestContext) {
   assert.ok(admitted.ok);
   return {database,owner,clientId,sessions,pair,connection:admitted.connection,issue};
 }
+
+test("OAuth history HTTP step-up is explicit, scoped and precedes mixed-batch execution", async t => {
+  const f = await fixture(t);
+  let messagingCalls = 0;
+  const server = createServer(createApp({ config: appConfig(),
+    store: new ControlPlaneStore(f.database, KEYRING, 0, { tenancy: "multi" }),
+    messagingFetch: async () => { messagingCalls++; throw new Error("No messaging call expected"); },
+  }));
+  const base = await listen(server); t.after(() => close(server));
+  const post = (body: unknown, token = f.pair.accessToken, path = SHARED) => fetch(base + path, {
+    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json",
+      accept: "application/json, text/event-stream" }, body: JSON.stringify(body),
+  });
+  const call = (name: string, id = 2) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } });
+  const baseline = await post(INITIALIZE);
+  assert.equal(baseline.status, 200);
+  assert.equal(baseline.headers.get("www-authenticate"), null);
+  const capabilities = await post(call("describe_capabilities"));
+  assert.equal(capabilities.status, 200);
+  assert.equal(capabilities.headers.get("www-authenticate"), null);
+  assert.match(await capabilities.text(), /This OAuth connection was not granted relay:history/);
+  for (const name of [...SHARED_SESSION_READ_TOOLS, ...RELAYFACTS_TOOLS]) {
+    const result = await post(call(name));
+    assert.equal(result.status, 403, name);
+    const challenge = result.headers.get("www-authenticate")!;
+    assert.match(challenge, /error="insufficient_scope"/);
+    assert.match(challenge, /scope="relay:mcp relay:history"/);
+    assert.match(challenge, /oauth-protected-resource.*shared-sessions/);
+    assert.doesNotMatch(challenge, /relay:agents/);
+    assert.equal((await result.json()).id, 2);
+  }
+  const mixed = await post([
+    { ...call("send_relay_message", 7), params: { name: "send_relay_message", arguments: { to: "fake-peer", text: "not sent" } } },
+    call("get_shared_session", 8),
+  ]);
+  assert.equal(mixed.status, 403);
+  assert.equal((await mixed.json()).id, 8);
+  assert.equal(messagingCalls, 0);
+  assert.deepEqual((await f.database.query("SELECT scopes,agent_remote_id FROM mcp_oauth_grants WHERE id=$1",
+    [f.owner.grantId])).rows[0], { scopes: ["relay:mcp", "openid"], agent_remote_id: null });
+
+  // Consent in the fixture does not broaden an already issued token.
+  await f.database.query("UPDATE mcp_oauth_grants SET scopes=$2 WHERE id=$1",
+    [f.owner.grantId, ["relay:mcp", "relay:history"]]);
+  assert.equal((await post(call("get_shared_session"))).status, 403);
+  const readable = await f.issue(["relay:mcp", "relay:history"]);
+  // Invalid arguments reach normal tool validation after a readable grant.
+  const allowed = await post(call("get_shared_session"), readable.accessToken);
+  assert.equal(allowed.status, 200);
+  assert.equal(allowed.headers.get("www-authenticate"), null);
+  await f.database.query("UPDATE mcp_oauth_grants SET scopes=$2 WHERE id=$1", [f.owner.grantId, ["relay:mcp"]]);
+  assert.equal((await post(call("get_shared_session"), readable.accessToken)).status, 403);
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now() WHERE id=$1", [f.owner.grantId]);
+  const revoked = await post(call("get_shared_session"), readable.accessToken);
+  assert.equal(revoked.status, 401);
+  assert.doesNotMatch(revoked.headers.get("www-authenticate") ?? "", /relay:history/);
+});
+
+test("OAuth history HTTP step-up leaves malformed calls and the root resource unchanged", async t => {
+  const f = await fixture(t);
+  const server = createServer(createApp({ config: appConfig(),
+    store: new ControlPlaneStore(f.database, KEYRING, 0, { tenancy: "multi" }),
+  }));
+  const base = await listen(server); t.after(() => close(server));
+  const post = (body: unknown, token: string, path: string) => fetch(base + path, {
+    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json",
+      accept: "application/json, text/event-stream" }, body: JSON.stringify(body),
+  });
+  const malformed = await post({ jsonrpc: "2.0", id: {}, method: "tools/call",
+    params: { name: "get_shared_session", arguments: {} } }, f.pair.accessToken, SHARED);
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.headers.get("www-authenticate"), null);
+  await f.database.query("UPDATE mcp_oauth_grants SET resource=$2 WHERE id=$1", [f.owner.grantId, ORIGIN + "/mcp"]);
+  const root = await f.issue();
+  const response = await post({ jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "get_shared_session", arguments: {} } }, root.accessToken, "/mcp");
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("www-authenticate"), null);
+  assert.equal((await response.json()).result.isError, true);
+});
 
 test("OAuth Share tools need relay:history for discovery and direct calls", async t => {
   const f = await fixture(t);
@@ -1387,8 +1467,9 @@ for(const endpoint of ["/mcp","/cloud/mcp","/cloud"+SHARED]) test("mounted app O
   assert.notEqual(status.isError,true);
   assert.equal(f.world.agents.get("connected-agent")!.id,pinned);
   assert.equal(f.world.bodies.filter(call=>call.method==="POST" && call.path==="/v1/agents" && call.body?.name==="connected-agent").length,1);
-  const deniedRead=await first.callTool({name:"search_shared_sessions",arguments:{query:"anything"}});
-  assert.equal(deniedRead.isError,true);
+  const read = () => first.callTool({name:"search_shared_sessions",arguments:{query:"anything"}});
+  if (endpoint === "/cloud" + SHARED) await assert.rejects(read, { code: 403 });
+  else assert.equal((await read()).isError, true);
   const otherEndpoint=endpoint==="/mcp" || endpoint==="/cloud/mcp"?"/cloud"+SHARED:"/mcp";
   assert.equal((await call(otherEndpoint,init,{authorization:"Bearer "+pair.access_token})).status,401);
   assert.equal((await call(endpoint,init,{cookie:"agent_relay_session="+pair.access_token,origin:ORIGIN})).status,401);
