@@ -520,6 +520,13 @@ export async function readWatchPage(github: TaskGithub, scope: Repo & { workflow
         const path = detail?.path;
         if (!Array.isArray(path) || path[0] !== "node" || path[1] !== "changes" || path[2] !== "nodes"
           || !Number.isInteger(path[3]) || path[3] < 0 || path[3] >= 25) return { node, affected: null };
+        // The watcher ignores suites when a rollup exists. A field error in
+        // that unused fallback must not discard the authoritative observation.
+        if (scope.workflow === "branches" && path[4] === "target" && path[5] === "checkSuites") {
+          const rows = z.object({ nodes: z.array(z.unknown()) }).safeParse(node.changes);
+          const hasRollup = z.object({ target: z.object({ statusCheckRollup: z.object({}) }) });
+          if (rows.success && hasRollup.safeParse(rows.data.nodes[path[3]]).success) continue;
+        }
         affected.add(path[3]);
       }
     } else if (result.errors) return { node, affected: null };

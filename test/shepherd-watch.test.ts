@@ -323,3 +323,21 @@ test("review branch Actions suites fill negative evidence only when rollup is nu
   assert.equal((await observe([{...suite,conclusion:"TIMED_OUT"}])).ci,"failing");
   assert.equal((await observe([suite],{target:good})).ci,"passing");
 });
+
+test("a suite field error cannot hide an independent rollup or mask other errors", async () => {
+  const suite = ["target","checkSuites","nodes",0,"branch"];
+  const failing = {oid:head,statusCheckRollup:{state:"FAILURE",contexts:page([])}};
+  async function observe(target:unknown, ...paths:(string|number)[][]) {
+    const errors = paths.map(path=>({path:["node","changes","nodes",0,...path]}));
+    const f = fixture([repo,response(page([{...branch,target}]),errors)]);
+    return scanGithub(f.github,app);
+  }
+  const scan = await observe(failing,suite);
+  assert.equal(scan.items[0]?.ci,"failing");
+  assert.deepEqual(scan.items[0]?.errors,[]);
+  assert.deepEqual(scan.errors,[]);
+  for (const path of [["compare"],["target","statusCheckRollup"]]) {
+    assert.deepEqual((await observe(failing,suite,path)).items[0]?.errors,["graphql_partial"]);
+  }
+  assert.deepEqual((await observe({oid:head,statusCheckRollup:null},suite)).items[0]?.errors,["graphql_partial"]);
+});
