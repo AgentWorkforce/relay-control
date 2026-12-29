@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- The repository shepherd tracks the current target branch tip for open pull requests and rejects mixed review pages when that target changes.
 - Fixed: the internal TLS listener (port 8443) serves the `session.created.v1` intake, so a relaygate that reaches Control over mutual TLS can report new sessions. The intake secret is still required.
 - Pinned shepherd PR notifications now ask Work to fetch the event. GitHub titles and discussion stay behind the authenticated read on both initial delivery and recovery.
 - Operators can exempt organization owners and/or admins from the "Who controls uploading" policy and its Oops window with `SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES`. Unset (the default), nothing changes. No migration.

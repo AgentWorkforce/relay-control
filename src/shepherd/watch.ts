@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { TaskGithub } from "../mcp/relay-task-github.js";
 import { redactShareText } from "../sessions/share-egress.js";
 import { scrubText } from "../telemetry/technical-foul-scrub.js";
-import { graphRef, githubInput, readWatchPage, REVIEW_FOLLOWUPS } from "./github.js";
+import { graphRef, githubInput, livePullBase, readWatchPage, REVIEW_FOLLOWUPS } from "./github.js";
 
 type WatchScope = { workspaceId: string; repo: string; repoId: string; workflow: "pulls" | "branches" };
 export type WatchCursor = { after?: string };
@@ -45,7 +45,7 @@ const discovery = z.object({
 });
 const pull = z.object({
   number: githubInput.shape.number.unwrap(), state: z.literal("OPEN"),
-  headRefName: ref, headRefOid: sha, baseRefOid: sha, isDraft: z.boolean(),
+  headRefName: ref, headRefOid: sha, baseRefOid: sha, baseRef: livePullBase, isDraft: z.boolean(),
   mergeStateStatus: z.string(), mergeable: z.string(), reviewDecision: z.string().nullable(),
   labels: z.unknown(), commits: z.unknown(), reviewRequests: z.unknown(), latestOpinionatedReviews: z.unknown(), reviewThreads: z.unknown(),
 });
@@ -142,7 +142,7 @@ function pullItem(raw: unknown, errors: string[]): WatchItem {
   const unresolved = errors.some(e => e.startsWith("threads_")) ? null : threads.filter(t => !t.isResolved).length;
   const stale = p.mergeStateStatus === "UNKNOWN" ? null : ["BEHIND", "DIRTY"].includes(p.mergeStateStatus);
   return {
-    key: "pull:" + p.number, number: p.number, branch: p.headRefName, head, base: p.baseRefOid, ...result,
+    key: "pull:" + p.number, number: p.number, branch: p.headRefName, head, base: p.baseRef.target.oid, ...result,
     mergeHold, isDraft: p.isDraft, reviewDecision: p.reviewDecision,
     // Keep repeated verdicts (two approvals on one head) but ignore API ordering.
     verdicts: reviews.map(r => r.state + "@" + (r.commit?.oid ?? "unknown")).sort(),
