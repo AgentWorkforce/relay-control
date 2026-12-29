@@ -540,3 +540,22 @@ pins, destinations, scope and observer roles. No role transfer is required.
 
 Verify that direct messages are dispatched under PR load and that each PR
 keeps its own delivery. On rollback keep the additive table and queued rows.
+
+### Review missed callbacks
+
+In the assigned chat, call `shepherd_status` with `{"includeWakeGaps":true}`.
+When active wake sources exist, `wakeHealth.gaps` summarizes the last four
+days of retained accepted callbacks on current pins. The normal timing
+window remains one hour. Each group gives an event, kind, PR number when
+available, callback count and oldest initial send. Uncertain reservations
+come first, followed by Relay messages. If more than 50 groups exist,
+`truncated` is true. A missing or empty report cannot certify coverage.
+
+- `expired_unread` means the claim expired without a recorded read.
+- `read_without_receipt` means a watched reply is overdue without a reservation or recorded message.
+- `uncertain` means a reservation is at least 90 seconds old without a recorded message.
+
+Check the current PR head, discussion, task ownership and any manual replies.
+Never resend on this evidence. A later receipt can remove a group. Rotation,
+expiry or a permission change can hide older records. Keep an independent
+handoff record for unresolved work.

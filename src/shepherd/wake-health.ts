@@ -29,20 +29,14 @@ const empty: Counts = {
   accepted: 0, firstReads: 0, stalledUnread: 0, sharedReadTimes: 0, lastStartedAt: null, lastReadAt: null,
 };
 
-// Called under the grant lock. An absent, moved or foreign subscription must
-// not reveal whether its ID exists elsewhere. Only display a 1-based pin index.
-export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
-  const pins = b.wakeSubscriptionIds;
-  if (!pins?.length) return null;
-  const from = new Date(+now - 3_600_000);
-  const {scoped,sources} = await wakeSources(tx,b,now,pins);
-
-  // A delivery's first send time survives retries. A shared inbox event may
-  // have multiple callbacks, each with its own claim but just one journal read
-  // timestamp. Never attribute a sibling's read or timestamp to this pin.
-  const counts = sources.length ? (await tx.query<Counts & { id:string; kind:string }>(`
-    WITH accepted AS (
-      SELECT pin.id,d.send_started_at,c.expires_at,e.created_at,c.replied_at,
+// Both windows must enforce the same recipient, audience and workspace checks.
+const acceptedCallbacks = `    WITH accepted AS (
+      SELECT pin.id,pin.event,
+        CASE WHEN pin.event='github.pull_request' AND e.payload#>>'{data,pullNumber}' ~ '^[1-9][0-9]{0,8}$'
+          THEN e.payload#>>'{data,pullNumber}' END AS pull,
+        e.wake_reply_reserved_at IS NOT NULL AND e.wake_reply_message_id IS NULL
+          AND c.replied_at IS NOT NULL AND c.replied_at <= $7::timestamptz - interval '90 seconds' AS uncertain,
+        d.send_started_at,c.expires_at,e.created_at,c.replied_at,
         -- A reminder after the first read cannot affect that read's latency.
         d.attempts=1 AND (c.recovery_attempted_at IS NULL OR e.wake_read_at < c.recovery_attempted_at) AS initial,
         c.recovery_attempted_at IS NULL AS no_recovery,
@@ -74,7 +68,21 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
                WHEN pin.event LIKE 'slack.%' THEN upper(e.payload#>>'{data,channel}')=upper(pin.channel)
                ELSE false END
         END
-    ), measured AS (
+    )`;
+
+// Called under the grant lock. An absent, moved or foreign subscription must
+// not reveal whether its ID exists elsewhere. Only display a 1-based pin index.
+export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date, includeWakeGaps = false) {
+  const pins = b.wakeSubscriptionIds;
+  if (!pins?.length) return null;
+  const from = new Date(+now - 3_600_000);
+  const {scoped,sources} = await wakeSources(tx,b,now,pins);
+
+  // A delivery's first send time survives retries. A shared inbox event may
+  // have multiple callbacks, each with its own claim but just one journal read
+  // timestamp. Never attribute a sibling's read or timestamp to this pin.
+  const counts = sources.length ? (await tx.query<Counts & { id:string; kind:string }>(`
+    ${acceptedCallbacks}, measured AS (
       SELECT *,
         CASE WHEN initial AND created_at<=send_started_at
           THEN round(extract(epoch FROM (send_started_at-created_at))*1000) END AS journal_ms,
@@ -110,7 +118,26 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
       ...(totals.channel && {channel:totals.channel}),
       ...(totals.reconciliation && {reconciliation:totals.reconciliation})};
   });
-  return {from,through:now,subscriptions};
+  const health = {from,through:now,subscriptions};
+  if (!includeWakeGaps || !sources.length) return health;
+
+  // The journal survives a worker restart. Never renew a claim or publish a
+  // new wake here. Counts refer to callbacks, not distinct messages or tasks.
+  const since = new Date(+now - 4 * 86_400_000);
+  const {rows} = await tx.query(`
+    ${acceptedCallbacks}, gaps AS (
+      SELECT event,kind,pull,send_started_at,
+        CASE WHEN uncertain THEN 'uncertain'
+             WHEN NOT claimed AND expires_at <= $7 THEN 'expired_unread'
+             WHEN claimed AND overdue THEN 'read_without_receipt' END AS reason
+      FROM accepted
+    )
+    SELECT event,kind,pull,reason,count(*)::int AS callbacks,min(send_started_at) AS oldest
+    FROM gaps WHERE reason IS NOT NULL GROUP BY event,kind,pull,reason
+    ORDER BY (reason='uncertain') DESC,(event='relay.message') DESC,oldest,event,kind,pull,reason
+    LIMIT 51`,[JSON.stringify(sources),b.grantId,b.participantId,b.agentName,b.repoId,since,now,b.repo]);
+  return {...health,gaps:{since,groups:rows.slice(0,50),truncated:rows.length>50,
+    guidance:"Retained callbacks only. Check current evidence and manual replies. Never resend or infer ownership."}};
 }
 
 // Reuse precisely the status reader's identity, routing and permission checks.
