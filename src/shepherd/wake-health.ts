@@ -1,3 +1,4 @@
+import { RelayTaskError } from "../mcp/relay-task-input.js";
 import type { SqlExecutor } from "../database.js";
 import { catalogEvent } from "../mcp/chatgpt-events/event-catalog.js";
 import { providerAllowed } from "../mcp/chatgpt-events/service.js";
@@ -72,8 +73,11 @@ const acceptedCallbacks = `    WITH accepted AS (
 
 // Called under the grant lock. An absent, moved or foreign subscription must
 // not reveal whether its ID exists elsewhere. Only display a 1-based pin index.
-export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date, includeWakeGaps = false) {
+export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date, includeWakeGaps = false,
+    page?: {offset:number; generation:string}) {
+  if (page && !includeWakeGaps) throw new RelayTaskError(400,"invalid_input");
   const pins = b.wakeSubscriptionIds;
+  if (page && !pins?.length) throw new RelayTaskError(409,"wake_gaps_changed");
   if (!pins?.length) return null;
   const from = new Date(+now - 3_600_000);
   const {scoped,sources} = await wakeSources(tx,b,now,pins);
@@ -119,24 +123,37 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date,
       ...(totals.reconciliation && {reconciliation:totals.reconciliation})};
   });
   const health = {from,through:now,subscriptions};
+  if (page && !sources.length) throw new RelayTaskError(409,"wake_gaps_changed");
   if (!includeWakeGaps || !sources.length) return health;
 
   // The journal survives a worker restart. Never renew a claim or publish a
   // new wake here. Counts refer to callbacks, not distinct messages or tasks.
   const since = new Date(+now - 4 * 86_400_000);
-  const {rows} = await tx.query(`
+  // Fingerprint only the ordered public projection. Recompute under the current
+  // grant on every page so a late receipt cannot silently shift the offset.
+  const offset = page?.offset ?? 0;
+  const {rows} = await tx.query<{generation:string; groups:unknown[]}>(`
     ${acceptedCallbacks}, gaps AS (
       SELECT event,kind,pull,send_started_at,
         CASE WHEN uncertain THEN 'uncertain'
              WHEN NOT claimed AND expires_at <= $7 THEN 'expired_unread'
              WHEN claimed AND overdue THEN 'read_without_receipt' END AS reason
       FROM accepted
+    ), grouped AS (
+      SELECT event,kind,pull,reason,count(*)::int AS callbacks,min(send_started_at) AS oldest
+      FROM gaps WHERE reason IS NOT NULL GROUP BY event,kind,pull,reason
+    ), ordered AS (
+      SELECT row_number() OVER (ORDER BY (reason='uncertain') DESC,(event='relay.message') DESC,
+        oldest,event,kind,pull,reason) AS n, to_jsonb(g) AS item FROM grouped g
     )
-    SELECT event,kind,pull,reason,count(*)::int AS callbacks,min(send_started_at) AS oldest
-    FROM gaps WHERE reason IS NOT NULL GROUP BY event,kind,pull,reason
-    ORDER BY (reason='uncertain') DESC,(event='relay.message') DESC,oldest,event,kind,pull,reason
-    LIMIT 51`,[JSON.stringify(sources),b.grantId,b.participantId,b.agentName,b.repoId,since,now,b.repo]);
-  return {...health,gaps:{since,groups:rows.slice(0,50),truncated:rows.length>50,
+    SELECT encode(sha256(convert_to(string_agg(item::text,',' ORDER BY n),'UTF8')),'hex') AS generation,
+      jsonb_agg(item ORDER BY n) FILTER (WHERE n>$9 AND n<=$9+51) AS groups
+    FROM ordered`,[JSON.stringify(sources),b.grantId,b.participantId,b.agentName,b.repoId,since,now,b.repo,offset]);
+  const generation = rows[0]?.generation;
+  const groups = rows[0]?.groups ?? [];
+  if (page && (page.generation !== generation || !groups.length)) throw new RelayTaskError(409,"wake_gaps_changed");
+  return {...health,gaps:{since,groups:groups.slice(0,50),truncated:groups.length>50,
+    nextPage:groups.length>50 ? {offset:offset+50,generation} : null,
     guidance:"Retained callbacks only. Check current evidence and manual replies. Never resend or infer ownership."}};
 }
 

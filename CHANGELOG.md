@@ -4,6 +4,8 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Enabled staging observers recognize the literal `shepherd handoff` request. Explicit triage records a private review checklist and leaves assessment open after acknowledgment.
+- Assigned chats can page through all retained callback gap groups. If the group summary changes, restart from the first page.
 - Assigned repository shepherds can request a four-day snapshot of retained callback gaps with `shepherd_status(includeWakeGaps=true)`. The read-only report separates missed reads, overdue watched replies and uncertain reservations.
 - Operators can opt migrate-cli into verified PostgreSQL 17+ lock, statement and transaction timeouts with `--bounded-timeouts`. The settings apply to the exact migration connection before its transaction starts, retain stricter existing limits, and leave the API and default migration behavior unchanged.
 - Claude Chat delivery destinations survive idle identity cleanup. Destination admission deduplicates consumed callbacks and refuses an oversized distinct set without changing the selected route.

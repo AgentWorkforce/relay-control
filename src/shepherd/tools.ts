@@ -83,11 +83,15 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     return bound(async tx => projectTasks(tx,b,output));
   })));
   server.registerTool("shepherd_status",{
-    description:"Check this chat's pinned repo, mode, execution targets, open ledger counts, stored GitHub scan coverage and one-hour wake health by subscription. Set includeWakeGaps for four days of retained callback gaps grouped by event, reason and PR. First-attempt timingMs separates journal, callback send, read and reply reservation. Reservation does not prove delivery. Relay message counts cover DMs separately from channel and reconciliation wakes. No targets means no launch. Verify live evidence separately.",
-    inputSchema:{includeWakeGaps:z.boolean().optional()},annotations:{readOnlyHint:true},
+    description:"Check this chat's pinned repo, mode, execution targets, open ledger counts, stored GitHub scan coverage and one-hour wake health by subscription. Set includeWakeGaps for four days of retained callback gaps grouped by event, reason and PR. Pass gaps.nextPage as wakeGapPage with includeWakeGaps until null. Restart on wake_gaps_changed. First-attempt timingMs separates journal, callback send, read and reply reservation. Reservation does not prove delivery. Relay message counts cover DMs separately from channel and reconciliation wakes. No targets means no launch. Verify live evidence separately.",
+    inputSchema:{
+      includeWakeGaps:z.boolean().optional(),
+      wakeGapPage:z.strictObject({offset:z.number().int().positive().max(2147483647),
+        generation:z.string().regex(/^[a-f0-9]{64}$/)}).optional(),
+    },annotations:{readOnlyHint:true},
   },async input=>result(()=>bound(async (tx,b,now)=>({
     ...(await readinessBrief(tx,b,now)),
-    wakeHealth: await wakeHealth(tx,b,now,input.includeWakeGaps),
+    wakeHealth: await wakeHealth(tx,b,now,input.includeWakeGaps,input.wakeGapPage),
     ...(pilotOpen(b,now)?{workerPilot:{...b.workerPilot,workKeys:pilotKeys(b)}}:{}),
     repo:b.repo,repoId:b.repoId,mode:b.mode,agent:b.agentName,targets:context.launch && !context.relay.gateClient?b.targets:[],
     ...(b.assignmentWorkers ? {assignmentWorkers:b.assignmentWorkers} : {}),
