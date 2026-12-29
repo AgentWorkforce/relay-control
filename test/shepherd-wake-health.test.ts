@@ -237,6 +237,18 @@ test("retained gaps recover a missed PR burst without replaying or leaking callb
   assert.equal(f.callbacks.length,before);
   assert.equal((await f.tool("shepherd_status",{},"work")).wakeHealth.gaps,undefined);
   await f.deny("peer","shepherd_status",{includeWakeGaps:true});
+  // Reuse the delivered burst with distinct PRs and staggered initial sends.
+  await f.database.query(`WITH numbered AS (
+    SELECT id,row_number() OVER (ORDER BY id) AS n FROM mcp_chat_events
+    WHERE payload->>'name'='github.pull_request'
+  ) UPDATE mcp_chat_events e SET payload=jsonb_set(payload,'{data,pullNumber}',to_jsonb(n))
+    FROM numbered WHERE e.id=numbered.id`);
+  await f.database.query(`UPDATE mcp_chat_event_deliveries d SET
+    send_started_at=d.send_started_at+(e.payload#>>'{data,pullNumber}')::int * interval '1 second'
+    FROM mcp_chat_events e WHERE d.event_id=e.id AND d.subscription_id=$1`,[pr.id]);
+  const capped=(await status()).gaps;
+  assert.equal(capped.truncated,true);
+  assert.deepEqual(capped.groups.map((g:{pull:string})=>g.pull),Array.from({length:50},(_,i)=>String(i+1)));
   await f.database.query("UPDATE mcp_chat_events SET relay_workspace_id='moved'");
   assert.deepEqual((await status()).gaps.groups,[]);
 });
