@@ -1,4 +1,4 @@
-import { configForOrganization } from "./gated-organizations.js";
+import { audienceEngineConfig, configForOrganization } from "./gated-organizations.js";
 import type { SelfhostConfig } from "../config.js";
 import { readSessionRefusalCode, requestReadSession, SessionReadError } from "../session-read.js";
 import type { ControlPlaneStore } from "../store.js";
@@ -65,40 +65,50 @@ function reserveRead(userId: string, ownerUserId: string, purpose: Purpose): () 
 
 /** One owner-scoped Pipeline read per call. No credential or proof is cached. */
 export class PipelineShareCheck implements SessionShareCheck {
-  private unsupportedUntil = 0;
-  private previewUnsupportedUntil = 0;
+  /** Per reader: an organization behind relaygate and one on the direct reader never pause each other. */
+  private readonly pausedUntil = new WeakMap<SelfhostConfig, { shares: number; previews: number }>();
   constructor(private readonly config: SelfhostConfig, private readonly store: ControlPlaneStore,
     private readonly fetchImpl: typeof fetch = fetch, private readonly now: () => number = Date.now) {}
 
+  /** Whether any of the installation's readers can serve shares. */
   available(): boolean {
-    const api = this.config.sessionReadApi;
-    return this.now() >= this.unsupportedUntil && !!this.config.relayhistoryUrl && !!api?.url && !!api.publicUrl && !!api.secret;
+    return this.serves(this.config) || this.serves(audienceEngineConfig(this.config));
+  }
+
+  private paused(reader: SelfhostConfig): { shares: number; previews: number } {
+    let paused = this.pausedUntil.get(reader);
+    if (!paused) this.pausedUntil.set(reader, paused = { shares: 0, previews: 0 });
+    return paused;
+  }
+
+  private serves(reader: SelfhostConfig): boolean {
+    const api = reader.sessionReadApi;
+    return this.now() >= this.paused(reader).shares && !!reader.relayhistoryUrl && !!api?.url && !!api.publicUrl && !!api.secret;
   }
 
   /** Someone without an account can start a preview read, so what it finds pauses only previews. */
-  private pause(purpose: Purpose): void {
-    const until = this.now() + 60_000;
-    if (purpose === "preview") this.previewUnsupportedUntil = until; else this.unsupportedUntil = until;
+  private pause(reader: SelfhostConfig, purpose: Purpose): void {
+    this.paused(reader)[purpose === "preview" ? "previews" : "shares"] = this.now() + 60_000;
   }
 
   private async page(identity: ShareSessionIdentity, cursor: string | null, limit: number, readerUserId: string,
     purpose: Purpose, deadline: AbortSignal): Promise<unknown> {
     if (!validShareSessionId(identity.sessionId)) throw new ShareError(400, "invalid_request", "Invalid session ID");
-    if (!this.available() || (purpose === "preview" && this.now() < this.previewUnsupportedUntil)) throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
+    const reader = configForOrganization(this.config, identity.ownerOrganizationId);
+    if (!this.serves(reader) || (purpose === "preview" && this.now() < this.paused(reader).previews)) throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (deadline.aborted) throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
     const release = reserveRead(readerUserId, identity.ownerUserId, purpose);
-    try { return await this.fetchPage(identity, cursor, limit, purpose, deadline,
+    try { return await this.fetchPage(reader, identity, cursor, limit, purpose, deadline,
       purpose === "preview" ? PREVIEW_PAGE_BYTES : limit === 1 ? SINGLE_EVENT_BYTES : PAGE_BYTES); }
     finally { release(); }
   }
 
-  private async fetchPage(identity: ShareSessionIdentity, cursor: string | null, limit: number, purpose: Purpose, deadline: AbortSignal, maxBytes: number): Promise<unknown> {
+  private async fetchPage(config: SelfhostConfig, identity: ShareSessionIdentity, cursor: string | null, limit: number, purpose: Purpose, deadline: AbortSignal, maxBytes: number): Promise<unknown> {
     let role: Awaited<ReturnType<ControlPlaneStore["memberRole"]>>;
     try { role = await this.store.memberRole(identity.ownerOrganizationId, identity.ownerUserId, deadline); }
     catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
     if (deadline.aborted) throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
     if (!role || role === "guest") return { eligible: false, reason: "not_owner" };
-    const config = configForOrganization(this.config, identity.ownerOrganizationId);
     const api = config.sessionReadApi!;
     // The owner identity is reconstructed solely from the stored row. When
     // mintReaderKind is false, no reader_kind field is sent to the issuer.
@@ -111,7 +121,7 @@ export class PipelineShareCheck implements SessionShareCheck {
     } catch (error) {
       if (error instanceof SessionReadError &&
           (error.code === "relaygate_denied" || error.code === "relaygate_route_not_proxied")) {
-        if (error.code === "relaygate_route_not_proxied") this.pause(purpose);
+        if (error.code === "relaygate_route_not_proxied") this.pause(config, purpose);
         throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
       }
       throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
@@ -128,7 +138,7 @@ export class PipelineShareCheck implements SessionShareCheck {
     } catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
     if (response.status === 404 || response.status === 405 || response.status === 501) {
       const routeMissing = response.status === 404 && await readSessionRefusalCode(response) === "relaygate_route_not_proxied";
-      if (response.status !== 404 || routeMissing) this.pause(purpose);
+      if (response.status !== 404 || routeMissing) this.pause(config, purpose);
       if (response.status !== 404) await response.body?.cancel();
       throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     }

@@ -13,6 +13,12 @@ import { readWorkspaceHistory, type HistoryIdentity } from "../src/sessions/hist
 import { historyReader, type McpWorkspace } from "../src/mcp/context.js";
 import { UpstreamError } from "../src/relayhistory.js";
 import { ControlPlaneStore, type Principal } from "../src/store.js";
+import { readWorkGroups } from "../src/session-intel-work-groups.js";
+import type { Database } from "../src/database.js";
+import { renewWorkspaceDirectory } from "../src/sessions/directory-renewal.js";
+import { PipelineShareCheck } from "../src/sessions/pipeline-share-check.js";
+import { setWorkspaceAudienceSettings, workspaceAudienceSettings } from "../src/teams/directory-sync.js";
+import { peopleReport } from "../src/usage/people.js";
 import { backfillTeamSync } from "../src/teams/team-sync-backfill.js";
 import { insertWorkspace } from "../src/workspace-create.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
@@ -259,4 +265,125 @@ test("team sync: new workspaces and the backfill cover listed organizations only
   const result = await backfillTeamSync(w.database, { organizationIds: w.config.sessionGate!.organizationIds });
   assert.deepEqual(result.switched, [w.listed.ws]);
   assert.equal(await synced(w.other.ws), null);
+});
+
+test("usage: an owner's browser totals are never answered to their device token", async (t) => {
+  const w = await world(t);
+  const asked: string[] = [];
+  const kinds = new Map<string, string>();
+  const real = globalThis.fetch;
+  t.after(() => { globalThis.fetch = real; });
+  // relaygate opens the private session to the owner's browser only.
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const res = await real(input, init);
+    if (url.pathname.endsWith("/session-read/sessions")) {
+      const body = await res.clone().json() as { accessToken: string };
+      kinds.set(body.accessToken, String(JSON.parse(String(init!.body)).reader_kind));
+      return res;
+    }
+    if (url.pathname !== "/v1/sessions/users") return res;
+    const kind = kinds.get(new Headers(init?.headers).get("authorization")!.replace("Bearer ", ""))!;
+    asked.push(kind);
+    const users = kind === "browser"
+      ? [{ userId: w.listed.user, sessions: 7, lastTs: Date.now(), topProjects: [{ name: "private-project", sessions: 7 }] }] : [];
+    return Response.json({ users, truncated: false }, { headers: { "x-relayhistory-workspace-id": w.listed.ws } });
+  }) as typeof fetch;
+  const store = new ControlPlaneStore(w.database, w.config.encryptionKeyring, 0, { tenancy: "multi" });
+  const now = new Date();
+  const report = (readerKind: "browser" | "device") => peopleReport({
+    config: w.config, store, people: { read: async () => new Map() } as never, organizationId: w.listed.org,
+    owner: { userId: w.listed.user, token: w.listed.token, readerKind }, days: 7, now,
+  });
+  const browser = await report("browser");
+  assert.equal(browser.members[0]!.sessionsUploaded, 7);
+  const device = await report("device");
+  assert.equal(device.members[0]!.sessionsUploaded, 0);
+  assert.deepEqual(device.members[0]!.topProjects, []);
+  await report("browser");
+  await report("device");
+  assert.deepEqual(asked, ["browser", "device"], "each kind still has its own cache");
+});
+
+test("shares: a reader without the share route pauses only its own organizations", async (t) => {
+  const w = await world(t);
+  const reads: string[] = [];
+  let now = 1_000;
+  const missing = { gate: true, direct: false };
+  const check = new PipelineShareCheck(w.config, { memberRole: async () => "member" } as unknown as ControlPlaneStore, (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    const at = url.origin === w.gate.origin ? "gate" : "direct";
+    reads.push(at);
+    if (missing[at]) return Response.json({ error: { code: "relaygate_route_not_proxied" } }, { status: 404 });
+    return Response.json({ sessionId: "s", source: "codex", eligible: false, reason: "not_found" },
+      { headers: { "x-relayhistory-workspace-id": url.searchParams.get("workspace")! } });
+  }) as typeof fetch, () => now);
+  const share = (who: typeof w.listed) => ({ ownerUserId: who.user, ownerOrganizationId: who.org, ownerWorkspaceId: who.ws, sessionId: "s", source: "codex" });
+  const verify = async (who: typeof w.listed) => (await check.verify(share(who), who.user)).outcome;
+  const preview = (who: typeof w.listed) => check.previewEvents(share(who)).then(() => "ok", (error: { code: string }) => error.code);
+  assert.deepEqual([await preview(w.listed), await preview(w.other)], ["share_unsupported", "ok"]);
+  assert.deepEqual([await verify(w.listed), await verify(w.other), await verify(w.listed)], ["unsupported", "refused", "unsupported"]);
+  assert.deepEqual(reads, ["gate", "direct", "gate", "direct"], "the paused reader is not asked again, and previews pause apart");
+  assert.equal(check.available(), true);
+  missing.gate = false; missing.direct = true; now += 60_001;
+  assert.deepEqual([await verify(w.other), await verify(w.listed)], ["unsupported", "refused"]);
+  missing.gate = true;
+  assert.equal(await verify(w.listed), "unsupported");
+  assert.equal(check.available(), false, "no reader left");
+});
+
+test("directory renewal: no query runs outside a cancellable transaction, so a hung one gives its connection back", async (t) => {
+  const w = await world(t);
+  await setWorkspaceAudienceSettings(w.database, w.listed.ws, { teamSync: true });
+  await setWorkspaceAudienceSettings(w.database, w.other.ws, { teamSync: true });
+  const puts: string[] = [];
+  const real = globalThis.fetch;
+  t.after(() => { globalThis.fetch = real; });
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname !== "/internal/v1/directory") return real(input, init);
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    puts.push(url.origin);
+    return Response.json({ outcome: "applied", directoryVersion: body.directoryVersion, groups: [] });
+  }) as typeof fetch;
+  const signals: Array<AbortSignal | undefined> = [];
+  const pooled = (hang: boolean): Database => ({
+    query: async () => { throw new Error("query outside a transaction"); },
+    transaction: (run: never, signal?: AbortSignal) => {
+      signals.push(signal);
+      return hang
+        ? new Promise((_, reject) => signal!.addEventListener("abort", () => reject(new Error("connection destroyed"))))
+        : w.database.transaction(run);
+    },
+  }) as unknown as Database;
+  for (const [who, reader] of [[w.listed, w.gate], [w.other, w.direct]] as const) {
+    assert.deepEqual(await renewWorkspaceDirectory(pooled(false), w.config, who.ws), { renewed: [who.ws], failed: [] });
+    assert.equal(puts.at(-1), reader.origin);
+  }
+  assert.ok(signals.every((signal) => signal instanceof AbortSignal));
+  const sent = puts.length;
+  // Holds its queue slot until the connection is destroyed.
+  const started = Date.now();
+  const keepAlive = setInterval(() => {}, 10);
+  assert.deepEqual(await renewWorkspaceDirectory(pooled(true), w.config, w.listed.ws, 60), { renewed: [], failed: [w.listed.ws] });
+  clearInterval(keepAlive);
+  assert.ok(Date.now() - started >= 50);
+  const deleted = randomUUID();
+  assert.deepEqual(await renewWorkspaceDirectory(pooled(false), w.config, deleted), { renewed: [], failed: [deleted] });
+  assert.equal(puts.length, sent);
+});
+
+test("unlisting an organization: turning team sync off is what gives its workspaces Topics back", async (t) => {
+  const w = await world(t);
+  w.config.directReaderWorkGroups = true;
+  w.config.sessionReadMcpReads = true;
+  await setWorkspaceAudienceSettings(w.database, w.listed.ws, { teamSync: true });
+  w.config.sessionGate!.organizationIds.length = 0;
+  const topics = async () => JSON.stringify(await readWorkGroups(w.config, identityOf(w.listed), undefined, 1,
+    { teamScoped: async () => (await workspaceAudienceSettings(w.database, w.listed.ws)).teamSync }));
+  assert.match(await topics(), /team_scoped_sessions/);
+  const off = await request(w.origin, `/api/v1/workspaces/${w.listed.ws}/session-audience`, { method: "PATCH", token: w.listed.token, body: { teamSync: false } });
+  assert.equal(off.status, 200);
+  assert.doesNotMatch(await topics(), /team_scoped_sessions/);
+  assert.ok(w.direct.state.reads.some((path) => /work-groups/.test(path)));
 });

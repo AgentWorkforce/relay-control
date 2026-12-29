@@ -316,8 +316,10 @@ export async function peopleReport(input: {
   const identities = await ownerIdentities(input.store, input.organizationId, input.owner);
   let totals: SessionTotals | null = null;
   try {
+    // The role and the reader kind decide what the reader shows this person: an owner's browser may read
+    // private sessions their device token may not (docs/gated-organizations.md, "Organization owners").
     totals = await cachedSessionTotals(input.config, identities, range, JSON.stringify([
-      input.organizationId, input.owner.userId, range.days, range.to, identities.map((i) => i.workspaceId),
+      input.organizationId, input.owner.userId, input.owner.readerKind, range.days, range.to, identities.map((i) => [i.workspaceId, i.role]),
     ]));
   } catch {
     totals = null;

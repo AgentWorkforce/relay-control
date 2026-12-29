@@ -71,9 +71,8 @@ import { RELAY_TASKS_SENDER, sendAsSystemSender } from "./messaging/support-iden
 import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { sessionAccessConfigured } from "./sessions/access.js";
 import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
-import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_HUNG_MS, DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewalQueue, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
-import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
-import { directoryRenewalWorkspaceIds, syncTeamDirectory } from "./teams/directory-sync.js";
+import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_INTERVAL_MS, renewalQueue, renewWorkspaceDirectory } from "./sessions/directory-renewal.js";
+import { directoryRenewalWorkspaceIds } from "./teams/directory-sync.js";
 import { teamSyncBackfill } from "./teams/team-sync-backfill.js";
 import { createMessagingPolicySync, relaycastMessagingPolicyEngine } from "./messaging/messaging-policy-sync.js";
 import { loadWorkloadRuntime } from "./wag/runtime.js";
@@ -543,16 +542,6 @@ void start().catch(async (error: unknown) => {
   await inboxMaintenance.close();
 });
 
-/** The reader this workspace's directory belongs to (docs/gated-organizations.md). */
-async function directoryConfig(workspaceId: string): Promise<typeof config> {
-  if (!config.sessionGate) return config;
-  const { rows } = await database.query<{ organization_id: string }>(
-    "SELECT organization_id FROM workspaces WHERE id = $1", [workspaceId]);
-  // Deleted since it was queued: nothing to publish, and never to a guessed reader.
-  if (!rows[0]) throw new Error("workspace not found");
-  return configForOrganization(config, rows[0].organization_id);
-}
-
 /**
  * Republish each enabled workspace directory on the existing issuer-secret PUT.
  * An empty read API URL or secret does not start the timer, so a snapshot is
@@ -569,23 +558,7 @@ function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
   // queued again by the next tick.
   const queue = renewalQueue(DIRECTORY_RENEW_CONCURRENCY, async (workspaceId) => {
     try {
-      const result = await renewWorkspaceDirectories({
-        workspaceIds: [workspaceId],
-        timeoutMs: DIRECTORY_RENEW_WORKSPACE_MS,
-        // Team sync first (a no-op when the workspace has it off), so a team change reaches the gate
-        // within one renewal interval. A failed sync fails this workspace's renewal; its lease stays.
-        snapshot: async (id) => {
-          await syncTeamDirectory(database, id, {
-            queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2,
-            signal: AbortSignal.timeout(DIRECTORY_RENEW_HUNG_MS),
-          });
-          return workspaceDirectory(database, id).snapshot({
-            queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2,
-            signal: AbortSignal.timeout(DIRECTORY_RENEW_HUNG_MS),
-          });
-        },
-        publish: async (snapshot) => publishWorkspaceDirectory(await directoryConfig(snapshot.workspaceId), snapshot, { leaseOnly: true }),
-      });
+      const result = await renewWorkspaceDirectory(database, config, workspaceId);
       if (result.failed.length > 0) console.error("[directory] lease renewal failed", { workspaceId });
     } catch {
       console.error("[directory] lease renewal failed", { workspaceId });
