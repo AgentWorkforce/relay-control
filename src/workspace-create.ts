@@ -8,8 +8,9 @@ export type NewWorkspaceOptions = {
    * configured (relaygate serves session reads, `sessionAccessConfigured`); an
    * installation without it never reads team groups, and a direct Reader
    * refuses team-scoped workspaces, so there it stays off (no row), as before.
+   * A function decides per organization (docs/gated-organizations.md).
    */
-  teamSync?: boolean;
+  teamSync?: boolean | ((organizationId: string) => boolean);
 };
 
 /**
@@ -43,7 +44,9 @@ export async function insertWorkspace(tx: SqlExecutor, workspace: {
     "INSERT INTO delegation_policies (workspace_id, delegation_enabled) VALUES ($1, true)",
     [workspace.id],
   );
-  if (!options.teamSync) return;
+  const teamSync = typeof options.teamSync === "function"
+    ? options.teamSync(workspace.organizationId) : options.teamSync;
+  if (!teamSync) return;
   await tx.query(
     `INSERT INTO workspace_session_audience (workspace_id, team_sync, default_audience)
      VALUES ($1, $2, $3)`,

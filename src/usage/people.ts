@@ -1,3 +1,4 @@
+import { configForOrganization } from "../sessions/gated-organizations.js";
 import type { Database } from "../database.js";
 import type { SelfhostConfig } from "../config.js";
 import type { ControlPlaneStore } from "../store.js";
@@ -307,6 +308,7 @@ export async function peopleReport(input: {
   days: number;
   now: Date;
 }) {
+  input = { ...input, config: configForOrganization(input.config, input.organizationId) };
   const range = rangeOf(input.days, input.now);
   const members = await input.store.listMemberships(input.organizationId);
   // Control's own counters are one indexed query: always fresh.
@@ -415,6 +417,7 @@ export async function personSessions(input: {
   const member = (await input.store.listMemberships(input.organizationId))
     .find((row) => row.userId === input.subjectUserId);
   if (!member) throw new PersonNotFoundError("user_not_found");
+  input = { ...input, config: configForOrganization(input.config, input.organizationId) };
   const range = rangeOf(input.days, input.now);
   const identities = await ownerIdentities(input.store, input.organizationId, input.owner);
   const streams = decodeCursor(input.cursor, identities.length);

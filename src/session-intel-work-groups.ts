@@ -1,3 +1,4 @@
+import { configForOrganization } from "./sessions/gated-organizations.js";
 import { z } from "zod";
 import type { SelfhostConfig } from "./config.js";
 import { ReadCursorExpiredError, UpstreamError } from "./relayhistory.js";
@@ -132,6 +133,7 @@ export async function readWorkGroups(
   version: WorkGroupsVersion,
   options: { teamScoped?: () => Promise<boolean> } = {},
 ): Promise<WorkGroupsOutcome> {
+  config = configForOrganization(config, identity.organizationId);
   const direct = config.directReaderWorkGroups && !config.relaygatePublicUrl &&
     config.sessionReadMcpReads && config.sessionReadApi?.mintReaderKind === false;
   if ((!direct && !sessionAccessConfigured(config)) || !config.sessionReadApi?.url || !config.relayhistoryUrl) {

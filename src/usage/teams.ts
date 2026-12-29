@@ -1,3 +1,4 @@
+import { configForOrganization } from "../sessions/gated-organizations.js";
 import type { Database } from "../database.js";
 import type { SelfhostConfig } from "../config.js";
 import type { ControlPlaneStore } from "../store.js";
@@ -284,6 +285,7 @@ export async function teamsReport(input: {
   days: number;
   now: Date;
 }) {
+  input = { ...input, config: configForOrganization(input.config, input.organizationId) };
   const range = rangeOf(input.days, input.now);
   const teamAsOf = range.lastTsBefore;
   const database = input.store.database;
