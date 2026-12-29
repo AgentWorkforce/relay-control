@@ -25,7 +25,11 @@ Count reminders that arrive while the first turn is still composing its reply se
 ## Recovering missed automatic replies after expiry
 
 For these same opted-in staging observers, the reconciler checks retained
-reply watches on its first pass of each cycle. Any eligible direct question
+reply watches after the main ledger sweep commits. A separate transaction
+rechecks the grant and subscription with a 500 ms lock timeout and a
+two-second cancellation signal. Diagnostic failure leaves the committed
+ledger wake intact and allows GitHub polling to continue.
+Any eligible direct question
 can qualify, including free-form handoff questions. It needs no command,
 successful reminder, triage tool call or prior log warning. After all claims
 for the event expire, the reconciler journals one observation per overdue

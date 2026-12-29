@@ -115,3 +115,38 @@ test("the oldest 40 watches take one alert and the remaining watch waits a full 
   assert.equal(all.length,2);
   assert.equal(new Set(all.flatMap(a=>a.items.map(i=>i.receipt))).size,41);
 });
+
+test("blocked reply diagnostics cannot roll back a due ledger wake or suppress the GitHub poll",
+  {skip:!process.env.TEST_DATABASE_URL},async t=>{
+    const f=await setup(t);
+    const {event}=await f.read("pending follow-up");
+    await f.tool("triage_shepherd_event",{eventId:event.eventId},"pool");
+    f.advance(3_700_000);
+    const warnings:unknown[]=[];
+    t.mock.method(console,"warn",(message:unknown)=>warnings.push(message));
+    let polled=false;
+    const runner=new ShepherdReconciler(f.database,[f.b],{
+      token:async()=>"test-installation-token",
+      fetchImpl:async url=>{
+        polled=true;
+        if(String(url)!=="https://api.github.com/graphql")
+          return Response.json({id:Number(f.b.repoId),node_id:"node",full_name:f.b.repo});
+        return Response.json({data:{node:{id:"node",nameWithOwner:f.b.repo,newest:{nodes:[]},
+          changes:{nodes:[],pageInfo:{hasNextPage:false,endCursor:null}}}}});
+      },
+    });
+    await f.database.transaction(async blocker=>{
+      await blocker.query("LOCK TABLE shepherd_reply_watch IN ACCESS EXCLUSIVE MODE");
+      const results=await runner.runOnce(f.clock());
+      assert.ok(warnings.includes("[shepherd-wake] reply_gap_alert_unavailable"));
+      assert.deepEqual(results,[{health:"ok",queued:1}]);
+      assert.ok(polled);
+      const wakes=await blocker.query("SELECT 1 FROM shepherd_history WHERE action='wake'");
+      assert.equal(wakes.rows.length,1);
+      const tasks=await blocker.query("SELECT 1 FROM shepherd_tasks WHERE next_wake_at>$1",[f.clock()]);
+      assert.equal(tasks.rows.length,1);
+    },AbortSignal.timeout(8_000));
+    assert.deepEqual(await f.alerts(),[]);
+    await f.sweep();
+    assert.equal((await f.alerts()).length,1);
+  });
