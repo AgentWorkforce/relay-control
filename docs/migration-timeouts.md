@@ -41,11 +41,29 @@ transaction timeout terminates its session. A lost reply around `COMMIT` can
 still leave completion ambiguous; a failed Job alone does not establish rollback.
 Stop and reconcile rather than delete/recreate the Job or retry automatically.
 
-The staging 167-to-170 upgrade expects exactly `0172`, `0177` and `0178` pending,
+The 0.5.92 baseline has 167 files. The 171-file upgrade expects exactly
+`0172`, `0177`, `0178` and `0179` pending,
 with all 167 baseline checksums unchanged. Refresh this expectation, the target
 preflight, backup/capacity receipts, replacement Job identity, trusted plan and
 exact approval whenever source or deployment inputs change. Live use still
 requires the executing operator's authorized reconciliation path.
+
+## API startup
+
+Before binding either listener or starting background work, Control checks
+runtime readiness. The probe checks the public tables, columns, effective
+runtime privileges and cleanup index required by this upgrade. It does not
+read migration history or attest checksums. A missing object, unavailable
+database, or failed tenancy check causes startup to exit with an error.
+A new replica that starts before the migration transaction commits may
+therefore restart. Keep old replicas serving while the approved Job runs.
+The process supervisor may restart the API. Never retry the migration Job
+based on API readiness.
+
+After startup, `/readyz` repeats the check. Removing schema or grants while
+workers are running is unsupported. Fence the workers before rollback.
+The runtime probe cannot determine whether an operator received a successful
+Job result. Keep the independent ledger and Job verification gate.
 
 ## Disposable test database
 

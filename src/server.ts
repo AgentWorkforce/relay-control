@@ -100,6 +100,16 @@ const store = new ControlPlaneStore(database, config.encryptionKeyring, undefine
   relaycastProvisioner: provisioner,
   newWorkspace,
 });
+// A Deployment and its migration Job can start concurrently. Fail before
+// constructing any modules with timers, binding either listener or delivering
+// effects. The process supervisor can restart this replica after commit.
+if (sessionSharesEnabled()) store.enableSharePersonalOrigin();
+const startupReadiness = await store.readiness();
+if (!startupReadiness.ready) {
+  await database.close();
+  throw new Error(`Control startup refused (${startupReadiness.reason}): ${startupReadiness.message}`);
+}
+
 const identityStore = new IdentityStore(database, config.encryptionKeyring, {
   inviteTtlMs: identityConfig.inviteTtlMs,
   autoJoinDomains: identityConfig.autoJoinDomains,
