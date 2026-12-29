@@ -18,6 +18,8 @@ const REQUEST_TIMEOUT = 15_000;
 // The server permits bounded cross-session History search up to 30s. Leave
 // response-delivery headroom without extending transcript or context writes.
 const SEARCH_REQUEST_TIMEOUT = 35_000;
+// Transcript + bounded catalog/probe batches can outlive an ordinary page read.
+const LINEAGE_REQUEST_TIMEOUT = 45_000;
 function defaultSearchDates() {
   const now = Date.now();
   return { from: new Date(now - 90 * 86_400_000).toISOString().slice(0, 10), to: new Date(now).toISOString().slice(0, 10) };
@@ -33,7 +35,9 @@ async function tool(
 ): Promise<unknown> {
   const result = await bridge.callServerTool(
     { name, arguments: args },
-    name === "search_shared_sessions"
+    (name === "get_shared_session" || name === "get_shared_session_context") && args.include_lineage === true
+      ? LINEAGE_REQUEST_TIMEOUT
+      : name === "search_shared_sessions"
       ? SEARCH_REQUEST_TIMEOUT
       : REQUEST_TIMEOUT,
   );
@@ -198,6 +202,7 @@ function Relay() {
     try {
       const result = parseSession(
         await tool("get_shared_session", {
+          include_lineage: !more,
           workspace_id: workspace,
           session_id: event.session_id,
           source: event.source,
@@ -212,7 +217,7 @@ function Relay() {
       if (id !== detailRequest.current) return;
       setPage(
         more && page
-          ? { ...result, events: [...page.events, ...result.events] }
+          ? { ...result, lineage: page.lineage, events: [...page.events, ...result.events] }
           : result,
       );
       setAttachStatus("");

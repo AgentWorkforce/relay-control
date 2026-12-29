@@ -307,14 +307,16 @@ test("a failed handoff cannot fall back to another reader", async (t) => {
   assert.equal(seen.reads.length,0);assert.equal(seen.history.length,0);
 });
 
-test("routes outside the read contract stay on History", async (t) => {
+test("catalog joins the selected reader while routes outside the read contract stay on History", async (t) => {
   const seen = fake(t);
   const cfg = config();
   t.after(() => forgetSessionReadTokens(cfg));
 
   const body = await historyReader(cfg, principal("user-a"), workspace("ws-a", "org-a"), "sh_at_user_a")("/v1/sessions/s-1/catalog");
-  assert.deepEqual(body, { from: "history" });
-  assert.equal(seen.issues.length, 0);
+  assert.deepEqual(body, { from: "read-api" });
+  assert.equal(seen.issues.length, 1);
+  assert.deepEqual(await historyReader(cfg, principal("user-a"), workspace("ws-a", "org-a"), "sh_at_user_a")("/v1/sessions/s-1/graph"), {from: "history"});
+  assert.equal(seen.issues.length, 1);
 });
 
 test("searchable MCP sessions use one reader for directory, exact-session and timing reads", async t => {
@@ -326,6 +328,7 @@ test("searchable MCP sessions use one reader for directory, exact-session and ti
     "/v1/events?q=searchable",
     "/v1/sessions?includeShortSummary=recorded",
     "/v1/sessions/s-1/events?source=codex",
+    "/v1/sessions/s-1/catalog?source=codex",
     "/v1/sessions/s-1/timing?source=codex",
   ]) await read(path);
 
@@ -333,8 +336,24 @@ test("searchable MCP sessions use one reader for directory, exact-session and ti
     "/v1/events",
     "/v1/sessions",
     "/v1/sessions/s-1/events",
+    "/v1/sessions/s-1/catalog",
     "/v1/sessions/s-1/timing",
   ]);
+  assert.equal(seen.history.length, 0);
+});
+
+test("an unsupported selected catalog never falls back to History", async t => {
+  const seen = fake(t, {readStatus: () => 501});
+  const cfg = config(); t.after(() => forgetSessionReadTokens(cfg));
+  await assert.rejects(historyReader(cfg, principal("user-a"), workspace("ws-a", "org-a"), "sh_at_user_a")("/v1/sessions/s-1/catalog"));
+  assert.equal(seen.reads.length, 1);
+  assert.equal(seen.history.length, 0);
+});
+
+test("MCP admission supplies the streaming response cap to the selected catalog reader", async t => {
+  const seen = fake(t, {readBody: {ignored: "x".repeat(2 * 1024 * 1024)}});
+  const cfg = config(); t.after(() => forgetSessionReadTokens(cfg));
+  await assert.rejects(historyReader(cfg, principal("user-a"), workspace("ws-a", "org-a"), "sh_at_user_a")("/v1/sessions/s-1/catalog"), /temporarily unavailable/);
   assert.equal(seen.history.length, 0);
 });
 
@@ -377,11 +396,13 @@ test("reader cursors retain their exact bytes and never switch to History",async
   const cursor="b96l1:opaque+/_=-",seen=fake(t),cfg=config();
   await historyReader(cfg,principal("user-a"),workspace("ws-a","org-a"),"sh_at_user_a")(`/v1/sessions?cursor=${encodeURIComponent(cursor)}`);
   assert.equal(seen.reads[0]!.url.searchParams.get("cursor"),cursor);
+  await historyReader(cfg,principal("user-a"),workspace("ws-a","org-a"),"sh_at_user_a")(`/v1/sessions/s-1/catalog?cursor=${encodeURIComponent(cursor)}`);
+  assert.equal(seen.reads[1]!.url.searchParams.get("cursor"),cursor);
   const before=seen.issues.length;
   await assert.rejects(historyReader(config(),principal("user-a"),workspace("ws-a","org-a"),"sh_at_user_a")("/v1/sessions?cursor=legacy-cursor"),/cursor has expired/);
   assert.equal(seen.issues.length,before);assert.equal(seen.history.length,0);
   // History is the read API too, so its cursors stay valid when a read is not selected.
-  for(const [other,path] of [[config(false),"/v1/sessions?cursor=b96l1:old"],[config(),"/v1/sessions/s-1/catalog?cursor=b96l1:old"]] as const) {
+  for(const [other,path] of [[config(false),"/v1/sessions?cursor=b96l1:old"],[config(),"/v1/sessions/s-1/graph?cursor=b96l1:old"]] as const) {
     assert.deepEqual(await historyReader(other,principal("user-a"),workspace("ws-a","org-a"),"sh_at_user_a")(path),{from:"history"});
   }
   assert.deepEqual(seen.history.map(row=>row.url.searchParams.get("cursor")),["b96l1:old","b96l1:old"]);

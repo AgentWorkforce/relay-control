@@ -1,36 +1,46 @@
 {
   "repository": "AgentWorkforce/cloud",
-  "source_sha": "f344172fd4d86084a97160664c9d1d377e5529dd",
+  "source_sha": "800faa365a5c4b8afb4872e49633bcab4e9d1df3",
   "upstream_sha256": {
     "mcp-apps/.gitignore": "ed19d3c9c8a5e34d0179e0b1a9c2907d2e657738733e4a432a8cf81c76ce56f1",
-    "mcp-apps/generated/shared-sessions-resource.ts": "9d15504679d4a9916473f2cd37b8afd31b49fff831a18796a057ee2aee25e83a",
+    "mcp-apps/generated/shared-sessions-resource.ts": "d1fee3ffabf99f51bdcd7b81bb76f46f938ec8a0c1016a56e27b7341147f381e",
     "mcp-apps/scripts/build.mjs": "f5a0c181c3e610c7f8a2e6117bb911370efcb3b451abac1543778a122f38e0f8",
     "mcp-apps/src/bridge.ts": "afe4a7a9ed7d90ecfd1797555f94423037ec25a27ead81c7b2743e482977559d",
-    "mcp-apps/src/contracts.ts": "853944e3ce50266d228ff31bcd825d2fe003ff5a848b477aa6d7d0c3c132c711",
-    "mcp-apps/src/history.tsx": "7ef9c0a0c2f7c87d9be0d6049cc81f496c7923d2e094b7a15b8d9a673ba36e55",
-    "mcp-apps/src/main.tsx": "ae766a7a70a402ff5172b48bdd667227df7d1eb65970e75f8c42ce1d0ffe70a9",
-    "mcp-apps/src/style.css": "c7ad74c6399fe570079ce1250c102bc1f1610f71a6470cec56913fd0a8fc16c4",
-    "mcp-apps/tests/browser.test.ts": "beb3a8964de81f70687c817425635a47cc68f686e7ca794a117b004f4a7a17be",
+    "mcp-apps/src/contracts.ts": "fb0d62946b013e9622be8e02b39c1e7843c0fad5b71ae95047f12c39bce68b7a",
+    "mcp-apps/src/history.tsx": "abfc538b565adc20c1fdbeac62381dbb065641a73fe8b6713ed2a88c4ea2b2eb",
+    "mcp-apps/src/main.tsx": "38df2007954999de8dc3ec381f24ae5cf34c43b99659607d122ad8f7ed0c74bf",
+    "mcp-apps/src/style.css": "7b0bd9663073b92050dadd1afcfe7c8539e5d851ddd4dcfe31b2cb0aca5937aa",
+    "mcp-apps/tests/browser.test.ts": "8583f351b174fbaaadd63d510b7fc8503c5da7b91d40ac1ff2015ebea5994164",
     "mcp-apps/tests/context.test.ts": "792647b12006d2c091965fed63e82d3f27f65345f9a2dbcf9c0e34ef165b0aa6",
-    "mcp-apps/tests/fixture-host.ts": "a7ca2c0dee852c55134f8dd56fa83bea8a662aaef686196ac46f1b688f464732",
-    "mcp-apps/tests/history.test.ts": "4d86b310f944afe858e7e0b885d57d4ddc7eb3a1624e18eefa85fc4a3905efe4",
+    "mcp-apps/tests/fixture-host.ts": "31821513a7ae90908bbee0f4f9e75bebd7db6e231b3bb08ceec5811c22f24c5f",
+    "mcp-apps/tests/history.test.ts": "341def9af40d7a243b2cb7dfe7131c4be2f1a0e571cd14dfbbb6d32a8b44a8d1",
     "mcp-apps/tests/packaging.test.ts": "1a879fe3b04049e55e9e288b13176de37eea99671823918717da670d13b3af3e",
     "mcp-apps/tsconfig.json": "e76720eeebbf721deb0fd60e23a9081f773ad28c3ca0ef0a21244315b8ed5120",
     "src/mcp/inbox-app-html.ts": "9678d315969abf84d442dc66703124b97aff68ebf98830abcadac84e4bacbf9b",
-    "src/mcp/inbox-app.ts": "59a4df793fbf4338684eeaf0564aecae25b07162eddc65dc369fbc644f637a97"
+    "src/mcp/inbox-app.ts": "59a4df793fbf4338684eeaf0564aecae25b07162eddc65dc369fbc644f637a97",
+    "src/mcp/session-lineage.ts": "545d8ed74d41bf568002bc501805b5d8f6e7912444d47a3c74ae04f93fbf4dd4",
+    "src/mcp/session-lineage-contracts.ts": "fb0d62946b013e9622be8e02b39c1e7843c0fad5b71ae95047f12c39bce68b7a"
   },
   "local_adaptations": [
     "Build output is src/mcp/generated; script names and test imports use relay-control paths.",
     "Inbox imports use Node ESM and self-host settings helpers; identity assertion supports async authoritative checks.",
-    "No Cloud widget domain is asserted by the self-host server."
+    "No Cloud widget domain is asserted by the self-host server.",
+    "Server lineage imports Node ESM; server graph/replay contracts vendor the pure prefix before SessionEvent so production rootDir remains src. UI and server decoder semantics match. Tests import the self-host generated module."
   ],
   "vendored_sha256": {
     "mcp-apps/src/bridge.ts": "afe4a7a9ed7d90ecfd1797555f94423037ec25a27ead81c7b2743e482977559d",
-    "mcp-apps/src/contracts.ts": "853944e3ce50266d228ff31bcd825d2fe003ff5a848b477aa6d7d0c3c132c711",
-    "mcp-apps/src/history.tsx": "7ef9c0a0c2f7c87d9be0d6049cc81f496c7923d2e094b7a15b8d9a673ba36e55",
-    "mcp-apps/src/main.tsx": "ae766a7a70a402ff5172b48bdd667227df7d1eb65970e75f8c42ce1d0ffe70a9",
-    "mcp-apps/src/style.css": "c7ad74c6399fe570079ce1250c102bc1f1610f71a6470cec56913fd0a8fc16c4",
-    "src/mcp/inbox-app-html.ts": "9678d315969abf84d442dc66703124b97aff68ebf98830abcadac84e4bacbf9b"
+    "mcp-apps/src/contracts.ts": "fb0d62946b013e9622be8e02b39c1e7843c0fad5b71ae95047f12c39bce68b7a",
+    "mcp-apps/src/history.tsx": "abfc538b565adc20c1fdbeac62381dbb065641a73fe8b6713ed2a88c4ea2b2eb",
+    "mcp-apps/src/main.tsx": "38df2007954999de8dc3ec381f24ae5cf34c43b99659607d122ad8f7ed0c74bf",
+    "mcp-apps/src/style.css": "7b0bd9663073b92050dadd1afcfe7c8539e5d851ddd4dcfe31b2cb0aca5937aa",
+    "src/mcp/inbox-app-html.ts": "9678d315969abf84d442dc66703124b97aff68ebf98830abcadac84e4bacbf9b",
+    "mcp-apps/tests/browser.test.ts": "01f5ee60be78bef62230f9d4ff7100febc2e44b0f265f43609d4abf84eca2f75",
+    "mcp-apps/tests/context.test.ts": "792647b12006d2c091965fed63e82d3f27f65345f9a2dbcf9c0e34ef165b0aa6",
+    "mcp-apps/tests/fixture-host.ts": "31821513a7ae90908bbee0f4f9e75bebd7db6e231b3bb08ceec5811c22f24c5f",
+    "mcp-apps/tests/history.test.ts": "341def9af40d7a243b2cb7dfe7131c4be2f1a0e571cd14dfbbb6d32a8b44a8d1",
+    "mcp-apps/tests/packaging.test.ts": "1cbcd1124b72882e2784ecd8db737348a24cc1673b29d46a1d7ba450bf524db7",
+    "src/mcp/session-lineage.ts": "304c2170b0498e4145961bbe60e9cf84c26a8f70975d4259208f79e7e68bb85a",
+    "src/mcp/session-lineage-contracts.ts": "871991e4b4c6d63e8b42511a0b3cc4808ad5a29953f5989b320ddb1d17145e83"
   },
-  "html_sha256": "5bcee31bc74188d950adafdcef4ed2452d393b9138f37a65ac08abf6b2eba686"
+  "html_sha256": "74444d0b4b276ea4b9a47492d373daf960d9de398fd4b321a9804d3a5351fc4d"
 }

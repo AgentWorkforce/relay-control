@@ -1,8 +1,8 @@
 # Self-hosted MCP Apps
 
 The shared-sessions MCP facade serves the same inline history app as
-[Cloud #7451](https://github.com/AgentWorkforce/cloud/pull/7451), pinned to
-`f344172fd4d86084a97160664c9d1d377e5529dd`.
+[Cloud #7459](https://github.com/AgentWorkforce/cloud/pull/7459), pinned to
+`800faa365a5c4b8afb4872e49633bcab4e9d1df3`.
 
 `open_shared_sessions` advertises `ui://agent-relay/shared-sessions-v3.html`.
 `resources/list` also lists `ui://agent-relay/shared-sessions-v2.html` as a
@@ -16,9 +16,7 @@ fallback tools.
 The timeline sorts loaded transcript events, filters by kind, and identifies
 the selected excerpt. Filtering changes only local rendering. Explicit context
 attachment remains bounded and cited. Transcript content and titles are
-untrusted text. The SDLC tab shows only the verified session and explicitly
-reports **Relationship coverage unavailable**. This does not establish that a
-session has no parent or children. Source-scoped identity and relationship
+untrusted text. The SDLC tab renders the authorized catalog lineage, including ancestors and descendants with delegated, continuation, fork, resume, materialized_local and unknown relationships. It labels complete, partial and unavailable coverage. A complete empty graph means no relationships were recorded in the verified catalog; unavailable does not establish that a session has no parent or children. Source-scoped identity and relationship
 vocabulary match the dashboard contract; no edges are inferred from text,
 titles, timestamps, or repository names.
 
@@ -74,10 +72,14 @@ no repository lint command; use the TypeScript checks and `git diff --check`.
 Fixture-host tests verify protocol and rendering behavior, not a live T3 Code
 or ChatGPT integration.
 
-## Paired graph follow-up
+## Authorized SDLC lineage
 
-If the Cloud SDLC backend adds catalog relationships or correlated replay tool
-IDs, port its bounded, exact-session attested contracts and response validation
-to relay-control before drawing graph edges. Update the UI pin and generated
-artifact, and test scope refusal and incomplete coverage on both backends.
-Unsupported backends must continue to report unavailable relationship coverage.
+`get_shared_session` and `get_shared_session_context` accept optional `include_lineage` (default false). It adds `{coverage, nodes, relationships}`. Nodes carry `{source, session_id}`. Relationships carry `{relationship_id, source, parent_session_id, child_session_id, relationship, spawned_at, evidence_kind, evidence_ref, tool_use_id}`. Transcript events always carry nullable `tool_use_id`.
+
+The App requests the graph only during initial inspection, retaining it while more transcript pages load. Each endpoint needs an exact source/session transcript probe and a workspace/source/session-matching catalog, through the caller's authenticated reader. Both endpoints must pass before an edge or its evidence is released. Denial, missing/foreign attestation, privacy fences and unsupported backends fail closed. Unknown source and unavailable root return explicit unavailable coverage with empty arrays. The selected per-person reader now selects `/catalog` on the same backend; it never falls back to another backend after selection. OAuth scope, wake-session and workspace admission remain enforced.
+
+Traversal is capped at 20 sessions, 100 edges, concurrency four, and eight seconds of scheduling, with eight-second content-read timeouts and a 2 MiB streaming response cap before JSON parsing. Oversized streams are cancelled on both MCP reader paths; ignored JSON fields count toward the cap. Token issuance keeps its existing timeout; this is not an eight-second overall tool deadline. Initial root authorization is deliberately repeated by the recent replay probe. Logs report aggregate reasons/duration without IDs; identity mismatches use warning level. Coverage discloses one bit of incompleteness when an authorized catalog names an unreadable endpoint: the graph becomes partial. Hidden IDs, edge evidence and counts are never returned to the caller.
+
+Replay metadata is optional enrichment. Native camel/snake/call aliases must identify one ID; supported nested/wrapped metadata must also be unique. Malformed optional alias values do not invalidate transcript pages. Conflicting, unresolved or depth-overflow metadata returns null, never the first match. Catalog evidence can correlate only to the exact parent event in the latest 50 events (`maxContent=100`); an unrecorded/out-of-window ID stays null. No inference from titles, timings or tool names. The legacy Cloud dashboard first-match decoder differs intentionally; MCP uses the stricter unique rule.
+
+This is the paired runtime change for Cloud #7459. Neither PR establishes a live ChatGPT/T3 Code rendering or production deployment.

@@ -413,7 +413,7 @@ test("initialize advertises the self-host server and its tools on both paths", a
     assert.equal((entrypoint._meta?.ui as { resourceUri: string }).resourceUri, v3);
     assert.equal(entrypoint._meta?.["openai/outputTemplate"], v3);
     assert.deepEqual(entrypoint._meta?.["openai/ui"], { entrypoints: [{ type: "global" }, { type: "thread" }] });
-    assert.match(entrypoint.description!, /Session relationships are not yet available/);
+    assert.match(entrypoint.description!, /authorized catalog SDLC lineage tree/);
 
     assert.deepEqual(tools.map((tool) => tool.name).sort(), [
       "ask_customer_support",

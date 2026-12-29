@@ -106,6 +106,7 @@ bridge.oncalltool = async (params) => {
     };
   }
   if (params.name === "get_shared_session") {
+    if (new URLSearchParams(location.search).has("slow-lineage")) await new Promise(resolve => setTimeout(resolve, 15_250));
     if (args.cursor && state.failTranscriptMore)
       return {
         isError: true,
@@ -179,6 +180,15 @@ bridge.oncalltool = async (params) => {
             ? null
             : "transcript-next",
         correlation_id: "fixture-transcript",
+        ...(args.include_lineage && new URLSearchParams(location.search).has("lineage") ? {lineage: {
+          coverage: new URLSearchParams(location.search).has("partial") ? "partial" : "complete",
+          nodes: ["parent", "fixture-session", "fork", "resume", "local", "continuation"].map(session_id => ({source: "codex", session_id})),
+          relationships: [
+            ["parent", "fixture-session", "delegated"], ["fixture-session", "fork", "fork"],
+            ["fork", "resume", "resume"], ["resume", "local", "materialized_local"], ["local", "continuation", "continuation"],
+          ].map(([parent_session_id, child_session_id, relationship]) => ({source: "codex", relationship_id: parent_session_id + child_session_id, parent_session_id, child_session_id, relationship,
+            spawned_at: null, evidence_kind: "tool_result", evidence_ref: '<img src=x onerror="window.injected=true">', tool_use_id: "recorded-call-1"})),
+        }} : {}),
       },
     };
   }

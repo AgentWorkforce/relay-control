@@ -1,3 +1,4 @@
+import {readResponseJson} from "../sessions/read-json.js";
 import { normalizeReadIncomplete, READ_INCOMPLETE_HEADER } from "../sessions/read-incomplete.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -19,7 +20,7 @@ type ReaderConfig = Pick<SelfhostConfig,"publicBaseUrl"|"sessionReadMcpReads"|"s
 };
 
 /** Per-user reader client. Only Control sees the reader's internal issuer secret. */
-const READ_ROUTES = /^\/v1\/(?:events|sessions(?:\/activity|\/[^/]+\/(?:turns|metadata|events|summary|timing))?|relayfacts(?:\/[^/]+)?)$/;
+const READ_ROUTES = /^\/v1\/(?:events|sessions(?:\/activity|\/[^/]+\/(?:turns|metadata|events|summary|timing|catalog))?|relayfacts(?:\/[^/]+)?)$/;
 /** The point summary route alone; the optional one-workspace override selects nothing else. */
 const POINT_SUMMARY_ROUTE = /^\/v1\/sessions\/[^/]+\/summary$/;
 const READ_API_CURSOR = /^b96[a-z][0-9]+:/;
@@ -133,7 +134,7 @@ function pointSummaryOverride(config:ReaderConfig,identity:HistoryIdentity,path:
   return Boolean(selectedWorkspace) && identity.workspaceId===selectedWorkspace && POINT_SUMMARY_ROUTE.test(path);
 }
 
-export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIdentity,path:string,params:URLSearchParams,marker:string):Promise<HistoryRead|null> {
+export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIdentity,path:string,params:URLSearchParams,marker:string,options:{timeoutMs?:number;maxBytes?:number}={}):Promise<HistoryRead|null> {
   const cursor=params.get("cursor");
   const selected=Boolean(config.sessionReadApi && (
     (config.sessionReadMcpReads && READ_ROUTES.test(path)) || pointSummaryOverride(config,identity,path)));
@@ -148,10 +149,15 @@ export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIde
     const url=new URL(`${path}?${query}`,held.baseUrl);
     if(url.origin!==new URL(held.baseUrl).origin) throw new UpstreamError("read");
     let response:Response;
+    const signal=AbortSignal.timeout(Math.min(options.timeoutMs??15_000,15_000));
     try {
-      response=await globalThis.fetch(url,{method:"GET",redirect:"error",signal:AbortSignal.timeout(15_000),
+      response=await globalThis.fetch(url,{method:"GET",redirect:"error",signal,
         headers:{accept:"application/json",authorization:`Bearer ${held.accessToken}`}});
     } catch { throw new UpstreamError("read"); }
+    if(response.headers.has("x-sessions-read-fenced")) {
+      await response.body?.cancel().catch(()=>{});
+      throw new UpstreamError("read",response.status,"Session read fenced");
+    }
     if(response.status===401 && attempt===0) {
       await response.body?.cancel().catch(()=>{});
       rejectedAccess=held.accessToken; // Refresh through Control once, never remint.
@@ -160,19 +166,22 @@ export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIde
     // Selection is final: every 501 stays unsupported on this backend,
     // whatever its reason or whether this is the first page. The reason is
     // reported (relayfacts tells a disabled flag from other refusals).
-    if(response.status===501) return {status:"unsupported",reason:await unsupportedReason(response)};
+    if(response.status===501) return {status:"unsupported",reason:await unsupportedReason(response,signal,false,options.maxBytes)};
     if(!response.ok) {
       if(response.status===410 && cursor) {
         await response.body?.cancel().catch(()=>{});
         throw new ReadCursorExpiredError();
       }
-      throw await upstreamReadFailure(response);
+      throw await upstreamReadFailure(response,signal,options.maxBytes);
     }
     if(response.headers.get(WORKSPACE_ATTESTATION_HEADER)!==identity.workspaceId) {
       await response.body?.cancel().catch(()=>{});
       throw new UpstreamError("read",response.status,"RelayHistory did not attest the workspace");
     }
-    const body:unknown=await response.json().catch(()=>null);
+    const body:unknown=await readResponseJson(response,options.maxBytes,signal).catch((error:unknown)=>{
+      if(error instanceof UpstreamError) throw error;
+      return null;
+    });
     if(!isRecord(body)) throw new UpstreamError("read",response.status);
     return {status:"ok",body:normalizeReadIncomplete(body,response.headers.get(READ_INCOMPLETE_HEADER))};
   }
