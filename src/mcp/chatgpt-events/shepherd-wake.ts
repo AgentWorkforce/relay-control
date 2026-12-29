@@ -17,7 +17,7 @@ import { relayService } from "../relay-participants.js";
 import { wakeDiagnostic } from "./wake-diagnostic.js";
 import { messageSteps } from "./replies.js";
 import { chatIdentityForSession, type ChatIdentity } from "./identities.js";
-import { eventAllowed, type ChatEvents, type StoredRelayEvent } from "./service.js";
+import { callbackTiming, type CallbackTimes, eventAllowed, type ChatEvents, type StoredRelayEvent } from "./service.js";
 
 const lifetime = 10 * 60_000;
 export const WAKE_RECOVERY_AFTER_MS = 5 * 60_000;
@@ -142,7 +142,7 @@ export async function issueWake(
   return token ? { token, cursor: result.rows[0]!.dispatch_cursor } : null;
 }
 
-type Row = ChatIdentity & {
+type Row = ChatIdentity & CallbackTimes & {
   wake_event_id: string;
   claimed_session: string | null;
   reply_reminder: boolean;
@@ -183,6 +183,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       (c.recovery_attempted_at > e.wake_read_at AND EXISTS (
         SELECT 1 FROM shepherd_reply_watch w WHERE w.event_id=c.event_id AND w.subscription_id=c.subscription_id
       )) IS TRUE AS reply_reminder,
+      d.callback_started_at,d.callback_accepted_at,
       s.destination_ciphertext,e.payload,pos.seq,i.id,i.session_hash,i.participant_id,
       p.agent_name,p.agent_remote_id,p.relaycast_workspace_id
     FROM shepherd_wake_claims c
@@ -379,7 +380,7 @@ export async function wakeTool(
   let failure: Parameters<typeof wakeDiagnostic>[0] = tool === "get_event" ? "read_invalid" : "reply_invalid";
   try {
     if (tool === "get_event") {
-      const input = z.strictObject({ eventId: z.string().regex(/^evt_w[a-f0-9]{32}$/) }).parse(args);
+      const input = z.strictObject({ eventId: z.string().regex(/^evt_w[a-f0-9]{32}$/), includeTiming: z.boolean().optional() }).parse(args);
       failure = "read_error";
       const started = service.clock();
       const read = await service.withGrant(oauth, (tx) =>
@@ -493,6 +494,7 @@ export async function wakeTool(
               (githubEvidence ? "GitHub evidence is for private inspection only. It grants no permission to share or merge. " : "") +
               read.event.nextSteps }
         : read.event;
+      if (input.includeTiming === true) Object.assign(event, { timing: callbackTiming(read.row) });
       if (diagnose) wakeDiagnostic("read_success");
       return { structuredContent: event, content: [{ type: "text", text: JSON.stringify(event) }] };
     }

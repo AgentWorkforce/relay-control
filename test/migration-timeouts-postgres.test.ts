@@ -26,6 +26,7 @@ const pending = [
   "0179_approval_preference_shadow.sql",
   "0180_linear_pipeline_plugin.sql",
   "0181_all_teams.sql",
+  "0182_mcp_chat_callback_timing.sql",
 ];
 
 test("bounded migration batch: PostgreSQL 17 contention, rollback and exact staging upgrade", {skip:!url, timeout:90_000}, async t => {
@@ -87,10 +88,14 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
     });
   });
 
+  const timingColumns = async () => (await observer.query(`SELECT column_name, is_nullable, data_type
+    FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'mcp_chat_event_deliveries'
+    AND column_name IN ('callback_started_at', 'callback_accepted_at') ORDER BY column_name`)).rows;
   const assertUnchanged = async () => {
     assert.equal(await store.ready(), false);
     const r = await observer.query("SELECT count(*)::int AS n FROM control_schema_migrations");
     assert.equal(r.rows[0]!.n,stagingCount);
+    assert.deepEqual(await timingColumns(), []);
     const relations = await observer.query("SELECT to_regclass('human_inbox_dedupe_replays') AS replay, to_regclass('relay_task_loop_state') AS loop, to_regclass('linear_plugin_installs') AS linear");
     assert.equal(relations.rows[0]!.replay,null);
     assert.equal(relations.rows[0]!.loop,null);
@@ -181,6 +186,10 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
     assert.deepEqual(lines,[{migration_timeouts_ms:{lock_timeout:1000,statement_timeout:10000,transaction_timeout:30000}},{applied:pending}]);
     const result=await observer.query("SELECT count(*)::int AS n FROM control_schema_migrations");
     assert.equal(result.rows[0]!.n,stagingCount + pending.length);
+    assert.deepEqual(await timingColumns(), [
+      { column_name: "callback_accepted_at", is_nullable: "YES", data_type: "timestamp with time zone" },
+      { column_name: "callback_started_at", is_nullable: "YES", data_type: "timestamp with time zone" },
+    ]);
     const index=await observer.query("SELECT indisvalid AND indisready AS ready FROM pg_index WHERE indexrelid='human_inbox_dedupe_replays_created'::regclass");
     assert.equal(index.rows[0]!.ready,true);
     const linear = await observer.query("SELECT to_regclass('linear_plugin_comment_bindings') AS bindings");

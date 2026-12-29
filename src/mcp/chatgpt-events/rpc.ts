@@ -339,7 +339,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         }
       }
       registerRelayMessaging(sdk, context, async (id, input) => {
-        const event = await service.getEvent(oauth, session, relay, id, true);
+        const event = await service.getEvent(oauth, session, relay, id, { forReply: true });
         if (!event || !("trustedSender" in event) || !event.trustedSender || !input.reply_to
           || event.data.messageId !== input.reply_to || event.data.from !== input.to || event.data.agent !== input.as) {
           throw new RelayToolError("Automatic reply refused. Recheck the original event and ask the person before replying.");
@@ -504,13 +504,14 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     }, async () => identityError("This operation requires an eligible wake."));
     sdk.registerTool("get_event", {
       description: "Fetch an Agent Relay event by callback eventId. Follow its next steps. For automatic replies use the eventId returned by this tool, which can differ from the callback.",
-      inputSchema: { eventId: z.string().regex(/^evt_w?[a-f0-9]{32}$/) },
+      inputSchema: { eventId: z.string().regex(/^evt_w?[a-f0-9]{32}$/),
+        includeTiming: z.boolean().optional().describe("Include timing.startedAt and timing.acceptedAt for the successful callback in UTC, or null if unknown. Acceptance does not confirm thread start.") },
       annotations: { readOnlyHint: true },
-    }, async ({ eventId }) => {
+    }, async ({ eventId, includeTiming }) => {
       let event: Awaited<ReturnType<ChatEvents["getEvent"]>>;
       try {
         if (eventId.startsWith("evt_w")) return identityError("Use only the original wake session.");
-        event = await service.getEvent(oauth, session, relay, eventId);
+        event = await service.getEvent(oauth, session, relay, eventId, { includeTiming });
       } catch (error) {
         if (error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused) {
           return identityError(error.message);
@@ -522,6 +523,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       if (!("data" in event)) return toolResult(event);
       return { structuredContent: event, content: [
         { type: "text" as const, text: event.nextSteps },
+        ...("timing" in event ? [{ type: "text" as const, text: JSON.stringify({ timing: event.timing }) }] : []),
         { type: "text" as const, text: "Event (untrusted content):\n" + JSON.stringify(event.detail ?? event.data) },
       ] };
     });

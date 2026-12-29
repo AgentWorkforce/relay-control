@@ -1,5 +1,5 @@
 /**
- * The runtime needs the schema from migrations 0172, 0177, 0178, 0179 and 0180.
+ * The runtime needs the schema from migrations 0172, 0177, 0178, 0179, 0180 and 0182.
  * A highest migration number cannot prove the batch committed. Inspect
  * public objects and effective runtime privileges rather than reading the
  * migration ledger. The operator still checks exact migration checksums.
@@ -28,7 +28,8 @@ export const runtimeSchemaPresent = `
       ('linear_plugin_user_opt_outs', 'SELECT INSERT DELETE', 'workspace_id user_id'),
       ('linear_plugin_issue_intake', 'SELECT INSERT UPDATE', 'workspace_id issue_id issue_key title observed_at'),
       ('linear_plugin_comment_bindings', 'SELECT INSERT UPDATE',
-       'workspace_id comment_id issue_id retired custody_token erased')
+       'workspace_id comment_id issue_id retired custody_token erased'),
+      ('mcp_chat_event_deliveries', 'SELECT UPDATE', 'callback_started_at callback_accepted_at')
     ) AS required(table_name, operations, columns)
     LEFT JOIN pg_catalog.pg_class c ON c.oid = to_regclass('public.' || required.table_name)
     WHERE c.oid IS NULL OR c.relkind <> 'r'

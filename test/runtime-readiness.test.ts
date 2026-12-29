@@ -68,6 +68,8 @@ test("the runtime rechecks rollout schema and effective privileges on every read
     "ALTER TABLE approval_preference_shadow DROP COLUMN explanation",
     "ALTER TABLE approval_preference_cursors DROP COLUMN updated_at",
     `REVOKE INSERT ON human_inbox_dedupe_replays FROM ${role}`,
+    "ALTER TABLE mcp_chat_event_deliveries DROP COLUMN callback_started_at",
+    "ALTER TABLE mcp_chat_event_deliveries DROP COLUMN callback_accepted_at",
     "DROP TABLE linear_plugin_comment_bindings",
     "ALTER TABLE linear_plugin_comment_bindings DROP COLUMN custody_token",
     "ALTER TABLE linear_plugin_installs DROP COLUMN runner_hash",

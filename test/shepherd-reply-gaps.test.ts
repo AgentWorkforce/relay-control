@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHash } from "node:crypto";
 import { ShepherdReconciler } from "../src/shepherd/reconcile.js";
 import { pilot } from "./shepherd-wake-evidence.fixture.js";
 
@@ -30,14 +31,19 @@ test("a general DM with a missed reminder becomes a single observation across co
   const items=alerts[0]!.items;
   assert.equal(items.length,1);
   assert.deepEqual(Object.keys(items[0]!).sort(),["dueAt","receipt"]);
-  assert.match(items[0]!.receipt,/^[0-9a-f]{64}$/);
+  // A four-digit fixture message ID can occur by chance inside the digest.
+  // Check the entire receipt independently before scanning the other fields.
+  const receipt = createHash("sha256").update(dm.canonical).digest("hex");
+  assert.equal(items[0]!.receipt, receipt);
   await f.worker.deliver();
   const alert=await f.get(f.callbacks.at(-1)!.eventId,"pool");
   assert.equal(alert.replyMode,"never");
   assert.equal(alert.replyRoute,undefined);
   assert.deepEqual(alert.detail.missingReplies,items);
+  const detail = JSON.stringify(alert.detail, (key, value) =>
+    key === "receipt" && value === receipt ? undefined : value);
   for(const secret of [dm.alias,dm.canonical,dm.event.data.text,dm.event.data.from,dm.event.data.messageId])
-    assert.ok(!JSON.stringify(alert.detail).includes(secret));
+    assert.ok(!detail.includes(secret));
   await f.deny("pool","send_relay_message",{...dm.event.replyRoute,text:"late"});
   f.advance(3_700_000);
   await f.sweep();

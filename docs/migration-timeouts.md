@@ -41,8 +41,8 @@ transaction timeout terminates its session. A lost reply around `COMMIT` can
 still leave completion ambiguous; a failed Job alone does not establish rollback.
 Stop and reconcile rather than delete/recreate the Job or retry automatically.
 
-The 0.5.92 baseline has 167 files. The 171-file upgrade expects exactly
-`0172`, `0177`, `0178` and `0179` pending,
+The 0.5.92 baseline has 167 files. The 174-file upgrade expects exactly
+`0172`, `0177`, `0178`, `0179`, `0180`, `0181` and `0182` pending,
 with all 167 baseline checksums unchanged. Refresh this expectation, the target
 preflight, backup/capacity receipts, replacement Job identity, trusted plan and
 exact approval whenever source or deployment inputs change. Live use still
