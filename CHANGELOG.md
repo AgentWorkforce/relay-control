@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- GitHub wake instructions now explain how to record a follow-up without sending a reply.
 - Staging wake diagnostics now distinguish triage requests, refusals, errors and successful recording without logging message data.
 - Staging observers now report expired handoff requests without a triage receipt separately from missed replies.
 - The repository shepherd tracks the current target branch tip for open pull requests and rejects mixed review pages when that target changes.
