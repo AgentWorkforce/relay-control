@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { rotatingWakeFixture, eventEnvelope } from "./chatgpt-events.fixture.js";
 import { ShepherdReconciler } from "../src/shepherd/reconcile.js";
+import { reviewGapPage } from "../src/shepherd/review-gaps.js";
 
 async function setup(t:test.TestContext) {
   const f=await rotatingWakeFixture(t,process.env.TEST_DATABASE_URL);
@@ -27,7 +28,11 @@ async function setup(t:test.TestContext) {
   }
   const gaps=async()=> (await f.database.query<{items:{pull:string;kind:string;objectId:string;receipt:string}[]}>(
     "SELECT payload#>'{detail,unreadReviews}' AS items FROM mcp_chat_events WHERE payload->'detail' ? 'unreadReviews'")).rows;
-  return {f,b,sub,post,expire,gaps};
+  const read=(page?:Parameters<typeof reviewGapPage>[3],binding=b)=>f.database.transaction(async tx=>{
+    await tx.query("SET TRANSACTION READ ONLY");
+    return reviewGapPage(tx,binding,f.clock(),page);
+  });
+  return {f,b,sub,post,expire,gaps,read};
 }
 
 test("stalled inline, review and post-merge discussion produce one scoped read-only alert across restart",async t=>{
@@ -117,13 +122,14 @@ test("a full page limits the whole interval without starving later review IDs",a
 });
 
 test("a newer read suppresses an older unread version, including tied receive times",async t=>{
-  const {f,post,expire,gaps}=await setup(t);
+  const {f,post,expire,gaps,read}=await setup(t);
   await post();
   await f.worker.deliver();
   await post();
   await f.worker.deliver();
   await f.get(f.callbacks.at(-1)!.eventId,"pool");
   await expire();
+  assert.deepEqual(await read(),{items:[],nextPage:null});
   assert.equal((await f.reconciler.runOnce(f.clock()))[0]!.queued,0);
   assert.deepEqual(await gaps(),[]);
 });
@@ -161,4 +167,98 @@ test("stalled review excludes "+exclusion+" mismatch",async t=>{
   if(exclusion==="repository") await f.database.query("UPDATE mcp_chat_events SET payload=jsonb_set(payload,'{data,repo}',to_jsonb('other/repo'::text)) WHERE payload->>'name'='github.pull_request'");
   assert.equal((await f.reconciler.runOnce(f.clock()))[0]!.health,"wake_stalled");
   assert.deepEqual(await gaps(),[]);
+});
+
+test("private review pages retain all 55 tied callbacks including earlier summaries without acknowledging them",async t=>{
+  const {f,b,sub,post,expire,gaps,read}=await setup(t);
+  const received=+f.clock();
+  const kinds=["issue_comment","pull_request_review_comment","pull_request_review"];
+  const expected=Array.from({length:55},(_,i)=>({pull:"690",kind:kinds[i%3]!,objectId:String(i+1)}));
+  for(const item of expected) await post(item.kind,item.objectId);
+  await f.worker.deliver();
+  await expire();
+  await f.worker.recoverUnreadWakes();
+  await f.reconciler.runOnce(f.clock());
+  const summaries=await gaps();
+  assert.deepEqual(summaries.map(s=>s.items.length),[40]);
+  const before=f.callbacks.length;
+  const first=await read();
+  assert.equal(first.items.length,40);
+  assert.ok(first.nextPage);
+  const cursor=first.nextPage;
+  assert.equal(cursor.offset,40);
+  assert.match(cursor.generation,/^[a-f0-9]{64}$/);
+  const last=await read(cursor);
+  assert.equal(last.items.length,15);
+  assert.equal(last.nextPage,null);
+  const items=[...first.items,...last.items];
+  assert.deepEqual(items.map(({receivedAt,...rest})=>{
+    assert.equal(Date.parse(receivedAt),received);
+    return rest;
+  }).sort((a,b)=>Number(a.objectId)-Number(b.objectId)),expected);
+  assert.deepEqual(await read(),first);
+  assert.deepEqual(await read(cursor),last);
+  assert.equal(f.callbacks.length,before);
+  assert.deepEqual(await gaps(),summaries);
+
+  const changed={status:409,code:"review_gaps_changed"};
+  for(const binding of [{...b,agentId:"other-actor"},{...b,userId:b.workspaceId},{...b,workspaceId:b.userId}]) {
+    await assert.rejects(read(undefined,binding),{status:409,code:"review_gaps_unavailable"});
+    await assert.rejects(read(cursor,binding),changed);
+  }
+  // Another delivery becomes eligible between requests. Reject the old
+  // generation even though the offset is still in range.
+  await post("issue_comment",56);
+  await expire();
+  await assert.rejects(read(cursor),changed);
+  const fresh=await read();
+  assert.ok(fresh.nextPage);
+  assert.notEqual(fresh.nextPage.generation,cursor.generation);
+  assert.equal((await read(fresh.nextPage)).items.length,16);
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET refresh_before=$2 WHERE id=$1",[sub.id,f.clock()]);
+  await assert.rejects(read(fresh.nextPage),changed);
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET refresh_before=$2 WHERE id=$1",
+    [sub.id,new Date(+f.clock()+60_000)]);
+  assert.deepEqual(await read(),fresh);
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=$2 WHERE id=$1",[b.grantId,f.clock()]);
+  await assert.rejects(read(fresh.nextPage),changed);
+  await assert.rejects(read(),{status:409,code:"review_gaps_unavailable"});
+});
+
+test("private review pages use send time, latest edits and expired claims only",async t=>{
+  const {f,post,expire,read}=await setup(t);
+  await post("issue_comment",1);
+  f.advance();
+  const latest=+f.clock();
+  await post("issue_comment",1);
+  await post("issue_comment",2);
+  await post("issue_comment",3);
+  await post("issue_comment",4);
+  await post("pull_request",5);
+  await f.worker.deliver();
+  assert.deepEqual(await read(),{items:[],nextPage:null});
+  await expire();
+  const since=+f.clock()-4*86400000;
+  for(const [id,ms] of [[2,since-1],[3,since+1],[4,+f.clock()+1]] as const) {
+    await f.database.query(`UPDATE mcp_chat_event_deliveries d SET send_started_at=$2
+      FROM mcp_chat_events e WHERE d.event_id=e.id AND e.payload#>>'{detail,comment,id}'=$1`,
+      [String(id),new Date(ms)]);
+  }
+  const page=await read();
+  assert.equal(page.nextPage,null);
+  assert.deepEqual(page.items.map(i=>i.objectId).sort(),["1","3"]);
+  assert.equal(Date.parse(page.items.find(i=>i.objectId==="1")!.receivedAt),latest);
+});
+
+test("inspection sees expired claims before the stall sweep without triggering an alert",async t=>{
+  const {f,post,read,gaps}=await setup(t);
+  await post();
+  await f.worker.deliver();
+  f.advance(901000);
+  const page=await read();
+  assert.deepEqual(page.items.map(i=>i.objectId),["123"]);
+  await f.reconciler.runOnce(f.clock());
+  assert.deepEqual(await gaps(),[]);
+  await f.worker.recoverUnreadWakes();
+  assert.deepEqual(await read(),page);
 });

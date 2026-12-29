@@ -388,3 +388,22 @@ success. The first page can omit runs, associations can be ambiguous,
 and a later rerun can replace an earlier failure in the provider listing.
 A failed supplemental read logs `prior_ci_history_unavailable` without
 provider details. Normal current-head intake proceeds independently.
+
+### Inspect missed discussion during recovery
+
+On a pinned pull request workflow, the assigned chat can request
+`shepherd_status` with `includeReviewGaps: true`. Inspect `reviewGaps.items`
+and pass `reviewGaps.nextPage` as `reviewGapPage` until the response returns
+null. Restart from the first page on `review_gaps_changed`. If the required
+subscriptions are unavailable, verify enrollment before drawing conclusions.
+
+Each page contains up to 40 PR numbers, discussion types, numeric object IDs
+and receipt times. The four-day window uses callback send time. Only the
+latest version of each discussion object qualifies, after its delivery
+expired unread. Inspection can proceed while the stall detector catches up.
+The alert still requires a recorded stall. A later read of a
+summary leaves the original callback unread. Pages include these references
+so an operator can check GitHub without waiting for subsequent summaries.
+Each request rechecks the binding and the ordered result. A changed result
+invalidates the cursor. Inspection never records acknowledgment, changes
+notification cadence, settles a task or authorizes a replay.
