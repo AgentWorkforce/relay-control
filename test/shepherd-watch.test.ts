@@ -279,3 +279,65 @@ test("retains draft changes even if the same commit is already blocked", async (
   assert.deepEqual([before.items[0]?.isDraft, after.items[0]?.isDraft], [false, true]);
   assert.deepEqual([before.items[0]?.ready, after.items[0]?.ready], [false, false]);
 });
+
+test("review branch Actions suites fill negative evidence only when rollup is null", async () => {
+  const suite = {status:"COMPLETED", conclusion:"FAILURE", branch:{name:branch.name}, commit:{oid:head}};
+  async function observe(suites:unknown[], options:{truncated?:boolean, count?:number, partial?:boolean, target?:object}={}) {
+    const target = {oid:head, statusCheckRollup:null, ...options.target,
+      checkSuites:{totalCount:options.count ?? suites.length, nodes:suites, pageInfo:{hasNextPage:!!options.truncated}}};
+    const f = fixture([repo,response(page([{...branch,target}]),options.partial ? [{path:["node","changes","nodes",0,"target","checkSuites"]}] : undefined)]);
+    const scan = await scanGithub(f.github,app);
+    assert.equal(scan.items.length,1);
+    return scan.items[0]!;
+  }
+  const failed = await observe([suite]);
+  assert.equal(failed.ci,"failing");
+  assert.equal(failed.ready,false);
+  assert.deepEqual(failed.failedChecks,["GitHub Actions"]);
+  const running = {...suite,status:"IN_PROGRESS",conclusion:null};
+  const pending = await observe([running]);
+  assert.equal(pending.ci,"pending");
+  assert.equal(pending.ready,false);
+  for(const conclusion of ["SUCCESS","CANCELLED"]) {
+    const newer = {...suite,conclusion};
+    for(const history of [[suite,newer],[newer,suite]]) {
+      const item=await observe(history);
+      assert.deepEqual([item.ci,item.ready,item.failedChecks],["unknown",false,[]]);
+    }
+  }
+  for(const values of [[suite,running],[running,suite]]) {
+    const item=await observe(values);
+    assert.deepEqual([item.ci,item.ready,item.failedChecks],["pending",false,[]]);
+  }
+  assert.equal((await observe([suite,{...suite,conclusion:"TIMED_OUT"}])).ci,"failing");
+  for(const rows of [[],[null],[{...suite,branch:null}],[{...suite,branch:{name:"review/other"}}],
+    [{...suite,commit:{oid:base}}],[{...suite,conclusion:"SUCCESS"}],[{...suite,conclusion:"SKIPPED"}],
+    [{...suite,conclusion:"CANCELLED"}],[suite,{...suite,branch:null,conclusion:"SUCCESS"}]]) {
+    const item=await observe(rows);
+    assert.equal(item.ci,"unknown");
+    assert.equal(item.ready,false);
+  }
+  assert.equal((await observe([suite],{truncated:true})).ci,"unknown");
+  assert.equal((await observe([suite],{count:2})).ci,"unknown");
+  assert.equal((await observe([suite],{partial:true})).ci,"unknown");
+  assert.equal((await observe([{...suite,conclusion:"TIMED_OUT"}])).ci,"failing");
+  assert.equal((await observe([suite],{target:good})).ci,"passing");
+});
+
+test("a suite field error cannot hide an independent rollup or mask other errors", async () => {
+  const suite = ["target","checkSuites","nodes",0,"branch"];
+  const failing = {oid:head,statusCheckRollup:{state:"FAILURE",contexts:page([])}};
+  async function observe(target:unknown, ...paths:(string|number)[][]) {
+    const errors = paths.map(path=>({path:["node","changes","nodes",0,...path]}));
+    const f = fixture([repo,response(page([{...branch,target}]),errors)]);
+    return scanGithub(f.github,app);
+  }
+  const scan = await observe(failing,suite);
+  assert.equal(scan.items[0]?.ci,"failing");
+  assert.deepEqual(scan.items[0]?.errors,[]);
+  assert.deepEqual(scan.errors,[]);
+  for (const path of [["compare"],["target","statusCheckRollup"]]) {
+    assert.deepEqual((await observe(failing,suite,path)).items[0]?.errors,["graphql_partial"]);
+  }
+  assert.deepEqual((await observe({oid:head,statusCheckRollup:null},suite)).items[0]?.errors,["graphql_partial"]);
+});

@@ -468,6 +468,8 @@ async function completeReviews(pinned: NonNullable<Awaited<ReturnType<typeof pin
   }
 }
 
+// GitHub Actions has app ID 15368 on github.com. Filter at the source so
+// unrelated check providers do not consume the bounded suite page.
 const branchesQuery = `query($id:ID!,$after:String) {
   node(id:$id) { ... on Repository {
     id nameWithOwner
@@ -477,12 +479,18 @@ const branchesQuery = `query($id:ID!,$after:String) {
       nodes {
         name prefix
         compare(headRef:"refs/heads/main"){aheadBy behindBy headTarget{oid} baseTarget{oid}}
-        target { ... on Commit { oid statusCheckRollup {
-          state contexts(first:50) { pageInfo {hasNextPage} nodes {
-            ... on CheckRun { name status conclusion }
-            ... on StatusContext { context state }
-          }}
-        } } }
+        target { ... on Commit { oid
+          checkSuites(first:25,filterBy:{appId:15368}) {
+            totalCount pageInfo {hasNextPage}
+            nodes {status conclusion branch{name} commit{oid}}
+          }
+          statusCheckRollup {
+            state contexts(first:50) { pageInfo {hasNextPage} nodes {
+              ... on CheckRun { name status conclusion }
+              ... on StatusContext { context state }
+            }}
+          }
+        } }
       }
     }
   } }
@@ -512,6 +520,13 @@ export async function readWatchPage(github: TaskGithub, scope: Repo & { workflow
         const path = detail?.path;
         if (!Array.isArray(path) || path[0] !== "node" || path[1] !== "changes" || path[2] !== "nodes"
           || !Number.isInteger(path[3]) || path[3] < 0 || path[3] >= 25) return { node, affected: null };
+        // The watcher ignores suites when a rollup exists. A field error in
+        // that unused fallback must not discard the authoritative observation.
+        if (scope.workflow === "branches" && path[4] === "target" && path[5] === "checkSuites") {
+          const rows = z.object({ nodes: z.array(z.unknown()) }).safeParse(node.changes);
+          const hasRollup = z.object({ target: z.object({ statusCheckRollup: z.object({}) }) });
+          if (rows.success && hasRollup.safeParse(rows.data.nodes[path[3]]).success) continue;
+        }
         affected.add(path[3]);
       }
     } else if (result.errors) return { node, affected: null };
