@@ -60,7 +60,10 @@ serve as ground truth. Expiry is `ignored`; cancelled requests are excluded.
 Unsupported Control action classes are skipped. The port uses Control's own
 validated PR and push target parsers.
 
-A workspace cursor lock serializes batches. Derived writes and cursor advancement
+A workspace cursor lock serializes batches. A four-second transaction abort signal
+and local one-second lock / 3.5-second statement limits bound database work even
+when the HTTP caller disconnects. Timeout rolls back the batch for retry.
+Derived writes and cursor advancement
 commit together; retries repair a failed batch without double counting. Exact
 source timestamps travel as PostgreSQL text. Settling uses the database clock
 and assumes decision transactions commit within two minutes of their recorded

@@ -1,8 +1,10 @@
+import pg from "pg";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PostgresDatabase } from "../src/database.js";
+import { preferenceThresholds, thresholdsHash } from "../src/delegation/preferences/config.js";
 import { copilotDesktopSetup } from "./support/copilot-desktop.js";
-import { runPreferenceSweep } from "../src/delegation/preferences/sweep.js";
+import { preferenceCursorName, runPreferenceSweep } from "../src/delegation/preferences/sweep.js";
 
 // scripts/test-postgres-suites.sh gives this file a fresh disposable database.
 const url=process.env.TEST_DATABASE_URL;
@@ -23,4 +25,30 @@ test("PostgreSQL: overlapping pipeline sweeps serialize and preserve exact sourc
   assert.equal((await env.database.query(`SELECT count(*)::int n FROM approval_preference_observations o
     JOIN delegation_approval_requests r ON r.id=o.request_id WHERE o.decided_at<>r.decided_at OR o.request_created_at<>r.created_at`)).rows[0]!.n,0);
   assert.equal((await env.database.query("SELECT count(*)::int n FROM delegation_approvals")).rows[0]!.n,0);
+  const blocker = new pg.Client({connectionString:url});
+  await blocker.connect();
+  try {
+    await blocker.query("BEGIN");
+    await blocker.query("SELECT 1 FROM approval_preference_cursors WHERE name=$1 FOR UPDATE",
+      [preferenceCursorName(thresholdsHash(preferenceThresholds()),env.workspaceId)]);
+    const started = Date.now();
+    await assert.rejects(runPreferenceSweep(env.database,args), (error: unknown) => (error as {code?:string}).code === "55P03");
+    assert.ok(Date.now()-started < 4000,"held cursor must time out before the HTTP deadline");
+  } finally { await blocker.query("ROLLBACK"); await blocker.end(); }
+  assert.equal((await runPreferenceSweep(env.database,args)).ingested,0,"retry recovers after the blocked transaction rolls back");
+  // Statement limits alone cannot bound time spent between queries. Hold the
+  // transaction callback between reads to prove the overall abort destroys it.
+  let cancelled: AbortSignal | undefined;
+  const delayed = Object.create(env.database) as PostgresDatabase;
+  delayed.transaction = (run,signal) => {
+    cancelled=signal;
+    return env.database.transaction(async tx => {
+      await tx.query("SELECT 1");
+      await new Promise(resolve=>setTimeout(resolve,4200));
+      return run(tx);
+    },signal);
+  };
+  await assert.rejects(runPreferenceSweep(delayed,args), (error: unknown) => (error as Error).name === "TimeoutError");
+  assert.equal(cancelled?.aborted,true);
+  assert.equal((await runPreferenceSweep(env.database,args)).ingested,0,"pool remains usable after a deadline abort");
 });

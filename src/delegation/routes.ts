@@ -1,6 +1,6 @@
 import { preferenceReportEnabled, preferenceShadowEnabled, preferenceWorkspaceAllowed } from "./preferences/config.js";
 import { getPreferenceReport } from "./preferences/report.js";
-import { runPreferenceSweep } from "./preferences/sweep.js";
+import { PreferenceWorkspaceMismatch, runPreferenceSweep } from "./preferences/sweep.js";
 import { signalApprovalDecision } from "./approval-decision-wake.js";
 import { lockAgentBinding } from "./binding-lock.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE } from "../auth/ios-native-proof.js";
@@ -864,12 +864,16 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const body = parse(preferenceSweepBody, await readJson(request), "Invalid request");
       if (!preferenceWorkspaceAllowed(body.workspace_id)) return fail("not_found", "Route not found", 404);
       input.rateLimit(response, `approval-preference-sweep:${body.workspace_id}`, { limit: 12, windowMs: 60_000 });
-      // Refuse tenant mismatches without reflecting identifiers or existence.
-      const bound = await input.database.query("SELECT 1 FROM workspaces WHERE id=$1 AND organization_id=$2", [body.workspace_id,body.org_id]);
-      if (!bound.rows.length) return fail("not_found", "Route not found", 404);
-      input.json(response, 200, await runPreferenceSweep(input.database, {
-        orgId: body.org_id, workspaceId: body.workspace_id, limit: body.limit,
-      }), true);
+      // Tenant verification lives inside the bounded transaction, with every
+      // other database operation. A mismatch reveals no tenant existence.
+      try {
+        input.json(response, 200, await runPreferenceSweep(input.database, {
+          orgId: body.org_id, workspaceId: body.workspace_id, limit: body.limit,
+        }), true);
+      } catch (error) {
+        if (error instanceof PreferenceWorkspaceMismatch) return fail("not_found", "Route not found", 404);
+        throw error;
+      }
       return true;
     }
     if (path === TRUST_BACKFILL_PATH) {

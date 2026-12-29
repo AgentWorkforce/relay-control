@@ -9,6 +9,12 @@ import { applyObservation, emptyStats, predictAction, predictRequest, type Prefe
 // approval, grant, policy or audit row is written by this module.
 export const PREFERENCE_SETTLE_MS = 120_000;
 export const PREFERENCE_SWEEP_MAX_LIMIT = 250;
+// Stay below the adapter's five-second HTTP deadline. Cancellation destroys
+// the checked-out connection, rolling back the complete batch, not just one query.
+export const PREFERENCE_SWEEP_TIMEOUT_MS = 4000;
+export class PreferenceWorkspaceMismatch extends Error {
+  constructor() { super("preference_workspace_mismatch"); }
+}
 export const HUMAN_DECIDE_METHODS = ["session", "desktop_bearer", "ios_native_bearer"];
 const HISTORY_LIMIT = 5000;
 export function preferenceCursorName(hash: string, workspaceId: string): string {
@@ -36,8 +42,9 @@ export async function runPreferenceSweep(db: Database, input: { orgId: string; w
   const limit = Math.min(PREFERENCE_SWEEP_MAX_LIMIT, Math.max(1, Math.floor(input.limit ?? 200)));
   if (!Number.isFinite(limit)) throw new Error("invalid_preference_limit");
   return db.transaction(async tx => {
+    await tx.exec("SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '3500ms'");
     const bound = await tx.query("SELECT id FROM workspaces WHERE id=$1 AND organization_id=$2 FOR KEY SHARE", [input.workspaceId, input.orgId]);
-    if (!bound.rows.length) throw new Error("preference_workspace_mismatch");
+    if (!bound.rows.length) throw new PreferenceWorkspaceMismatch();
     const name = preferenceCursorName(hash, input.workspaceId);
     await tx.query(`INSERT INTO approval_preference_cursors(name,workspace_id,decided_at,request_id)
       VALUES ($1,$2,'epoch','') ON CONFLICT DO NOTHING`, [name,input.workspaceId]);
@@ -63,7 +70,7 @@ export async function runPreferenceSweep(db: Database, input: { orgId: string; w
     if (last) await tx.query(`UPDATE approval_preference_cursors SET decided_at=$2::timestamptz,request_id=$3,
       updated_at=clock_timestamp() WHERE name=$1 AND (decided_at,request_id) < ($2::timestamptz,$3)`, [name,last.decided_at,last.id]);
     return result;
-  });
+  }, AbortSignal.timeout(PREFERENCE_SWEEP_TIMEOUT_MS));
 }
 
 async function processRow(tx: SqlExecutor, row: Source, actions: Parameters<typeof actionFeatures>[0][],
