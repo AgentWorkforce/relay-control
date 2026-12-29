@@ -1,3 +1,4 @@
+import { setOwnedTeamAudience, type AudienceDeps } from "../sessions/audience.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
@@ -84,7 +85,18 @@ function answer<T>(result: AccessResult<T>, render: (value: T) => Record<string,
   return { isError: true, structuredContent: data, content: [{ type: "text" as const, text: JSON.stringify(data) }] };
 }
 
-export function registerSessionAccessTools(server: McpServer, deps: AccessDeps): void {
+export function registerSessionAccessTools(server: McpServer, deps: AccessDeps & { teamAudience?: AudienceDeps }): void {
+  const teams = deps.teamAudience;
+  if (teams && process.env.CONTROL_TEAM_TAGGING === "true") server.registerTool("set_session_group_audience", {
+    title: "Replace my session read audience with groups",
+    description: "Replace group and person reads on your own session with active directory groups or synced teams you belong to. Use exact names and the current access version. Existing writes are preserved.",
+    inputSchema: { session_id: sessionId, group_names: z.array(z.string().min(1).max(256)).min(1).max(64), expected_version: z.number().int().nonnegative() },
+    annotations: { readOnlyHint: false, destructiveHint: true },
+  }, async input => {
+    const result = await setOwnedTeamAudience(teams, input.session_id, input.group_names, input.expected_version);
+    if (result.outcome !== "ok") return { isError: true, content: [{ type: "text" as const, text: "Group audience could not be confirmed. Check ownership, groups and current access." }] };
+    return answer(result, value => ({ version: value.version }));
+  });
   server.registerTool("get_session_access", {
     title: "Get session access",
     description: "Show who may read one session: its mode, group entries (gid and perm), per-person entries (email and name for current members; member:false for a former member, who can then be removed) and the version to change it from. viewer is your own powers on this session's access, as relaygate reports them: admin, owner, or null when relaygate did not say. Over MCP only admin can change access (set_session_access, reset_session_access and get_session_access_history); a session owner shares the session from the dashboard or desktop.",

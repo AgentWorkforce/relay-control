@@ -430,3 +430,17 @@ test("history: maps actors and grants, passes after and limit, and pages", async
   assert.equal(empty.value.nextAfter, null);
   assert.equal(short.calls[0]!.query!.get("limit"), "50");
 });
+
+test("team audience refuses admin, missing owner evidence and stale owner before publication", async () => {
+  const { setSessionAudience } = await import("../src/sessions/audience.js");
+  for (const actor of ["admin", "narrower", undefined, "owner"]) {
+    const { deps, calls } = stub(() => ok({ ...policyBody(3), actor }));
+    const unavailable = async (): Promise<never> => { throw new Error("unexpected directory access"); };
+    const result = await setSessionAudience({
+      ...deps, workspaceId: "workspace", userId: "user-a", snapshot: unavailable, publish: unavailable,
+      db: { query: unavailable } as unknown as import("../src/database.js").Database,
+    }, SESSION, { audience: "teams", teamIds: ["team"] }, actor === "owner" ? 2 : 3);
+    assert.equal(result.outcome, "invalid_request");
+    assert.equal(calls.length, 1);
+  }
+});

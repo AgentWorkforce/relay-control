@@ -1,3 +1,5 @@
+import type { AudienceDeps } from "../sessions/audience.js";
+import { workspaceDirectory, publishWorkspaceDirectory } from "../sessions/group-share.js";
 import type { ShepherdGithub } from "../shepherd/read-app.js";
 import type { CursorCloudDeps } from "./cursor-cloud.js";
 import type { MemoryPolicy } from "@agent-relay/spawn-placement";
@@ -173,7 +175,7 @@ export type McpContext = {
    * Present only on a relaygate read path (sessionAccessConfigured) for a
    * person's own exchanged session with rth:read; see sessionAccessDeps.
    */
-  sessionAccess?: AccessDeps;
+  sessionAccess?: AccessDeps & { teamAudience?: AudienceDeps };
   /** One-session link service, admitted only for a person when the feature and check are available. */
   sessionShares?: SessionShareService;
   /** Recheck the admitted connection's history scope before each share tool call. */
@@ -357,7 +359,7 @@ export function sessionAccessDeps(
   members: () => Promise<McpMember[]>,
   scopedWorkspace?: () => Promise<boolean>,
   database?: Database,
-): AccessDeps {
+): AccessDeps & { teamAudience?: AudienceDeps } {
   const identity = {
     userId: principal.userId,
     organizationId: workspace.organizationId,
@@ -372,7 +374,12 @@ export function sessionAccessDeps(
   const send = config.sessionAudience && database
     ? fencedTransport({ db: database, orgId: workspace.organizationId, workspaceId: workspace.id, userId: principal.userId }, direct)
     : direct;
-  return { send, members, ...(scopedWorkspace ? { scopedWorkspace } : {}) };
+  const teamAudience: AudienceDeps | undefined = database && process.env.CONTROL_TEAM_TAGGING === "true" ? {
+    send, members, db: database, workspaceId: workspace.id, userId: principal.userId,
+    snapshot: () => workspaceDirectory(database, workspace.id).snapshot(),
+    publish: snapshot => publishWorkspaceDirectory(config, snapshot),
+  } : undefined;
+  return { send, members, ...(teamAudience ? { teamAudience } : {}), ...(scopedWorkspace ? { scopedWorkspace } : {}) };
 }
 
 export function toolError(error: unknown, options: { correlationId?: string } = {}) {
