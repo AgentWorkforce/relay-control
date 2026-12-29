@@ -702,7 +702,7 @@ export function createApp(input: {
       erasureProbe !== null && operatorControlsEntitled() ? erasureProbe.live(wait) : false,
       ownerErasureProbe !== null && operatorControlsEntitled() ? ownerErasureProbe.live(wait) : false,
     ]);
-    const shareEnabled = Boolean(shareService && (input.shareCheck?.available?.() ?? true));
+    const shareEnabled = Boolean(shareService && (input.shareCheck?.available?.(organizationId) ?? true));
     return {
       ...features,
       session_delete: sessionDelete,

@@ -62,6 +62,21 @@ Removing an organization from the list sends it back to the direct reader, where
 **every member of a workspace can read all its sessions again**, including ones
 made private while it was gated.
 
+Its workspaces keep team sync on, and Desktop Topics (`directReaderWorkGroups`)
+answers 501 `team_scoped_sessions` for a team-synced workspace on the direct
+reader. Control doesn't turn team sync off by itself, because it can't tell a
+rollback from a pause. If the organization is staying on the direct reader, an
+owner or admin turns it off in each workspace:
+
+```sh
+curl -sS -X PATCH "$CONTROL_URL/api/v1/workspaces/$WORKSPACE_ID/session-audience" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"teamSync": false}'
+```
+
+This retires the workspace's team groups. If the organization is listed again
+later, turning team sync back on makes new ones, and sessions shared with the old
+groups have to be shared again.
+
 ## Organization owners
 
 relaygate's `organizationOwnerReads` policy (relaygate `docs/contract.md`,
