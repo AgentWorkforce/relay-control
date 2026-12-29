@@ -285,3 +285,32 @@ test("a watched DM moves from missing reply to uncertainty until a receipt arriv
   await f.database.query("UPDATE mcp_chat_events SET wake_reply_message_id='123' WHERE id=$1",[canonical]);
   assert.deepEqual(await gaps(),[]);
 });
+
+test("only the assigned chat can inspect missed discussion without consuming it", async t => {
+  const f = await rotatingWakeFixture(t);
+  const b = f.binding;
+  b.workflow = "pulls";
+  const sub = await f.sub("github.pull_request", {repo:b.repo}, "pr", "work");
+  b.wakeSubscriptionIds!.push(sub.id);
+  const request = {includeReviewGaps:true};
+  assert.deepEqual((await f.tool("shepherd_status",request,"work")).reviewGaps, {items:[],nextPage:null});
+  const sourceId = "missed-discussion";
+  const fields = {repo:b.repo,pullNumber:781,event:"issue_comment",action:"created",actor:"reviewer"};
+  const detail = {deliveryId:sourceId,comment:{id:31337,body:"private discussion"}};
+  assert.deepEqual(await f.post(eventEnvelope(b.workspaceId, {sourceId,deliveryId:sourceId,fields,detail})),[202,{queued:1}]);
+  await f.worker.deliver();
+  f.advance(901000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal("reviewGaps" in await f.tool("shepherd_status",{},"work"),false);
+  await f.deny("peer","shepherd_status",request);
+  const inspect = async () => (await f.tool("shepherd_status",request,"work")).reviewGaps;
+  const page = await inspect();
+  assert.equal(page.nextPage,null);
+  assert.equal(page.items.length,1);
+  assert.deepEqual(Object.keys(page.items[0]).sort(),["kind","objectId","pull","receivedAt"]);
+  assert.equal(page.items[0].objectId,"31337");
+  assert.equal((await f.reconciler.runOnce(f.clock()))[0]!.queued,1);
+  assert.deepEqual(await inspect(),page);
+  f.advance(4*86400000);
+  assert.deepEqual(await inspect(),{items:[],nextPage:null});
+});

@@ -1,3 +1,4 @@
+import { reviewGapPage } from "./review-gaps.js";
 import { wakeHealth } from "./wake-health.js";
 import { assignWorker, assignmentInput, type AssignmentTransaction } from "./assignment.js";
 import { requireDispatchWriter } from "./effect-fence.js";
@@ -83,13 +84,18 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     return bound(async tx => projectTasks(tx,b,output));
   })));
   server.registerTool("shepherd_status",{
-    description:"Check this chat's pinned repo, mode, execution targets, open ledger counts, stored GitHub scan coverage and one-hour wake health by subscription. Set includeWakeGaps for four days of retained callback gaps grouped by event, reason and PR. An expired handoff without a triage receipt needs private review even after acknowledgment. Pass gaps.nextPage as wakeGapPage with includeWakeGaps until null. Restart on wake_gaps_changed. First-attempt timingMs separates journal, callback send, read and reply reservation. Reservation does not prove delivery. Relay message counts cover DMs separately from channel and reconciliation wakes. No targets means no launch. Verify live evidence separately.",
+    description:"Check this chat's pinned repo, mode, execution targets, open ledger counts, stored GitHub scan coverage and one-hour wake health by subscription. Set includeWakeGaps for four days of retained callback gaps grouped by event, reason and PR. An expired handoff without a triage receipt needs private review even after acknowledgment. Pass gaps.nextPage as wakeGapPage with includeWakeGaps until null. Restart on wake_gaps_changed. For pinned PR workflows set includeReviewGaps to inspect four days of missed discussion IDs, including summarized items. Pass reviewGaps.nextPage as reviewGapPage with includeReviewGaps until null. Restart on review_gaps_changed. Inspection never acknowledges or replays callbacks. First-attempt timingMs separates journal, callback send, read and reply reservation. Reservation does not prove delivery. Relay message counts cover DMs separately from channel and reconciliation wakes. No targets means no launch. Verify live evidence separately.",
     inputSchema:{
+      includeReviewGaps:z.boolean().optional(),
+      reviewGapPage:z.strictObject({offset:z.number().int().positive().max(2147483647).multipleOf(40),
+        generation:z.string().regex(/^[a-f0-9]{64}$/)}).optional(),
       includeWakeGaps:z.boolean().optional(),
       wakeGapPage:z.strictObject({offset:z.number().int().positive().max(2147483647),
         generation:z.string().regex(/^[a-f0-9]{64}$/)}).optional(),
     },annotations:{readOnlyHint:true},
   },async input=>result(()=>bound(async (tx,b,now)=>({
+    ...(input.includeReviewGaps || input.reviewGapPage
+      ? {reviewGaps:await reviewGapPage(tx,b,now,input.reviewGapPage)} : {}),
     ...(await readinessBrief(tx,b,now)),
     wakeHealth: await wakeHealth(tx,b,now,input.includeWakeGaps,input.wakeGapPage),
     ...(pilotOpen(b,now)?{workerPilot:{...b.workerPilot,workKeys:pilotKeys(b)}}:{}),
