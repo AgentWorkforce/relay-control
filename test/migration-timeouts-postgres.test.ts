@@ -25,6 +25,7 @@ const pending = [
   "0178_human_inbox_dedupe_replays_created.sql",
   "0179_approval_preference_shadow.sql",
   "0180_linear_pipeline_plugin.sql",
+  "0181_all_teams.sql",
 ];
 
 test("bounded migration batch: PostgreSQL 17 contention, rollback and exact staging upgrade", {skip:!url, timeout:90_000}, async t => {

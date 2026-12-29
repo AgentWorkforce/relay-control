@@ -220,6 +220,10 @@ export async function defaultAudienceFor(db: Database, workspaceId: string, user
     return { audience: "workspace" };
   }
   const teams = await currentTeamsOf(db, workspaceId, userId);
+  if (settings.defaultAudience === "all_teams") {
+    return process.env.CONTROL_ALL_TEAMS === "true" && teams.length > 0 && teams.length <= 64
+      ? { audience: "teams", teamIds: teams } : { audience: "private" };
+  }
   if (teams.length === 1) return { audience: "teams", teamIds: teams };
   if (teams.length > 1) return { audience: "private" };
   // In no team: the whole workspace, but a guest never widens to it.

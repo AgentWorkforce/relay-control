@@ -105,6 +105,10 @@ export async function decideAsOf(
   );
   const teamIds = teams.rows.map((r) => r.team_id);
   inputs.teamsAt = teamIds;
+  if (row.default_audience === "all_teams") {
+    if (process.env.CONTROL_ALL_TEAMS !== "true" || !teamIds.length || teamIds.length > 64) return privately("all_teams_unavailable");
+    return { decision: "teams", teamId: teamIds[0]!, inputs: { ...inputs, teamIds } };
+  }
   // In no team: the whole workspace, as `workspace` gives (the guest check above still applies), so
   // sessions are shared without anyone making a team. The reason says why for audits.
   if (teamIds.length === 0) return { decision: "workspace", inputs: { ...inputs, reason: "no_team" } };

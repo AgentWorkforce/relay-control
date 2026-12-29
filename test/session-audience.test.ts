@@ -906,3 +906,20 @@ test("a refused person write with no default sent closes without any relaygate w
   // The ledger fence still blocks any later default for the key.
   assert.equal((await w.deliver(e)).body.outcome, "fenced");
 });
+
+test("all_teams requires opt-in, never falls back to workspace and writes both reads once", async t => {
+  const w = await world(t);
+  const prior = process.env.CONTROL_ALL_TEAMS;
+  t.after(() => { if (prior === undefined) delete process.env.CONTROL_ALL_TEAMS; else process.env.CONTROL_ALL_TEAMS = prior; });
+  await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "all_teams" });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  for (const [enabled, user, decision] of [["false","dual","private"], ["true","solo","private"], ["true","guest","private"], ["true","dual","teams"]] as const) {
+    process.env.CONTROL_ALL_TEAMS = enabled;
+    const e = w.event({ creator_user_id: w.people[user]! });
+    w.gate.create(e.canonical_session_id, w.ws);
+    assert.equal((await w.deliver(e)).body.decision, decision);
+    await w.deliver(e);
+    if (decision === "teams") assert.equal(new Set(policyOf(w.gate, e.canonical_session_id).acl.map(g => g.gid)).size, 2);
+  }
+  assert.equal(w.gate.writes.length, 1);
+});

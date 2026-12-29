@@ -53,11 +53,12 @@ function outOfWorkspace(status: number, refusal: ReturnType<typeof refusalOf>): 
   return null;
 }
 
-/** A default's read-back: group and other cleared, exactly one `r` grant to the gid, no person. */
-function defaultLanded(card: Card, gid: number | null): boolean {
+/** A default's read-back: group and other cleared, exactly the requested read grants, no person. */
+function defaultLanded(card: Card, gids: number[] | null): boolean {
   const { policy } = card;
   return policy.mode[1] === "0" && policy.mode[2] === "0" && policy.users.length === 0 &&
-    policy.acl.length === 1 && policy.acl[0]!.perm === "r" && (gid === null || policy.acl[0]!.gid === gid);
+    policy.acl.length === (gids?.length ?? 1) && new Set(policy.acl.map(g => g.gid)).size === policy.acl.length &&
+    policy.acl.every(g => g.perm === "r" && (!gids || gids.includes(g.gid)));
 }
 
 export class AudienceEngine {
@@ -114,8 +115,18 @@ export class AudienceEngine {
       if (!obligation.sentAt) await whileCurrent(this.#deps.db, obligationId, (tx) => deferObligation(tx, obligationId, { error: "directory_unavailable" }));
       return;
     }
-    const gid = view.gidOf.get(groupId.toLowerCase());
-    if (gid === undefined) return void await endPrivate("no_directory_gid");
+    const ids = intent.decisionInputs?.teamIds;
+    const groups = ids ? await teamGroupsFor(this.#deps.db, key.workspaceId) : null;
+    if (ids && (process.env.CONTROL_ALL_TEAMS !== "true" || !Array.isArray(ids) || !ids.length || ids.length > 64)) {
+      return void await endPrivate("all_teams_unavailable");
+    }
+    const targets = Array.isArray(ids) ? ids.map(id => groups?.get(id)) : [groupId];
+    const gids: number[] = [];
+    for (const target of targets) {
+      const gid = target && view.gidOf.get(target.toLowerCase());
+      if (typeof gid !== "number" || gids.includes(gid)) return void await endPrivate("no_directory_gid");
+      gids.push(gid);
+    }
 
     const send = await whileCurrent(this.#deps.db, obligationId, async (tx) => {
       const { rows } = await tx.query(
@@ -124,6 +135,10 @@ export class AudienceEngine {
           WHERE id = $1 AND (sent_at IS NULL OR last_error = 'directory_retry') RETURNING 1`,
         [obligationId, retry ? "directory_retried" : null],
       );
+      if (rows.length) await tx.query(
+        `UPDATE session_audience_init SET decision_inputs = decision_inputs || jsonb_build_object('sentGids', $4::int[])
+          WHERE org_id=$1 AND workspace_id=$2 AND canonical_session_id=$3`,
+        [key.orgId, key.workspaceId, key.sessionId, gids]);
       return rows.length > 0;
     });
     if (!send) return;
@@ -132,13 +147,13 @@ export class AudienceEngine {
       userId,
       expectedVersion: 0,
       expectedDirectoryVersion: view.directoryVersion,
-      directoryGid: gid,
+      ...(gids.length === 1 ? { directoryGid: gids[0]! } : { directoryGids: gids }),
       reason: obligation.reason,
     });
-    await this.#onDefaultReply(obligation, reply, gid, retry);
+    await this.#onDefaultReply(obligation, reply, gids, retry);
   }
 
-  async #onDefaultReply(obligation: Obligation, reply: ServiceReply, gid: number, retried: boolean): Promise<void> {
+  async #onDefaultReply(obligation: Obligation, reply: ServiceReply, gids: number[], retried: boolean): Promise<void> {
     const id = obligation.id;
     const key = obligation.key;
     if (reply.kind !== "response") {
@@ -149,7 +164,7 @@ export class AudienceEngine {
     if (reply.status === 200) {
       const card = cardOf(reply.body);
       await whileCurrent(this.#deps.db, id, async (tx) => {
-        if (card && card.version >= 1 && defaultLanded(card, gid)) {
+        if (card && card.version >= 1 && defaultLanded(card, gids)) {
           await tx.query("UPDATE session_audience_obligations SET proof_policy = $2::jsonb WHERE id = $1", [id, JSON.stringify(card.policy)]);
           await markProven(tx, obligation, card.version);
           await setIntentState(tx, key, "applied");
@@ -238,7 +253,8 @@ export class AudienceEngine {
     }
     const card = read.status === 200 ? cardOf(read.body) : null;
     const refusal = refusalOf(read.body);
-    await whileCurrent(this.#deps.db, id, async (tx) => {
+    await whileCurrent(this.#deps.db, id, async (tx, intent) => {
+      const sent = intent.decisionInputs?.sentGids;
       if (read.status === 404 && refusal.code === "relaygate_not_found" && refusal.detail === "missing") {
         await setIntentState(tx, key, "private", "not_in_gate");
         return supersede(tx, id, "not_in_gate");
@@ -246,7 +262,7 @@ export class AudienceEngine {
       if (!card) return deferObligation(tx, id, { error: `read_${read.status}` });
       // A default that landed between the card read and the history read: look again later.
       if (row && row.version > card.version) return deferObligation(tx, id, { error: "read_race" });
-      if (row && card.version === row.version && defaultLanded(card, null)) {
+      if (row && card.version === row.version && defaultLanded(card, Array.isArray(sent) ? sent : null)) {
         await tx.query("UPDATE session_audience_obligations SET proof_policy = $2::jsonb WHERE id = $1", [id, JSON.stringify(card.policy)]);
         await markProven(tx, obligation, card.version);
         return setIntentState(tx, key, "applied");

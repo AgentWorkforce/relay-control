@@ -28,9 +28,8 @@ export type DefaultBody = {
   userId: string;
   expectedVersion: 0;
   expectedDirectoryVersion: number;
-  directoryGid: number;
   reason: string;
-};
+} & ({ directoryGid: number } | { directoryGids: number[] });
 export type HistoryRow = { seq: number; actorName: string | null; version: number; reason: string | null; after: unknown };
 
 export interface ServiceWriters {
