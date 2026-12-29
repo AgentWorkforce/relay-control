@@ -582,6 +582,13 @@ A missing or empty report cannot certify coverage.
 - `expired_unread` means the claim expired without a recorded read.
 - `read_without_receipt` means a watched reply is overdue without a reservation or recorded message.
 - `uncertain` means a reservation is at least 90 seconds old without a recorded message.
+- `handoff_without_triage` means an eligible observer read the exact handoff
+  command and its claim expired without a matching private triage receipt.
+  Review the checklist above in the assigned chat even if someone acknowledged
+  the message. Check the ledger first to avoid duplicating manual work.
+  The count requires current sender consent and the current audience. It can
+  overlap a reply gap, so do not add the counts. It cannot establish whether
+  a person completed an assessment elsewhere.
 
 Check the current PR head, discussion, task ownership and any manual replies.
 Never resend on this evidence. A later receipt can remove a group. Rotation,

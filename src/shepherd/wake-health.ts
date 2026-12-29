@@ -1,3 +1,5 @@
+import { triageEnabled } from "./event-triage.js";
+import { REMINDER_SENDER_ALLOWED } from "../mcp/chatgpt-events/replies.js";
 import { RelayTaskError } from "../mcp/relay-task-input.js";
 import type { SqlExecutor } from "../database.js";
 import { catalogEvent } from "../mcp/chatgpt-events/event-catalog.js";
@@ -30,9 +32,27 @@ const empty: Counts = {
   accepted: 0, firstReads: 0, stalledUnread: 0, sharedReadTimes: 0, lastStartedAt: null, lastReadAt: null,
 };
 
+// Only the explicit gap report inspects the command. An acknowledgment is
+// independent of the private triage receipt. Keep message and event IDs local.
+const missingHandoff = `CASE WHEN pin.event='relay.message' AND e.payload->>'name'='relay.message'
+          AND c.session_hash LIKE 'triage:%' AND c.expires_at<=$7 AND e.wake_read_at<=$7
+          AND e.payload#>>'{data,threadId}' IS NULL AND e.payload#>>'{data,text}'='shepherd handoff'
+          AND d.disposition IS NULL AND c.audience_hash=pin.audiences[1]
+        THEN EXISTS (
+          SELECT 1 FROM mcp_oauth_grants g JOIN hosted_relay_participants p ON p.chat_grant_id=g.id
+          WHERE g.id=e.grant_id AND p.id=e.participant_id AND ${REMINDER_SENDER_ALLOWED}
+        ) AND NOT EXISTS (
+          SELECT 1 FROM shepherd_history h JOIN shepherd_tasks s ON s.task_id=h.task_id
+          JOIN relay_tasks t ON t.id=s.task_id
+          WHERE h.receipt_id='wake:'||encode(sha256(convert_to(e.id,'UTF8')),'hex')
+            AND h.action='wake_triage' AND h.actor_id=$10 AND s.repo_id=$5
+            AND t.workspace_id=$11 AND t.created_by_user_id=$12 AND t.orchestrator_agent_id=$10
+        ) ELSE false END`;
+
 // Both windows must enforce the same recipient, audience and workspace checks.
-const acceptedCallbacks = `    WITH accepted AS (
+const acceptedCallbacks = (handoffs = false) => `    WITH accepted AS (
       SELECT pin.id,pin.event,
+        ${handoffs ? missingHandoff : "false"} AS missing_handoff,
         CASE WHEN pin.event='github.pull_request' AND e.payload#>>'{data,pullNumber}' ~ '^[1-9][0-9]{0,8}$'
           THEN e.payload#>>'{data,pullNumber}' END AS pull,
         e.wake_reply_reserved_at IS NOT NULL AND e.wake_reply_message_id IS NULL
@@ -86,7 +106,7 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date,
   // have multiple callbacks, each with its own claim but just one journal read
   // timestamp. Never attribute a sibling's read or timestamp to this pin.
   const counts = sources.length ? (await tx.query<Counts & { id:string; kind:string }>(`
-    ${acceptedCallbacks}, measured AS (
+    ${acceptedCallbacks()}, measured AS (
       SELECT *,
         CASE WHEN initial AND created_at<=send_started_at
           THEN round(extract(epoch FROM (send_started_at-created_at))*1000) END AS journal_ms,
@@ -131,14 +151,18 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date,
   const since = new Date(+now - 4 * 86_400_000);
   // Fingerprint only the ordered public projection. Recompute under the current
   // grant on every page so a late receipt cannot silently shift the offset.
+  const handoffs = triageEnabled(b);
   const offset = page?.offset ?? 0;
   const {rows} = await tx.query<{generation:string; groups:unknown[]}>(`
-    ${acceptedCallbacks}, gaps AS (
+    ${acceptedCallbacks(handoffs)}, gaps AS (
       SELECT event,kind,pull,send_started_at,
         CASE WHEN uncertain THEN 'uncertain'
              WHEN NOT claimed AND expires_at <= $7 THEN 'expired_unread'
              WHEN claimed AND overdue THEN 'read_without_receipt' END AS reason
       FROM accepted
+      UNION ALL
+      SELECT event,kind,pull,send_started_at,'handoff_without_triage'
+      FROM accepted WHERE missing_handoff
     ), grouped AS (
       SELECT event,kind,pull,reason,count(*)::int AS callbacks,min(send_started_at) AS oldest
       FROM gaps WHERE reason IS NOT NULL GROUP BY event,kind,pull,reason
@@ -148,13 +172,14 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date,
     )
     SELECT encode(sha256(convert_to(string_agg(item::text,',' ORDER BY n),'UTF8')),'hex') AS generation,
       jsonb_agg(item ORDER BY n) FILTER (WHERE n>$9 AND n<=$9+51) AS groups
-    FROM ordered`,[JSON.stringify(sources),b.grantId,b.participantId,b.agentName,b.repoId,since,now,b.repo,offset]);
+    FROM ordered`,[JSON.stringify(sources),b.grantId,b.participantId,b.agentName,b.repoId,since,now,b.repo,offset,
+      ...(handoffs ? [b.agentId,b.workspaceId,b.userId] : [])]);
   const generation = rows[0]?.generation;
   const groups = rows[0]?.groups ?? [];
   if (page && (page.generation !== generation || !groups.length)) throw new RelayTaskError(409,"wake_gaps_changed");
   return {...health,gaps:{since,groups:groups.slice(0,50),truncated:groups.length>50,
     nextPage:groups.length>50 ? {offset:offset+50,generation} : null,
-    guidance:"Retained callbacks only. Check current evidence and manual replies. Never resend or infer ownership."}};
+    guidance:"Retained callbacks only. Reasons can overlap. Check current evidence and manual replies. Review missing handoff triage privately. Never resend or infer ownership."}};
 }
 
 // Reuse precisely the status reader's identity, routing and permission checks.
