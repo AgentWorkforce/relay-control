@@ -81,6 +81,9 @@ export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|u
     /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(workspace ?? "") ? workspace : undefined;
   const shepherds = enabled && eventsEnabled && env.SELFHOST_REPO_SHEPHERDS
     ? parseShepherds(env.SELFHOST_REPO_SHEPHERDS) : undefined;
+  if (shepherds?.some(b => b.assignmentTrial && (b.workspaceId !== stagingCiIntake ||
+      env.SELFHOST_SHEPHERD_WRITER_REPLY_WORKSPACE === stagingCiIntake)))
+    throw Error("Assignment trials require staging intake and disabled writer replies");
   if (flag(env, "SELFHOST_SHEPHERD_EVENT_TRIAGE", false) && stagingCiIntake) {
     for (const b of shepherds ?? []) if (b.workspaceId === stagingCiIntake) {
       b.stagingEventTriageWorkspace = stagingCiIntake;

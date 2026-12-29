@@ -110,6 +110,7 @@ export class ShepherdReconciler {
     private readonly github?:TaskGithub | ShepherdGithub, private readonly transport?:FollowUpTransport, private readonly stagingCiIntake?:string) {}
 
   private async poll(b:ShepherdBinding, at:Date, cycleStartedAt:Date): Promise<Result | undefined> {
+    if (b.assignmentTrial) return;
     const github=typeof this.github === "function" ? this.github(b) : this.github;
     if(!github || !b.workflow) return;
     const prior=await checkpoint(this.database,b);
