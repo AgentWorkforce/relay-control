@@ -310,9 +310,11 @@ export function withReadAudit(server: McpServer, context: McpContext): McpServer
  * The SDK refuses arguments that fail a tool's input schema before the
  * wrapped handler runs. After the transport answers, this writes one error
  * record for each audited `tools/call` in `body` that no handler recorded.
- * The validation detail is not stored, only a fixed message.
+ * The validation detail is not stored, only a fixed message. Whole-request
+ * scope refusals may supply their fixed public message and correlation id.
  */
-export async function auditUnhandledReadCalls(context: McpContext, body: unknown, startedAt: number): Promise<void> {
+export async function auditUnhandledReadCalls(context: McpContext, body: unknown, startedAt: number,
+  refusal: { errorMessage?: string; correlationId?: string | null } = {}): Promise<void> {
   const audit = context.readAudit;
   if (!audit) return;
   const audited = new Set<string>(AUDITED_READ_TOOLS);
@@ -327,7 +329,8 @@ export async function auditUnhandledReadCalls(context: McpContext, body: unknown
         context,
         toolName: call.params.name,
         args: args !== null && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {},
-        result: { isError: true, content: [{ type: "text", text: INVALID_ARGUMENTS_MESSAGE }] },
+        result: { isError: true, content: [{ type: "text", text: refusal.errorMessage ?? INVALID_ARGUMENTS_MESSAGE }],
+          ...(refusal.correlationId ? { structuredContent: { correlation_id: refusal.correlationId } } : {}) },
         startedAt,
         now: audit.now?.() ?? null,
       }));

@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- OAuth calls to shared-history tools now request separate history permission through a standard scope challenge when the connection has messaging access only. Discovery and existing grants keep their current permissions.
 - GitHub wake instructions now explain how to record a follow-up without sending a reply.
 - Staging wake diagnostics now distinguish triage requests, refusals, errors and successful recording without logging message data.
 - Staging observers now report expired handoff requests without a triage receipt separately from missed replies.
