@@ -7,6 +7,7 @@ const reasons = [
   "read_invalid", "read_unavailable", "read_error", "read_success",
   "reply_no_session", "reply_primary_session", "reply_unclaimed_session", "reply_claimed_session",
   "reply_invalid", "reply_unavailable", "reply_refused", "reply_error", "reply_success",
+  "triage_request", "triage_no_session", "triage_invalid", "triage_unavailable", "triage_error", "triage_recorded",
   "route_protocol_error", "route_error",
 ] as const;
 
