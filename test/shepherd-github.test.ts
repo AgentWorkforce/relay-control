@@ -172,7 +172,7 @@ const batch = { action: "pull_evidence", numbers: [681, 682] };
 function pullNode(number: number) {
   const page = <T>(nodes:T[]) => ({ nodes, totalCount:nodes.length, pageInfo:{hasNextPage:false} });
   return {
-    number, state:"MERGED", isDraft:false, headRefOid:sha, mergeCommit:{oid:"b".repeat(40)},
+    number, state:"MERGED", isDraft:false, headRefOid:sha, mergeCommit:{oid:"b".repeat(40),statusCheckRollup:{state:"FAILURE"}},
     reviewDecision:null, labels:page([{name:"hold"}]), reviewThreads:page([{isResolved:false}]),
     commits:{nodes:[{commit:{oid:sha,statusCheckRollup:{state:"SUCCESS",contexts:page([
       {__typename:"CheckRun", name:"build", status:"COMPLETED", conclusion:"SUCCESS", url:token},
@@ -191,10 +191,11 @@ test("pull evidence reads multiple final heads in one pinned query and omits unr
   assert.deepEqual(f.calls.map(c=>c.url),[base,"https://api.github.com/graphql"]);
   const body = JSON.parse(String(f.calls[1]!.init!.body));
   assert.deepEqual(body.variables,{id:repo.node_id,n0:681,n1:682});
+  assert.match(body.query,/mergeCommit\s*\{\s*oid\s+statusCheckRollup\s*\{\s*state\s*\}/);
   assert.equal(result.truncated,false);
   const rows = result.evidence as Record<string,unknown>[];
   assert.deepEqual(rows.map(r=>r.number), batch.numbers);
-  assert.deepEqual(rows[0],{number:681,state:"MERGED",draft:false,head:sha,mergeCommit:"b".repeat(40),
+  assert.deepEqual(rows[0],{number:681,state:"MERGED",draft:false,head:sha,mergeCommit:"b".repeat(40),mergeRollup:"FAILURE",
     reviewDecision:null,labels:["hold"],unresolvedThreads:1,rollup:"SUCCESS",checks:[
       {name:"build",status:"COMPLETED",conclusion:"SUCCESS"},{context:"review",state:"SUCCESS"}],gaps:[]});
   assert.doesNotMatch(JSON.stringify(result),/private-connection-token|not-for-output|url/);
@@ -249,6 +250,29 @@ test("pull evidence reports unknown checks, incomplete pages and absent merge re
   assert.deepEqual(rows[1]!.gaps,["checks"]);
   assert.equal(rows[1]!.rollup,null);
   assert.equal(rows[1]!.mergeCommit,null);
+  assert.equal(rows[1]!.mergeRollup,null);
+});
+
+test("pull evidence separates missing merge CI from pending CI and ignores closed simulations", async () => {
+  const r = pullResponse();
+  const {p0,p1} = r.data.node;
+  Object.assign(p0.mergeCommit,{statusCheckRollup:null});
+  p1.mergeCommit.statusCheckRollup.state="PENDING";
+  const result = await fixture([repo,r]).run(batch);
+  const rows = result.evidence as Record<string,unknown>[];
+  assert.equal(result.truncated,true);
+  assert.equal(rows[0]!.mergeRollup,null);
+  assert.deepEqual(rows[0]!.gaps,["merge_checks"]);
+  assert.equal(rows[1]!.mergeRollup,"PENDING");
+  assert.deepEqual(rows[1]!.gaps,[]);
+  p0.state="CLOSED";
+  const closed = await fixture([repo,r]).run(batch);
+  assert.equal(closed.truncated,false);
+  const first = (closed.evidence as Record<string,unknown>[])[0]!;
+  assert.equal(first.mergeRollup,null);
+  assert.equal(first.mergeCommit,null);
+  p1.mergeCommit.statusCheckRollup.state="invalid";
+  assert.deepEqual(await fixture([repo,r]).run(batch),{error:"github_unavailable"});
 });
 
 const review = { action: "review_snapshot", number: 100, branch: "review/app", baseBranch: "alpha", sha };

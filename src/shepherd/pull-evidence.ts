@@ -15,7 +15,7 @@ export function evidenceQuery(id: string, numbers: number[]) {
     node(id:$id) { ... on Repository { id nameWithOwner ${fields.join(" ")} } }
   }
   fragment Evidence on PullRequest {
-    number state isDraft headRefOid mergeCommit { oid } reviewDecision
+    number state isDraft headRefOid mergeCommit { oid statusCheckRollup { state } } reviewDecision
     labels(first:20) { totalCount pageInfo {hasNextPage} nodes {name} }
     reviewThreads(first:100) { totalCount pageInfo {hasNextPage} nodes {isResolved} }
     commits(last:1) { nodes { commit { oid statusCheckRollup {
@@ -47,7 +47,7 @@ function partial(p:{totalCount:number;pageInfo:{hasNextPage:boolean};nodes:unkno
 }
 const pull = z.object({
   number:z.number().int(), state:z.enum(["OPEN","CLOSED","MERGED"]), isDraft:z.boolean(),
-  headRefOid:sha, mergeCommit:z.object({oid:sha}).nullable(),
+  headRefOid:sha, mergeCommit:z.object({oid:sha,statusCheckRollup:z.object({state:status}).nullable()}).nullable(),
   reviewDecision:z.enum(["APPROVED","CHANGES_REQUESTED","REVIEW_REQUIRED"]).nullable(),
   labels:page(z.object({name:z.string()}),20),
   reviewThreads:page(z.object({isResolved:z.boolean()}),100),
@@ -71,9 +71,12 @@ export function pullEvidence(node:Record<string,unknown>, numbers:number[], toke
     if (partial(pr.reviewThreads)) gaps.push("threads");
     if (!rollup || !rollup.contexts.nodes.length || partial(rollup.contexts) || checks.truncated) gaps.push("checks");
     if (pr.state === "MERGED" && !pr.mergeCommit) gaps.push("merge_commit");
+    // GitHub can expose a simulated merge commit on an open PR.
+    const merged = pr.state==="MERGED" ? pr.mergeCommit : null;
+    if (merged && !merged.statusCheckRollup) gaps.push("merge_checks");
     if (gaps.length) truncated = true;
     return {number,state:pr.state,draft:pr.isDraft,head:pr.headRefOid,
-      mergeCommit:pr.state==="MERGED" ? pr.mergeCommit?.oid ?? null : null,
+      mergeCommit:merged?.oid ?? null,mergeRollup:merged?.statusCheckRollup?.state ?? null,
       reviewDecision:pr.reviewDecision,labels:labels.evidence,
       unresolvedThreads:partial(pr.reviewThreads) ? null : pr.reviewThreads.nodes.filter(t=>!t.isResolved).length,
       rollup:rollup?.state ?? null,checks:checks.evidence,gaps};

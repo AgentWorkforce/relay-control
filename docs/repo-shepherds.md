@@ -338,6 +338,13 @@ returns final heads, merge commits for merged PRs, labels, review decisions,
 unresolved thread counts and check results. A mismatched head or missing
 PR invalidates the whole batch. Split the request to isolate a missing PR.
 
+For a merged PR, compare `mergeRollup` on `mergeCommit` with `rollup` and
+`checks` on the PR head. A successful head can land and fail on main.
+A missing rollup on an actual merge adds `merge_checks` to the gaps.
+Open and unmerged closed PRs return null for both merge fields. Recheck
+pending results after the build finishes. This lookup leaves the original
+closure observation unchanged.
+
 Check each row's `gaps` and the top-level `truncated` flag. The lookup
 covers up to 20 labels, 100 review threads and 40 check contexts per PR.
 Missing checks are unknown. Use the individual reads for further pages.
