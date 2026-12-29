@@ -467,7 +467,7 @@ export async function wakeTool(
       // Unread recovery shares the retry slot but precedes the first read.
       // Only a watched, already-read DM can restore the reminder instruction.
       // Keep private evidence first-read-only, even on the original session.
-      const receiptOnly = direct && (githubEvidence !== undefined || read.includedStatusBrief || read.remindedStatus);
+      const receiptOnly = direct && (read.subject?.handoff || githubEvidence !== undefined || read.includedStatusBrief || read.remindedStatus);
       const event = read.event.trustedSender && read.event.replyMode === "answer"
         ? { ...read.event,
             ...(githubEvidence ? { githubEvidence } : {}),
@@ -476,7 +476,10 @@ export async function wakeTool(
               as: read.event.data.agent, to: read.event.data.from,
             } } : {}),
             wakeReply: { scope: "retained_event", hasPriorAutomaticAttempt: false, manualReplies: "unknown", singleUse: true },
-            nextSteps: (receiptOnly
+            nextSteps: (read.subject?.handoff
+              ? "This observer handoff request needs follow-up and an acknowledgment. Record triage before replying. If still unanswered and appropriate, acknowledge receipt only in this turn. " +
+                "Keep the assessment private in the assigned chat. A receipt is not an assessment. Never take over work or dispatch. "
+              : receiptOnly
               ? "This recognized status request counts as an acknowledgment request. Keep the evidence private. " +
                 "If a reply is appropriate, acknowledge receipt only, without results, counts or links. "
               : "") + (direct

@@ -233,6 +233,27 @@ export async function runShepherdGithub(
         nextCursor: info.hasNextPage ? info.endCursor : null };
     }
     const data = await read("/" + request.path);
+    if (action === "commit" || action === "commits") {
+      // A squash can preserve the entire tree without preserving ancestry.
+      // Project just the validated pair, never the nested tree response.
+      const rows = action === "commit" ? [data] : data;
+      if (!Array.isArray(rows) || rows.length > pageSize) return { error: "github_unavailable" };
+      const entries = rows.map(row => {
+        const { sha, commit } = object(row);
+        const treeSha = object(object(commit).tree).sha;
+        for (const id of [sha, treeSha]) {
+          if (typeof id !== "string" || !/^[a-f0-9]{40}$/.test(id) || (token && id.includes(token))) throw Error();
+        }
+        if (action === "commit" && sha !== parsed.data.sha) throw Error();
+        const projected = project(row, token);
+        return { evidence: { ...object(projected.evidence), treeSha }, truncated: projected.truncated };
+      });
+      return { ...result, guidance: result.guidance +
+        " Identical trees establish content only. Verify target history, later changes and review separately.",
+        truncated: entries.some(entry => entry.truncated),
+        ...(action === "commit" ? { evidence: entries[0]!.evidence }
+          : { evidence: entries.map(entry => entry.evidence), nextPage: rows.length === pageSize ? (page ?? 1) + 1 : null }) };
+    }
     const group = action === "checks" ? "check_runs" : action === "runs" ? "workflow_runs" : action === "jobs" ? "jobs" : null;
     const evidence = group ? object(data)[group] : data;
     if (!request.list) return { ...result, ...project(object(evidence), token) };

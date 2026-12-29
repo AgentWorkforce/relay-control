@@ -244,6 +244,31 @@ jobs:
           echo "::error::Disposable PostgreSQL server did not become ready."
           exit 1
 
+      - name: Verify bounded migration sessions on PostgreSQL 17
+        run: |
+          set -euo pipefail
+          image=public.ecr.aws/docker/library/postgres:17
+          if ! docker pull "$image"; then
+            image=docker.io/library/postgres:17
+            docker pull "$image"
+          fi
+          container=$(docker run --detach --rm --pull=never --publish 127.0.0.1::5432 \
+            --env POSTGRES_PASSWORD=postgres "$image")
+          trap 'docker stop --time 5 "$container" >/dev/null' EXIT
+          address=$(docker port "$container" 5432/tcp)
+          [[ "$address" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          export MIGRATION_TIMEOUT_TEST_DATABASE_URL="postgres://postgres:postgres@$address/postgres"
+          export REQUIRE_MIGRATION_PG17=true
+          for _ in {1..60}; do
+            if pg_isready -q -d "$MIGRATION_TIMEOUT_TEST_DATABASE_URL"; then
+              node --import tsx --test --test-concurrency=1 test/migration-timeouts-postgres.test.ts
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Disposable PostgreSQL 17 server did not become ready."
+          exit 1
+
   cloud-import-harness:
     # The cloud-import verifier's real-Postgres harness (scripts/cloud-import-verify/dry-run.ts).
     # `npm test` skips those suites without it, so importer, copier and verifier drift would go

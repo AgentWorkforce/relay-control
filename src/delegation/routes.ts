@@ -1,3 +1,6 @@
+import { preferenceReportEnabled, preferenceShadowEnabled, preferenceWorkspaceAllowed } from "./preferences/config.js";
+import { getPreferenceReport } from "./preferences/report.js";
+import { PreferenceWorkspaceMismatch, runPreferenceSweep } from "./preferences/sweep.js";
 import { signalApprovalDecision } from "./approval-decision-wake.js";
 import { lockAgentBinding } from "./binding-lock.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE } from "../auth/ios-native-proof.js";
@@ -272,6 +275,8 @@ const trustBackfillBody = z.object({
   limit: z.number().int().min(1).max(2000).optional(),
   after: z.string().uuid().optional(),
 }).strict();
+export const PREFERENCE_SWEEP_PATH = "/internal/v1/delegation/approval-preferences/sweep";
+const preferenceSweepBody = z.object({ org_id: z.uuid(), workspace_id: z.uuid(), limit: z.number().int().min(1).max(250).optional() }).strict();
 export const TRUST_BACKFILL_PATH = "/internal/v1/delegation/trust-backfill";
 /** POST /internal/v1/delegation/role-seed: a dry run unless `apply` is true; pages by rule id. */
 export const ROLE_SEED_PATH = "/internal/v1/delegation/role-seed";
@@ -505,7 +510,7 @@ function policyRefusal(classes: readonly ActionClass[], policy: DelegationPolicy
 export function isDelegationPath(path: string): boolean {
   return path === DELEGATION_JWKS_PATH || path === `/cloud${DELEGATION_JWKS_PATH}` || ORG_POLICY_PATH.test(path)
     || /^\/api\/v1\/workspaces\/[^/]+\/messaging\/owner-input\/attest$/.test(path)
-    || path === TRUST_BACKFILL_PATH || path === ROLE_SEED_PATH || path === ROLE_QUIESCE_PATH
+    || path === PREFERENCE_SWEEP_PATH || path === TRUST_BACKFILL_PATH || path === ROLE_SEED_PATH || path === ROLE_QUIESCE_PATH
     || /^\/api\/v1\/workspaces\/[^/]+\/(delegates(\/.*)?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.test(path)
     || OWNER_QUESTION_SOCKET_PATH.test(path);
 }
@@ -628,7 +633,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
 
   /** Human-only routes: browser account session or Desktop-verified bearer, never an agent or plain CLI token. */
   async function human(request: IncomingMessage, publicPath: string, workspaceId: string,
-    options: { write: boolean }): Promise<Human> {
+    options: { write: boolean; allowIosNative?: boolean }): Promise<Human> {
     const { principal, authMethod } = await humanPrincipal(request, publicPath, options);
     const workspace = await memberWorkspace(principal, workspaceId);
     return { principal, workspace, authMethod, admin: workspace.role === "owner" || workspace.role === "admin" };
@@ -848,6 +853,31 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       input.json(response, 200, jwks);
       return true;
     }
+    if (path === PREFERENCE_SWEEP_PATH) {
+      // Dedicated service credential, never a human/delegate token. The pipeline
+      // may request a bounded sweep, but supplies neither labels nor actions.
+      const secret = process.env.APPROVAL_PREFERENCES_SERVICE_TOKEN;
+      if (!preferenceShadowEnabled() || !secret) return fail("not_found", "Route not found", 404);
+      if (method !== "POST") fail("method_not_allowed", "Method not allowed", 405);
+      const token = bearer(request);
+      if (!token || !secureEqual(token, secret)) return fail("unauthorized", "Unauthorized", 401);
+      const body = parse(preferenceSweepBody, await readJson(request), "Invalid request");
+      body.workspace_id = body.workspace_id.toLowerCase();
+      body.org_id = body.org_id.toLowerCase();
+      if (!preferenceWorkspaceAllowed(body.workspace_id)) return fail("not_found", "Route not found", 404);
+      input.rateLimit(response, `approval-preference-sweep:${body.workspace_id}`, { limit: 12, windowMs: 60_000 });
+      // Tenant verification lives inside the bounded transaction, with every
+      // other database operation. A mismatch reveals no tenant existence.
+      try {
+        input.json(response, 200, await runPreferenceSweep(input.database, {
+          orgId: body.org_id, workspaceId: body.workspace_id, limit: body.limit,
+        }), true);
+      } catch (error) {
+        if (error instanceof PreferenceWorkspaceMismatch) return fail("not_found", "Route not found", 404);
+        throw error;
+      }
+      return true;
+    }
     if (path === TRUST_BACKFILL_PATH) {
       // Service-authenticated (SELFHOST_INTERNAL_TOKEN) and off without it: an
       // operator's one-shot run, never a person's or an agent's.
@@ -1019,6 +1049,17 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     }
     const sub = match[3];
     const json = (status: number, body: unknown) => input.json(response, status, body, true);
+
+    if (sub === "approval-preferences") {
+      workspaceId = workspaceId.toLowerCase();
+      if (!preferenceReportEnabled() || !preferenceWorkspaceAllowed(workspaceId)) return fail("not_found", "Route not found", 404);
+      if (method !== "GET") fail("method_not_allowed", "Method not allowed", 405);
+      const { principal } = await humanPrincipal(request, publicPath, { write: false, allowIosNative: true });
+      await memberWorkspaceId(principal, workspaceId);
+      input.rateLimit(response, `approval-preference-report:${principal.userId}`, { limit: 30, windowMs: 60_000 });
+      json(200, await getPreferenceReport(input.database, { workspaceId, ownerUserId: principal.userId }));
+      return true;
+    }
 
     // Agent routes ------------------------------------------------------
     if (match[4] === "/withdraw") {

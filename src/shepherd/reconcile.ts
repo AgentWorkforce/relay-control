@@ -1,3 +1,4 @@
+import { expiredReplyWatches } from "./reply-gaps.js";
 import { unreadReviews } from "./review-gaps.js";
 import { pinnedSubscription } from "./subscription.js";
 import { assignWorker } from "./assignment.js";
@@ -21,6 +22,22 @@ import { pendingAssignments, sweepLedger, type FollowUp } from "./ledger.js";
 const PERIOD = 10 * 60_000;
 type Health = "ok" | "writer_fenced" | "subscription_unavailable" | "delivery_failed" | "wake_stalled" | "sweep_failed";
 type Result = { health: Health; queued: number };
+
+function wakeQueue(tx:SqlExecutor, b:ShepherdBinding, now:Date, subscriptionId:string) {
+  const wakeId = (key: unknown) => "evt_" + hashSecret(JSON.stringify(["shepherd", b.grantId, b.participantId, b.identityId, b.repoId, key])).slice(0,32);
+  async function enqueue(key: unknown, count: number, detail: Record<string, unknown>) {
+    const id = wakeId(key);
+    const payload = relayEvent(id, now, shepherdWakeData(id, b.agentName, count), "relay.message", {repoId:b.repoId, ...detail});
+    const inserted = await tx.query(`INSERT INTO mcp_chat_events (id,grant_id,participant_id,agent_name,created_at,payload,relay_workspace_id)
+      VALUES ($1,$2,$3,$4,$5,$6,(SELECT nullif(btrim(relaycast_workspace_id), '') FROM workspaces WHERE id = $7)) ON CONFLICT (id) DO NOTHING RETURNING id`,
+    [id,b.grantId,b.participantId,b.agentName,now,payload,b.workspaceId]);
+    if (!inserted.rows.length) return 0;
+    await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id,subscription_id,next_attempt_at) VALUES ($1,$2,$3)`,
+      [id,subscriptionId,now]);
+    return 1;
+  }
+  return {wakeId,enqueue};
+}
 
 async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:WatchBatch, targets?:FollowUp[], recoveryCursor?:{after?:string}): Promise<Result> {
   const subscriptionId = await pinnedSubscription(tx,b,now);
@@ -46,18 +63,10 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
       AND (e.wake_read_at IS NULL OR (e.wake_reply_reserved_at IS NOT NULL AND e.wake_reply_message_id IS NULL))
       AND ${READABLE_EVENT_WORKSPACE} LIMIT 1`, [b.grantId, b.participantId])).rows.length > 0;
   const health = failed.length ? "delivery_failed" : stalled ? "wake_stalled" : "ok";
+  const queue = wakeQueue(tx,b,now,subscriptionId);
   let queued = 0;
-  const wakeId = (key: unknown) => "evt_" + hashSecret(JSON.stringify(["shepherd", b.grantId, b.participantId, b.identityId, b.repoId, key])).slice(0,32);
-  async function enqueue(key: unknown, count: number, detail: Record<string, unknown>) {
-    const id = wakeId(key);
-    const payload = relayEvent(id, now, shepherdWakeData(id, b.agentName, count), "relay.message", {repoId:b.repoId, ...detail});
-    const inserted = await tx.query(`INSERT INTO mcp_chat_events (id,grant_id,participant_id,agent_name,created_at,payload,relay_workspace_id)
-      VALUES ($1,$2,$3,$4,$5,$6,(SELECT nullif(btrim(relaycast_workspace_id), '') FROM workspaces WHERE id = $7)) ON CONFLICT (id) DO NOTHING RETURNING id`,
-    [id,b.grantId,b.participantId,b.agentName,now,payload,b.workspaceId]);
-    if (!inserted.rows.length) return;
-    await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id,subscription_id,next_attempt_at) VALUES ($1,$2,$3)`,
-      [id,subscriptionId,now]);
-    queued++;
+  async function enqueue(key:unknown, count:number, detail:Record<string,unknown>) {
+    queued += await queue.enqueue(key,count,detail);
   }
   if(batch && b.workflow) {
     const change=await saveBatch(tx,b,now,batch);
@@ -93,7 +102,7 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
     const told = new Set<string>();
     for (const row of prior) if (Array.isArray(row.ids) && row.ids.every((id):id is string => typeof id === "string")
       // The existing id pins the original chat and repo even if its subscription moves later.
-      && row.id === wakeId(["provider",row.ids])) for (const id of row.ids) told.add(id);
+      && row.id === queue.wakeId(["provider",row.ids])) for (const id of row.ids) told.add(id);
     if (missed.some(id => !told.has(id))) await enqueue(["provider",missed], missed.length, {failedProviderEventIds:missed});
   }
   return {health,queued};
@@ -110,6 +119,7 @@ export class ShepherdReconciler {
     private readonly github?:TaskGithub | ShepherdGithub, private readonly transport?:FollowUpTransport, private readonly stagingCiIntake?:string) {}
 
   private async poll(b:ShepherdBinding, at:Date, cycleStartedAt:Date): Promise<Result | undefined> {
+    if (b.assignmentTrial) return;
     const github=typeof this.github === "function" ? this.github(b) : this.github;
     if(!github || !b.workflow) return;
     const prior=await checkpoint(this.database,b);
@@ -213,6 +223,28 @@ export class ShepherdReconciler {
     return this.runCycle(now ?? new Date(), now);
   }
 
+  private async alertMissingReplies(b:ShepherdBinding, now:Date):Promise<number> {
+    // Cancellation destroys the connection. Keep this diagnostic outside
+    // the ledger transaction and reacquire the active grant and pin here.
+    const signal=AbortSignal.any([this.controller.signal,AbortSignal.timeout(2_000)]);
+    try {
+      return await this.database.transaction(async tx=>{
+        await tx.query("SET LOCAL lock_timeout = '500ms'");
+        const subscriptionId=await pinnedSubscription(tx,b,now);
+        if (!subscriptionId) return 0;
+        const overdue=await expiredReplyWatches(tx,b,now,subscriptionId);
+        if (!overdue.length) return 0;
+        return wakeQueue(tx,b,now,subscriptionId).enqueue(["missing_replies",overdue.map(row=>row.receipt)],overdue.length,{
+          missingReplies: overdue,
+          guidance: "No automatic reply receipt by expiry. Check manual handling or intentional silence privately. Observation only. Never replay or reply.",
+        });
+      },signal);
+    } catch {
+      console.warn("[shepherd-wake] reply_gap_alert_unavailable");
+      return 0;
+    }
+  }
+
   private async runCycle(cycleStartedAt: Date, now?: Date) {
     const results: Result[] = [];
     for (const binding of this.bindings) {
@@ -221,6 +253,9 @@ export class ShepherdReconciler {
         const at=now??new Date();
         const result=await this.sweep(binding,at,now);
         if(result.health!=="subscription_unavailable" && result.health!=="writer_fenced") {
+          if (binding.stagingReplyReminder && eligibleIntake(binding,binding.stagingEventTriageWorkspace)) {
+            result.queued += await this.alertMissingReplies(binding,now??new Date());
+          }
           try {
             const polled=await this.poll(binding,at,cycleStartedAt);
             if(polled) {

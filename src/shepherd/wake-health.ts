@@ -1,3 +1,4 @@
+import { RelayTaskError } from "../mcp/relay-task-input.js";
 import type { SqlExecutor } from "../database.js";
 import { catalogEvent } from "../mcp/chatgpt-events/event-catalog.js";
 import { providerAllowed } from "../mcp/chatgpt-events/service.js";
@@ -29,20 +30,14 @@ const empty: Counts = {
   accepted: 0, firstReads: 0, stalledUnread: 0, sharedReadTimes: 0, lastStartedAt: null, lastReadAt: null,
 };
 
-// Called under the grant lock. An absent, moved or foreign subscription must
-// not reveal whether its ID exists elsewhere. Only display a 1-based pin index.
-export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
-  const pins = b.wakeSubscriptionIds;
-  if (!pins?.length) return null;
-  const from = new Date(+now - 3_600_000);
-  const {scoped,sources} = await wakeSources(tx,b,now,pins);
-
-  // A delivery's first send time survives retries. A shared inbox event may
-  // have multiple callbacks, each with its own claim but just one journal read
-  // timestamp. Never attribute a sibling's read or timestamp to this pin.
-  const counts = sources.length ? (await tx.query<Counts & { id:string; kind:string }>(`
-    WITH accepted AS (
-      SELECT pin.id,d.send_started_at,c.expires_at,e.created_at,c.replied_at,
+// Both windows must enforce the same recipient, audience and workspace checks.
+const acceptedCallbacks = `    WITH accepted AS (
+      SELECT pin.id,pin.event,
+        CASE WHEN pin.event='github.pull_request' AND e.payload#>>'{data,pullNumber}' ~ '^[1-9][0-9]{0,8}$'
+          THEN e.payload#>>'{data,pullNumber}' END AS pull,
+        e.wake_reply_reserved_at IS NOT NULL AND e.wake_reply_message_id IS NULL
+          AND c.replied_at IS NOT NULL AND c.replied_at <= $7::timestamptz - interval '90 seconds' AS uncertain,
+        d.send_started_at,c.expires_at,e.created_at,c.replied_at,
         -- A reminder after the first read cannot affect that read's latency.
         d.attempts=1 AND (c.recovery_attempted_at IS NULL OR e.wake_read_at < c.recovery_attempted_at) AS initial,
         c.recovery_attempted_at IS NULL AS no_recovery,
@@ -74,7 +69,24 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
                WHEN pin.event LIKE 'slack.%' THEN upper(e.payload#>>'{data,channel}')=upper(pin.channel)
                ELSE false END
         END
-    ), measured AS (
+    )`;
+
+// Called under the grant lock. An absent, moved or foreign subscription must
+// not reveal whether its ID exists elsewhere. Only display a 1-based pin index.
+export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date, includeWakeGaps = false,
+    page?: {offset:number; generation:string}) {
+  if (page && !includeWakeGaps) throw new RelayTaskError(400,"invalid_input");
+  const pins = b.wakeSubscriptionIds;
+  if (page && !pins?.length) throw new RelayTaskError(409,"wake_gaps_changed");
+  if (!pins?.length) return null;
+  const from = new Date(+now - 3_600_000);
+  const {scoped,sources} = await wakeSources(tx,b,now,pins);
+
+  // A delivery's first send time survives retries. A shared inbox event may
+  // have multiple callbacks, each with its own claim but just one journal read
+  // timestamp. Never attribute a sibling's read or timestamp to this pin.
+  const counts = sources.length ? (await tx.query<Counts & { id:string; kind:string }>(`
+    ${acceptedCallbacks}, measured AS (
       SELECT *,
         CASE WHEN initial AND created_at<=send_started_at
           THEN round(extract(epoch FROM (send_started_at-created_at))*1000) END AS journal_ms,
@@ -110,7 +122,39 @@ export async function wakeHealth(tx: SqlExecutor, b: ShepherdBinding, now: Date)
       ...(totals.channel && {channel:totals.channel}),
       ...(totals.reconciliation && {reconciliation:totals.reconciliation})};
   });
-  return {from,through:now,subscriptions};
+  const health = {from,through:now,subscriptions};
+  if (page && !sources.length) throw new RelayTaskError(409,"wake_gaps_changed");
+  if (!includeWakeGaps || !sources.length) return health;
+
+  // The journal survives a worker restart. Never renew a claim or publish a
+  // new wake here. Counts refer to callbacks, not distinct messages or tasks.
+  const since = new Date(+now - 4 * 86_400_000);
+  // Fingerprint only the ordered public projection. Recompute under the current
+  // grant on every page so a late receipt cannot silently shift the offset.
+  const offset = page?.offset ?? 0;
+  const {rows} = await tx.query<{generation:string; groups:unknown[]}>(`
+    ${acceptedCallbacks}, gaps AS (
+      SELECT event,kind,pull,send_started_at,
+        CASE WHEN uncertain THEN 'uncertain'
+             WHEN NOT claimed AND expires_at <= $7 THEN 'expired_unread'
+             WHEN claimed AND overdue THEN 'read_without_receipt' END AS reason
+      FROM accepted
+    ), grouped AS (
+      SELECT event,kind,pull,reason,count(*)::int AS callbacks,min(send_started_at) AS oldest
+      FROM gaps WHERE reason IS NOT NULL GROUP BY event,kind,pull,reason
+    ), ordered AS (
+      SELECT row_number() OVER (ORDER BY (reason='uncertain') DESC,(event='relay.message') DESC,
+        oldest,event,kind,pull,reason) AS n, to_jsonb(g) AS item FROM grouped g
+    )
+    SELECT encode(sha256(convert_to(string_agg(item::text,',' ORDER BY n),'UTF8')),'hex') AS generation,
+      jsonb_agg(item ORDER BY n) FILTER (WHERE n>$9 AND n<=$9+51) AS groups
+    FROM ordered`,[JSON.stringify(sources),b.grantId,b.participantId,b.agentName,b.repoId,since,now,b.repo,offset]);
+  const generation = rows[0]?.generation;
+  const groups = rows[0]?.groups ?? [];
+  if (page && (page.generation !== generation || !groups.length)) throw new RelayTaskError(409,"wake_gaps_changed");
+  return {...health,gaps:{since,groups:groups.slice(0,50),truncated:groups.length>50,
+    nextPage:groups.length>50 ? {offset:offset+50,generation} : null,
+    guidance:"Retained callbacks only. Check current evidence and manual replies. Never resend or infer ownership."}};
 }
 
 // Reuse precisely the status reader's identity, routing and permission checks.

@@ -233,6 +233,11 @@ test("parallel Node shards cover the full npm test command exactly once", () => 
   }
 });
 
+test("mixed PostgreSQL and PGlite suites use the same baseline Wasm compiler as Node shards", () => {
+  const runner = readFileSync(new URL("../scripts/test-postgres-suites.sh", import.meta.url), "utf8");
+  assert.ok(runner.includes('if ! TEST_DATABASE_URL="$base/$db" node --liftoff-only --import tsx --test --test-concurrency=1 "$file"; then'));
+});
+
 test("weighted shards separate expensive suites and reject invalid ranges", () => {
   const files = ["test/connect.test.ts", "test/new.test.ts", "test/owner-delegates.test.ts"];
   for (const shard of ["1/2", "2/2"]) {

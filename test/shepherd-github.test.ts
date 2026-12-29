@@ -330,3 +330,43 @@ test("snapshot discovery accepts watched Unicode and plus refs only as GraphQL v
     assert.deepEqual(await runShepherdGithub(denied.context,appScope,{...review,branch:name}),{error:"invalid_github_request"});
   assert.deepEqual(denied.lookups, []);
 });
+
+test("compare review and squash trees without exposing tree payloads or inferring landing", async () => {
+  const source = "c".repeat(40);
+  const target = "d".repeat(40);
+  const tree = { sha: "e".repeat(40), url: "hidden", message: "hidden", nodes: [{ name: "hidden" }] };
+  const item = (id: string) => ({ sha: id, commit: { tree }, treeSha: sha });
+  const f = fixture([repo, item(source), repo, [item(target)]]);
+  const tip = await f.run({ action: "commit", sha: source });
+  const history = await f.run({ action: "commits", branch: "main" });
+  assert.deepEqual(tip.evidence, { sha: source, commit: {}, treeSha: tree.sha });
+  assert.deepEqual(history.evidence, [{ sha: target, commit: {}, treeSha: tree.sha }]);
+  assert.equal(history.nextPage, null);
+  assert.match(String(history.guidance), /content only/);
+  assert.deepEqual(f.calls.map(c => c.url), [base, base + "/commits/" + source,
+    base, base + "/commits?per_page=20&page=1&sha=main"]);
+});
+
+test("reject mismatched commit identities and malformed tree evidence", async () => {
+  for (const item of [{ sha, commit: {} }, { sha, commit: { tree: { sha: "short" } } },
+    { sha, commit: { tree: { sha: [sha] } } }, { sha: "short", commit: { tree: { sha } } }]) {
+    assert.deepEqual(await fixture([repo, [item]]).run({ action: "commits" }), { error: "github_unavailable" });
+  }
+  const other = { sha: "b".repeat(40), commit: { tree: { sha } } };
+  assert.deepEqual(await fixture([repo, other]).run({ action: "commit", sha }), { error: "github_unavailable" });
+  assert.deepEqual(await fixture([repo, other], "a".repeat(20)).run({ action: "commit", sha: other.sha }),
+    { error: "github_unavailable" });
+});
+
+test("tree evidence preserves page boundaries, truncation and the existing projection elsewhere", async () => {
+  const entry = { sha, commit: { message: "x".repeat(2000), tree: { sha } } };
+  const f = fixture([repo, Array(20).fill(entry), repo, [], repo, { commit: { tree: { sha } }, treeSha: sha }]);
+  const page = await f.run({ action: "commits", branch: "alpha", page: 2 });
+  assert.equal(page.nextPage, 3);
+  assert.equal(page.truncated, true);
+  assert.equal((page.evidence as unknown[]).length, 20);
+  const end = await f.run({ action: "commits", branch: "alpha", page: 3 });
+  assert.deepEqual(end.evidence, []);
+  assert.equal(end.nextPage, null);
+  assert.deepEqual((await f.run({ action: "branch", branch: "review/x" })).evidence, { commit: {} });
+});

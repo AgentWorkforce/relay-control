@@ -44,7 +44,7 @@ unordered lists, task markers, block quotes, fenced code, tables, emphasis,
 strikethrough, inline code, and links. Escaped table pipes stay inside their
 cells; following headings, quotes, lists and fences end a table. Link destinations
 support balanced parentheses, with a 2,048-character and 32-level parsing bound.
-Other syntax remains literal text. Source
+Unsupported block forms remain prose and may contain inline formatting. Source
 shows the full source read-only; Edit provides a textarea and live preview.
 Reset restores the original. Preview and source switches preserve the draft.
 
@@ -91,6 +91,42 @@ Outbound messages target only the embedding parent Window with `targetOrigin:
 trusted host receiving the explicitly returned edits; Cloud's widget domain
 does not identify that parent's origin.
 
+### Preview formatting and exact source
+
+Preview applies a bounded Markdown subset, not a literal rendering of every
+source character. Its visible note directs reviewers to **Source** for the
+exact text before returning edits. Source and returned content remain exact
+for every case below; returning content never applies file changes.
+
+- Literal examples `2 * 3 * 4`, `*.ts and *.js`, `**/*.ts`,
+  `src/**/*.ts`, `( _ x _ )` and `a ~~ b ~~ c` retain their markers.
+  Emphasis/strikethrough require non-whitespace just inside both delimiters.
+  Asterisks inside adjacent delimiter runs are not partially consumed;
+  unsupported triple runs such as `***x***` remain literal. Rejected delimiters
+  stay in a coalesced text run, and later valid Markdown can still render.
+- Word-adjacent patterns such as `test*.ts and test*.js` retain their markers:
+  delimiter flanking checks whitespace and punctuation on both sides. Escaped
+  delimiters do not close emphasis. Code spans take precedence; mixed emphasis
+  spanning backticks conservatively retains the outer emphasis markers instead
+  of using a literal code character as a delimiter. Standalone code and adjacent
+  emphasis remain supported.
+- Ordered markers contain at most nine digits and retain their original
+  starting value, including values above one million. Longer numeric prefixes
+  remain literal. Only a numeric start of one interrupts a paragraph (including `01.`);
+  `The total was\n2000000. Then more` remains one paragraph.
+- Fence information strings are Markdown metadata, not code text. Link
+  destinations remain in Source while Preview shows labels; images use text
+  placeholders. Ordered list items render consecutive numbers from the first
+  marker. Closing heading hashes, escaping backslashes and valid emphasis
+  markers are formatting syntax. Unspaced arithmetic such as `2*3*4` and
+  separated path patterns such as `src/*/lib/*.ts` can also be valid emphasis;
+  use inline code or text format for a literal Preview. These are Markdown transformations,
+  with exact-source/return regressions; Preview is not a source diff.
+  Four-space indented code is outside the block subset and remains prose,
+  where inline formatting may apply. Use fenced code or text format for code.
+
+The existing node-budget fallback remains visible and preserves all source.
+
 ## Resource and safety contract
 
 - URI: `ui://agent-relay/artifact-editor-v1.html`.
@@ -102,6 +138,13 @@ does not identify that parent's origin.
 - Preview stops at 6,000 generated DOM nodes and shows a source-preserving
   fallback for complex documents (including wide, sparse tables). The full
   draft remains editable and can still be returned.
+- Table parsing requires matching header/separator column counts, including
+  paragraph lookahead. Identifier underscores stay literal without consuming
+  later emphasis. Source and returned content retain the exact draft.
+  Body rows wider than their table header end the table and render normally
+  afterward, keeping excess cell text visible. Rejected delimiter candidates
+  share a plain-text run to preserve the node budget for technical prose;
+  later emphasis, code and clicked safe links in those spans render normally.
 - Dot-all heading, fence and list captures avoid quadratic backtracking on
   legal U+2028/U+2029 separators. Eight one-second VM regressions cover long
   whitespace/fence runs and continuation list rows for both separators.
@@ -155,8 +198,9 @@ paired change with the Desktop owner before rollout.
 
 ## Cloud provenance and parity
 
-The paired Cloud change is [cloud#7458](https://github.com/AgentWorkforce/cloud/pull/7458),
-pinned here to `33f8dc03b4a502d70fa268542f83558074bb3f53`. The manifest
+The original paired feature is [cloud#7458](https://github.com/AgentWorkforce/cloud/pull/7458).
+The preview fidelity repair is [cloud#7477](https://github.com/AgentWorkforce/cloud/pull/7477),
+pinned here to `4f1633d6a6dff010b16f826fca75cf5e6fff6b1e`. The manifest
 `mcp-apps/artifact-source.json` records the source paths, hashes and adaptations.
 `src/mcp/artifact-app-html.ts` and `artifact-limits.ts` are byte-identical to that
 Cloud head. The registrar uses local NodeNext `.js` imports and omits Cloud's

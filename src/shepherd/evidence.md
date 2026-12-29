@@ -61,3 +61,18 @@ a stable `task.dedupe_key` for this decision, and the same
    a hold until a separate review. Resolve any unverified link with the
    lead. A denied, cancelled or expired request cannot authorize
    the requested work.
+
+## Checking a squashed review branch
+
+A review commit can be absent from the target history even when a squash
+landed the same files. The branch watch compares ancestry. Before proposing
+a rebase or reassignment, read the final review head with `shepherd_github`
+action `commit` and its full `sha`. Use `commits` with the confirmed target
+`branch` and follow `nextPage` to look for the landing. Record both commit
+IDs and compare their `treeSha` fields. Recheck the target tip if it moved
+during pagination.
+
+An identical tree establishes identical tracked content at those two commits.
+Verify the landing record, later edits or reverts, outstanding review and
+release holds separately. A different tree can reflect unrelated base
+changes. Neither result authorizes closure, redispatch or a release.
