@@ -1,7 +1,7 @@
 import type { Database } from "../database.js";
 import { WorkspaceGroupDirectory } from "../group-directory/store.js";
 import { currentTeamsOf, teamGroupsFor, workspaceAudienceSettings } from "../teams/directory-sync.js";
-import { getAccess, MAX_ACCESS_ENTRIES, setAccess, type AccessPolicy, type Perm } from "./access.js";
+import { getAccessCard, MAX_ACCESS_ENTRIES, setAccess, type AccessPolicy, type Perm } from "./access.js";
 import type { GroupShareDeps, GroupShareFailure, DirectoryPublish } from "./group-share.js";
 
 /**
@@ -119,10 +119,14 @@ async function published(deps: AudienceDeps): Promise<
   return { outcome: "ok", gidOf, directoryVersion: result.directoryVersion, directoryGids: new Set(result.groups.map((group) => group.gid)) };
 }
 
-export async function setSessionAudience(deps: AudienceDeps, sessionId: string, request: AudienceRequest): Promise<AudienceResult> {
+export async function setSessionAudience(deps: AudienceDeps, sessionId: string, request: AudienceRequest, ownerVersion?: number): Promise<AudienceResult> {
   // Relaygate's 403 for anyone who may not change this session stops us before the directory.
-  const current = await getAccess(deps, sessionId);
-  if (current.outcome !== "ok") return current;
+  const card = await getAccessCard(deps, sessionId);
+  if (card.outcome !== "ok") return card;
+  if (ownerVersion !== undefined && (card.value.viewer !== "owner" || card.value.access.version !== ownerVersion)) {
+    return invalid("Session ownership and a current access version are required.");
+  }
+  const current = { value: card.value.access };
 
   const settings = await workspaceAudienceSettings(deps.db, deps.workspaceId);
   if (request.audience !== "private" && !settings.teamSync) {
@@ -234,4 +238,17 @@ async function internalMember(db: Database, workspaceId: string, userId: string)
     [workspaceId, userId],
   );
   return rows.length > 0;
+}
+
+
+/** Only the owner's authenticated MCP exchange can supply these dependencies. */
+export async function setOwnedTeamAudience(deps: AudienceDeps, sessionId: string, names: string[], version: number): Promise<AudienceResult> {
+  const refused = () => invalid("Select distinct active teams you belong to and a session you own.");
+  if (process.env.CONTROL_TEAM_TAGGING !== "true" || !Number.isSafeInteger(version) || version < 0 ||
+      !names.length || names.length > MAX_ACCESS_ENTRIES || new Set(names).size !== names.length) return refused();
+  const { rows } = await deps.db.query<{ id: string; name: string }>(
+    `SELECT t.id, t.name FROM organization_teams t JOIN workspaces w ON w.organization_id = t.organization_id
+      WHERE w.id = $1 AND t.archived_at IS NULL AND t.name = ANY($2::text[])`, [deps.workspaceId, names]);
+  if (rows.length !== names.length || names.some(name => rows.filter(t => t.name === name).length !== 1)) return refused();
+  return setSessionAudience(deps, sessionId, { audience: "teams", teamIds: rows.map(t => t.id) }, version);
 }
