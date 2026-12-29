@@ -14,7 +14,7 @@ const good = { oid: head, statusCheckRollup: { state: "SUCCESS", contexts: page(
   { name: "unit", status: "COMPLETED", conclusion: "SUCCESS" },
 ]) } };
 const pull = {
-  number: 11, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefOid: base,
+  number: 11, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefOid: base, baseRef: { name: "main", target: { oid: base } },
   isDraft: false, mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", reviewDecision: null,
   labels: { ...page([]), totalCount: 0 }, commits: { nodes: [{ commit: good }] }, reviewRequests: page([]),
   latestOpinionatedReviews: page([{ state: "APPROVED", commit: { oid: head } }]), reviewThreads: page([]),
@@ -45,6 +45,16 @@ function fixture(replies: unknown[], token: string | null = "private-credential"
   };
   return { calls, queries, github };
 }
+
+test("open pulls use the current target branch tip even when the saved base OID lags", async () => {
+  const current = "c".repeat(40);
+  const stacked = { ...pull, baseRef: { name: "feature/parent", target: { oid: current } } };
+  const f = fixture([repo, response(page([stacked, { ...pull, number: 12, baseRef: null }]))]);
+  const scan = await scanGithub(f.github, scope);
+  assert.deepEqual(scan.items.map(item => [item.number, item.base]), [[11, current]]);
+  assert.deepEqual(scan.errors, ["invalid_change"]);
+  assert.match(f.queries[0]!.query, /baseRef\s*\{\s*name\s+target\s*\{\s*oid/);
+});
 
 test("two fixed requests per page, cursor fairness and stable PR signals", async () => {
   const failing = { oid: head, statusCheckRollup: { state: "FAILURE", contexts: page([
@@ -142,7 +152,7 @@ const largePull = {
 };
 function continuation(patch = {}, nodePatch = {}) {
   return { data: { node: { id: repo.node_id, nameWithOwner: repo.full_name, pullRequest: {
-    number: pull.number, state: "OPEN", updatedAt: largePull.updatedAt, headRefOid: head, baseRefOid: base,
+    number: pull.number, state: "OPEN", updatedAt: largePull.updatedAt, headRefOid: head, baseRefOid: base, baseRef: { name: "main", target: { oid: base } },
     latestOpinionatedReviews: page([approval]), reviewThreads: page([resolved]), ...patch,
   }, ...nodePatch } } };
 }
@@ -164,6 +174,7 @@ test("nested verdict and thread cursors advance independently before evaluating 
   assert.equal(item.unresolved, 1);
   assert.equal(item.verdicts?.length, 21);
   assert.ok(item.verdicts?.includes("CHANGES_REQUESTED@" + head));
+  assert.match(f.queries[1]!.query, /baseRef\s*\{\s*name\s+target\s*\{\s*oid/);
   assert.deepEqual(f.queries[1]?.variables, { id: repo.node_id, number: 11, reviews: true, threads: true,
     reviewCursor: "R1", threadCursor: "T1" });
   assert.deepEqual(f.queries[2]?.variables, { id: repo.node_id, number: 11, reviews: false, threads: true,
@@ -180,6 +191,9 @@ test("reject stale, mixed, errored or looping review pages and preserve other pu
   for (const reply of [
     continuation({}, { id: "different" }), continuation({}, { nameWithOwner: "acme/other" }),
     continuation({ headRefOid: base }), continuation({ baseRefOid: head }), continuation({ number: 12 }),
+    continuation({ baseRef: null }),
+    continuation({ baseRef: { name: "other", target: { oid: base } } }),
+    continuation({ baseRef: { name: "main", target: { oid: "c".repeat(40) } } }),
     continuation({ state: "CLOSED" }), continuation({ updatedAt: "2026-12-22T00:00:10Z" }),
     continuation({ reviewThreads: page([], false) }), continuation({ reviewThreads: page([resolved], true, "T1") }),
     { ...continuation(), errors: [{ message: "secret" }] }, new Response("secret", { status: 503 }),

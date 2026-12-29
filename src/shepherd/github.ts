@@ -359,13 +359,19 @@ const closuresQuery = `query($id:ID!,$after:String) {
   } }
 }`;
 
+// baseRefOid can lag a moving target (including a stacked pull). Pin the
+// live ref across review pages and keep the original snapshot check too.
+export const livePullBase = z.object({
+  name: graphRef, target: z.object({ oid: githubInput.shape.sha.unwrap() }),
+});
+
 const pullsQuery = `query($id:ID!,$after:String) {
   node(id:$id) { ... on Repository {
     id nameWithOwner
     changes:pullRequests(states:[OPEN],first:25,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number state updatedAt headRefName headRefOid baseRefOid isDraft mergeStateStatus mergeable reviewDecision
+        number state updatedAt headRefName headRefOid baseRefOid baseRef { name target { oid } } isDraft mergeStateStatus mergeable reviewDecision
         labels(first:50){totalCount pageInfo{hasNextPage} nodes{name}}
         reviewRequests(first:20){pageInfo{hasNextPage} nodes{requestedReviewer {
           ... on User {login} ... on Team {slug} ... on Bot {login} ... on Mannequin {login}
@@ -388,7 +394,7 @@ const moreReviewsQuery = `query($id:ID!, $number:Int!, $reviews:Boolean!, $threa
   node(id:$id) { ... on Repository {
     id nameWithOwner
     pullRequest(number:$number) {
-      number state updatedAt headRefOid baseRefOid
+      number state updatedAt headRefOid baseRefOid baseRef { name target { oid } }
       latestOpinionatedReviews(first:100,after:$reviewCursor) @include(if:$reviews) {
         pageInfo { hasNextPage endCursor }
         nodes { state commit { oid } }
@@ -434,6 +440,7 @@ async function completeReviews(pinned: NonNullable<Awaited<ReturnType<typeof pin
         || typeof pull.updatedAt !== "string" || !pull.updatedAt
         || !githubInput.shape.sha.unwrap().safeParse(pull.headRefOid).success
         || !githubInput.shape.sha.unwrap().safeParse(pull.baseRefOid).success) continue;
+      const base = livePullBase.parse(pull.baseRef);
       const seen = new Set<string>();
       for (let round = 0; round < REVIEW_FOLLOWUPS && remaining; round++) {
         const moreReviews = reviews.pageInfo.hasNextPage, moreThreads = threads.pageInfo.hasNextPage;
@@ -451,7 +458,9 @@ async function completeReviews(pinned: NonNullable<Awaited<ReturnType<typeof pin
         const repository = object(object(result.data).node);
         if (repository.id !== repo.node_id || repository.nameWithOwner !== repo.full_name) break;
         const next = object(repository.pullRequest);
-        if (next.number !== pull.number || next.state !== "OPEN" || next.headRefOid !== pull.headRefOid
+        const nextBase = livePullBase.parse(next.baseRef);
+        if (nextBase.name !== base.name || nextBase.target.oid !== base.target.oid
+          || next.number !== pull.number || next.state !== "OPEN" || next.headRefOid !== pull.headRefOid
           || next.baseRefOid !== pull.baseRefOid || next.updatedAt !== pull.updatedAt
           || !token || JSON.stringify(next).includes(token)) break;
         if (moreReviews) reviews = appendPage(reviews, next.latestOpinionatedReviews);
