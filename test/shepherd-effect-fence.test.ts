@@ -429,6 +429,25 @@ async function restrictedRuntime(db: Database, b: ShepherdBinding, other: Shephe
     await assignmentTask(tx,b,trial);
     await asRuntime();
     await tx.exec(trialCheck);
+    for (const change of [
+      `REVOKE SELECT(revision) ON public.relay_tasks FROM ${owner}`,
+      `REVOKE INSERT(epoch) ON public.shepherd_effects FROM ${owner}`,
+      `REVOKE UPDATE(evidence_id) ON public.shepherd_effects FROM ${owner}`,
+      `REVOKE UPDATE(lock_guard) ON shepherd_dispatch.lanes FROM ${owner}`,
+      `GRANT UPDATE(user_id) ON shepherd_dispatch.lanes TO ${owner}`,
+      `GRANT SELECT(details) ON public.shepherd_history TO ${owner} WITH GRANT OPTION`,
+      `GRANT DELETE ON public.shepherd_effects TO ${owner}`,
+      `ALTER ROLE ${owner} LOGIN`,
+      `REVOKE EXECUTE ON FUNCTION shepherd_dispatch.check_writer FROM ${owner}`,
+      "ALTER TABLE public.shepherd_history ENABLE ROW LEVEL SECURITY",
+    ]) {
+      await tx.exec(`RESET ROLE; SAVEPOINT definer_change; ${change}`);
+      await asRuntime();
+      await denied(()=>tx.exec(trialCheck),"P0001");
+      await tx.exec("ROLLBACK TO SAVEPOINT definer_change; RELEASE SAVEPOINT definer_change");
+    }
+    await asRuntime();
+    await tx.exec(trialCheck);
     await denied(()=>admitFollowUp(tx,w,reminder));
     await requireDispatchWriter(tx,pin,trial.taskId);
     await admitAssignment(tx,w,trial);
