@@ -12,6 +12,7 @@ import {
   type SharingDeployment,
 } from "../src/capture-policy.js";
 import type { SelfhostConfig } from "../src/config.js";
+import { historyCapturePolicy } from "../src/shepherd/history.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { workspacePolicyForCaller, workspacePolicyFromRow } from "../src/workspace-policy.js";
@@ -185,6 +186,18 @@ test("both override lists together leave an owner unlocked and members locked", 
     { locked: {}, defaults: { sharing_mode: "new" } });
   assert.deepEqual(capturePolicyForCaller(capturePolicyFromRow(source), "member", deployment).settings,
     { sharing_mode: "new", upload_control: "operator", oops_window_seconds: 900 });
+});
+
+test("the shepherd History worker keeps the oops window for an upload-control override role", () => {
+  const config = { sharingModeOverrideRoles: ["owner"], uploadControlOverrideRoles: ["owner"] } as const;
+  for (const [window, expected] of [[undefined, 900], [60, 60]] as const) {
+    const stored = capturePolicyFromRow(row({
+      sharing_mode: "selected", upload_control: "operator", ...(window ? { oops_window_seconds: window } : {}),
+    }));
+    assert.equal(capturePolicyForCaller(stored, "owner", sharingDeployment(config)).settings.oops_window_seconds, undefined);
+    assert.deepEqual(historyCapturePolicy(stored, "owner", config).settings,
+      { upload_control: "operator", oops_window_seconds: expected });
+  }
 });
 
 // ---- HTTP ----
