@@ -1,3 +1,4 @@
+import { memberGroups } from "./member-groups.js";
 import type { Database } from "../database.js";
 import { WorkspaceGroupDirectory } from "../group-directory/store.js";
 import { currentTeamsOf, teamGroupsFor, workspaceAudienceSettings } from "../teams/directory-sync.js";
@@ -207,12 +208,20 @@ export async function setSessionAudience(deps: AudienceDeps, sessionId: string, 
  * - `single_team`: the uploader's team when they are in exactly one at
  *   creation; the whole workspace, as `workspace`, when they are in none;
  *   private when they are in several. A guest is in no team, so private.
- * Teams are never unioned onto a session. The intake decides the same as of
+ * Only the explicit all_teams policy combines directory memberships. The intake decides the same as of
  * `accepted_at` (audience-decision.ts).
  */
-export async function defaultAudienceFor(db: Database, workspaceId: string, userId: string): Promise<AudienceRequest> {
+export async function defaultAudienceFor(db: Database, workspaceId: string, userId: string): Promise<AudienceRequest | { audience: "groups"; groupIds: string[] }> {
   const settings = await workspaceAudienceSettings(db, workspaceId);
-  if (!settings.teamSync || settings.defaultAudience === "private") return { audience: "private" };
+  if (settings.defaultAudience === "all_teams" && process.env.CONTROL_ALL_TEAMS === "true") {
+    const eligible = await db.query(
+      `SELECT 1 FROM organization_memberships o JOIN workspaces w ON w.organization_id=o.organization_id
+        WHERE w.id=$1 AND o.user_id=$2 AND o.role IN ('member','admin')`, [workspaceId, userId]);
+    if (!eligible.rows.length) return { audience: "private" };
+    const groupIds = (await memberGroups(db, workspaceId, userId, settings.teamSync)).map(g => g.group_id);
+    return groupIds.length && groupIds.length <= 64 ? { audience: "groups", groupIds } : { audience: "private" };
+  }
+  if (settings.defaultAudience === "all_teams" || !settings.teamSync || settings.defaultAudience === "private") return { audience: "private" };
   if (settings.defaultAudience === "workspace") {
     const teams = await currentTeamsOf(db, workspaceId, userId);
     // A guest never widens to the workspace by default.

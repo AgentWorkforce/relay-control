@@ -4437,7 +4437,9 @@ finally {button.disabled=false}
       if (body.teamSync !== undefined && typeof body.teamSync !== "boolean") {
         throw new HttpError(400, "invalid_request", "teamSync must be a boolean");
       }
-      if (body.defaultAudience !== undefined && !["single_team", "private", "workspace"].includes(body.defaultAudience as string)) {
+      if (body.defaultAudience === "all_teams" && process.env.CONTROL_ALL_TEAMS === "true") {
+        if (workspace.role !== "owner") throw new HttpError(403, "forbidden", "Only owners may select all teams");
+      } else if (body.defaultAudience !== undefined && !["single_team", "private", "workspace"].includes(body.defaultAudience as string)) {
         throw new HttpError(400, "invalid_request", "defaultAudience must be single_team, private or workspace");
       }
       const settings = await setWorkspaceAudienceSettings(store.database, workspace.id, {

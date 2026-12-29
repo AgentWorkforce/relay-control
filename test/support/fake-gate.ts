@@ -162,7 +162,7 @@ export class FakeGate {
         const s = this.sessions.get(id)!;
         if (s.version !== 0) return this.#deny(409, "relaygate_conflict", { currentVersion: s.version });
         if (body.expectedDirectoryVersion !== this.directoryVersion) return this.#deny(409, "relaygate_conflict", { detail: "directory_stale" });
-        this.#write(id, "svc:session-defaults", { mode: "600", acl: [{ gid: body.directoryGid, perm: "r" }], users: [], gid: OWNER_GID, label: null }, body.reason, "default");
+        this.#write(id, "svc:session-defaults", { mode: "600", acl: ("directoryGids" in body ? body.directoryGids : [body.directoryGid]).map((gid: number) => ({ gid, perm: "r" as const })), users: [], gid: OWNER_GID, label: null }, body.reason, "default");
         if (this.loseNextDefault) {
           this.loseNextDefault = false;
           return { kind: "lost", why: "network" };

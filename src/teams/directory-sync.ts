@@ -24,7 +24,7 @@ import { removeGuestsFromDirectoryInTx } from "../group-directory/store.js";
  * actually changes, so a sync with nothing to do publishes nothing new.
  */
 
-export type DefaultAudience = "single_team" | "private" | "workspace";
+export type DefaultAudience = "all_teams" | "single_team" | "private" | "workspace";
 
 export type WorkspaceAudienceSettings = {
   teamSync: boolean;
