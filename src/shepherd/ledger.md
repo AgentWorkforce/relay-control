@@ -264,6 +264,14 @@ as untrusted. The callback ID and the journal ID cannot authorize triage.
 An accepted call returns only `recorded: true`. A refusal does not authorize
 a manual write or retry from another chat.
 
+For eligible staging triage calls, the fixed `[shepherd-wake]` log labels
+are `triage_request` followed by `triage_no_session`, `triage_invalid`,
+`triage_unavailable`, `triage_error` or `triage_recorded`. The last label
+follows the grant transaction and includes idempotent repeats. Errors
+include ledger refusals. Counts span observers and contain no event or
+session identifiers. A missing log cannot establish that a client skipped
+the call. Verify individual outcomes against the private ledger receipt.
+
 Eligible events are GitHub pull requests, issues, review branches and new
 verified root Relay DMs within the configured reply audience. Exclude drafts,
 reports, threads, channels, reconciliation notices and workflow runs. CI

@@ -414,3 +414,33 @@ test("a failed manual suite is recorded once on the existing branch intake and n
   const observed=await f.database.query("SELECT evidence->>'head' AS head, evidence->>'ci' AS ci FROM shepherd_observations");
   assert.deepEqual(observed.rows,[{head:current,ci:"pending"}]);
 });
+
+test("triage diagnostics separate invalid, unavailable and recorded calls without request data", async t => {
+  const f = await pilot(t);
+  const logs: unknown[][] = [];
+  t.mock.method(console, "info", (...args: unknown[]) => logs.push(args));
+  const expect = (...labels: string[]) =>
+    assert.deepEqual(logs.splice(0), labels.map(label => ["[shepherd-wake] " + label]));
+  await f.deny("work", TRIAGE_TOOL, {eventId: "private"});
+  expect();
+  Object.assign(f.b, f.config("on"));
+  const {alias} = await f.deliver("shepherd handoff");
+  const {eventId} = await f.get(alias, "work");
+  expect("callback_attempt", "callback_accepted", "read_request", "read_primary_session", "read_success");
+  await f.requestRpc("tools/call", {name: TRIAGE_TOOL, arguments: {eventId}});
+  expect("triage_request", "triage_no_session");
+  await f.deny("work", TRIAGE_TOOL, {eventId, extra: "private"});
+  expect("triage_request", "triage_invalid");
+  await f.deny("peer", TRIAGE_TOOL, {eventId});
+  expect("triage_request", "triage_unavailable");
+  await f.database.query("ALTER TABLE shepherd_history ADD CONSTRAINT private_failure CHECK(action <> 'wake_triage')");
+  await f.deny("work", TRIAGE_TOOL, {eventId});
+  expect("triage_request", "triage_error");
+  await f.database.query("ALTER TABLE shepherd_history DROP CONSTRAINT private_failure");
+  assert.deepEqual(await f.tasks(), []);
+  await f.triage("work", eventId);
+  expect("triage_request", "triage_recorded");
+  t.mock.method(console, "info", () => { throw Error("sink unavailable"); });
+  await f.triage("work", eventId);
+  assert.equal((await f.tasks()).filter(r => r.action === "wake_triage").length, 1);
+});

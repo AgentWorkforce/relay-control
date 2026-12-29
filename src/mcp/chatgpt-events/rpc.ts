@@ -100,6 +100,10 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       b.userId === oauth.access.principal.userId);
   const triage = method === "tools/call" && params.name === TRIAGE_TOOL;
   const session = chatSessionHash(params, headers);
+  if (triage && canTriage) {
+    wakeDiagnostic("triage_request");
+    if (!session) wakeDiagnostic("triage_no_session");
+  }
   if (triage && (!session || !canTriage)) return error(-32003, "This operation requires an eligible wake.");
   if (!session && aliasRead) wakeDiagnostic("read_no_session");
   if (!session && autoReply) wakeDiagnostic("reply_no_session");
@@ -129,12 +133,14 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           return row.named;
       });
       if (triage) {
-        if (route) return ok(await wakeTool(service, context, session, TRIAGE_TOOL, args, false,
+        if (route) return ok(await wakeTool(service, context, session, TRIAGE_TOOL, args, true,
           route === "pooled" ? undefined : {kind:"secondary", id:route}));
         const current = await service.resolveSession(oauth, session, relay);
-        if (!current || current.id !== assigned(service.shepherds, oauth, current)?.identityId)
+        if (!current || current.id !== assigned(service.shepherds, oauth, current)?.identityId) {
+          wakeDiagnostic("triage_unavailable");
           return error(-32003, "This operation requires an eligible wake.");
-        return ok(await wakeTool(service, context, session, TRIAGE_TOOL, args, false, {kind:"primary", id:current.id}));
+        }
+        return ok(await wakeTool(service, context, session, TRIAGE_TOOL, args, true, {kind:"primary", id:current.id}));
       }
       if (route && route !== "pooled") {
         if (method !== "tools/call" || (params.name !== "get_event" && params.name !== "send_relay_message"))
@@ -226,6 +232,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         return error(-32601, "Method not found.");
     }
   } catch (cause) {
+    if (triage && canTriage) wakeDiagnostic("triage_error");
     if (aliasRead || autoReply) wakeDiagnostic("route_error");
     if (cause instanceof ChatEventsError) return envelope({ error: { code: cause.code, message: cause.message, ...(cause.data ? { data: cause.data } : {}) } });
     if (cause instanceof McpOAuthAccessRefused || cause instanceof McpOAuthActorRefused) {

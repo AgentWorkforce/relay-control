@@ -497,10 +497,15 @@ export async function wakeTool(
       return { structuredContent: event, content: [{ type: "text", text: JSON.stringify(event) }] };
     }
     if (tool === TRIAGE_TOOL) {
+      failure = "triage_invalid";
       const { eventId } = triageInput.parse(args);
+      failure = "triage_error";
       await service.withGrant(oauth, async tx => {
         const found = await lookup(tx, service, context, session, {eventId, triage:true}, named);
-        if (!found?.subject) throw Error();
+        if (!found?.subject) {
+          failure = "triage_unavailable";
+          throw Error();
+        }
         await triageEvent(tx, found.binding, found.subject, found.row.event_id, String(found.row.seq), service.clock());
         // Mark only this successfully triaged claim, in the same transaction.
         // Never promote an ordinary read, a GitHub event or a pooled session.
@@ -511,6 +516,7 @@ export async function wakeTool(
         }
         if (!(found.row.expires_at > service.clock())) throw Error();
       });
+      if (diagnose) wakeDiagnostic("triage_recorded");
       const result = { recorded: true };
       return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] };
     }
