@@ -179,6 +179,15 @@ export async function admitAssignment(tx: Transaction, writer: Writer, e: Effect
       $1::uuid,$2::text,$3::bigint,$4::text,$5::uuid,$6::text,$7::uuid,$8::uuid,$9::integer,$10::text,$11::text) AS allowed`,
     [...deliveryParams(writer,e,"assignment"), e.target]);
   requireTrue(rows, "effect_denied");
+  const trial = writer.binding.assignmentTrial;
+  if (trial) {
+    // The grant timestamp predates lock waits. A late reservation must
+    // abort the entire transaction before the transport sees it.
+    const window = await tx.query<{allowed: unknown}>(
+      "SELECT clock_timestamp() >= $1::timestamptz AND clock_timestamp() < $2::timestamptz AS allowed",
+      [trial.startsAt, trial.expiresAt]);
+    requireTrue(window.rows, "trial_expired");
+  }
 }
 
 export async function recordVerifiedAssignment(tx: Transaction, writer: Writer, e: Effect, messageId: string) {

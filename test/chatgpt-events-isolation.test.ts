@@ -1866,8 +1866,8 @@ async function trialFixture(t:test.TestContext, expired=false) {
   const create = {action:"create", workKey:"assignment-trial:one", owner:worker,
     title:"Synthetic assignment trial", source:"request", doneWhen:"Check independent evidence", nextStep:"Verify"};
   const task = await f.ledger(create);
-  const start = Math.floor(f.clock().getTime()/1000)*1000 - (expired ? 60000 : 0);
-  const trial = {taskId:task.id,parentId,startsAt:new Date(start).toISOString(),expiresAt:new Date(start+60000).toISOString()};
+  const start = Math.floor(f.clock().getTime()/1000)*1000 - (expired ? 120000 : 30000);
+  const trial = {taskId:task.id,parentId,startsAt:new Date(start).toISOString(),expiresAt:new Date(start+(expired ? 60000 : 600000)).toISOString()};
   Object.assign(f.binding,{writerEpoch:"1",assignmentWorkers:[worker],assignmentTrial:trial});
   await installTestWriter(f.database,f.binding);
   const send = {action:"send",taskId:task.id,revision:task.revision,parentId};
@@ -1941,4 +1941,17 @@ test("assignment trial needs a bounded window, one worker, staging intake and di
   for(const patch of [{startsAt:f.trial.expiresAt},{parentId:"bad"},{taskId:"bad"},
     {expiresAt:new Date(Date.parse(f.trial.startsAt)+7201000).toISOString()}])
     assert.throws(()=>test({assignmentTrial:{...f.trial,...patch}}));
+});
+
+test("assignment trial rolls back when the grant clock still precedes the database deadline",async t=>{
+  const f=await trialFixture(t,true);
+  // Simulate the stale timestamp sampled before waiting for the ledger lock.
+  f.advance(-90000);
+  assert.ok(f.clock().getTime() < Date.parse(f.trial.expiresAt));
+  const before=await f.current();
+  await f.deny("work","shepherd_assign",f.send);
+  assert.deepEqual(await f.current(),before);
+  assert.equal(f.replies().length,0);
+  const pending=await f.database.query("SELECT state FROM shepherd_effects WHERE task_id=$1",[f.task.id]);
+  assert.deepEqual(pending.rows,[]);
 });
