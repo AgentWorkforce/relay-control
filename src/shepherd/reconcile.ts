@@ -1,3 +1,4 @@
+import { expiredReplyWatches } from "./reply-gaps.js";
 import { unreadReviews } from "./review-gaps.js";
 import { pinnedSubscription } from "./subscription.js";
 import { assignWorker } from "./assignment.js";
@@ -75,6 +76,21 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
     await enqueue([Math.floor(now.getTime()/PERIOD),sweep.items], sweep.items.length, sweep);
   }
   // The second pass after a GitHub scan must not enqueue another page.
+  if (!batch && b.stagingReplyReminder && eligibleIntake(b,b.stagingEventTriageWorkspace)) {
+    // A diagnostic outage must not roll back ledger or GitHub reconciliation.
+    await tx.query("SAVEPOINT reply_gap_alert");
+    try {
+      const overdue = await expiredReplyWatches(tx, b, now, subscriptionId);
+      if (overdue.length) await enqueue(["missing_replies",overdue.map(row => row.receipt)],overdue.length,{
+        missingReplies: overdue,
+        guidance: "No automatic reply receipt by expiry. Check manual handling or intentional silence privately. Observation only. Never replay or reply.",
+      });
+    } catch {
+      await tx.query("ROLLBACK TO SAVEPOINT reply_gap_alert");
+      console.warn("[shepherd-wake] reply_gap_alert_unavailable");
+    }
+    await tx.query("RELEASE SAVEPOINT reply_gap_alert");
+  }
   if (!batch && stalled && b.workflow === "pulls" && b.wakeSubscriptionIds?.length) {
     const gaps = await unreadReviews(tx,b,now,b.wakeSubscriptionIds);
     if (gaps.length) await enqueue(["unread_reviews",gaps.map(g=>[g.receipt,g.round])],gaps.length,{

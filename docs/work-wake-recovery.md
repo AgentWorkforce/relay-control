@@ -22,6 +22,33 @@ The worker checks sender membership or ownership before selecting the oldest 30 
 
 Count reminders that arrive while the first turn is still composing its reply separately from missed replies. Verify `accepted_reminder` against an actual authenticated reread and a linked reply. Compare the original dispatch, first read, recovery reservation and reply timestamps. Check that the original expiry is unchanged and only one receipt exists. Keep the 90-second warning enabled. It covers both missed reminders and deliberate silence.
 
+## Recovering missed automatic replies after expiry
+
+For these same opted-in staging observers, the reconciler checks retained
+reply watches on its first pass of each cycle. Any eligible direct question
+can qualify, including free-form handoff questions. It needs no command,
+successful reminder, triage tool call or prior log warning. After all claims
+for the event expire, the reconciler journals one observation per overdue
+watch without a reservation or receipt. A completed App secondary triage,
+changed audience, moved workspace, revoked reply consent or lost sender
+membership suppresses the observation. A send with an unknown result stays
+on the separate uncertainty path.
+
+The existing pinned reconciliation inbox receives at most one summary in
+ten minutes with up to 40 observations, oldest deadlines first. Check
+`detail.missingReplies` privately for each deadline and opaque receipt.
+No message body, sender, proof or reply route is copied. The receipt is a
+digest of the journal event ID. It identifies the recorded observation,
+without implying that anyone read the alert or that a reply is owed.
+Compare with the retained journal, active pins and manual handling before
+recording a disposition. Never resend or treat the alert as an assignment.
+
+The grant lock and retained summary receipts prevent repeat reports across
+replicas and restarts. Monitor `[shepherd-wake] reply_gap_alert_unavailable`
+for diagnostic failure. The next healthy cycle can recover retained watches.
+Removing the reminder flag stops new summaries. Previously queued summaries
+remain observation-only. No migration or new subscription is needed.
+
 ## Release verification gates
 
 - Do not overlap the existing 0.5.72 rollout. Obtain drain clearance from the Control and Cloud owners and an exact workflow/environment/SHA approval through the required Relay MCP path.

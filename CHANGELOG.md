@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Staging observers enrolled for reply reminders now journal overdue watched DMs after proof expiry, even if the chat never called triage. The reconciliation summary cannot reply or dispatch.
 - Enabled staging observers recognize the literal `shepherd handoff` request. Explicit triage records a private review checklist and leaves assessment open after acknowledgment.
 - Assigned chats can page through all retained callback gap groups. If the group summary changes, restart from the first page.
 - Assigned repository shepherds can request a four-day snapshot of retained callback gaps with `shepherd_status(includeWakeGaps=true)`. The read-only report separates missed reads, overdue watched replies and uncertain reservations.

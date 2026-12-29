@@ -18,6 +18,28 @@ export async function verifiedMember(tx: SqlExecutor, workspace: string, relay: 
   return result.rows.length > 0;
 }
 
+// Mirror verifiedMember and ownedSenders for the current event and preference.
+// Shared by the reminder and the expired-watch diagnostic. Use e for the event,
+// p for its participant and g for its grant. A reminder still checks messageSteps.
+export const REMINDER_SENDER_ALLOWED = `EXISTS (
+  SELECT 1 FROM mcp_chat_reply_preferences pref
+  JOIN (
+    SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, false AS agent FROM person_identities
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM hosted_relay_participants
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM desktop_relay_identities
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM amp_bindings WHERE state='bound'
+    UNION ALL SELECT workspace_id, relaycast_workspace_id, agent_remote_id, user_id, true FROM capy_bindings WHERE state='bound'
+  ) sender ON true
+  WHERE pref.grant_id=e.grant_id AND pref.participant_id=e.participant_id AND pref.reply
+    AND sender.workspace_id=p.workspace_id AND sender.relaycast_workspace_id=p.relaycast_workspace_id
+    AND sender.agent_remote_id=nullif(e.payload#>>'{data,senderAgentId}', '')
+    AND jsonb_typeof(e.payload#>'{data,senderAgentId}')='string'
+    AND CASE WHEN pref.workspace_senders THEN EXISTS (
+      SELECT 1 FROM organization_memberships member
+      WHERE member.organization_id=g.organization_id AND member.user_id=sender.user_id AND member.role <> 'guest'
+    ) ELSE sender.agent AND sender.user_id=p.user_id END
+)`;
+
 export async function replyPreference(tx: SqlExecutor, grant: string, participant: string): Promise<ReplyChoice | undefined> {
   const row = (await tx.query<{ reply: boolean; workspace_senders: boolean }>(`SELECT reply, workspace_senders FROM mcp_chat_reply_preferences
     WHERE grant_id = $1 AND participant_id = $2`, [grant, participant])).rows[0];
