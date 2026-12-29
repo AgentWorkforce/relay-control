@@ -378,8 +378,10 @@ The required permissions are schema usage and execution of `check_writer`,
 `reserve_assignment` and `record_assignment`. Reminder and wake functions
 must stay unavailable. The check also compares the common function owner's
 effective column permissions on the five public tables and the lane table
-against the installer. A previous reply-only trial can deliberately leave
-these narrower. Keep the trial closed on any mismatch. Preserve the prior
+against the installer. It requires the owner to be able to call
+`check_writer` and rejects row-level security on these tables because
+the trial cannot establish policy equivalence. A previous reply-only
+trial can deliberately leave narrower permissions. Keep the trial closed on any mismatch. Preserve the prior
 privileges and receipts for restoration. The check grants nothing and
 does not inspect wake reply data or verify function bodies. Review role
 memberships, installer provenance, enrolled lanes and the resolved binding

@@ -44,6 +44,7 @@ BEGIN
   IF EXISTS (SELECT FROM pg_proc WHERE oid=ANY(required) AND proowner<>fn_owner)
      OR NOT EXISTS (SELECT FROM pg_roles WHERE oid=fn_owner AND NOT
        (rolcanlogin OR rolinherit OR rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls))
+     OR NOT has_function_privilege(fn_owner,required[1],'EXECUTE')
      OR NOT has_schema_privilege(fn_owner,'public','USAGE')
      OR NOT has_schema_privilege(fn_owner,'shepherd_dispatch','USAGE')
      OR has_schema_privilege(fn_owner,'shepherd_dispatch','CREATE') THEN
@@ -75,6 +76,7 @@ BEGIN
     )
     SELECT FROM wanted w FULL JOIN actual a USING(obj,op,col)
       WHERE w.obj IS NULL OR a.obj IS NULL OR a.elevated
+      OR EXISTS (SELECT FROM pg_class WHERE oid=w.obj AND relrowsecurity)
       OR has_table_privilege(fn_owner,w.obj,'DELETE,TRUNCATE,TRIGGER')
       OR CASE WHEN current_setting('server_version_num')::int >= 170000
               THEN has_table_privilege(fn_owner,w.obj,'MAINTAIN') ELSE false END

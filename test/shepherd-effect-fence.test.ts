@@ -438,6 +438,8 @@ async function restrictedRuntime(db: Database, b: ShepherdBinding, other: Shephe
       `GRANT SELECT(details) ON public.shepherd_history TO ${owner} WITH GRANT OPTION`,
       `GRANT DELETE ON public.shepherd_effects TO ${owner}`,
       `ALTER ROLE ${owner} LOGIN`,
+      `REVOKE EXECUTE ON FUNCTION shepherd_dispatch.check_writer FROM ${owner}`,
+      "ALTER TABLE public.shepherd_history ENABLE ROW LEVEL SECURITY",
     ]) {
       await tx.exec(`RESET ROLE; SAVEPOINT definer_change; ${change}`);
       await asRuntime();
