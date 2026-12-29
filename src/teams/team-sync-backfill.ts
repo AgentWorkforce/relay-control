@@ -55,7 +55,7 @@ export type TeamSyncBackfillResult = {
 
 export async function backfillTeamSync(
   database: Database,
-  options: { batchSize?: number; maxBatches?: number; signal?: AbortSignal } = {},
+  options: { batchSize?: number; maxBatches?: number; signal?: AbortSignal; organizationIds?: string[] } = {},
 ): Promise<TeamSyncBackfillResult> {
   const batchSize = options.batchSize ?? TEAM_SYNC_BACKFILL_BATCH;
   const maxBatches = options.maxBatches ?? TEAM_SYNC_BACKFILL_MAX_BATCHES;
@@ -78,11 +78,12 @@ export async function backfillTeamSync(
       const { rows } = await tx.query<{ id: string }>(
         `SELECT w.id FROM workspaces w
           WHERE w.id > $1::uuid
+            AND ($3::uuid[] IS NULL OR w.organization_id = ANY($3::uuid[]))
             AND NOT EXISTS (SELECT 1 FROM workspace_session_audience a WHERE a.workspace_id = w.id)
           ORDER BY w.id
           LIMIT $2
           FOR KEY SHARE OF w SKIP LOCKED`,
-        [after, batchSize],
+        [after, batchSize, options.organizationIds ?? null],
       );
       const switched: string[] = [];
       for (const { id } of rows) {
@@ -122,6 +123,8 @@ export function teamSyncBackfill(deps: {
   database: Database;
   enabled: boolean;
   sessionAccess: boolean;
+  /** Only these organizations have per-session access (docs/gated-organizations.md). Absent: all of them. */
+  organizationIds?: string[];
   log: TeamSyncBackfillLog;
   intervalMs?: number;
   batchSize?: number;
@@ -141,6 +144,7 @@ export function teamSyncBackfill(deps: {
         const result = await backfillTeamSync(deps.database, {
           ...(deps.batchSize === undefined ? {} : { batchSize: deps.batchSize }),
           ...(deps.maxBatches === undefined ? {} : { maxBatches: deps.maxBatches }),
+          ...(deps.organizationIds === undefined ? {} : { organizationIds: deps.organizationIds }),
           signal: stopping.signal,
         });
         // The first pass always reports, later ones only when they did something.

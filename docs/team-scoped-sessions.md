@@ -10,7 +10,12 @@ admin turns it on, or a deployment opts in to the backfill
 
 - **Roles** (owner, admin, member, guest) decide what a person may do.
   **Directory groups** and explicit grants decide what they may read.
-- No blanket member read and no implicit admin read. An admin may narrow or
+- No blanket member read and no implicit admin or owner read. The one
+  exception is relaygate's `organizationOwnerReads` policy, off by default:
+  where it lists the organization, its owners (never admins) read every
+  session in their workspace
+  ([gated-organizations.md](gated-organizations.md#organization-owners)).
+  An admin may narrow or
   revoke a session's audience, never read or widen it. That rule is
   relaygate's (`sessionAccessNarrowers`, relaygate `docs/contract.md`).
 - Guests are in no team and in no synced group. They read their own
@@ -197,7 +202,8 @@ production stays off until it is approved separately. It is not a migration.
 - `members` adds named people (current members, by email) to any audience.
 - The mode keeps its owner digit and loses the group and other digits, so
   no policy group reads the session through its mode. The audience is the
-  whole read set: every other read is dropped. Write grants an
+  whole read set: every other read is dropped (except an owner's, where
+  `organizationOwnerReads` is on). Write grants an
   administrator set on a person or a directory group stay as write only
   (`rw` becomes `w`), and read again only if the audience names them. Grants
   on gids outside the directory are dropped.

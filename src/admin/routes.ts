@@ -1,6 +1,7 @@
 // admin lane HTTP routes: workspace environment variables, provider
 // connections (BYO OAuth), workspace API tokens, org settings, audit, and the
 // /internal/v1 runtime read contract. Mounted from src/app.ts.
+import { configForOrganization } from "../sessions/gated-organizations.js";
 import { page } from "../identity/pages.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SelfhostConfig } from "../config.js";
@@ -554,14 +555,15 @@ export function createAdminModule(input: {
         if (unknown) throw new AdminHttpError(400, "invalid_request", `Unknown field: ${unknown}`);
       };
       const publish = async () => {
-        if (!config.sessionReadApi?.url || !config.sessionReadApi.secret) return;
-        let result = await publishWorkspaceDirectory(config, await directory.snapshot(), { leaseOnly: true });
+        const gate = configForOrganization(config, access.workspace.organizationId);
+        if (!gate.sessionReadApi?.url || !gate.sessionReadApi.secret) return;
+        let result = await publishWorkspaceDirectory(gate, await directory.snapshot(), { leaseOnly: true });
         // Snapshot and write transactions lock the same head, and every authority
         // change advances it. A renewal read before our commit is older; one
         // read after it includes our change. Re-read after a stale PUT so a
         // newer renewal can be acknowledged as unchanged, without replaying the write.
         if (result.outcome === "stale") {
-          result = await publishWorkspaceDirectory(config, await directory.snapshot(), { leaseOnly: true });
+          result = await publishWorkspaceDirectory(gate, await directory.snapshot(), { leaseOnly: true });
         }
         if (result.outcome !== "ok") throw new AdminHttpError(503, "directory_publish_failed",
           "The change was saved but the directory could not be published; retry the read after renewal");

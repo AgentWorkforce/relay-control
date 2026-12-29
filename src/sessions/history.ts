@@ -1,3 +1,4 @@
+import { audienceEngineConfig, configForOrganization } from "./gated-organizations.js";
 import { normalizeReadIncomplete, READ_INCOMPLETE_HEADER } from "./read-incomplete.js";
 import { createHash } from "node:crypto";
 import { DEFAULT_SESSION_READ_TIMEOUT_MS, type SelfhostConfig } from "../config.js";
@@ -154,7 +155,7 @@ function inflightFor(config: SelfhostConfig): Map<string, Promise<string>> {
 
 /** Mints (or reuses) this person's read token now, so concurrent reads that follow share one mint. */
 export async function warmReadToken(config: SelfhostConfig, identity: HistoryIdentity): Promise<void> {
-  await readToken(config, identity);
+  await readToken(configForOrganization(config, identity.organizationId), identity);
 }
 
 /** The deadline for one proxied session read (SELFHOST_SESSION_READ_TIMEOUT_MS). Not for token mints or live streams. */
@@ -163,8 +164,11 @@ function sessionReadTimeoutMs(config: SelfhostConfig): number {
 }
 
 export function forgetHistoryTokens(config: SelfhostConfig): void {
-  tokenCaches.delete(config);
-  inflightMints.delete(config);
+  // Both readers' tokens, when some organizations are gated.
+  for (const each of [config, audienceEngineConfig(config)]) {
+    tokenCaches.delete(each);
+    inflightMints.delete(each);
+  }
 }
 
 /** Which agent matching the backend applied; absent on a backend without prefix support. */
@@ -265,6 +269,7 @@ export async function readWorkspaceHistory(
   const query = new URLSearchParams(params);
   query.delete("workspace");
   query.set("workspace", identity.workspaceId);
+  config = configForOrganization(config, identity.organizationId);
   const origin = config.relayhistoryUrl;
   const url = new URL(`${path}?${query}`, `${origin}/`);
   if (url.origin !== new URL(origin).origin || !url.pathname.startsWith("/v1/")) {
@@ -355,6 +360,7 @@ export async function openWorkspaceStream(
 ): Promise<{ body: ReadableStream<Uint8Array> } | LiveRefusal> {
   const query = new URLSearchParams(params);
   query.set("workspace", identity.workspaceId);
+  config = configForOrganization(config, identity.organizationId);
   const origin = config.relayhistoryUrl;
   const url = new URL(`${path}?${query}`, `${origin}/`);
   if (url.origin !== new URL(origin).origin || !url.pathname.startsWith("/v1/")) {
@@ -421,6 +427,7 @@ export async function postWorkspaceHistory(
   body: Record<string, unknown>,
   options: { timeoutMs?: number } = {},
 ): Promise<Record<string, unknown>> {
+  config = configForOrganization(config, identity.organizationId);
   const origin = config.relayhistoryUrl;
   const url = new URL(path, `${origin}/`);
   if (url.origin !== new URL(origin).origin || !url.pathname.startsWith("/v1/") || url.search) {
@@ -489,6 +496,7 @@ export async function accessViaDashboardReader(
   request: AccessRequest,
 ): Promise<AccessReply> {
   if (!ACCESS_ROUTES.test(request.path)) throw new UpstreamError("read", undefined, "Not a session access route");
+  config = configForOrganization(config, identity.organizationId);
   const origin = config.relayhistoryUrl;
   if (!origin) return { kind: "not_configured" };
   const query = request.query?.toString();

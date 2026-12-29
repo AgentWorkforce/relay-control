@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { configForOrganization, sessionAccessForOrganization } from "./sessions/gated-organizations.js";
 import { shepherdGithub } from "./shepherd/read-app.js";
 import { ownerInbox } from "./human-inbox/requests.js";
 import { ConnectStore } from "./connect/store.js";
@@ -94,7 +95,7 @@ const provisioner = identityConfig.relaycastInternalSecret
 // A new workspace has team sync on only where relaygate serves per-session
 // access: elsewhere nothing reads team groups, and a direct Reader refuses a
 // team-scoped workspace's work groups (docs/team-scoped-sessions.md).
-const newWorkspace = { teamSync: sessionAccessConfigured(config) };
+const newWorkspace = { teamSync: (organizationId: string) => sessionAccessForOrganization(config, organizationId) };
 const store = new ControlPlaneStore(database, config.encryptionKeyring, undefined, {
   tenancy: identityConfig.tenancy.mode,
   relaycastProvisioner: provisioner,
@@ -351,7 +352,8 @@ let audienceRecoveryTimer: ReturnType<typeof setInterval> | null = null;
 const teamSyncBackfillPass = teamSyncBackfill({
   database,
   enabled: config.teamSyncBackfill === true,
-  sessionAccess: sessionAccessConfigured(config),
+  sessionAccess: sessionAccessConfigured(config) || Boolean(config.sessionGate),
+  ...(config.sessionGate ? { organizationIds: config.sessionGate.organizationIds } : {}),
   log: (event, fields) => console.log(`[session-audience] ${event}`, fields),
 });
 // Messaging policy push to the Relaycast engine: off unless SELFHOST_MESSAGING_POLICY_SYNC=true,
@@ -541,6 +543,16 @@ void start().catch(async (error: unknown) => {
   await inboxMaintenance.close();
 });
 
+/** The reader this workspace's directory belongs to (docs/gated-organizations.md). */
+async function directoryConfig(workspaceId: string): Promise<typeof config> {
+  if (!config.sessionGate) return config;
+  const { rows } = await database.query<{ organization_id: string }>(
+    "SELECT organization_id FROM workspaces WHERE id = $1", [workspaceId]);
+  // Deleted since it was queued: nothing to publish, and never to a guessed reader.
+  if (!rows[0]) throw new Error("workspace not found");
+  return configForOrganization(config, rows[0].organization_id);
+}
+
 /**
  * Republish each enabled workspace directory on the existing issuer-secret PUT.
  * An empty read API URL or secret does not start the timer, so a snapshot is
@@ -572,7 +584,7 @@ function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
             signal: AbortSignal.timeout(DIRECTORY_RENEW_HUNG_MS),
           });
         },
-        publish: (snapshot) => publishWorkspaceDirectory(config, snapshot, { leaseOnly: true }),
+        publish: async (snapshot) => publishWorkspaceDirectory(await directoryConfig(snapshot.workspaceId), snapshot, { leaseOnly: true }),
       });
       if (result.failed.length > 0) console.error("[directory] lease renewal failed", { workspaceId });
     } catch {

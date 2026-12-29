@@ -1,3 +1,4 @@
+import { audienceEngineConfig } from "./gated-organizations.js";
 import type { SelfhostConfig } from "../config.js";
 import type { Database } from "../database.js";
 import { AudienceEngine } from "./audience-engine.js";
@@ -13,6 +14,7 @@ export function sessionAudienceEngine(
   db: Database,
   options: { writers?: ServiceWriters; log?: (event: string, fields: Record<string, unknown>) => void } = {},
 ): AudienceEngine | null {
+  config = audienceEngineConfig(config);
   const audience = config.sessionAudience;
   if (!audience) return null;
   const writers = options.writers ?? relaygateServiceWriters(config.sessionReadApi.url, {

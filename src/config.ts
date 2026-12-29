@@ -93,6 +93,11 @@ export type SelfhostConfig = {
    * why it stays off by default without relaygate. Absent means false.
    */
   sessionReadApi: { url: string; publicUrl: string; secret: string; mintReaderKind?: boolean };
+  /**
+   * Organizations served through relaygate while the installation's reader
+   * stays direct (docs/gated-organizations.md). Null: no organization is.
+   */
+  sessionGate?: { organizationIds: string[]; url: string; publicUrl: string } | null;
   /** Session pipeline per-session erase; null keeps the hard-delete routes at 501. */
   sessionErasureApi?: { url: string; secret: string } | null;
   /** SESSION_READ_API_MCP_READS: MCP session reads use the read API. Default off. */
@@ -664,7 +669,8 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
   const relaygatePublicUrl = loadRelaygatePublicUrl(env);
   const sessionReadApi = { ...loadSessionReadApiConfig(env), mintReaderKind: loadSessionReadMintIncludeReaderKind(env, relaygatePublicUrl !== null) };
   const loadedIntrospection = loadIntrospectionConfig(env);
-  const relayhistoryAudiences = loadRelayhistoryAudiences(env, sessionReadApi.publicUrl);
+  const sessionGate = loadSessionGate(env, sessionReadApi);
+  const relayhistoryAudiences = loadRelayhistoryAudiences(env, sessionReadApi.publicUrl, sessionGate?.publicUrl);
   const relayhistoryAudienceSet = new Set(relayhistoryAudiences);
   const introspectAudiences = loadedIntrospection.introspectAudiences.filter((audience) => {
     const canonicalHistoryAudience = canonicalRelayhistoryOrigin(audience);
@@ -687,6 +693,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     relayhistoryUrl: sessionReadApi.url,
     relayhistoryPublicUrl: sessionReadApi.publicUrl,
     sessionReadApi,
+    sessionGate,
     relayfileControlBrokerSecret: loadBrokerSecret(env),
     chiefRelaySecret: loadChiefRelaySecret(env),
     delegationSigning: loadDelegationSigning(env),
@@ -1136,6 +1143,32 @@ function loadSessionReadApiConfig(env: Env): SelfhostConfig["sessionReadApi"] {
   return { url, publicUrl, secret };
 }
 
+/**
+ * SELFHOST_SESSION_GATE_ORGANIZATIONS: comma-separated organization UUIDs whose
+ * sessions go through relaygate at SESSION_GATE_READ_API_URL (its internal
+ * Sessions listener) and SESSION_GATE_READ_API_PUBLIC_URL (its public History
+ * origin). Empty: off, and the two URLs are not read. Anything malformed or
+ * missing stops startup, so a listed organization is never served ungated.
+ */
+function loadSessionGate(env: Env, direct: SelfhostConfig["sessionReadApi"]): SelfhostConfig["sessionGate"] {
+  const raw = env.SELFHOST_SESSION_GATE_ORGANIZATIONS?.trim();
+  if (!raw) return null;
+  const organizationIds = [...new Set(raw.split(",").map((value) => value.trim().toLowerCase()))];
+  if (organizationIds.some((id) => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))) {
+    throw new Error("SELFHOST_SESSION_GATE_ORGANIZATIONS must be comma-separated organization UUIDs");
+  }
+  if (direct.mintReaderKind) {
+    throw new Error("SELFHOST_SESSION_GATE_ORGANIZATIONS is only for an installation whose session reader is direct; this one is already behind relaygate");
+  }
+  const url = serviceUrl(env, "SESSION_GATE_READ_API_URL");
+  const publicUrl = publicServiceUrl(env, "SESSION_GATE_READ_API_PUBLIC_URL");
+  // The origin is the token audience: sharing it would make a gated token valid at the direct reader.
+  if (publicUrl === direct.publicUrl || url === direct.url) {
+    throw new Error("SESSION_GATE_READ_API_URL and SESSION_GATE_READ_API_PUBLIC_URL must differ from the direct reader's");
+  }
+  return { organizationIds, url, publicUrl };
+}
+
 /** The ingest edge authorizes every upload through introspection of this audience. */
 function assertHistoryIntrospection(
   introspection: { introspectSecret: string | null; introspectAudiences: string[] },
@@ -1280,13 +1313,13 @@ function loadIntrospectionConfig(env: Env): {
   return { introspectSecret, introspectAudiences, introspectOutageHoldMs: loadIntrospectOutageHoldMs(env) };
 }
 
-function loadRelayhistoryAudiences(env: Env, relayhistoryPublicUrl: string): string[] {
+function loadRelayhistoryAudiences(env: Env, relayhistoryPublicUrl: string, gatePublicUrl?: string): string[] {
   const raw = env.SELFHOST_RELAYHISTORY_AUDIENCES?.trim();
-  const values = raw ? raw.split(",").map((value) => value.trim()).filter(Boolean) : [relayhistoryPublicUrl];
+  const values = raw ? raw.split(",").map((value) => value.trim()).filter(Boolean) : [relayhistoryPublicUrl, ...(gatePublicUrl ? [gatePublicUrl] : [])];
   if (values.length === 0) {
     throw new Error("SELFHOST_RELAYHISTORY_AUDIENCES must name at least one origin");
   }
-  return values.map((value) => {
+  const audiences = values.map((value) => {
     const canonical = canonicalRelayhistoryOrigin(value);
     if (canonical === null) {
       throw new Error(
@@ -1295,6 +1328,10 @@ function loadRelayhistoryAudiences(env: Env, relayhistoryPublicUrl: string): str
     }
     return canonical;
   });
+  if (gatePublicUrl && !audiences.includes(gatePublicUrl)) {
+    throw new Error("SELFHOST_RELAYHISTORY_AUDIENCES must include SESSION_GATE_READ_API_PUBLIC_URL");
+  }
+  return audiences;
 }
 
 /**
@@ -1900,6 +1937,7 @@ export function configFingerprint(config: SelfhostConfig): string {
       config.relayhistoryPublicUrl,
       config.sessionReadApi.url,
       config.sessionReadApi.publicUrl,
+      ...(config.sessionGate ? [config.sessionGate.url, config.sessionGate.publicUrl, ...config.sessionGate.organizationIds] : []),
       ...(config.sessionErasureApi ? [config.sessionErasureApi.url] : []),
       ...(config.flowsWorkspaceDelete ? [config.flowsWorkspaceDelete.url] : []),
     ].join("\n"))
