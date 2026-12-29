@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import pg from "pg";
+import { ControlPlaneStore } from "../src/store.js";
 import { PostgresDatabase } from "../src/database.js";
 import { defaultMigrationsDirectory, migrate } from "../src/migrations.js";
 import { prepareMigrationTimeouts } from "../src/migration-timeouts.js";
@@ -56,7 +57,37 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
   roleCreated=true;
   const initial = new PostgresDatabase(url!);
   try { assert.equal((await migrate(initial, baseline, {runtimeRole})).length,stagingCount); } finally { await initial.close(); }
+  const runtimeUrl = new URL(url!);
+  runtimeUrl.searchParams.set("options", `-c role=${runtimeRole}`);
+  const runtime = new PostgresDatabase(runtimeUrl.href);
+  t.after(() => runtime.close());
+  const store = new ControlPlaneStore(runtime, {active: {id:"test", key:Buffer.alloc(32,7)}});
+  assert.equal((await runtime.query("SELECT current_user")).rows[0]?.current_user, runtimeRole);
+  await assert.rejects(runtime.query("SELECT name FROM control_schema_migrations"), {code:"42501"});
+
+  await t.test("the 167-file runtime cannot start API listeners or workers before the upgrade", async () => {
+    assert.deepEqual(await store.readiness(), { ready:false, reason:"schema", message:"Database migrations are not applied" });
+    await assert.rejects(promisify(execFile)(process.execPath, ["--import", "tsx", "src/server.ts"], {
+      env: {
+        PATH: process.env.PATH, HOST:"127.0.0.1", PORT:"18952",
+        DATABASE_URL:runtimeUrl.href, SELFHOST_PUBLIC_URL:"https://control.internal.example",
+        RELAYCAST_URL:"http://127.0.0.1:1", RELAYCAST_PUBLIC_URL:"https://relaycast.selfhosted.company",
+        SESSION_READ_API_URL:"http://127.0.0.1:1", SESSION_READ_API_PUBLIC_URL:"https://history.selfhosted.company",
+        SESSION_READ_API_SECRET:randomUUID(), RELAYCONTROL_INTROSPECT_SECRET:randomUUID(),
+        SELFHOST_BOOTSTRAP_TOKEN:randomUUID(), SELFHOST_ENCRYPTION_KEY_ID:"test-key",
+        SELFHOST_ENCRYPTION_KEY:Buffer.alloc(32,7).toString("hex"),
+      }, timeout:15_000,
+    }), (err: unknown) => {
+      const failure = err as {code:number;stdout:string;stderr:string};
+      assert.equal(failure.code,1);
+      assert.match(failure.stderr, /Control startup refused .*Database migrations are not applied/);
+      assert.doesNotMatch(failure.stdout, /selfhost-api. listening|hosted MCP OAuth active/);
+      return true;
+    });
+  });
+
   const assertUnchanged = async () => {
+    assert.equal(await store.ready(), false);
     const r = await observer.query("SELECT count(*)::int AS n FROM control_schema_migrations");
     assert.equal(r.rows[0]!.n,stagingCount);
     const relations = await observer.query("SELECT to_regclass('human_inbox_dedupe_replays') AS replay, to_regclass('relay_task_loop_state') AS loop, to_regclass('linear_plugin_installs') AS linear");
@@ -156,5 +187,7 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
     const privileges=await observer.query("SELECT has_table_privilege($1,'human_inbox_dedupe_replays','SELECT,INSERT,UPDATE,DELETE') AS runtime_writes, has_table_privilege($1,'control_schema_migrations','SELECT') AS ledger_read",[runtimeRole]);
     assert.equal(privileges.rows[0]!.runtime_writes,true);
     assert.equal(privileges.rows[0]!.ledger_read,false);
+    assert.deepEqual(await store.readiness(), {ready:true});
+    await assert.rejects(runtime.query("SELECT name FROM control_schema_migrations"), {code:"42501"});
   });
 });

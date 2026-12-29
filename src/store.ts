@@ -8,6 +8,7 @@ import { consentAttemptKey, DESKTOP_CHALLENGE_PATTERN, type ConsentAttempt } fro
 import { desktopDeviceProofMatches, type DesktopDeviceProof } from "./auth/desktop-device-proof.js";
 import { sanitizeDesktopHostName } from "./auth/device-approval.js";
 import type { Database, SqlExecutor } from "./database.js";
+import { runtimeSchemaPresent } from "./runtime-schema.js";
 import { revokeMcpOAuthGrantRows } from "./mcp/oauth/store.js";
 import { retireChatCallbacks } from "./mcp/chatgpt-events/retire.js";
 import {
@@ -384,7 +385,7 @@ export class ControlPlaneStore {
   }
 
   /**
-   * Schema present (0014 applied) and the database answers. Single mode also
+   * Required runtime schema present and the database answers. Single mode also
    * fails with tenancy_mismatch when more than one organization exists (an
    * installation switched back from multi); nothing is ever deleted.
    */
@@ -396,6 +397,7 @@ export class ControlPlaneStore {
            AND to_regclass('public.token_sessions') IS NOT NULL
            AND to_regclass('public.workspaces') IS NOT NULL
            AND to_regclass('public.organization_domains') IS NOT NULL
+           AND (${runtimeSchemaPresent})
            -- Runtime roles deliberately cannot read the migration ledger.
            -- Check the minimum multi-tenant schema through visible columns.
            AND (
