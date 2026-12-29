@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Operators can exempt organization owners and/or admins from the "Who controls uploading" policy and its Oops window with `SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES`. Unset (the default), nothing changes. No migration.
 - Added: `SELFHOST_SESSION_GATE_ORGANIZATIONS` sends named organizations' session reads, read-token mints, directory publishes and audience writes through relaygate while every other organization keeps the direct reader. Off by default; no migration. A listed organization has no fallback to the direct reader and its direct-to-S3 uploads are refused. See docs/gated-organizations.md for what the deployment must provide first.
 - Review branch monitoring now detects failed or pending GitHub Actions suites when GitHub omits the commit status summary. It checks the exact branch and commit and never infers a pass from a missing summary.
 - Staging observers enrolled for reply reminders now journal overdue watched DMs after proof expiry, even if the chat never called triage. The reconciliation summary cannot reply or dispatch.

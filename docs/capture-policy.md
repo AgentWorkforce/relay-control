@@ -80,6 +80,10 @@ response is exactly the stored policy.
   organization roles are never locked on sharing mode. `settings.sharing_mode` and `sharing_mode_since` are left out
   of the policy served to them, so Agent Relay Desktop shows them the control. The v2 document serves them the
   effective mode as the initial value `sections.capture.defaults.sharing_mode` instead (workspace-policy.md).
+- `SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES` = a comma-separated list of `owner` and/or `admin`, unset by default:
+  callers with one of these roles are served neither `upload_control` nor `oops_window_seconds` (stored or defaulted),
+  in both documents, so they can pause and resume their own uploads. It is separate from the sharing-mode list; set
+  both to exempt a role from both. It applies to every organization on the deployment.
 - Every other caller (members, roles not listed, and a missing or unknown role) is locked: under a deployment default
   with no stored mode, `settings.sharing_mode` is the default. Role names are compared exactly (lower case).
 - Applied on `access/me`, the enrollment key exchange, the direct-upload credentials check (the upload check runs on

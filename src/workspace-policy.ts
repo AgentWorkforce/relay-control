@@ -7,6 +7,7 @@ import {
   sharingModeOverridden,
   type CaptureSettings,
   type SharingDeployment,
+  withoutUploadControl,
 } from "./capture-policy.js";
 
 /**
@@ -431,10 +432,15 @@ export function workspacePolicyFromRow(
  * `policy` itself when nothing applies; never mutates it.
  */
 export function workspacePolicyForCaller(
-  policy: WorkspacePolicy,
+  source: WorkspacePolicy,
   role: string | null | undefined,
   deployment: SharingDeployment,
 ): WorkspacePolicy {
+  const unlocked = withoutUploadControl(source.sections.capture.locked, role, deployment);
+  const policy = unlocked === source.sections.capture.locked ? source : {
+    ...source,
+    sections: { ...source.sections, capture: { ...source.sections.capture, locked: unlocked } },
+  };
   const capture = policy.sections.capture;
   const stored = capture.locked.sharing_mode;
   if (sharingModeOverridden(role, deployment)) {

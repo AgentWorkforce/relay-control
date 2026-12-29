@@ -171,6 +171,13 @@ test("SELFHOST_DEFAULT_SHARING_MODE is optional and one of all, new or selected"
   }
 });
 
+test("SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES is optional and lists only owner and admin", () => {
+  assert.equal(loadConfig(completeEnv).uploadControlOverrideRoles, undefined);
+  assert.deepEqual(loadConfig({ ...completeEnv, SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES: " owner " }).uploadControlOverrideRoles, ["owner"]);
+  assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES: "member" }),
+    /SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES must list only owner and\/or admin/);
+});
+
 test("SELFHOST_SHARING_MODE_OVERRIDE_ROLES is optional and lists only owner and admin", () => {
   const unset = loadConfig(completeEnv);
   assert.equal(Object.hasOwn(unset, "sharingModeOverrideRoles"), false, "unset adds no key");

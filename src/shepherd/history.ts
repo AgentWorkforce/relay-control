@@ -4,7 +4,7 @@ import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { boundedBody, presentedSecret, secretMatches } from "../auth/introspect.js";
-import { capturePolicyForCaller, readCapturePolicy, sharingDeployment } from "../capture-policy.js";
+import { capturePolicyForCaller, readCapturePolicy, sharingDeployment, type CapturePolicy } from "../capture-policy.js";
 import type { SelfhostConfig } from "../config.js";
 import { encryptSecret, decryptSecret, hashSecret, opaqueToken, type EncryptionKeyring } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
@@ -97,6 +97,19 @@ type Row = {
 
 // Require the same primary identity and live family even for an automation alias.
 // No general access token, Desktop machine or caller-supplied origin is involved.
+/**
+ * The capture policy this background worker is held to. A role in
+ * SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES controls its own Desktop's uploads;
+ * nobody can pause or undo here, so the oops window still blocks every role.
+ */
+export function historyCapturePolicy(
+  stored: CapturePolicy,
+  role: string,
+  config: Pick<SelfhostConfig, "defaultSharingMode" | "sharingModeOverrideRoles" | "uploadControlOverrideRoles">,
+): CapturePolicy {
+  return capturePolicyForCaller(stored, role, sharingDeployment({ ...config, uploadControlOverrideRoles: undefined }));
+}
+
 async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
   const b = config.mcpOAuth?.shepherds?.find((pin) => pin.identityId === row.identity_id);
   if (
@@ -149,11 +162,7 @@ async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
     origin !== row.audience
   )
     return;
-  const policy = capturePolicyForCaller(
-    await readCapturePolicy(db, current.org),
-    current.role,
-    sharingDeployment(config),
-  );
+  const policy = historyCapturePolicy(await readCapturePolicy(db, current.org), current.role, config);
   // A session_event has no session start or per-session selection proof.
   // Fail closed here even if ingest only reports violations. No undo UI yet.
   const mode = policy.settings.sharing_mode;
