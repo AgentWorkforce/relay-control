@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { configForOrganization, sessionAccessForOrganization } from "./sessions/gated-organizations.js";
+import { configForOrganization, newWorkspaceOptions, teamSyncBackfillScope } from "./sessions/gated-organizations.js";
 import { shepherdGithub } from "./shepherd/read-app.js";
 import { ownerInbox } from "./human-inbox/requests.js";
 import { ConnectStore } from "./connect/store.js";
@@ -94,7 +94,8 @@ const provisioner = identityConfig.relaycastInternalSecret
 // A new workspace has team sync on only where relaygate serves per-session
 // access: elsewhere nothing reads team groups, and a direct Reader refuses a
 // team-scoped workspace's work groups (docs/team-scoped-sessions.md).
-const newWorkspace = { teamSync: (organizationId: string) => sessionAccessForOrganization(config, organizationId) };
+// A gated organization's starts private (docs/gated-organizations.md).
+const newWorkspace = newWorkspaceOptions(config);
 const store = new ControlPlaneStore(database, config.encryptionKeyring, undefined, {
   tenancy: identityConfig.tenancy.mode,
   relaycastProvisioner: provisioner,
@@ -352,7 +353,7 @@ const teamSyncBackfillPass = teamSyncBackfill({
   database,
   enabled: config.teamSyncBackfill === true,
   sessionAccess: sessionAccessConfigured(config) || Boolean(config.sessionGate),
-  ...(config.sessionGate ? { organizationIds: config.sessionGate.organizationIds } : {}),
+  ...teamSyncBackfillScope(config),
   log: (event, fields) => console.log(`[session-audience] ${event}`, fields),
 });
 // Messaging policy push to the Relaycast engine: off unless SELFHOST_MESSAGING_POLICY_SYNC=true,
