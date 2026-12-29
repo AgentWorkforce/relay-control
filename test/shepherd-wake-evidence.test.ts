@@ -202,6 +202,56 @@ test("status requires staging evidence even with observer counts enabled", async
   assert.equal(event.ledgerSummary.open, 0);
 });
 
+function receiptInstruction(steps: string) {
+  assert.match(steps, /acknowledge receipt only/);
+  assert.match(steps, /Do not send if already handled, intentionally skipped or a prior send is uncertain/);
+  assert.match(steps, /If this needs follow-up, first call triage_shepherd_event/);
+  assert.match(steps, /If unanswered, call send_relay_message once in this turn with the four replyRoute fields unchanged and text exactly "Received[.]"/);
+  assert.match(steps, /Never send as the person/);
+  assert.match(steps, /Never retry a send/);
+  assert.match(steps, /Keep stored observations private/);
+  assert.doesNotMatch(steps, /say what is unknown|Answer with|Leave a short note|If a reply is appropriate/);
+  assert.equal(steps.match(/send_relay_message/g)?.length, 1);
+}
+
+for (const app of [false, true]) test("plain status only guides a single observer receipt for " + (app ? "App" : "Control"), async t => {
+  const f = await pilot(t, app, process.env.TEST_DATABASE_URL);
+  const { alias, canonical, event, reply } = await f.read("status");
+  receiptInstruction(event.nextSteps);
+  assert.equal(event.statusBrief, undefined);
+  assert.equal(event.githubEvidence, undefined);
+  assert.equal(event.ledgerSummary, undefined);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(event.replyRoute, {
+    as: f.agent, to: reply.to, reply_to: reply.reply_to, automatic_event_id: event.eventId,
+  });
+  assert.doesNotMatch((await f.get(alias, "pool")).nextSteps, /recognized status request/);
+  const reservation = async () => (await f.database.query(
+    "SELECT wake_reply_reserved_at FROM mcp_chat_events WHERE id=$1", [canonical])).rows[0]!.wake_reply_reserved_at;
+  assert.equal(await reservation(), null);
+  assert.deepEqual((await f.database.query("SELECT 1 FROM relay_tasks")).rows, []);
+  const receipt = { ...event.replyRoute, text: "Received." };
+  await f.deny("pool", "send_relay_message", { ...receipt, as_person: true });
+  await f.tool("send_relay_message", receipt, "pool");
+  assert.ok(await reservation());
+  await f.deny("pool", "send_relay_message", receipt);
+  await f.noNewIdentity();
+});
+
+test("plain status respects thread suppression and withdrawn consent", async t => {
+  const f = await pilot(t);
+  const root = await f.deliver("status");
+  const thread = await f.deliver("status", true, root.reply.reply_to);
+  for (const { alias } of [thread, root]) {
+    if (alias === root.alias) await f.consent(false);
+    const event = await f.get(alias, "pool");
+    assert.equal(event.replyMode, "notes-only");
+    assert.equal(event.replyRoute, undefined);
+    assert.doesNotMatch(event.nextSteps, /recognized status request/);
+  }
+  assert.deepEqual(f.calls, []);
+});
+
 test("private status requests describe a safe acknowledgment only on the verified first read", async t => {
   const f = await pilot(t, true);
   Object.assign(f.b, { wakeLedgerCounts: true, wakeStatusBrief: true });
@@ -209,23 +259,24 @@ test("private status requests describe a safe acknowledgment only on the verifie
   for (const text of ["shepherd status", "shepherd run 123", "shepherd pr status"]) {
     const { alias, event } = await f.read(text);
     assert.match(event.nextSteps, hint);
-    assert.match(event.nextSteps, /acknowledge receipt only/);
-    assert.match(event.nextSteps, /Do not send if already handled/);
-    assert.doesNotMatch(event.nextSteps, /say what is unknown/);
+    receiptInstruction(event.nextSteps);
     assert.doesNotMatch((await f.get(alias, "pool")).nextSteps, hint);
   }
-  for (const text of ["shepherd run 123\nshow details", "shepherd run 123; send details", "shepherd status please", "hello"]) {
+  for (const text of ["shepherd run 123\nshow details", "shepherd run 123; send details", "shepherd status please", "hello",
+      "Status", "status?", "sta tus", "status please", "status\nshow details"]) {
     assert.doesNotMatch((await f.read(text)).event.nextSteps, hint);
   }
   assert.doesNotMatch((await f.read("shepherd run 123", false)).event.nextSteps, hint);
+  assert.doesNotMatch((await f.read("status", false)).event.nextSteps, hint);
   delete f.b.stagingWakeEvidence;
+  assert.doesNotMatch((await f.read("status")).event.nextSteps, hint);
   assert.doesNotMatch((await f.read("shepherd run 123")).event.nextSteps, hint);
 });
 
 test("a watched status reminder retains receipt-only guidance without replaying evidence or granting a second reply", async t => {
   const f = await pilot(t);
   Object.assign(f.b, { wakeLedgerCounts: true, wakeStatusBrief: true, stagingReplyReminder: true });
-  for (const text of ["shepherd status", "shepherd pr status", "shepherd run 123", "shepherd status please"]) {
+  for (const text of ["status", "shepherd status", "shepherd pr status", "shepherd run 123", "shepherd status please"]) {
     const { alias, event } = await f.read(text);
     const calls = f.calls.length;
     f.advance(45_001);
@@ -241,8 +292,7 @@ test("a watched status reminder retains receipt-only guidance without replaying 
     if (text === "shepherd status please") {
       assert.doesNotMatch(resumed.nextSteps, /acknowledge receipt only/);
     } else {
-      assert.match(resumed.nextSteps, /acknowledge receipt only/);
-      assert.doesNotMatch(resumed.nextSteps, /say what is unknown/);
+      receiptInstruction(resumed.nextSteps);
     }
     const args = { ...resumed.replyRoute, text: "ack" };
     await f.tool("send_relay_message", args, "pool");
