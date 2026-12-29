@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
+import { parse as parseYaml } from "yaml";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { migrate } from "../src/migrations.js";
@@ -67,6 +70,9 @@ const READ_API_SECRET = "session-read-secret-".repeat(2);
  */
 async function startHistory(t: TestContext) {
   const requests: UpstreamRequest[] = [];
+  const removals: Array<{ token: string | undefined; body: Record<string, unknown> }> = [];
+  let removalReply: { status: number; attestation?: string; retryAfter?: string; body: unknown } =
+    { status: 200, body: { updated: true } };
   const tokens = new Map<string, string>();
   const sessions: Session[] = [];
   const overrides = new Map<string, (request: IncomingMessage, url: URL) => {
@@ -101,6 +107,15 @@ async function startHistory(t: TestContext) {
       response.statusCode = status;
       response.end(JSON.stringify(value));
     };
+    if (url.pathname === "/v1/delivery/sessions/own-removal") {
+      removals.push({ token, body });
+      if (removalReply.attestation !== "missing") {
+        response.setHeader("x-relayhistory-workspace-id", removalReply.attestation ?? "");
+      }
+      if (removalReply.retryAfter) response.setHeader("retry-after", removalReply.retryAfter);
+      send(removalReply.status, removalReply.body);
+      return;
+    }
     if (url.pathname.startsWith("/internal/v1/session-read/sessions")) {
       const refreshing = url.pathname.endsWith("/refresh");
       if (request.method !== "POST" || token !== READ_API_SECRET) {
@@ -260,6 +275,8 @@ async function startHistory(t: TestContext) {
   return {
     origin,
     requests,
+    removals,
+    setRemovalReply(value: { status: number; attestation?: string; retryAfter?: string; body: unknown }) { removalReply = value; },
     sessions,
     overrides,
     handoffs,
@@ -379,6 +396,126 @@ async function setup(
     database,
   };
 }
+
+test("own uploaded-copy removal OpenAPI operation requires a browser cookie only", () => {
+  const spec = parseYaml(readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8")) as {
+    security: unknown;
+    paths: Record<string, { delete?: { security?: unknown; parameters?: Array<{ name: string; in?: string; required?: boolean }> } }>;
+  };
+  assert.deepEqual(spec.security, [{ bearerAuth: [] }]);
+  const operation = spec.paths["/cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}"]?.delete;
+  assert.deepEqual(operation?.security, [{ cookieAuth: [] }]);
+  const memberHeader = operation?.parameters?.find(parameter => parameter.name === "X-Confirm-Removal-User-Id");
+  assert.equal(memberHeader?.in, "header");
+  assert.equal(memberHeader?.required, true);
+});
+
+test("own uploaded-copy removal is disabled until the pipeline is qualified and stays member bound", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.memberId, env.alpha);
+  const confirmedUserId = env.memberId;
+  const path = `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1?source=codex`;
+  const remove = async (target = path, headers: Record<string, string> = {}) => {
+    const response = await fetch(`${env.origin}${target}`, {
+      method: "DELETE",
+      headers: {
+        cookie: `agent_relay_session=${token}`,
+        origin: env.config.publicBaseUrl,
+        "x-confirm-removal": "remove-cloud-copy",
+        "x-confirm-removal-user-id": confirmedUserId,
+        ...headers,
+      },
+    });
+    return { status: response.status, body: await response.json() as Record<string, unknown>, retryAfter: response.headers.get("retry-after") };
+  };
+  assert.equal((await remove()).status, 503);
+  assert.equal(env.history.removals.length, 0);
+  const off = await call(env.origin, "/cloud/api/v1/capabilities", { token });
+  assert.equal(off.body.capabilities.session_upload_remove_own, false);
+
+  env.config.ownUploadRemovalEnabled = true;
+  env.history.setRemovalReply({ status: 200, attestation: env.alpha, body: { updated: true } });
+  assert.equal((await remove()).status, 200);
+  assert.deepEqual(env.history.removals[0], {
+    token,
+    body: {
+      account_id: `relayhistory:${createHash("sha256").update(JSON.stringify([env.organizationId, env.alpha])).digest("hex")}`,
+      source: "codex",
+      session_id: "alpha-1",
+    },
+  });
+  // Absent and already removed identities receive the same no-oracle ACK.
+  assert.deepEqual((await remove(`/cloud/api/v1/workspaces/${env.alpha}/sessions/absent?source=codex`)).body, { updated: true });
+  assert.equal((await remove(path, { origin: "https://foreign.example" })).status, 403);
+  assert.equal((await remove(path, { "x-confirm-removal": "" })).status, 400);
+  assert.equal((await remove(`/cloud/api/v1/workspaces/${env.beta}/sessions/alpha-1?source=codex`)).status, 404);
+  const switchedToken = await env.login(env.ownerId, env.alpha);
+  const switched = await remove(path, { cookie: `agent_relay_session=${switchedToken}` });
+  assert.equal(switched.status, 409, "a changed browser cookie cannot act on the prior member's confirmation");
+  assert.equal(switched.body.error, "confirmation_stale");
+  assert.equal((await remove(path, { "x-confirm-removal-user-id": "" })).status, 409);
+  assert.equal((await remove(path, { authorization: `Bearer ${token}` })).status, 403);
+  const bearerOnly = await fetch(`${env.origin}${path}`, {
+    method: "DELETE",
+    headers: {
+      authorization: `Bearer ${token}`,
+      origin: env.config.publicBaseUrl,
+      "x-confirm-removal": "remove-cloud-copy",
+    },
+  });
+  assert.equal(bearerOnly.status, 403);
+  assert.equal((await remove(`${path}&source=claude`)).status, 400);
+  assert.equal(env.history.removals.length, 2);
+
+  for (const reply of [
+    { status: 200, attestation: env.beta, body: { updated: true } },
+    { status: 200, attestation: env.alpha, body: { updated: false } },
+    { status: 503, attestation: env.alpha, body: { error: "unavailable" } },
+  ]) {
+    env.history.setRemovalReply(reply);
+    const result = await remove();
+    assert.equal(result.status, 503);
+    assert.equal(result.body.error, "own_upload_removal_unavailable");
+  }
+  env.history.setRemovalReply({ status: 503, retryAfter: "12", body: { error: "unavailable" } });
+  assert.equal((await remove()).retryAfter, "12");
+  env.history.setRemovalReply({ status: 503, retryAfter: "9999", body: { error: "unavailable" } });
+  assert.equal((await remove()).retryAfter, null);
+});
+
+test("imported History removals require their own qualified origin and never hit the default pipeline", async (t) => {
+  const env = await setup(t);
+  const imported = await startHistory(t);
+  const token = await env.login(env.memberId, env.alpha);
+  env.config.ownUploadRemovalEnabled = true;
+  env.config.relayhistoryAudiences = [env.config.relayhistoryPublicUrl, imported.origin];
+  await env.database.query("UPDATE workspaces SET relayhistory_origin = $1 WHERE id = $2", [imported.origin, env.alpha]);
+  imported.setRemovalReply({ status: 200, attestation: env.alpha, body: { updated: true } });
+  const remove = async () => {
+    const response = await fetch(`${env.origin}/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1?source=codex`, {
+      method: "DELETE",
+      headers: {
+        cookie: `agent_relay_session=${token}`,
+        origin: env.config.publicBaseUrl,
+        "x-confirm-removal": "remove-cloud-copy",
+        "x-confirm-removal-user-id": env.memberId,
+      },
+    });
+    return response.status;
+  };
+  assert.equal(await remove(), 503);
+  assert.equal(env.history.removals.length, 0);
+  assert.equal(imported.removals.length, 0);
+  env.config.ownUploadRemovalOrigins = [imported.origin];
+  assert.equal(await remove(), 200);
+  assert.equal(env.history.removals.length, 0);
+  assert.deepEqual(imported.removals[0]?.body, {
+    account_id: `relayhistory:${createHash("sha256").update(JSON.stringify([env.organizationId, env.alpha])).digest("hex")}`,
+    source: "codex",
+    session_id: "alpha-1",
+  });
+  assert.equal(imported.removals[0]?.token, token);
+});
 
 test("session reads stay inside the caller's workspace", async (t) => {
   const env = await setup(t);
