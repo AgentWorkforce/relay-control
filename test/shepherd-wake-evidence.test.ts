@@ -216,6 +216,7 @@ function receiptInstruction(steps: string) {
 
 for (const app of [false, true]) test("plain status only guides a single observer receipt for " + (app ? "App" : "Control"), async t => {
   const f = await pilot(t, app, process.env.TEST_DATABASE_URL);
+  f.b.wakeLedgerCounts = true;
   const { alias, canonical, event, reply } = await f.read("status");
   receiptInstruction(event.nextSteps);
   assert.equal(event.statusBrief, undefined);
@@ -235,6 +236,7 @@ for (const app of [false, true]) test("plain status only guides a single observe
   await f.tool("send_relay_message", receipt, "pool");
   assert.ok(await reservation());
   await f.deny("pool", "send_relay_message", receipt);
+  assert.equal((await f.read("status?")).event.ledgerSummary.open, 0);
   await f.noNewIdentity();
 });
 
