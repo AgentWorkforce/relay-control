@@ -249,8 +249,25 @@ test("retained gaps recover a missed PR burst without replaying or leaking callb
   const capped=(await status()).gaps;
   assert.equal(capped.truncated,true);
   assert.deepEqual(capped.groups.map((g:{pull:string})=>g.pull),Array.from({length:50},(_,i)=>String(i+1)));
+  assert.equal(capped.nextPage.offset,50);
+  const request={includeWakeGaps:true,wakeGapPage:capped.nextPage};
+  const tail=(await f.tool("shepherd_status",request,"work")).wakeHealth.gaps;
+  assert.deepEqual(tail.groups.map((g:{pull:string})=>g.pull),["51","52","53"]);
+  assert.equal(tail.truncated,false);
+  assert.equal(tail.nextPage,null);
+  await f.deny("peer","shepherd_status",request);
+  await f.deny("work","shepherd_status",{wakeGapPage:capped.nextPage});
+  await f.database.query("UPDATE mcp_chat_events SET relay_workspace_id='moved' WHERE payload#>>'{data,pullNumber}'='1'");
+  const changed=await f.rpc("tools/call",{name:"shepherd_status",arguments:request},"work");
+  assert.equal(changed.isError,true);
+  assert.deepEqual(changed.structuredContent,{error:"wake_gaps_changed"});
+  const refreshed=(await status()).gaps;
+  assert.notEqual(refreshed.nextPage.generation,capped.nextPage.generation);
+  assert.equal(refreshed.groups[0].pull,"2");
   await f.database.query("UPDATE mcp_chat_events SET relay_workspace_id='moved'");
+  await f.deny("work","shepherd_status",request);
   assert.deepEqual((await status()).gaps.groups,[]);
+  assert.equal(f.callbacks.length,before);
 });
 
 test("a watched DM moves from missing reply to uncertainty until a receipt arrives",async t=>{
