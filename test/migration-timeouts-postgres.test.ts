@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import pg from "pg";
+import { ControlPlaneStore } from "../src/store.js";
 import { PostgresDatabase } from "../src/database.js";
 import { defaultMigrationsDirectory, migrate } from "../src/migrations.js";
 import { prepareMigrationTimeouts } from "../src/migration-timeouts.js";
@@ -17,12 +18,15 @@ const url = process.env.MIGRATION_TIMEOUT_TEST_DATABASE_URL;
 if (process.env.REQUIRE_MIGRATION_PG17 === "true" && !url) {
   throw new Error("Required PG17 verification needs MIGRATION_TIMEOUT_TEST_DATABASE_URL");
 }
-const baselineCount = 167;
+const stagingCount = 167;
 const pending = [
   "0172_human_inbox_dedupe_replays.sql",
   "0177_relay_task_loop_closure.sql",
   "0178_human_inbox_dedupe_replays_created.sql",
-  "0179_mcp_chat_callback_timing.sql",
+  "0179_approval_preference_shadow.sql",
+  "0180_linear_pipeline_plugin.sql",
+  "0181_all_teams.sql",
+  "0182_mcp_chat_callback_timing.sql",
 ];
 
 test("bounded migration batch: PostgreSQL 17 contention, rollback and exact staging upgrade", {skip:!url, timeout:90_000}, async t => {
@@ -47,24 +51,55 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
   const baseline = join(directory, "baseline");
   await mkdir(baseline);
   const files = (await readdir(defaultMigrationsDirectory())).filter(name => /^\d+.*\.sql$/.test(name));
-  assert.equal(files.length, baselineCount + pending.length, "Refresh the explicit staging baseline if the source batch changes");
+  assert.equal(files.length, stagingCount + pending.length, "Refresh the explicit staging baseline if the source batch changes");
   for (const name of files.filter(name => !pending.includes(name))) {
     await writeFile(join(baseline,name), await readFile(join(defaultMigrationsDirectory(),name)));
   }
   await observer.query(`CREATE ROLE "${runtimeRole}" NOLOGIN`);
   roleCreated=true;
   const initial = new PostgresDatabase(url!);
-  try { assert.equal((await migrate(initial, baseline, {runtimeRole})).length,baselineCount); } finally { await initial.close(); }
+  try { assert.equal((await migrate(initial, baseline, {runtimeRole})).length,stagingCount); } finally { await initial.close(); }
+  const runtimeUrl = new URL(url!);
+  runtimeUrl.searchParams.set("options", `-c role=${runtimeRole}`);
+  const runtime = new PostgresDatabase(runtimeUrl.href);
+  t.after(() => runtime.close());
+  const store = new ControlPlaneStore(runtime, {active: {id:"test", key:Buffer.alloc(32,7)}});
+  assert.equal((await runtime.query("SELECT current_user")).rows[0]?.current_user, runtimeRole);
+  await assert.rejects(runtime.query("SELECT name FROM control_schema_migrations"), {code:"42501"});
+
+  await t.test("the 167-file runtime cannot start API listeners or workers before the upgrade", async () => {
+    assert.deepEqual(await store.readiness(), { ready:false, reason:"schema", message:"Database migrations are not applied" });
+    await assert.rejects(promisify(execFile)(process.execPath, ["--import", "tsx", "src/server.ts"], {
+      env: {
+        PATH: process.env.PATH, HOST:"127.0.0.1", PORT:"18952",
+        DATABASE_URL:runtimeUrl.href, SELFHOST_PUBLIC_URL:"https://control.internal.example",
+        RELAYCAST_URL:"http://127.0.0.1:1", RELAYCAST_PUBLIC_URL:"https://relaycast.selfhosted.company",
+        SESSION_READ_API_URL:"http://127.0.0.1:1", SESSION_READ_API_PUBLIC_URL:"https://history.selfhosted.company",
+        SESSION_READ_API_SECRET:randomUUID(), RELAYCONTROL_INTROSPECT_SECRET:randomUUID(),
+        SELFHOST_BOOTSTRAP_TOKEN:randomUUID(), SELFHOST_ENCRYPTION_KEY_ID:"test-key",
+        SELFHOST_ENCRYPTION_KEY:Buffer.alloc(32,7).toString("hex"),
+      }, timeout:15_000,
+    }), (err: unknown) => {
+      const failure = err as {code:number;stdout:string;stderr:string};
+      assert.equal(failure.code,1);
+      assert.match(failure.stderr, /Control startup refused .*Database migrations are not applied/);
+      assert.doesNotMatch(failure.stdout, /selfhost-api. listening|hosted MCP OAuth active/);
+      return true;
+    });
+  });
+
   const timingColumns = async () => (await observer.query(`SELECT column_name, is_nullable, data_type
     FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'mcp_chat_event_deliveries'
     AND column_name IN ('callback_started_at', 'callback_accepted_at') ORDER BY column_name`)).rows;
   const assertUnchanged = async () => {
+    assert.equal(await store.ready(), false);
     const r = await observer.query("SELECT count(*)::int AS n FROM control_schema_migrations");
-    assert.equal(r.rows[0]!.n,baselineCount);
+    assert.equal(r.rows[0]!.n,stagingCount);
     assert.deepEqual(await timingColumns(), []);
-    const relations = await observer.query("SELECT to_regclass('human_inbox_dedupe_replays') AS replay, to_regclass('relay_task_loop_state') AS loop");
+    const relations = await observer.query("SELECT to_regclass('human_inbox_dedupe_replays') AS replay, to_regclass('relay_task_loop_state') AS loop, to_regclass('linear_plugin_installs') AS linear");
     assert.equal(relations.rows[0]!.replay,null);
     assert.equal(relations.rows[0]!.loop,null);
+    assert.equal(relations.rows[0]!.linear,null);
   };
 
   await t.test("advisory lock wait times out and changes no schema or ledger", async () => {
@@ -150,15 +185,19 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
     const lines=child.stdout.trim().split("\n").map(line => JSON.parse(line));
     assert.deepEqual(lines,[{migration_timeouts_ms:{lock_timeout:1000,statement_timeout:10000,transaction_timeout:30000}},{applied:pending}]);
     const result=await observer.query("SELECT count(*)::int AS n FROM control_schema_migrations");
-    assert.equal(result.rows[0]!.n,baselineCount + pending.length);
+    assert.equal(result.rows[0]!.n,stagingCount + pending.length);
     assert.deepEqual(await timingColumns(), [
       { column_name: "callback_accepted_at", is_nullable: "YES", data_type: "timestamp with time zone" },
       { column_name: "callback_started_at", is_nullable: "YES", data_type: "timestamp with time zone" },
     ]);
     const index=await observer.query("SELECT indisvalid AND indisready AS ready FROM pg_index WHERE indexrelid='human_inbox_dedupe_replays_created'::regclass");
     assert.equal(index.rows[0]!.ready,true);
+    const linear = await observer.query("SELECT to_regclass('linear_plugin_comment_bindings') AS bindings");
+    assert.equal(linear.rows[0]!.bindings,"linear_plugin_comment_bindings");
     const privileges=await observer.query("SELECT has_table_privilege($1,'human_inbox_dedupe_replays','SELECT,INSERT,UPDATE,DELETE') AS runtime_writes, has_table_privilege($1,'control_schema_migrations','SELECT') AS ledger_read",[runtimeRole]);
     assert.equal(privileges.rows[0]!.runtime_writes,true);
     assert.equal(privileges.rows[0]!.ledger_read,false);
+    assert.deepEqual(await store.readiness(), {ready:true});
+    await assert.rejects(runtime.query("SELECT name FROM control_schema_migrations"), {code:"42501"});
   });
 });

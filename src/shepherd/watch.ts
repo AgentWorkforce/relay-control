@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { TaskGithub } from "../mcp/relay-task-github.js";
 import { redactShareText } from "../sessions/share-egress.js";
 import { scrubText } from "../telemetry/technical-foul-scrub.js";
-import { graphRef, githubInput, readWatchPage, REVIEW_FOLLOWUPS } from "./github.js";
+import { graphRef, githubInput, livePullBase, readWatchPage, REVIEW_FOLLOWUPS } from "./github.js";
 
 type WatchScope = { workspaceId: string; repo: string; repoId: string; workflow: "pulls" | "branches" };
 export type WatchCursor = { after?: string };
@@ -45,7 +45,7 @@ const discovery = z.object({
 });
 const pull = z.object({
   number: githubInput.shape.number.unwrap(), state: z.literal("OPEN"),
-  headRefName: ref, headRefOid: sha, baseRefOid: sha, isDraft: z.boolean(),
+  headRefName: ref, headRefOid: sha, baseRefOid: sha, baseRef: livePullBase, isDraft: z.boolean(),
   mergeStateStatus: z.string(), mergeable: z.string(), reviewDecision: z.string().nullable(),
   labels: z.unknown(), commits: z.unknown(), reviewRequests: z.unknown(), latestOpinionatedReviews: z.unknown(), reviewThreads: z.unknown(),
 });
@@ -142,7 +142,7 @@ function pullItem(raw: unknown, errors: string[]): WatchItem {
   const unresolved = errors.some(e => e.startsWith("threads_")) ? null : threads.filter(t => !t.isResolved).length;
   const stale = p.mergeStateStatus === "UNKNOWN" ? null : ["BEHIND", "DIRTY"].includes(p.mergeStateStatus);
   return {
-    key: "pull:" + p.number, number: p.number, branch: p.headRefName, head, base: p.baseRefOid, ...result,
+    key: "pull:" + p.number, number: p.number, branch: p.headRefName, head, base: p.baseRef.target.oid, ...result,
     mergeHold, isDraft: p.isDraft, reviewDecision: p.reviewDecision,
     // Keep repeated verdicts (two approvals on one head) but ignore API ordering.
     verdicts: reviews.map(r => r.state + "@" + (r.commit?.oid ?? "unknown")).sort(),
@@ -152,12 +152,39 @@ function pullItem(raw: unknown, errors: string[]): WatchItem {
   };
 }
 
+// GitHub can omit manually dispatched Actions runs from statusCheckRollup.
+// Suite order does not establish which invocation superseded another.
+// This never upgrades a missing rollup to passing or consumes a webhook as CI.
+const branchSuites = z.object({
+  totalCount: z.number().int().min(1).max(25),
+  pageInfo: z.object({ hasNextPage: z.literal(false) }),
+  nodes: z.array(z.object({
+    status: z.string(), conclusion: z.string().nullable(),
+    branch: z.object({ name: ref }).nullable(), commit: oid,
+  })).max(25),
+});
+function branchChecks(target: z.infer<typeof branch>["target"], name: string, errors: string[]) {
+  const result = checks(target, target.oid, errors);
+  if (errors.length || target.statusCheckRollup !== null) return result;
+  const suites = branchSuites.safeParse(target.checkSuites);
+  if (!suites.success || suites.data.nodes.length !== suites.data.totalCount) return result;
+  if (suites.data.nodes.some(s => !s.branch || s.commit.oid !== target.oid)) return result;
+  const candidates = suites.data.nodes.filter(s => s.branch?.name === name);
+  if (!candidates.length) return result;
+  if (candidates.some(s => s.conclusion === null &&
+      ["QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"].includes(s.status)))
+    return { ci: "pending" as const, failedChecks: [] };
+  if (candidates.every(s => s.status === "COMPLETED" && ["FAILURE", "TIMED_OUT"].includes(s.conclusion ?? "")))
+    return { ci: "failing" as const, failedChecks: ["GitHub Actions"] };
+  return result;
+}
+
 function branchItem(raw: unknown, base: string, errors: string[]): WatchItem | null {
   const b = branch.parse(raw);
   // GitHub's query is a substring filter, not a ref namespace fence.
   if (!b.name.startsWith("review/")) return null;
   const head = b.target.oid;
-  const result = checks(b.target, head, errors);
+  const result = branchChecks(b.target, b.name, errors);
   const comparison = compare.safeParse(b.compare);
   // compare is called on the review ref with main as its "head". A positive
   // aheadBy means MAIN advanced. A positive behindBy means unlanded work.

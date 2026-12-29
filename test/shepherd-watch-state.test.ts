@@ -373,7 +373,7 @@ test("readiness rejects a clock rollback through catch-up and accepts real scan 
   const page = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
   const commit = { oid: head, statusCheckRollup: { state: "SUCCESS", contexts: page([]) } };
   const pull = {
-    number: 4, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefOid: base,
+    number: 4, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefOid: base, baseRef: { name: "main", target: { oid: base } },
     isDraft: false, mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", reviewDecision: null,
     commits: { nodes: [{ commit }] }, labels: { ...page([]), totalCount: 0 }, reviewRequests: page([]), reviewThreads: page([]),
     latestOpinionatedReviews: page([{ state: "APPROVED", commit: { oid: head } }]),

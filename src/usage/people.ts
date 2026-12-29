@@ -1,3 +1,4 @@
+import { configForOrganization } from "../sessions/gated-organizations.js";
 import type { Database } from "../database.js";
 import type { SelfhostConfig } from "../config.js";
 import type { ControlPlaneStore } from "../store.js";
@@ -307,6 +308,7 @@ export async function peopleReport(input: {
   days: number;
   now: Date;
 }) {
+  input = { ...input, config: configForOrganization(input.config, input.organizationId) };
   const range = rangeOf(input.days, input.now);
   const members = await input.store.listMemberships(input.organizationId);
   // Control's own counters are one indexed query: always fresh.
@@ -314,8 +316,10 @@ export async function peopleReport(input: {
   const identities = await ownerIdentities(input.store, input.organizationId, input.owner);
   let totals: SessionTotals | null = null;
   try {
+    // The role and the reader kind decide what the reader shows this person: an owner's browser may read
+    // private sessions their device token may not (docs/gated-organizations.md, "Organization owners").
     totals = await cachedSessionTotals(input.config, identities, range, JSON.stringify([
-      input.organizationId, input.owner.userId, range.days, range.to, identities.map((i) => i.workspaceId),
+      input.organizationId, input.owner.userId, input.owner.readerKind, range.days, range.to, identities.map((i) => [i.workspaceId, i.role]),
     ]));
   } catch {
     totals = null;
@@ -415,6 +419,7 @@ export async function personSessions(input: {
   const member = (await input.store.listMemberships(input.organizationId))
     .find((row) => row.userId === input.subjectUserId);
   if (!member) throw new PersonNotFoundError("user_not_found");
+  input = { ...input, config: configForOrganization(input.config, input.organizationId) };
   const range = rangeOf(input.days, input.now);
   const identities = await ownerIdentities(input.store, input.organizationId, input.owner);
   const streams = decodeCursor(input.cursor, identities.length);

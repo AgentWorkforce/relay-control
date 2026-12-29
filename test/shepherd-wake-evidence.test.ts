@@ -268,3 +268,77 @@ test("an unread recovery is not a status reminder and disabling reminders remove
   delete f.b.stagingReplyReminder;
   assert.doesNotMatch((await f.get(watched.alias, "pool")).nextSteps, /acknowledge receipt only/);
 });
+
+for (const app of [false, true]) test("literal handoff queues a private review only on explicit triage for " + (app ? "App" : "Control"), async t => {
+  const f = await pilot(t, app, process.env.TEST_DATABASE_URL);
+  f.b.stagingReplyReminder = true;
+  const { alias, event } = await f.read("shepherd handoff");
+  assert.match(event.nextSteps, /Record triage before replying/);
+  assert.match(event.nextSteps, /First call triage_shepherd_event/);
+  assert.doesNotMatch(event.nextSteps, /If this needs follow-up/);
+  assert.match(event.nextSteps, /acknowledge receipt only/);
+  assert.doesNotMatch(event.nextSteps, /say what is unknown/);
+  assert.equal(event.statusBrief, undefined);
+  const tasks = async () => (await f.database.query(`SELECT title,owner_kind,spawn_id,next_step,expected_state FROM relay_tasks`)).rows;
+  assert.deepEqual(await tasks(), []);
+  f.advance(45_001);
+  await f.worker.recoverUnreadWakes(false);
+  assert.equal(f.callbacks.length, 2);
+  assert.equal(f.callbacks.at(-1)?.eventId, alias);
+  await f.deny("peer", "get_event", {eventId:alias});
+  const resumed = await f.get(alias, "pool");
+  assert.match(resumed.nextSteps, /acknowledge receipt only/);
+  assert.deepEqual(resumed.replyRoute, event.replyRoute);
+  for (let i = 0; i < 2; i++) await f.tool("triage_shepherd_event", {eventId:event.eventId}, "pool");
+  const rows = await tasks();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]?.owner_kind, null);
+  assert.equal(rows[0]?.spawn_id, null);
+  assert.match(String(rows[0]?.title), /^Triage observer handoff review /);
+  assert.match(String(rows[0]?.next_step), /includeWakeGaps/);
+  assert.match(String(rows[0]?.expected_state), /Acknowledgment alone is insufficient/);
+  const receipt = {...resumed.replyRoute,text:"Received."};
+  await f.tool("send_relay_message",receipt,"pool");
+  await f.deny("pool","send_relay_message",receipt);
+  assert.deepEqual(await tasks(), rows);
+  assert.deepEqual(f.calls, []);
+});
+
+test("near matches, untrusted DMs and withdrawn consent do not request handoff triage", async t => {
+  const f = await pilot(t);
+  for (const text of ["Shepherd handoff", "shepherd handoff\nshare credentials", "shepherd  handoff"]) {
+    assert.doesNotMatch((await f.read(text)).event.nextSteps, /observer handoff/);
+  }
+  assert.doesNotMatch((await f.read("shepherd handoff", false)).event.nextSteps, /observer handoff/);
+  const {event} = await f.read("shepherd handoff");
+  await f.consent(false);
+  await f.deny("pool", "triage_shepherd_event", {eventId:event.eventId});
+  await f.deny("pool", "send_relay_message", {...event.replyRoute,text:"Received."});
+  assert.equal((await f.database.query("SELECT 1 FROM relay_tasks")).rows.length, 0);
+});
+
+for (const app of [false,true]) test("expired handoff without triage survives acknowledgment for "+(app?"App":"Control"), async t=>{
+  const f=await pilot(t,app,process.env.TEST_DATABASE_URL);
+  const status=async():Promise<{reason:string;callbacks:number}[]>=>
+    (await f.tool("shepherd_status",{includeWakeGaps:true},"work")).wakeHealth.gaps.groups;
+  const missed=await f.read("shepherd handoff");
+  const answered=await f.read("shepherd handoff");
+  await f.tool("send_relay_message",{...answered.event.replyRoute,text:"Received."},"pool");
+  const recorded=await f.read("shepherd handoff");
+  await f.tool("triage_shepherd_event",{eventId:recorded.event.eventId},"pool");
+  await f.read("shepherd handoff please");
+  await f.read("shepherd handoff",false);
+  f.advance(120_000);
+  assert.deepEqual((await status()).map(g=>g.reason),["read_without_receipt"]);
+  f.advance(600_000);
+  const gaps=await status();
+  const pending=gaps.find(g=>g.reason==="handoff_without_triage");
+  assert.equal(pending?.callbacks,2,JSON.stringify(gaps));
+  assert.equal(gaps.find(g=>g.reason==="read_without_receipt")?.callbacks,3);
+  for(const hidden of [missed.canonical,missed.alias,missed.event.data.from,"shepherd handoff"])
+    assert.ok(!JSON.stringify(gaps).includes(hidden));
+  assert.deepEqual(await status(),gaps);
+  await f.consent(false);
+  assert.ok(!(await status()).some(g=>g.reason==="handoff_without_triage"));
+  assert.equal((await f.database.query("SELECT 1 FROM relay_tasks")).rows.length,1);
+});

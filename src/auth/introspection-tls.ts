@@ -6,10 +6,11 @@ import { createServer } from "node:https";
 import { Socket } from "node:net";
 import { INTROSPECT_PATH } from "./introspect.js";
 import { MEMBERSHIP_PATH } from "./membership.js";
+import { SESSION_CREATED_PATH } from "../sessions/session-created.js";
 import { HISTORY_CHECK } from "../shepherd/history.js";
 
 export const INTROSPECTION_TLS_PORT = 8443;
-const paths = new Set([INTROSPECT_PATH, HISTORY_CHECK, MEMBERSHIP_PATH]);
+const paths = new Set([INTROSPECT_PATH, HISTORY_CHECK, MEMBERSHIP_PATH, SESSION_CREATED_PATH]);
 
 // "connection" sees the raw TCP socket, whereas a request carries its TLS
 // wrapper. Both expose the same TCP endpoints without private Node fields.

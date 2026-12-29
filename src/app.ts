@@ -1,3 +1,4 @@
+import { audienceEngineServes, configForOrganization, organizationGated, sessionAccessForOrganization, teamlessAudience } from "./sessions/gated-organizations.js";
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
@@ -80,6 +81,12 @@ import { recordTeamsView, teamsAudit, teamsReport } from "./usage/teams.js";
 import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
 import { readWorkGroups, workGroupsCursor, workGroupsError, workGroupsUnsupported, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
+import { isLinearOperation, linearPlugin } from "./pipeline-plugins/linear.js";
+import { LINEAR_PLUGIN_PATH } from "./pipeline-plugins/linear-contract.js";
+import { LinearPluginError } from "./pipeline-plugins/linear-provider.js";
+import { InboxError } from "./human-inbox/engine.js";
+import { InboxKeyConflict, InboxMembershipGone, InboxQuestionOwnerUnavailable } from "./human-inbox/questions.js";
+import { PipelineShareCheck } from "./sessions/pipeline-share-check.js";
 import { safeRequestError, safeRequestTarget } from "./request-target.js";
 export { safeRequestPath } from "./request-target.js";
 import { sessionShareDashboardUrl, sessionShareLinkOrigins } from "./sessions/share-origins.js";
@@ -201,6 +208,7 @@ import {
   readOrganizationCapturePolicy,
   CAPTURE_POLICY_REVISION_HEADER,
   sharingDeployment,
+  sharingDeploymentConfigured,
   uploadPolicyVerdict,
   writeCapturePolicy,
 } from "./capture-policy.js";
@@ -352,7 +360,7 @@ export function normalizeRoutePath(path: string): string {
 const DEFAULT_BODY_LIMIT_BYTES = 1024 * 1024;
 
 /** Reads the body, refusing it (413) as soon as the streamed bytes pass `maxBytes`. */
-async function bodyText(request: IncomingMessage, maxBytes = DEFAULT_BODY_LIMIT_BYTES): Promise<string> {
+async function bodyBytes(request: IncomingMessage, maxBytes = DEFAULT_BODY_LIMIT_BYTES): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
@@ -367,7 +375,11 @@ async function bodyText(request: IncomingMessage, maxBytes = DEFAULT_BODY_LIMIT_
     }
     chunks.push(buffer);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
+}
+
+async function bodyText(request: IncomingMessage, maxBytes?: number): Promise<string> {
+  return (await bodyBytes(request, maxBytes)).toString("utf8");
 }
 
 async function requestObject(request: IncomingMessage, maxBytes?: number): Promise<JsonObject> {
@@ -577,6 +589,7 @@ export function createApp(input: {
   capy?: McpContext["capy"];
   /** Test hook: the GitHub fetch behind GET /api/v1/desktop/releases. */
   desktopReleasesFetch?: typeof fetch;
+  linearPluginFetch?: typeof fetch;
   /** Desktop feed overrides for tests; the feed itself is on only when config.desktopFeed is set. */
   desktopFeed?: {
     signer?: DesktopFeedSigner;
@@ -600,12 +613,30 @@ export function createApp(input: {
     | "deviceRequestTimeoutMs" | "signOutRevokeTimeoutMs" | "warn">;
 }): AppHandler {
   const { config, store, admin, telemetry, identity } = input;
+  const linear = linearPlugin({
+    db: store.database, encryption: config.encryptionKeyring, fetcher: input.linearPluginFetch,
+    ownership: input.shareCheck ?? new PipelineShareCheck(config, store),
+  });
+  async function linearReply(response: ServerResponse, work: () => Promise<unknown>) {
+    try {
+      json(response, 200, await work(), true);
+    } catch (error) {
+      if (error instanceof LinearPluginError || error instanceof InboxError || error instanceof ShareError) {
+        if (error.status === 429) response.setHeader("retry-after", "60");
+        json(response, error.status, { error: error.code }, true);
+      } else if (error instanceof InboxKeyConflict) json(response, 409, { error: "idempotency_conflict" }, true);
+      else if (error instanceof InboxMembershipGone || error instanceof InboxQuestionOwnerUnavailable)
+        json(response, 403, { error: "owner_unavailable" }, true);
+      else if (error instanceof z.ZodError) json(response, 400, { error: "linear_plugin_invalid_request" }, true);
+      else throw error;
+    }
+  }
   const audienceEngine = input.sessionAudienceEngine !== undefined
     ? input.sessionAudienceEngine
     : sessionAudienceEngine(config, store.database, { log: (event, fields) => console.error(`[session-audience] ${event}`, fields) });
   /** Erasure: commit suppression and its revoke; returns a check that attempts it once and reports. */
   const suppressForErase = async (orgId: string, workspaceId: string, sessionId: string) => {
-    if (!audienceEngine || !RELAYGATE_SESSION_ID.test(sessionId)) return null;
+    if (!audienceEngine || !audienceEngineServes(config, orgId) || !RELAYGATE_SESSION_ID.test(sessionId)) return null;
     const obligation = await commitSuppression(store.database, { orgId, workspaceId, sessionId });
     return async () => {
       await audienceEngine.recover(obligation.id).catch((error: unknown) =>
@@ -628,9 +659,13 @@ export function createApp(input: {
     ? new SessionShareService({ store, check: input.shareCheck, keyring: config.encryptionKeyring,
       dashboardUrl: config.dashboardUrl, now: input.now }) : null;
   const workspaceHistoryOrigin = (
-    workspace: { relayhistoryOrigin: string | null },
+    workspace: { organizationId: string; relayhistoryOrigin: string | null },
     fallback: string,
   ): string => {
+    // A gated organization has one History origin, the gate's, whatever an import stored.
+    if (organizationGated(config, workspace.organizationId)) {
+      return configForOrganization(config, workspace.organizationId).relayhistoryPublicUrl;
+    }
     const stored = workspace.relayhistoryOrigin;
     const imported = stored === null ? null : canonicalRelayhistoryOrigin(stored);
     if (stored !== null && (
@@ -661,13 +696,13 @@ export function createApp(input: {
   // Installation wiring, not an opt-in SELFHOST_FEATURES name or a grant to
   // the caller. DELETE still checks organization role and the operator gate.
   // `wait` false (readiness) never waits on the erase probe.
-  const capabilities = async (wait = true) => {
+  const capabilities = async (wait = true, organizationId?: string) => {
     // Both probes start together, so a cold read waits at most one probe bound.
     const [sessionDelete, sessionDeleteOwn] = await Promise.all([
       erasureProbe !== null && operatorControlsEntitled() ? erasureProbe.live(wait) : false,
       ownerErasureProbe !== null && operatorControlsEntitled() ? ownerErasureProbe.live(wait) : false,
     ]);
-    const shareEnabled = Boolean(shareService && (input.shareCheck?.available?.() ?? true));
+    const shareEnabled = Boolean(shareService && (input.shareCheck?.available?.(organizationId) ?? true));
     return {
       ...features,
       session_delete: sessionDelete,
@@ -675,7 +710,9 @@ export function createApp(input: {
       // per-session verdict: the pipeline proves ownership on every request.
       session_delete_own: sessionDeleteOwn,
       // Session reads follow per-session access (docs/sessions-read-api.md#session-access).
-      session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
+      // Without an organization (readiness), what the installation serves by default.
+      session_access: (organizationId === undefined ? sessionAccessConfigured(config)
+        : sessionAccessForOrganization(config, organizationId)) && Boolean(config.relayhistoryUrl),
       // Share checks require an authoritative Pipeline owner and fence verdict.
       // Selection alone cannot advertise an unavailable share implementation.
       session_shares: shareEnabled,
@@ -1562,7 +1599,7 @@ export function createApp(input: {
 
   // Deployment sharing-mode values (docs/capture-policy.md), applied per caller.
   const sharing = sharingDeployment(config);
-  const sharingConfigured = sharing.defaultSharingMode !== undefined || sharing.overrideRoles !== undefined;
+  const sharingConfigured = sharingDeploymentConfigured(sharing);
 
   // Desktop feed (docs/desktop-feed.md): off, so every route 404s, unless
   // both SELFHOST_DESKTOP_FEED_SIGNER and _STORAGE are configured.
@@ -1680,7 +1717,8 @@ export function createApp(input: {
     if (principal.pendingHandoff) {
       throw new HttpError(403, "handoff_not_exchanged", "Exchange the sign-in handoff first");
     }
-    const api = config.sessionReadApi;
+    const readerConfig = configForOrganization(config, workspace.organizationId);
+    const api = readerConfig.sessionReadApi;
     if (mode === "read") {
       if (!principal.scopes.includes("rth:read")) {
         throw new HttpError(403, "mode_not_authorized", "Read mode is not authorized");
@@ -1694,7 +1732,7 @@ export function createApp(input: {
       const session = await requestReadSession(api, {
         userId: principal.userId, orgId: workspace.organizationId, workspaceId: workspace.id, role: workspace.role,
         readerKind: readerKindOf(request, mcpReaderMarker(api.secret)),
-      }, parsed.data, { includeRole: config.sessionReadMintIncludeRole });
+      }, parsed.data, { includeRole: readerConfig.sessionReadMintIncludeRole });
       const { refreshToken: _refresh, refreshTokenExpiresAt: _expiry, ...accessOnly } = session;
       return browser ? accessOnly : session;
     }
@@ -2420,9 +2458,11 @@ export function createApp(input: {
       const idempotency = request.headers["idempotency-key"];
       const event = parseSessionCreated(await bodyText(request, 16_384), typeof idempotency === "string" ? idempotency : undefined);
       if ("status" in event) return json(response, event.status, event.body, true);
+      // Nothing gates this organization's reads, so there is no default to write.
+      if (!audienceEngineServes(config, event.org_id)) return json(response, 200, { outcome: "ignored", reason: "organization_not_gated" }, true);
       let answer;
       try {
-        answer = await acceptSessionCreated(store.database, event);
+        answer = await acceptSessionCreated(store.database, event, teamlessAudience(config, event.org_id));
       } catch {
         return json(response, 503, { error: "intake_unavailable" }, true);
       }
@@ -2572,6 +2612,21 @@ export function createApp(input: {
       const outcome = await handleCapturePolicyLookup(config, store.database, request);
       if (outcome.status === 200) json(response, 200, outcome.body, true);
       else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);
+      return;
+    }
+
+    if (method === "POST" && publicPath.startsWith(LINEAR_PLUGIN_PATH + "/")) {
+      const operation = publicPath.slice(LINEAR_PLUGIN_PATH.length + 1);
+      if (!isLinearOperation(operation)) throw new HttpError(404, "not_found", "Route not found");
+      await linearReply(response, async () => linear.run(operation, bearer(request) ?? undefined, await requestObject(request, 16 * 1024)));
+      return;
+    }
+
+    const linearWebhook = routeMatch(publicPath, /^\/webhooks\/pipeline-plugins\/linear\/([^/]+)$/);
+    if (method === "POST" && linearWebhook) {
+      const signature = request.headers["linear-signature"];
+      await linearReply(response, async () => linear.webhook(linearWebhook[0]!, typeof signature === "string" ? signature : undefined,
+        await bodyBytes(request, 128 * 1024)));
       return;
     }
 
@@ -3605,8 +3660,9 @@ finally {button.disabled=false}
         // first launch is right before the first access/me refresh.
         managed: result.managed,
         policy_revision: result.policyRevision,
-        // Served to the bound user (SELFHOST_DEFAULT_SHARING_MODE and
-        // SELFHOST_SHARING_MODE_OVERRIDE_ROLES); the role is read only when
+        // Served to the bound user (SELFHOST_DEFAULT_SHARING_MODE,
+        // SELFHOST_SHARING_MODE_OVERRIDE_ROLES and
+        // SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES); the role is read only when
         // one of them is configured.
         workspace_policy: workspacePolicyForCaller(
           await readWorkspacePolicy(store.database, result.organizationId, {
@@ -3744,7 +3800,7 @@ finally {button.disabled=false}
     if (method === "GET" && path === "/api/v1/capabilities") {
       const auth = await authenticate(request);
       if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
-      json(response, 200, { capabilities: await capabilities() }, true);
+      json(response, 200, { capabilities: await capabilities(true, auth.principal.organizationId) }, true);
       return;
     }
 
@@ -4022,7 +4078,7 @@ finally {button.disabled=false}
       const page = await listReadAudit(store.database, access.workspace.id, query);
       // With per-session access, a non-administrator exporter sees only the
       // session ids it may itself read (docs/shared-session-read-audit.md).
-      const shown = config.sessionReadApi?.mintReaderKind
+      const shown = configForOrganization(config, access.workspace.organizationId).sessionReadApi?.mintReaderKind
         ? await restrictReadAudit(page.records, readAuditAccessProbe(access, request))
         : { restricted: false as const, records: page.records };
       if (query.format === "csv") {
@@ -4381,7 +4437,9 @@ finally {button.disabled=false}
       if (body.teamSync !== undefined && typeof body.teamSync !== "boolean") {
         throw new HttpError(400, "invalid_request", "teamSync must be a boolean");
       }
-      if (body.defaultAudience !== undefined && !["single_team", "private", "workspace"].includes(body.defaultAudience as string)) {
+      if (body.defaultAudience === "all_teams" && process.env.CONTROL_ALL_TEAMS === "true") {
+        if (workspace.role !== "owner") throw new HttpError(403, "forbidden", "Only owners may select all teams");
+      } else if (body.defaultAudience !== undefined && !["single_team", "private", "workspace"].includes(body.defaultAudience as string)) {
         throw new HttpError(400, "invalid_request", "defaultAudience must be single_team, private or workspace");
       }
       const settings = await setWorkspaceAudienceSettings(store.database, workspace.id, {
@@ -4397,6 +4455,23 @@ finally {button.disabled=false}
 
     // Who may message my agents (docs/messaging-scope.md). Settings only;
     // nothing enforces them yet. Guests are refused (guestRouteAllowed).
+    const linearConfig = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/pipeline-plugins\/linear(\/(?:install|opt-out)|)$/);
+    if (linearConfig && (method === "GET" || method === "PUT")) {
+      const option = linearConfig[1]!.slice(1);
+      if (method === "GET" && option) throw new HttpError(404, "not_found", "Route not found");
+      const personal = option === "opt-out";
+      const { principal, workspace } = await workspaceAccess(request, linearConfig[0]!, !personal);
+      if (principal.pendingHandoff || iosNativeSession(principal.scopes))
+        throw new HttpError(403, "insufficient_scope", "An exchanged workspace sign-in is required");
+      if (method === "PUT" && !bearer(request) && !cookieRequestAllowed(request, browserOrigins))
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      const action = method === "GET" ? "read" : personal ? "optOut" : option === "install" ? "install" : "config";
+      await linearReply(response, async () => linear.adminAction(action, {
+        orgId: workspace.organizationId, workspaceId: workspace.id,
+      }, method === "PUT" ? await requestObject(request, 32 * 1024) : {}, principal.userId));
+      return;
+    }
+
     const messagingScopeMe = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/messaging-scope\/me$/);
     if (messagingScopeMe && (method === "GET" || method === "PUT")) {
       const { principal, workspace } = await workspaceAccess(request, messagingScopeMe[0]!);
@@ -4862,7 +4937,7 @@ finally {button.disabled=false}
       const read = await readSessionErasure(store.database, api, target, scope);
       // The pipeline holds a receipt, so this erase was accepted (and, for a member, proven theirs):
       // suppression is committed if a crash left it out, and an open revoke is driven again.
-      const revoke = audienceEngine && RELAYGATE_SESSION_ID.test(sessionId)
+      const revoke = audienceEngine && audienceEngineServes(config, organizationId) && RELAYGATE_SESSION_ID.test(sessionId)
         ? await suppressionStatus(organizationId, target.workspaceId, sessionId) : undefined;
       json(response, 200, revoke === undefined ? read : { ...read, accessRevoke: revoke }, true);
       return;
@@ -4993,10 +5068,11 @@ finally {button.disabled=false}
       // Cookie -> browser, bearer -> device, bearer plus the MCP reader's
       // marker (src/mcp/session-read-reader.ts) -> mcp. The marker is never
       // logged or echoed.
-      const session = await requestReadSession(config.sessionReadApi, {
+      const readerConfig = configForOrganization(config, workspace.organizationId);
+      const session = await requestReadSession(readerConfig.sessionReadApi, {
         userId: principal.userId, orgId: workspace.organizationId, workspaceId: workspace.id, role: workspace.role,
-        readerKind: readerKindOf(request, mcpReaderMarker(config.sessionReadApi.secret)),
-      }, parsed.data, { includeRole: config.sessionReadMintIncludeRole });
+        readerKind: readerKindOf(request, mcpReaderMarker(readerConfig.sessionReadApi.secret)),
+      }, parsed.data, { includeRole: readerConfig.sessionReadMintIncludeRole });
       // Page scripts get a short-lived access token only. Renew by requesting
       // a new session through the cookie path, which rechecks live membership.
       const { refreshToken: _refresh, refreshTokenExpiresAt: _expiry, ...accessOnly } = session;
@@ -5163,6 +5239,11 @@ finally {button.disabled=false}
       const access = await workspaceAccess(request, historyUploadCredentials[0]!);
       await assertNativeUploadCaller(request, access);
       const { principal, workspace } = access;
+      // An object sent straight to S3 never passes relaygate, so nothing claims its session and
+      // nobody could read it. Off for a gated organization: Desktop then posts through the gate.
+      if (organizationGated(config, workspace.organizationId)) {
+        throw new HttpError(404, "history_upload_direct_off", "Direct session uploads are not enabled");
+      }
       if (uploadConfig.mode === "allowlist" && !uploadConfig.allowlist.includes(principal.userId)) {
         throw new HttpError(404, "history_upload_direct_off", "Direct session uploads are not enabled");
       }

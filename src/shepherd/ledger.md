@@ -264,6 +264,14 @@ as untrusted. The callback ID and the journal ID cannot authorize triage.
 An accepted call returns only `recorded: true`. A refusal does not authorize
 a manual write or retry from another chat.
 
+For eligible staging triage calls, the fixed `[shepherd-wake]` log labels
+are `triage_request` followed by `triage_no_session`, `triage_invalid`,
+`triage_unavailable`, `triage_error` or `triage_recorded`. The last label
+follows the grant transaction and includes idempotent repeats. Errors
+include ledger refusals. Counts span observers and contain no event or
+session identifiers. A missing log cannot establish that a client skipped
+the call. Verify individual outcomes against the private ledger receipt.
+
 Eligible events are GitHub pull requests, issues, review branches and new
 verified root Relay DMs within the configured reply audience. Exclude drafts,
 reports, threads, channels, reconciliation notices and workflow runs. CI
@@ -279,6 +287,15 @@ is the last observed failure, not proof of current CI status. A recorded
 event cannot open another item after closure. No body, branch text, sender, proof or private
 event ID is copied. Wake access grants no general ledger operations, launches,
 assignments or provider writes.
+
+For a review branch with a null commit status rollup, the watch checks up
+to 25 GitHub Actions suites on that commit. Require a complete page with
+unambiguous commit and branch attribution. A running suite for the exact
+ref means pending. Report failure only when every matching suite failed
+or timed out, regardless of the order of results. Skipped, cancelled, successful or ambiguous
+suites cannot establish passing CI. A prior CI block on the same commit
+still requires independently verified passing evidence. A webhook alone
+never creates a CI finding.
 
 ### Optional GitHub evidence on verified DMs
 

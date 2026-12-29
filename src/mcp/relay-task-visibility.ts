@@ -8,6 +8,7 @@
  * Reader check. It fails closed: when the Reader cannot answer, every
  * session-bearing reference is treated as hidden.
  */
+import { configForOrganization } from "../sessions/gated-organizations.js";
 import { z } from "zod";
 import type { SelfhostConfig } from "../config.js";
 import { postWorkspaceHistory, warmReadToken, type HistoryIdentity } from "../sessions/history.js";
@@ -49,6 +50,7 @@ export function readerSessionVisibility(
   identity: HistoryIdentity | null,
   log: (line: string, fields: Record<string, unknown>) => void = (line, fields) => console.warn(line, fields),
 ): SessionVisibility {
+  if (identity) config = configForOrganization(config, identity.organizationId);
   return async (refs) => {
     if (refs.length === 0) return new Set();
     if (refs.length > SESSION_VISIBILITY_MAX_REFS) {

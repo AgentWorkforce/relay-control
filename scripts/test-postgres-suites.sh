@@ -19,7 +19,9 @@ for file in "${files[@]}"; do
   db="suite_$(basename "$file" .test.ts | tr -c 'a-z0-9\n' '_')"
   psql "$POSTGRES_ADMIN_URL" -q -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS $db" -c "CREATE DATABASE $db"
   echo "::group::$file"
-  if ! TEST_DATABASE_URL="$base/$db" node --import tsx --test --test-concurrency=1 "$file"; then
+  # Mixed suites also run PGlite. Match the Node shards' baseline Wasm
+  # compiler after V8 crashed during teardown in runs 52460423604 and 52462614925.
+  if ! TEST_DATABASE_URL="$base/$db" node --liftoff-only --import tsx --test --test-concurrency=1 "$file"; then
     status=1
     echo "::error file=$file::PostgreSQL suite failed"
   fi

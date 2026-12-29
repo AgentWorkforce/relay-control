@@ -1,3 +1,5 @@
+import type { TeamlessAudience } from "./audience-decision.js";
+import { memberGroups } from "./member-groups.js";
 import type { Database } from "../database.js";
 import { WorkspaceGroupDirectory } from "../group-directory/store.js";
 import { currentTeamsOf, teamGroupsFor, workspaceAudienceSettings } from "../teams/directory-sync.js";
@@ -205,14 +207,23 @@ export async function setSessionAudience(deps: AudienceDeps, sessionId: string, 
  * - team sync off: private;
  * - `private` or `workspace`: that;
  * - `single_team`: the uploader's team when they are in exactly one at
- *   creation; the whole workspace, as `workspace`, when they are in none;
+ *   creation; the whole workspace, as `workspace`, when they are in none, or
+ *   private when `teamless` says so (a gated organization);
  *   private when they are in several. A guest is in no team, so private.
- * Teams are never unioned onto a session. The intake decides the same as of
+ * Only the explicit all_teams policy combines directory memberships. The intake decides the same as of
  * `accepted_at` (audience-decision.ts).
  */
-export async function defaultAudienceFor(db: Database, workspaceId: string, userId: string): Promise<AudienceRequest> {
+export async function defaultAudienceFor(db: Database, workspaceId: string, userId: string, teamless: TeamlessAudience = "workspace"): Promise<AudienceRequest | { audience: "groups"; groupIds: string[] }> {
   const settings = await workspaceAudienceSettings(db, workspaceId);
-  if (!settings.teamSync || settings.defaultAudience === "private") return { audience: "private" };
+  if (settings.defaultAudience === "all_teams" && process.env.CONTROL_ALL_TEAMS === "true") {
+    const eligible = await db.query(
+      `SELECT 1 FROM organization_memberships o JOIN workspaces w ON w.organization_id=o.organization_id
+        WHERE w.id=$1 AND o.user_id=$2 AND o.role IN ('member','admin')`, [workspaceId, userId]);
+    if (!eligible.rows.length) return { audience: "private" };
+    const groupIds = (await memberGroups(db, workspaceId, userId, settings.teamSync)).map(g => g.group_id);
+    return groupIds.length && groupIds.length <= 64 ? { audience: "groups", groupIds } : { audience: "private" };
+  }
+  if (settings.defaultAudience === "all_teams" || !settings.teamSync || settings.defaultAudience === "private") return { audience: "private" };
   if (settings.defaultAudience === "workspace") {
     const teams = await currentTeamsOf(db, workspaceId, userId);
     // A guest never widens to the workspace by default.
@@ -221,7 +232,7 @@ export async function defaultAudienceFor(db: Database, workspaceId: string, user
   }
   const teams = await currentTeamsOf(db, workspaceId, userId);
   if (teams.length === 1) return { audience: "teams", teamIds: teams };
-  if (teams.length > 1) return { audience: "private" };
+  if (teams.length > 1 || teamless === "private") return { audience: "private" };
   // In no team: the whole workspace, but a guest never widens to it.
   return (await internalMember(db, workspaceId, userId)) ? { audience: "workspace" } : { audience: "private" };
 }

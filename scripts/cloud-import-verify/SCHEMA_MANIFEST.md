@@ -437,3 +437,10 @@ an existing table.
 twin of Cloud's index). The disposable PostgreSQL 15 harness adds one index.
 All 4,314 prior definitions and 169 migration hashes are unchanged. The
 migration is additive and touches only the table 0172 created.
+
+0179 adds the approval preference shadow tables (`approval_preference_cursors`,
+`approval_preference_observations`, `approval_preference_shadow`). The disposable
+PostgreSQL 15 harness adds 58 catalogue objects: three tables, 36 columns,
+13 constraints and six indexes. All 4,315 prior definitions and 170 migration
+hashes are unchanged. The only new migration hash is 0179. These derived tables
+start empty, cascade with their source/tenant as applicable and grant no authority.

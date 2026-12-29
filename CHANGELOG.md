@@ -4,6 +4,19 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Staging wake diagnostics now distinguish triage requests, refusals, errors and successful recording without logging message data.
+- Staging observers now report expired handoff requests without a triage receipt separately from missed replies.
+- The repository shepherd tracks the current target branch tip for open pull requests and rejects mixed review pages when that target changes.
+- Fixed: the internal TLS listener (port 8443) serves the `session.created.v1` intake, so a relaygate that reaches Control over mutual TLS can report new sessions. The intake secret is still required.
+- Pinned shepherd PR notifications now ask Work to fetch the event. GitHub titles and discussion stay behind the authenticated read on both initial delivery and recovery.
+- Operators can exempt organization owners and/or admins from the "Who controls uploading" policy and its Oops window with `SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES`. Unset (the default), nothing changes. No migration.
+- Added: `SELFHOST_SESSION_GATE_ORGANIZATIONS` sends named organizations' session reads, read-token mints, directory publishes and audience writes through relaygate while every other organization keeps the direct reader. Off by default; no migration. A listed organization has no fallback to the direct reader and its direct-to-S3 uploads are refused. See docs/gated-organizations.md for what the deployment must provide first.
+- Changed: for organizations in `SELFHOST_SESSION_GATE_ORGANIZATIONS`, new sessions start private unless a team or an explicit setting shares them. New and backfilled workspaces get `defaultAudience: "private"`, and `single_team` gives an uploader in no team private instead of the whole workspace, existing `single_team` workspaces included. Every other organization is unchanged. No migration.
+- Review branch monitoring now detects failed or pending GitHub Actions suites when GitHub omits the commit status summary. It checks the exact branch and commit and never infers a pass from a missing summary.
+- Staging observers enrolled for reply reminders now journal overdue watched DMs after proof expiry, even if the chat never called triage. The reconciliation summary cannot reply or dispatch.
+- Enabled staging observers recognize the literal `shepherd handoff` request. Explicit triage records a private review checklist and leaves assessment open after acknowledgment.
+- Assigned chats can page through all retained callback gap groups. If the group summary changes, restart from the first page.
+- Assigned repository shepherds can request a four-day snapshot of retained callback gaps with `shepherd_status(includeWakeGaps=true)`. The read-only report separates missed reads, overdue watched replies and uncertain reservations.
 - Operators can opt migrate-cli into verified PostgreSQL 17+ lock, statement and transaction timeouts with `--bounded-timeouts`. The settings apply to the exact migration connection before its transaction starts, retain stricter existing limits, and leave the API and default migration behavior unchanged.
 - ChatGPT's `get_event` accepts `includeTiming: true` to show when Control started a callback and received HTTP acceptance. Default responses are unchanged.
 - Claude Chat delivery destinations survive idle identity cleanup. Destination admission deduplicates consumed callbacks and refuses an oversized distinct set without changing the selected route.

@@ -9,7 +9,7 @@ import { lockLedger, runLedger } from "./ledger.js";
 export const TRIAGE_TOOL = "triage_shepherd_event";
 export const triageEnabled = (b: ShepherdBinding) => eligibleIntake(b, b.stagingEventTriageWorkspace);
 
-type Subject = { label: string; ref: string; resource?: string };
+type Subject = { label: string; ref: string; resource?: string; handoff?: true };
 
 // Only server-chosen labels and opaque identifiers may reach the ledger.
 // Keep workflow_run exclusively on the verified CI intake path.
@@ -20,8 +20,13 @@ export function triageSubject(b: ShepherdBinding, event: RelayEvent & { trustedS
     if (event.trustedSender && event.replyMode === "answer" && !("draftRequestId" in event) &&
         data.threadId == null && !data.shepherdWake && !data.identityCheck && !reportLike(data.text) &&
         typeof data.messageId === "string" && /^\d{1,30}$/.test(data.messageId) &&
-        typeof data.senderAgentId === "string" && data.senderAgentId !== b.agentId)
-      return { label: "verified Relay DM", ref: "dm:" + data.messageId };
+        typeof data.senderAgentId === "string" && data.senderAgentId !== b.agentId) {
+      const ref = "dm:" + data.messageId;
+      // Only a literal command can select a fixed review checklist. Never
+      // copy DM text or accept owner, routing or action fields from it.
+      if (data.text === "shepherd handoff") return { label: "observer handoff review", ref, handoff: true };
+      return { label: "verified Relay DM", ref };
+    }
     return;
   }
   if (typeof data.repo !== "string" || data.repo.toLowerCase() !== b.repo.toLowerCase()) return;
@@ -57,8 +62,12 @@ export async function triageEvent(tx: SqlExecutor, b: ShepherdBinding, subject: 
       action: "create", workKey: prefix + receipt,
       title: "Triage " + subject.label + " " + ref.slice(0,12),
       source: "Verified wake at inbox cursor " + cursor,
-      nextStep: "Review the original event in the assigned inbox and check existing ownership.",
-      doneWhen: "Record the verified disposition or link the existing work.",
+      nextStep: subject.handoff
+        ? "In the assigned chat inspect shepherd_status with includeWakeGaps, ledger assignments, receipts and evidence. Verify routes, timers, holds, pending approvals and closure independently."
+        : "Review the original event in the assigned inbox and check existing ownership.",
+      doneWhen: subject.handoff
+        ? "Record a private assessment with the observation time, verified scope, unresolved gaps and next check. Acknowledgment alone is insufficient. Do not transfer or dispatch."
+        : "Record the verified disposition or link the existing work.",
     }, now);
     if (!result.created) throw Error();
     id = (result.task as { id: string }).id;

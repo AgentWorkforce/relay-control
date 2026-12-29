@@ -114,7 +114,7 @@ async function world(t: test.TestContext) {
       if (!(await engine.runDue())) return;
     }
   };
-  return { db, org, ws, people, design, finance, designGid, memberGid, gate, engine, event, keyOf, intent, obligations, deliver, manual, patch, recoverAll, teams };
+  return { db, org, ws, gidOf, people, design, finance, designGid, memberGid, gate, engine, event, keyOf, intent, obligations, deliver, manual, patch, recoverAll, teams };
 }
 
 const policyOf = (gate: FakeGate, id: string) => gate.sessions.get(id)!.policy;
@@ -905,4 +905,92 @@ test("a refused person write with no default sent closes without any relaygate w
   assert.ok(fence!.superseded_at);
   // The ledger fence still blocks any later default for the key.
   assert.equal((await w.deliver(e)).body.outcome, "fenced");
+});
+
+test("all_teams requires opt-in, never falls back to workspace and writes both reads once", async t => {
+  const w = await world(t);
+  const prior = process.env.CONTROL_ALL_TEAMS;
+  t.after(() => { if (prior === undefined) delete process.env.CONTROL_ALL_TEAMS; else process.env.CONTROL_ALL_TEAMS = prior; });
+  await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "all_teams" });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  for (const [enabled, user, decision] of [["false","dual","private"], ["true","solo","private"], ["true","guest","private"], ["true","dual","teams"]] as const) {
+    process.env.CONTROL_ALL_TEAMS = enabled;
+    const e = w.event({ creator_user_id: w.people[user]! });
+    w.gate.create(e.canonical_session_id, w.ws);
+    assert.equal((await w.deliver(e)).body.decision, decision);
+    await w.deliver(e);
+    if (decision === "teams") assert.equal(new Set(policyOf(w.gate, e.canonical_session_id).acl.map(g => g.gid)).size, 2);
+  }
+  assert.equal(w.gate.writes.length, 1);
+});
+
+test("all_teams freezes manual memberships, including without team sync", async t => {
+  const w = await world(t);
+  const prior = process.env.CONTROL_ALL_TEAMS;
+  t.after(() => { if (prior === undefined) delete process.env.CONTROL_ALL_TEAMS; else process.env.CONTROL_ALL_TEAMS = prior; });
+  process.env.CONTROL_ALL_TEAMS = "true";
+  const { WorkspaceGroupDirectory } = await import("../src/group-directory/store.js");
+  const directory = new WorkspaceGroupDirectory(w.db, w.ws);
+  const user = w.people.dana!;
+  const group = await directory.createNamedGroup("Projects", [user]);
+  w.gidOf.set(group.id, 1000021);
+  await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "all_teams" });
+  const pause = () => new Promise(resolve => setTimeout(resolve, 6));
+  await pause();
+  const first = w.event();
+  await pause();
+  const later = await directory.createNamedGroup("Later", [user]);
+  w.gidOf.set(later.id, 1000022);
+  w.gate.create(first.canonical_session_id, w.ws);
+  await w.deliver(first);
+  assert.deepEqual(new Set(policyOf(w.gate, first.canonical_session_id).acl.map(g => g.gid)), new Set([w.designGid, 1000021]));
+  await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: false });
+  await syncTeamDirectory(w.db, w.ws);
+  await pause();
+  const second = w.event();
+  await pause();
+  await directory.removeGroupMember(group.id, user);
+  await directory.addMembers(group.id, [user]);
+  w.gate.create(second.canonical_session_id, w.ws);
+  await w.deliver(second);
+  assert.deepEqual(policyOf(w.gate, second.canonical_session_id).acl, [{ gid: 1000022, perm: "r" }]);
+});
+
+test("all_teams keeps owners private at acceptance, decision and write, preserving manual sharing", async t => {
+  const w = await world(t);
+  const prior = process.env.CONTROL_ALL_TEAMS;
+  t.after(() => { if (prior === undefined) delete process.env.CONTROL_ALL_TEAMS; else process.env.CONTROL_ALL_TEAMS = prior; });
+  process.env.CONTROL_ALL_TEAMS = "true";
+  await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "all_teams" });
+  const user = w.people.dana!;
+  const role = async (value: string) => {
+    await w.db.query("UPDATE organization_memberships SET role=$3 WHERE organization_id=$1 AND user_id=$2", [w.org, user, value]);
+    await new Promise(resolve => setTimeout(resolve, 6));
+  };
+  const event = () => {
+    const e = w.event();
+    w.gate.create(e.canonical_session_id, w.ws);
+    return e;
+  };
+  await role("owner");
+  const { defaultAudienceFor } = await import("../src/sessions/audience.js");
+  assert.deepEqual(await defaultAudienceFor(w.db, w.ws, user), { audience: "private" });
+  const wasOwner = event();
+  await role("member");
+  assert.equal((await w.deliver(wasOwner)).body.decision, "private");
+  const promoted = event();
+  const armed = event();
+  const result = await acceptSessionCreated(w.db, armed);
+  assert.ok(result.armed !== undefined);
+  await role("owner");
+  assert.equal((await w.deliver(promoted)).body.decision, "private");
+  await w.engine.driveDefault(result.armed);
+  assert.equal((await w.intent(w.keyOf(armed)))?.state, "private");
+  assert.equal(w.gate.writes.length, 0);
+  await w.patch(w.manual(user), armed.canonical_session_id, {
+    expectedVersion: 0, mode: "600", acl: [{ gid: w.designGid, perm: "r" }], users: [],
+  });
+  assert.deepEqual(policyOf(w.gate, armed.canonical_session_id).acl, [{ gid: w.designGid, perm: "r" }]);
+  await role("admin");
+  assert.equal((await w.deliver(event())).body.decision, "teams");
 });

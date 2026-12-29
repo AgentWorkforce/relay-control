@@ -8,6 +8,7 @@ import { consentAttemptKey, DESKTOP_CHALLENGE_PATTERN, type ConsentAttempt } fro
 import { desktopDeviceProofMatches, type DesktopDeviceProof } from "./auth/desktop-device-proof.js";
 import { sanitizeDesktopHostName } from "./auth/device-approval.js";
 import type { Database, SqlExecutor } from "./database.js";
+import { runtimeSchemaPresent } from "./runtime-schema.js";
 import { revokeMcpOAuthGrantRows } from "./mcp/oauth/store.js";
 import { retireChatCallbacks } from "./mcp/chatgpt-events/retire.js";
 import {
@@ -384,7 +385,7 @@ export class ControlPlaneStore {
   }
 
   /**
-   * Schema present (0014 applied) and the database answers. Single mode also
+   * Required runtime schema present and the database answers. Single mode also
    * fails with tenancy_mismatch when more than one organization exists (an
    * installation switched back from multi); nothing is ever deleted.
    */
@@ -396,6 +397,7 @@ export class ControlPlaneStore {
            AND to_regclass('public.token_sessions') IS NOT NULL
            AND to_regclass('public.workspaces') IS NOT NULL
            AND to_regclass('public.organization_domains') IS NOT NULL
+           AND (${runtimeSchemaPresent})
            -- Runtime roles deliberately cannot read the migration ledger.
            -- Check the minimum multi-tenant schema through visible columns.
            AND (
@@ -761,6 +763,12 @@ export class ControlPlaneStore {
           WHERE workspace_id=$2 AND chat_grant_id IS NOT NULL
           LIMIT 1`, [input.organizationId,input.workspaceId]);
         if (oauth.rows.length) return "in_use";
+        // Keep the install and its credentials until any plugin comment has
+        // been retracted. Lock the install to fence a concurrent reservation.
+        await tx.query("SELECT workspace_id FROM linear_plugin_installs WHERE workspace_id=$1 FOR UPDATE", [input.workspaceId]);
+        const linear = await tx.query(`SELECT 1 FROM linear_plugin_comment_bindings
+          WHERE workspace_id=$1 AND custody_token IS NOT NULL AND NOT erased LIMIT 1`, [input.workspaceId]);
+        if (linear.rows.length) return "in_use";
         if (!await removeCompletedWorkspaceCapyInTx(tx,input.organizationId,input.workspaceId)) return "in_use";
         // Environment identities are tombstoned (they stay refused after the
         // workspace is gone) and retired; launch/bind rows still restrict.

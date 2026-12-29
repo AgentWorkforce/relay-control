@@ -1,3 +1,4 @@
+import { loadMcpOAuthConfig } from "../src/mcp/oauth/config.js";
 import { sweepLedger, type FollowUp } from "../src/shepherd/ledger.js";
 import { installTestWriter } from "./support/shepherd-writer-functions.js";
 import { advanceWriter, freezeWriter } from "../src/shepherd/effect-fence.js";
@@ -196,12 +197,18 @@ test("pinned history captures explicit notes and opted-in trusted DMs before cal
   assert.doesNotMatch(stored.join(" "), /activity mode excluded|unverified excluded|manual send excluded/);
 });
 
-test("history requires gate and one body-bound ingest check, rechecks authorization and waits for admission",async t=>{
+for (const gated of [false, true]) test(`history requires gate and one body-bound ingest check, rechecks authorization and waits for admission (gated=${gated})`,async t=>{
   const {HistoryPump,HISTORY_CHECK}=await import("../src/shepherd/history.js");
   const {createHash}=await import("node:crypto");
   const f=await fixture(t);
-  const aud=f.config.relayhistoryPublicUrl;
-  f.config.relayhistoryAudiences=[aud];
+  const direct = f.config.relayhistoryPublicUrl;
+  const gateOrigin = "https://gate.example.test";
+  const aud = gated ? gateOrigin : direct;
+  f.config.sessionGate = {
+    organizationIds: gated ? [f.owner.organizationId] : [randomUUID()],
+    url: "http://unused-gate.test", publicUrl: gateOrigin,
+  };
+  f.config.relayhistoryAudiences = [direct, gateOrigin];
   f.config.introspectSecret=randomUUID();
   const secrets={gate:randomUUID(),ingest:randomUUID()};
   f.config.shepherdHistorySecrets=secrets;
@@ -272,13 +279,22 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
   const refused = await f.rpc("tools/call", {name:"save_shepherd_history",arguments:{
     kind:"decision",key:"restricted-selected",summary:"Use exact receipts",source:"test"}}, "lead");
   assert.equal(refused.isError,true);
+  // A routing change must never relabel a queued note, even when both
+  // destinations are allowed by the installation.
+  await save("changed-route");
+  const previousGate = f.config.sessionGate;
+  f.config.sessionGate = {...previousGate, organizationIds: gated ? [] : [f.owner.organizationId]};
+  await pump.runOnce();
+  assert.equal(attempts.length,2);
+  assert.equal((await stored()).filter(r=>r.status==="refused").length,3);
+  f.config.sessionGate = previousGate;
   await save("changed-site");
   f.config.relayhistoryPublicUrl="https://new.example.test";
   f.config.relayhistoryAudiences=[f.config.relayhistoryPublicUrl];
   await pump.runOnce();
   assert.equal(attempts.length,2);
-  f.config.relayhistoryPublicUrl=aud;
-  f.config.relayhistoryAudiences=[aud];
+  f.config.relayhistoryPublicUrl=direct;
+  f.config.relayhistoryAudiences=[direct, gateOrigin];
   await save("decision-456");
   await pump.runOnce();
   assert.equal((await stored()).filter(r=>r.status==="pending" && !r.token_hash).length,1);
@@ -286,7 +302,7 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
   await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now()");
   await pump.runOnce();
   assert.equal(attempts.length,3);
-  assert.equal((await stored()).filter(r=>r.status==="refused").length,4);
+  assert.equal((await stored()).filter(r=>r.status==="refused").length,5);
   await pump.stop();
 });
 
@@ -1856,4 +1872,101 @@ test("workspace isolation connection cutoff records actual moves and survives un
  await move(null);await move("fake-workspace");assert.equal((await state()).mcp_relay_wake_after,null,"a transient unknown binding is not a move");
  await move("");await move("cutoff-B");const left=await state();assert.equal(left.mcp_relay_last_workspace_id,"cutoff-B");assert.ok(left.mcp_relay_wake_after);
  await move(null);await move("fake-workspace");const back=await state();assert.equal(back.mcp_relay_last_workspace_id,"fake-workspace");assert.ok(+new Date(back.mcp_relay_wake_after!)>=+new Date(left.mcp_relay_wake_after!));
+});
+
+async function trialFixture(t:test.TestContext, expired=false) {
+  const f = await reportFixture(t,{workKey:"assignment-trial:other"});
+  const parentId = (await f.deliver("Trial worker ready")).reply.reply_to;
+  const worker = {id:f.peer.id,name:"test-peer"};
+  const create = {action:"create", workKey:"assignment-trial:one", owner:worker,
+    title:"Synthetic assignment trial", source:"request", doneWhen:"Check independent evidence", nextStep:"Verify"};
+  const task = await f.ledger(create);
+  const start = Math.floor(f.clock().getTime()/1000)*1000 - (expired ? 120000 : 30000);
+  const trial = {taskId:task.id,parentId,startsAt:new Date(start).toISOString(),expiresAt:new Date(start+(expired ? 60000 : 600000)).toISOString()};
+  Object.assign(f.binding,{writerEpoch:"1",assignmentWorkers:[worker],assignmentTrial:trial});
+  await installTestWriter(f.database,f.binding);
+  const send = {action:"send",taskId:task.id,revision:task.revision,parentId};
+  return {...f,trial,create,task,send,workerPin:worker,
+    current:()=>f.ledger({action:"get",taskId:task.id}),
+    replies:()=>[...f.world.messages.values()].filter(m=>m.agent_id===f.binding.agentId && m.thread_id===parentId)};
+}
+
+test("assignment trial pins a single synthetic task and accepts only the verified ACK",async t=>{
+  const f=await trialFixture(t);
+  const before=await f.read();
+  await f.deny("work","shepherd_assign",{...f.send,taskId:f.taskId,revision:before.revision});
+  await f.deny("work","shepherd_assign",{...f.send,parentId:"999"});
+  await f.deny("work","shepherd_ledger",{...f.create,workKey:"another"});
+  await f.deny("work","shepherd_ledger",{action:"close",taskId:f.taskId,revision:before.revision,outcome:"done",note:"Verify",evidence:["test"]});
+  assert.equal(f.replies().length,0);
+  const close={action:"close",taskId:f.task.id,outcome:"done",note:"Verified",evidence:["test"]};
+  await f.deny("work","shepherd_ledger",{...close,revision:f.task.revision});
+  const sent=await f.tool("shepherd_assign",f.send,"work");
+  assert.equal(sent.state,"sent");
+  assert.equal(f.replies().length,1);
+  const text=f.replies()[0]!.text;
+  assert.doesNotMatch(text,/Check independent evidence|Verify/);
+  const ack=JSON.parse(text.split("\n").at(-1)!);
+  assert.deepEqual(ack,{taskId:f.task.id,generation:1,sequence:1,status:"done",note:"Acknowledged"});
+  await f.deliver(JSON.stringify({...ack,note:"wrong"}),true,f.trial.parentId);
+  assert.equal((await f.current()).details.sequence,0);
+  await f.deliver(JSON.stringify(ack),true,f.trial.parentId);
+  assert.equal((await f.current()).state,"review");
+  await f.deny("work","shepherd_assign",{...f.send,revision:(await f.current()).revision});
+  f.advance(20*60000);
+  await new ShepherdReconciler(f.database,f.shepherds,undefined,f.worker.options).runOnce(f.clock());
+  assert.equal(f.replies().length,1);
+  assert.deepEqual(await f.read(),before);
+  await f.ledger({...close,revision:(await f.current()).revision});
+  assert.equal((await f.current()).next_check_at,null);
+});
+
+test("assignment trial refuses expired sends and cannot be dropped from the installed writer",async t=>{
+  const f=await trialFixture(t,true);
+  await f.deny("work","shepherd_assign",f.send);
+  delete f.binding.assignmentTrial;
+  await f.deny("work","shepherd_assign",f.send);
+  assert.equal(f.replies().length,0);
+});
+
+test("assignment trial retains read-only receipt recovery past expiry and freeze",async t=>{
+  const f=await trialFixture(t);
+  const path="/v1/messages/"+f.trial.parentId+"/replies";
+  f.world.failNext("POST",path,503,{after:true});
+  const result=await f.requestRpc("tools/call",{name:"shepherd_assign",arguments:f.send},"work");
+  assert.equal(result.result.structuredContent.error,"assignment_uncertain");
+  await freezeWriter(f.database,{binding:f.binding,epoch:"1"});
+  f.advance(11*60_000);
+  await new ShepherdReconciler(f.database,f.shepherds,undefined,f.worker.options).runOnce(f.clock());
+  assert.equal((await f.current()).details.dispatch.receipt,f.replies()[0]!.id);
+  assert.equal(f.world.bodies.filter(b=>b.method==="POST" && b.path===path).length,1);
+});
+
+test("assignment trial needs a bounded window, one worker, staging intake and disabled wake replies",async t=>{
+  const f=await trialFixture(t);
+  const env={SELFHOST_ENVIRONMENT:"staging",SELFHOST_MCP_EVENTS:"on",SELFHOST_REPO_SHEPHERDS:JSON.stringify([f.binding]),
+    SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE:f.binding.workspaceId};
+  const load=(change={})=>loadMcpOAuthConfig({...env,...change},()=>undefined);
+  assert.deepEqual(load().shepherds?.[0]?.assignmentTrial,f.trial);
+  for(const change of [{SELFHOST_ENVIRONMENT:"production"},{SELFHOST_SHEPHERD_CI_INTAKE_WORKSPACE:randomUUID()},
+    {SELFHOST_SHEPHERD_WRITER_REPLY_WORKSPACE:f.binding.workspaceId}])assert.throws(()=>load(change));
+  const test=(change:object)=>parseShepherds(JSON.stringify([{...f.binding,...change}]));
+  assert.throws(()=>test({assignmentWorkers:undefined}));
+  assert.throws(()=>test({assignmentWorkers:[f.workerPin,{id:"extra",name:"extra"}]}));
+  for(const patch of [{startsAt:f.trial.expiresAt},{parentId:"bad"},{taskId:"bad"},
+    {expiresAt:new Date(Date.parse(f.trial.startsAt)+7201000).toISOString()}])
+    assert.throws(()=>test({assignmentTrial:{...f.trial,...patch}}));
+});
+
+test("assignment trial rolls back when the grant clock still precedes the database deadline",async t=>{
+  const f=await trialFixture(t,true);
+  // Simulate the stale timestamp sampled before waiting for the ledger lock.
+  f.advance(-90000);
+  assert.ok(f.clock().getTime() < Date.parse(f.trial.expiresAt));
+  const before=await f.current();
+  await f.deny("work","shepherd_assign",f.send);
+  assert.deepEqual(await f.current(),before);
+  assert.equal(f.replies().length,0);
+  const pending=await f.database.query("SELECT state FROM shepherd_effects WHERE task_id=$1",[f.task.id]);
+  assert.deepEqual(pending.rows,[]);
 });

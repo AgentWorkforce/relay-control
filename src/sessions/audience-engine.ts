@@ -1,3 +1,5 @@
+import type { TeamlessAudience } from "./audience-decision.js";
+import { memberGroups } from "./member-groups.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { teamGroupsFor } from "../teams/directory-sync.js";
 import {
@@ -31,6 +33,8 @@ export type AudienceEngineDeps = {
   directory: (workspaceId: string) => Promise<DirectoryView | null>;
   /** How long a sent default with no trace stays open before the intent is left `unresolved`. */
   unresolvedAfterMs?: number;
+  /** What `single_team` gives this organization's member who is in no team. Absent: the workspace. */
+  teamless?: (organizationId: string) => TeamlessAudience;
   log?: (event: string, fields: Record<string, unknown>) => void;
 };
 
@@ -53,11 +57,12 @@ function outOfWorkspace(status: number, refusal: ReturnType<typeof refusalOf>): 
   return null;
 }
 
-/** A default's read-back: group and other cleared, exactly one `r` grant to the gid, no person. */
-function defaultLanded(card: Card, gid: number | null): boolean {
+/** A default's read-back: group and other cleared, exactly the requested read grants, no person. */
+function defaultLanded(card: Card, gids: number[] | null): boolean {
   const { policy } = card;
   return policy.mode[1] === "0" && policy.mode[2] === "0" && policy.users.length === 0 &&
-    policy.acl.length === 1 && policy.acl[0]!.perm === "r" && (gid === null || policy.acl[0]!.gid === gid);
+    policy.acl.length === (gids?.length ?? 1) && new Set(policy.acl.map(g => g.gid)).size === policy.acl.length &&
+    policy.acl.every(g => g.perm === "r" && (!gids || gids.includes(g.gid)));
 }
 
 export class AudienceEngine {
@@ -107,23 +112,56 @@ export class AudienceEngine {
       await supersede(tx, obligationId, why);
     });
     if (typeof userId !== "string") return void await endPrivate("no_creator");
-    const groupId = await this.#groupFor(intent, key.workspaceId);
-    if (!groupId) return void await endPrivate("no_directory_group");
+    // Decided before the organization was gated, or by an older release: the same rule holds for a write not yet sent.
+    if (intent.decision === "workspace" && intent.decisionInputs?.reason === "no_team" &&
+        this.#deps.teamless?.(key.orgId) === "private") return void await endPrivate("no_team");
+    const frozen = intent.decisionInputs?.groupIds;
+    const targets: string[] = [];
+    if (frozen !== undefined) {
+      if (process.env.CONTROL_ALL_TEAMS !== "true" || !Array.isArray(frozen) || !frozen.length || frozen.length > 64 ||
+          typeof intent.decisionInputs?.acceptedAt !== "string") return void await endPrivate("all_teams_unavailable");
+      const eligible = await memberGroups(this.#deps.db, key.workspaceId, userId, true, intent.decisionInputs.acceptedAt);
+      if (!frozen.every(id => eligible.some(g => g.group_id === id))) return void await endPrivate("membership_changed");
+      targets.push(...frozen);
+    } else {
+      const groupId = await this.#groupFor(intent, key.workspaceId);
+      if (!groupId) return void await endPrivate("no_directory_group");
+      targets.push(groupId);
+    }
     const view = await this.#deps.directory(key.workspaceId);
     if (!view) {
       if (!obligation.sentAt) await whileCurrent(this.#deps.db, obligationId, (tx) => deferObligation(tx, obligationId, { error: "directory_unavailable" }));
       return;
     }
-    const gid = view.gidOf.get(groupId.toLowerCase());
-    if (gid === undefined) return void await endPrivate("no_directory_gid");
+    const gids: number[] = [];
+    for (const target of targets) {
+      const gid = target && view.gidOf.get(target.toLowerCase());
+      if (typeof gid !== "number" || gids.includes(gid)) return void await endPrivate("no_directory_gid");
+      gids.push(gid);
+    }
 
     const send = await whileCurrent(this.#deps.db, obligationId, async (tx) => {
+      // Recheck after directory publication, including on a directory retry.
+      if (frozen !== undefined) {
+        const eligible = await tx.query(
+          `SELECT 1 FROM organization_memberships WHERE organization_id=$1 AND user_id=$2
+            AND role IN ('member','admin') FOR SHARE`, [key.orgId, userId]);
+        if (!eligible.rows.length) {
+          await setIntentState(tx, key, "private", "creator_role_changed");
+          await supersede(tx, obligationId, "creator_role_changed");
+          return false;
+        }
+      }
       const { rows } = await tx.query(
         `UPDATE session_audience_obligations SET sent_at = now(), attempts = attempts + 1, last_error = $2,
             proof_policy = NULL
           WHERE id = $1 AND (sent_at IS NULL OR last_error = 'directory_retry') RETURNING 1`,
         [obligationId, retry ? "directory_retried" : null],
       );
+      if (rows.length) await tx.query(
+        `UPDATE session_audience_init SET decision_inputs = decision_inputs || jsonb_build_object('sentGids', $4::int[])
+          WHERE org_id=$1 AND workspace_id=$2 AND canonical_session_id=$3`,
+        [key.orgId, key.workspaceId, key.sessionId, gids]);
       return rows.length > 0;
     });
     if (!send) return;
@@ -132,13 +170,13 @@ export class AudienceEngine {
       userId,
       expectedVersion: 0,
       expectedDirectoryVersion: view.directoryVersion,
-      directoryGid: gid,
+      ...(gids.length === 1 ? { directoryGid: gids[0]! } : { directoryGids: gids }),
       reason: obligation.reason,
     });
-    await this.#onDefaultReply(obligation, reply, gid, retry);
+    await this.#onDefaultReply(obligation, reply, gids, retry);
   }
 
-  async #onDefaultReply(obligation: Obligation, reply: ServiceReply, gid: number, retried: boolean): Promise<void> {
+  async #onDefaultReply(obligation: Obligation, reply: ServiceReply, gids: number[], retried: boolean): Promise<void> {
     const id = obligation.id;
     const key = obligation.key;
     if (reply.kind !== "response") {
@@ -149,7 +187,7 @@ export class AudienceEngine {
     if (reply.status === 200) {
       const card = cardOf(reply.body);
       await whileCurrent(this.#deps.db, id, async (tx) => {
-        if (card && card.version >= 1 && defaultLanded(card, gid)) {
+        if (card && card.version >= 1 && defaultLanded(card, gids)) {
           await tx.query("UPDATE session_audience_obligations SET proof_policy = $2::jsonb WHERE id = $1", [id, JSON.stringify(card.policy)]);
           await markProven(tx, obligation, card.version);
           await setIntentState(tx, key, "applied");
@@ -238,7 +276,8 @@ export class AudienceEngine {
     }
     const card = read.status === 200 ? cardOf(read.body) : null;
     const refusal = refusalOf(read.body);
-    await whileCurrent(this.#deps.db, id, async (tx) => {
+    await whileCurrent(this.#deps.db, id, async (tx, intent) => {
+      const sent = intent.decisionInputs?.sentGids;
       if (read.status === 404 && refusal.code === "relaygate_not_found" && refusal.detail === "missing") {
         await setIntentState(tx, key, "private", "not_in_gate");
         return supersede(tx, id, "not_in_gate");
@@ -246,7 +285,7 @@ export class AudienceEngine {
       if (!card) return deferObligation(tx, id, { error: `read_${read.status}` });
       // A default that landed between the card read and the history read: look again later.
       if (row && row.version > card.version) return deferObligation(tx, id, { error: "read_race" });
-      if (row && card.version === row.version && defaultLanded(card, null)) {
+      if (row && card.version === row.version && defaultLanded(card, Array.isArray(sent) ? sent : null)) {
         await tx.query("UPDATE session_audience_obligations SET proof_policy = $2::jsonb WHERE id = $1", [id, JSON.stringify(card.policy)]);
         await markProven(tx, obligation, card.version);
         return setIntentState(tx, key, "applied");

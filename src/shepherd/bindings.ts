@@ -33,6 +33,12 @@ const binding = z.strictObject({
   coalescePrEdits: z.literal(true).optional(),
   workflow: z.enum(["pulls","branches"]).optional(),
   workerPilot: workerPilot.optional(),
+  // A pre-created synthetic task and a worker-authored root. Never client input.
+  assignmentTrial: z.strictObject({
+    taskId: id, parentId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+    startsAt: instant, expiresAt: instant,
+  }).refine(t => Date.parse(t.startsAt) < Date.parse(t.expiresAt) &&
+    Date.parse(t.expiresAt) - Date.parse(t.startsAt) <= 7200000).optional(),
   assignmentWorkers: z.array(z.strictObject({
     id: workerId, name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
   })).min(1).max(64).optional(),
@@ -59,6 +65,7 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
     for (const row of rows) {
       if (row.writerEpoch !== undefined && (row.mode !== "lead" || !row.wakeSubscriptionIds?.length ||
           row.automationIdentityIds.length || row.workerPilot || row.targets.length)) throw Error();
+      if (row.assignmentTrial && (row.assignmentWorkers?.length !== 1 || !row.writerEpoch)) throw Error();
       if (row.assignmentWorkers) {
         const ids = new Set<string>(), names = new Set<string>();
         if (!row.writerEpoch) throw Error();

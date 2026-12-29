@@ -1,3 +1,4 @@
+import { configForOrganization } from "../sessions/gated-organizations.js";
 import type { SelfhostConfig } from "../config.js";
 import type { ControlPlaneStore } from "../store.js";
 import { isRecord, readWorkspaceHistory, type HistoryIdentity } from "../sessions/history.js";
@@ -103,7 +104,8 @@ export async function usageReport(input: {
   days: number;
   now: Date;
 }): Promise<UsageReport> {
-  const { config, store, usage, organizationId, owner, days, now } = input;
+  const { store, usage, organizationId, owner, days, now } = input;
+  const config = configForOrganization(input.config, organizationId);
   const dates = usageDates(days, now);
   // Only workspaces the owner is a member of; the read API is asked for
   // exactly one workspace per read token.

@@ -1,3 +1,4 @@
+import { memberGroups } from "./member-groups.js";
 import type { SqlExecutor } from "../database.js";
 
 /**
@@ -5,20 +6,25 @@ import type { SqlExecutor } from "../database.js";
  * (docs/proposals/session-created-v1-control.md, "Consuming the event"), read from Control's
  * append-only history. Missing history for the instant means private; nothing is backfilled.
  *
- * - team sync off, or default `private`: private;
+ * - all_teams includes continuous directory memberships, even manual groups with sync off.
+ * - Other defaults stay private when team sync is off.
  * - `single_team`: the uploader's team when they were in exactly one; the whole workspace when they
- *   were in none (as `workspace`, recorded with reason `no_team`); private when in several (never a union);
+ *   were in none (as `workspace`, recorded with reason `no_team`), or private with the same reason in a
+ *   gated organization (docs/gated-organizations.md); private when in several (never a union);
  * - `workspace`: every internal member; a guest never gets it, under either setting.
  */
 
 export type Decision =
   | { decision: "private"; reason: string; inputs: Record<string, unknown> }
-  | { decision: "teams"; teamId: string; inputs: Record<string, unknown> }
+  | { decision: "teams"; teamId?: string; inputs: Record<string, unknown> }
   | { decision: "workspace"; inputs: Record<string, unknown> };
+
+/** What `single_team` gives a member who is in no team (gated-organizations.ts, `teamlessAudience`). */
+export type TeamlessAudience = "workspace" | "private";
 
 export async function decideAsOf(
   tx: SqlExecutor,
-  input: { orgId: string; workspaceId: string; userId: string; at: Date | string },
+  input: { orgId: string; workspaceId: string; userId: string; at: Date | string; teamless?: TeamlessAudience },
 ): Promise<Decision> {
   const acceptedAt = typeof input.at === "string" ? input.at : input.at.toISOString();
   // Date loses microseconds, and PostgreSQL rounds excess digits up. Floor
@@ -69,7 +75,7 @@ export async function decideAsOf(
   const row = setting.rows[0];
   inputs.setting = row ? { teamSync: row.team_sync, defaultAudience: row.default_audience } : null;
   if (!row) return privately("no_setting_history");
-  if (!row.team_sync) return privately("team_sync_off");
+  if (!row.team_sync && row.default_audience !== "all_teams") return privately("team_sync_off");
   if (row.default_audience === "private") return privately("default_private");
   if (guest) return privately("guest");
 
@@ -105,8 +111,17 @@ export async function decideAsOf(
   );
   const teamIds = teams.rows.map((r) => r.team_id);
   inputs.teamsAt = teamIds;
+  if (row.default_audience === "all_teams") {
+    if (then.rows[0].role === "owner" || now.rows[0].role === "owner") return privately("owner_private");
+    if (process.env.CONTROL_ALL_TEAMS !== "true") return privately("all_teams_unavailable");
+    const groups = await memberGroups(tx, input.workspaceId, input.userId, row.team_sync, at);
+    const groupIds = groups.filter(g => !g.team_id || teamIds.includes(g.team_id)).map(g => g.group_id);
+    if (!groupIds.length || groupIds.length > 64) return privately("all_teams_unavailable");
+    return { decision: "teams", inputs: { ...inputs, groupIds } };
+  }
   // In no team: the whole workspace, as `workspace` gives (the guest check above still applies), so
   // sessions are shared without anyone making a team. The reason says why for audits.
+  if (teamIds.length === 0 && input.teamless === "private") return privately("no_team");
   if (teamIds.length === 0) return { decision: "workspace", inputs: { ...inputs, reason: "no_team" } };
   if (teamIds.length > 1) return privately("several_teams");
   return { decision: "teams", teamId: teamIds[0]!, inputs };

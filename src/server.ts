@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { configForOrganization, newWorkspaceOptions, teamSyncBackfillScope } from "./sessions/gated-organizations.js";
 import { shepherdGithub } from "./shepherd/read-app.js";
 import { ownerInbox } from "./human-inbox/requests.js";
 import { ConnectStore } from "./connect/store.js";
@@ -50,7 +51,7 @@ import { createCapyRuntime } from "./capy/runtime.js";
 import { buildProviderProbes } from "./providers/probes.js";
 import { McpOAuthTeardown,mcpOAuthTeardownFetch } from "./mcp/oauth/teardown.js";
 import { LaunchRetirement } from "./mcp/launch-retirement.js";
-import { HistoryPump } from "./shepherd/history.js";
+import { HistoryPump, shepherdHistoryRouting } from "./shepherd/history.js";
 import { ShepherdReconciler } from "./shepherd/reconcile.js";
 import { mcpOAuthActive } from "./mcp/oauth/config.js";
 import { mcpOAuthActiveNotice } from "./mcp/oauth/routes.js";
@@ -70,9 +71,8 @@ import { RELAY_TASKS_SENDER, sendAsSystemSender } from "./messaging/support-iden
 import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { sessionAccessConfigured } from "./sessions/access.js";
 import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
-import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_HUNG_MS, DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewalQueue, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
-import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
-import { directoryRenewalWorkspaceIds, syncTeamDirectory } from "./teams/directory-sync.js";
+import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_INTERVAL_MS, renewalQueue, renewWorkspaceDirectory } from "./sessions/directory-renewal.js";
+import { directoryRenewalWorkspaceIds } from "./teams/directory-sync.js";
 import { teamSyncBackfill } from "./teams/team-sync-backfill.js";
 import { createMessagingPolicySync, relaycastMessagingPolicyEngine } from "./messaging/messaging-policy-sync.js";
 import { loadWorkloadRuntime } from "./wag/runtime.js";
@@ -94,12 +94,23 @@ const provisioner = identityConfig.relaycastInternalSecret
 // A new workspace has team sync on only where relaygate serves per-session
 // access: elsewhere nothing reads team groups, and a direct Reader refuses a
 // team-scoped workspace's work groups (docs/team-scoped-sessions.md).
-const newWorkspace = { teamSync: sessionAccessConfigured(config) };
+// A gated organization's starts private (docs/gated-organizations.md).
+const newWorkspace = newWorkspaceOptions(config);
 const store = new ControlPlaneStore(database, config.encryptionKeyring, undefined, {
   tenancy: identityConfig.tenancy.mode,
   relaycastProvisioner: provisioner,
   newWorkspace,
 });
+// A Deployment and its migration Job can start concurrently. Fail before
+// constructing any modules with timers, binding either listener or delivering
+// effects. The process supervisor can restart this replica after commit.
+if (sessionSharesEnabled()) store.enableSharePersonalOrigin();
+const startupReadiness = await store.readiness();
+if (!startupReadiness.ready) {
+  await database.close();
+  throw new Error(`Control startup refused (${startupReadiness.reason}): ${startupReadiness.message}`);
+}
+
 const identityStore = new IdentityStore(database, config.encryptionKeyring, {
   inviteTtlMs: identityConfig.inviteTtlMs,
   autoJoinDomains: identityConfig.autoJoinDomains,
@@ -220,7 +231,7 @@ const historyPump = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
   ? new HistoryPump(database, config) : null;
 const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
   pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
-  shepherds: config.mcpOAuth?.shepherds, historyOrigin: config.relayhistoryPublicUrl,
+  shepherds: config.mcpOAuth?.shepherds, historyOrigin: shepherdHistoryRouting(config),
   database, keyring: config.encryptionKeyring,
   client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }),
   ...(config.relaygatePublicUrl ? { gate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }) } : {}),
@@ -341,7 +352,8 @@ let audienceRecoveryTimer: ReturnType<typeof setInterval> | null = null;
 const teamSyncBackfillPass = teamSyncBackfill({
   database,
   enabled: config.teamSyncBackfill === true,
-  sessionAccess: sessionAccessConfigured(config),
+  sessionAccess: sessionAccessConfigured(config) || Boolean(config.sessionGate),
+  ...teamSyncBackfillScope(config),
   log: (event, fields) => console.log(`[session-audience] ${event}`, fields),
 });
 // Messaging policy push to the Relaycast engine: off unless SELFHOST_MESSAGING_POLICY_SYNC=true,
@@ -547,23 +559,7 @@ function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
   // queued again by the next tick.
   const queue = renewalQueue(DIRECTORY_RENEW_CONCURRENCY, async (workspaceId) => {
     try {
-      const result = await renewWorkspaceDirectories({
-        workspaceIds: [workspaceId],
-        timeoutMs: DIRECTORY_RENEW_WORKSPACE_MS,
-        // Team sync first (a no-op when the workspace has it off), so a team change reaches the gate
-        // within one renewal interval. A failed sync fails this workspace's renewal; its lease stays.
-        snapshot: async (id) => {
-          await syncTeamDirectory(database, id, {
-            queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2,
-            signal: AbortSignal.timeout(DIRECTORY_RENEW_HUNG_MS),
-          });
-          return workspaceDirectory(database, id).snapshot({
-            queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2,
-            signal: AbortSignal.timeout(DIRECTORY_RENEW_HUNG_MS),
-          });
-        },
-        publish: (snapshot) => publishWorkspaceDirectory(config, snapshot, { leaseOnly: true }),
-      });
+      const result = await renewWorkspaceDirectory(database, config, workspaceId);
       if (result.failed.length > 0) console.error("[directory] lease renewal failed", { workspaceId });
     } catch {
       console.error("[directory] lease renewal failed", { workspaceId });

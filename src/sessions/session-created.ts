@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Database, SqlExecutor } from "../database.js";
-import { decideAsOf } from "./audience-decision.js";
+import { decideAsOf, type TeamlessAudience } from "./audience-decision.js";
 import { lockIntent, openObligation, type Key } from "./audience-ledger.js";
 
 /**
@@ -123,11 +123,11 @@ function ineligible(event: SessionCreatedEvent): string | null {
  * Transaction 1 (claim and decide), then transaction 2 (arm) when the decision is a default.
  * Throws only on a database failure, which the route answers with 503 so the pipeline retries.
  */
-export async function acceptSessionCreated(db: Database, event: SessionCreatedEvent): Promise<IntakeAnswer> {
+export async function acceptSessionCreated(db: Database, event: SessionCreatedEvent, teamless: TeamlessAudience = "workspace"): Promise<IntakeAnswer> {
   const digest = digestOf(event);
   const key: Key = { orgId: event.org_id, workspaceId: event.workspace_id, sessionId: event.canonical_session_id };
 
-  const claimed = await claim(db, event, digest, key);
+  const claimed = await claim(db, event, digest, key, teamless);
   // A decided default, or a duplicate of one whose arm never committed (a 503 after transaction 1).
   const toArm = claimed.status === 200 && claimed.body.state === "pending" &&
     (claimed.body.outcome === "decided" || claimed.body.outcome === "duplicate");
@@ -149,7 +149,7 @@ export async function acceptSessionCreated(db: Database, event: SessionCreatedEv
     : { status: 200, body: { ...claimed.body, state: armed.state } };
 }
 
-async function claim(db: Database, event: SessionCreatedEvent, digest: string, key: Key, retried = false): Promise<IntakeAnswer> {
+async function claim(db: Database, event: SessionCreatedEvent, digest: string, key: Key, teamless: TeamlessAudience, retried = false): Promise<IntakeAnswer> {
   const result = await db.transaction(async (tx): Promise<IntakeAnswer | "retry"> => {
     const existing = await priorAnswer(tx, event, digest);
     if (existing) return answerFor(existing);
@@ -183,7 +183,7 @@ async function claim(db: Database, event: SessionCreatedEvent, digest: string, k
     const reason = ineligible(event);
     const decided = reason
       ? { decision: "private" as const, reason, inputs: { reason, source: event.source, attribution: event.attribution } }
-      : await decideAsOf(tx, { orgId: key.orgId, workspaceId: key.workspaceId, userId: event.creator_user_id!, at: event.accepted_at });
+      : await decideAsOf(tx, { orgId: key.orgId, workspaceId: key.workspaceId, userId: event.creator_user_id!, at: event.accepted_at, teamless });
     const inputs = { ...decided.inputs, creatorUserId: event.creator_user_id, ...(decided.decision === "teams" ? { teamId: decided.teamId } : {}) };
     const inserted = await tx.query(
       `INSERT INTO session_audience_init
@@ -199,7 +199,7 @@ async function claim(db: Database, event: SessionCreatedEvent, digest: string, k
   });
   if (result === "retry") {
     if (retried) throw new Error("session_created_claim_contended");
-    return claim(db, event, digest, key, true);
+    return claim(db, event, digest, key, teamless, true);
   }
   return result;
 }

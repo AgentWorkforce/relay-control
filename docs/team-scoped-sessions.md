@@ -10,7 +10,12 @@ admin turns it on, or a deployment opts in to the backfill
 
 - **Roles** (owner, admin, member, guest) decide what a person may do.
   **Directory groups** and explicit grants decide what they may read.
-- No blanket member read and no implicit admin read. An admin may narrow or
+- No blanket member read and no implicit admin or owner read. The one
+  exception is relaygate's `organizationOwnerReads` policy, off by default:
+  where it lists the organization, its owners (never admins) read every
+  session in their workspace
+  ([gated-organizations.md](gated-organizations.md#organization-owners)).
+  An admin may narrow or
   revoke a session's audience, never read or widen it. That rule is
   relaygate's (`sessionAccessNarrowers`, relaygate `docs/contract.md`).
 - Guests are in no team and in no synced group. They read their own
@@ -53,6 +58,10 @@ plus one **internal members** group of every non-guest member.
   `workspace_member_directory_groups`.
 
 ## Team sync is on for new workspaces
+
+An organization listed in `SELFHOST_SESSION_GATE_ORGANIZATIONS` differs: its new
+and backfilled workspaces default to `private`, and `single_team` gives an
+uploader in no team private. See [gated-organizations.md](gated-organizations.md).
 
 Things should just work without making a team: a new workspace's sessions
 are shared with its internal members, or with the uploader's one team,
@@ -197,7 +206,8 @@ production stays off until it is approved separately. It is not a migration.
 - `members` adds named people (current members, by email) to any audience.
 - The mode keeps its owner digit and loses the group and other digits, so
   no policy group reads the session through its mode. The audience is the
-  whole read set: every other read is dropped. Write grants an
+  whole read set: every other read is dropped (except an owner's, where
+  `organizationOwnerReads` is on). Write grants an
   administrator set on a person or a directory group stay as write only
   (`rw` becomes `w`), and read again only if the audience names them. Grants
   on gids outside the directory are dropped.
@@ -238,7 +248,7 @@ exists:
   - several: private (teams are never unioned);
   - none: the whole workspace, the same as `workspace`, so sessions are
     shared without anyone making a team. The decision records reason
-    `no_team`.
+    `no_team`. In a gated organization: private, with the same reason.
 - `private`, or `workspace` (internal members).
 - A guest's sessions stay private under every setting.
 - Team sync off, or no setting recorded as of the session's acceptance (a
@@ -279,3 +289,30 @@ new from a missing audience or a first upload claim.
 - A guest or non-member: 404 `membership_not_found`. An archived team: 409
   `team_archived`.
 - Audited as `team.access_member.add` and `team.access_member.remove`.
+
+### Opt-in directory group defaults
+
+Owners stay private under this policy if they were owners at upload acceptance,
+at decision time or at the final Control write reservation. Manual sharing is
+unchanged. Members and admins remain eligible. RelayGate must independently
+check current eligibility at mutation time because the remote write follows
+the Control transaction.
+
+With CONTROL_ALL_TEAMS=true an owner can select all_teams. This includes active
+manual directory groups even with team sync off, plus eligible synced teams
+when sync is on. The automatic workspace group is excluded. Assignments must
+still exist and predate upload acceptance. Missing proof, guests, zero or
+more than 64 eligible groups stay private. RelayGate must support atomic
+multi-group writes and recheck membership before activation.
+
+Migration 0181 replaces the default audience CHECK and adds assigned_at to
+workspace_directory_assignments. Existing rows start at migration statement
+time. A BEFORE INSERT OR UPDATE trigger stamps each new assignment with the
+database clock. No earlier membership is inferred.
+
+For rollback stop new selections and writers, reset all_teams policies to
+private and drain pending events under compatible readers. Verify no current
+all_teams settings remain before restoring the old three-value constraint.
+Keep historical readers compatible. Retain timestamps until no consumers
+remain. Removing the trigger, function and column loses assignment evidence
+and needs separate authorization. Review existing session grants separately.

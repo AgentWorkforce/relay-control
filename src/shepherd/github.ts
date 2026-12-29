@@ -233,6 +233,27 @@ export async function runShepherdGithub(
         nextCursor: info.hasNextPage ? info.endCursor : null };
     }
     const data = await read("/" + request.path);
+    if (action === "commit" || action === "commits") {
+      // A squash can preserve the entire tree without preserving ancestry.
+      // Project just the validated pair, never the nested tree response.
+      const rows = action === "commit" ? [data] : data;
+      if (!Array.isArray(rows) || rows.length > pageSize) return { error: "github_unavailable" };
+      const entries = rows.map(row => {
+        const { sha, commit } = object(row);
+        const treeSha = object(object(commit).tree).sha;
+        for (const id of [sha, treeSha]) {
+          if (typeof id !== "string" || !/^[a-f0-9]{40}$/.test(id) || (token && id.includes(token))) throw Error();
+        }
+        if (action === "commit" && sha !== parsed.data.sha) throw Error();
+        const projected = project(row, token);
+        return { evidence: { ...object(projected.evidence), treeSha }, truncated: projected.truncated };
+      });
+      return { ...result, guidance: result.guidance +
+        " Identical trees establish content only. Verify target history, later changes and review separately.",
+        truncated: entries.some(entry => entry.truncated),
+        ...(action === "commit" ? { evidence: entries[0]!.evidence }
+          : { evidence: entries.map(entry => entry.evidence), nextPage: rows.length === pageSize ? (page ?? 1) + 1 : null }) };
+    }
     const group = action === "checks" ? "check_runs" : action === "runs" ? "workflow_runs" : action === "jobs" ? "jobs" : null;
     const evidence = group ? object(data)[group] : data;
     if (!request.list) return { ...result, ...project(object(evidence), token) };
@@ -338,13 +359,19 @@ const closuresQuery = `query($id:ID!,$after:String) {
   } }
 }`;
 
+// baseRefOid can lag a moving target (including a stacked pull). Pin the
+// live ref across review pages and keep the original snapshot check too.
+export const livePullBase = z.object({
+  name: graphRef, target: z.object({ oid: githubInput.shape.sha.unwrap() }),
+});
+
 const pullsQuery = `query($id:ID!,$after:String) {
   node(id:$id) { ... on Repository {
     id nameWithOwner
     changes:pullRequests(states:[OPEN],first:25,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number state updatedAt headRefName headRefOid baseRefOid isDraft mergeStateStatus mergeable reviewDecision
+        number state updatedAt headRefName headRefOid baseRefOid baseRef { name target { oid } } isDraft mergeStateStatus mergeable reviewDecision
         labels(first:50){totalCount pageInfo{hasNextPage} nodes{name}}
         reviewRequests(first:20){pageInfo{hasNextPage} nodes{requestedReviewer {
           ... on User {login} ... on Team {slug} ... on Bot {login} ... on Mannequin {login}
@@ -367,7 +394,7 @@ const moreReviewsQuery = `query($id:ID!, $number:Int!, $reviews:Boolean!, $threa
   node(id:$id) { ... on Repository {
     id nameWithOwner
     pullRequest(number:$number) {
-      number state updatedAt headRefOid baseRefOid
+      number state updatedAt headRefOid baseRefOid baseRef { name target { oid } }
       latestOpinionatedReviews(first:100,after:$reviewCursor) @include(if:$reviews) {
         pageInfo { hasNextPage endCursor }
         nodes { state commit { oid } }
@@ -413,6 +440,7 @@ async function completeReviews(pinned: NonNullable<Awaited<ReturnType<typeof pin
         || typeof pull.updatedAt !== "string" || !pull.updatedAt
         || !githubInput.shape.sha.unwrap().safeParse(pull.headRefOid).success
         || !githubInput.shape.sha.unwrap().safeParse(pull.baseRefOid).success) continue;
+      const base = livePullBase.parse(pull.baseRef);
       const seen = new Set<string>();
       for (let round = 0; round < REVIEW_FOLLOWUPS && remaining; round++) {
         const moreReviews = reviews.pageInfo.hasNextPage, moreThreads = threads.pageInfo.hasNextPage;
@@ -430,7 +458,9 @@ async function completeReviews(pinned: NonNullable<Awaited<ReturnType<typeof pin
         const repository = object(object(result.data).node);
         if (repository.id !== repo.node_id || repository.nameWithOwner !== repo.full_name) break;
         const next = object(repository.pullRequest);
-        if (next.number !== pull.number || next.state !== "OPEN" || next.headRefOid !== pull.headRefOid
+        const nextBase = livePullBase.parse(next.baseRef);
+        if (nextBase.name !== base.name || nextBase.target.oid !== base.target.oid
+          || next.number !== pull.number || next.state !== "OPEN" || next.headRefOid !== pull.headRefOid
           || next.baseRefOid !== pull.baseRefOid || next.updatedAt !== pull.updatedAt
           || !token || JSON.stringify(next).includes(token)) break;
         if (moreReviews) reviews = appendPage(reviews, next.latestOpinionatedReviews);
@@ -447,6 +477,8 @@ async function completeReviews(pinned: NonNullable<Awaited<ReturnType<typeof pin
   }
 }
 
+// GitHub Actions has app ID 15368 on github.com. Filter at the source so
+// unrelated check providers do not consume the bounded suite page.
 const branchesQuery = `query($id:ID!,$after:String) {
   node(id:$id) { ... on Repository {
     id nameWithOwner
@@ -456,12 +488,18 @@ const branchesQuery = `query($id:ID!,$after:String) {
       nodes {
         name prefix
         compare(headRef:"refs/heads/main"){aheadBy behindBy headTarget{oid} baseTarget{oid}}
-        target { ... on Commit { oid statusCheckRollup {
-          state contexts(first:50) { pageInfo {hasNextPage} nodes {
-            ... on CheckRun { name status conclusion }
-            ... on StatusContext { context state }
-          }}
-        } } }
+        target { ... on Commit { oid
+          checkSuites(first:25,filterBy:{appId:15368}) {
+            totalCount pageInfo {hasNextPage}
+            nodes {status conclusion branch{name} commit{oid}}
+          }
+          statusCheckRollup {
+            state contexts(first:50) { pageInfo {hasNextPage} nodes {
+              ... on CheckRun { name status conclusion }
+              ... on StatusContext { context state }
+            }}
+          }
+        } }
       }
     }
   } }
@@ -491,6 +529,13 @@ export async function readWatchPage(github: TaskGithub, scope: Repo & { workflow
         const path = detail?.path;
         if (!Array.isArray(path) || path[0] !== "node" || path[1] !== "changes" || path[2] !== "nodes"
           || !Number.isInteger(path[3]) || path[3] < 0 || path[3] >= 25) return { node, affected: null };
+        // The watcher ignores suites when a rollup exists. A field error in
+        // that unused fallback must not discard the authoritative observation.
+        if (scope.workflow === "branches" && path[4] === "target" && path[5] === "checkSuites") {
+          const rows = z.object({ nodes: z.array(z.unknown()) }).safeParse(node.changes);
+          const hasRollup = z.object({ target: z.object({ statusCheckRollup: z.object({}) }) });
+          if (rows.success && hasRollup.safeParse(rows.data.nodes[path[3]]).success) continue;
+        }
         affected.add(path[3]);
       }
     } else if (result.errors) return { node, affected: null };

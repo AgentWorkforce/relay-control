@@ -154,14 +154,43 @@ type CallerRole = string | null | undefined;
 export type SharingDeployment = {
   defaultSharingMode?: "all" | "new" | "selected";
   overrideRoles?: readonly ("owner" | "admin")[];
+  /** SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES: roles never locked on upload control or the oops window. */
+  uploadControlOverrideRoles?: readonly ("owner" | "admin")[];
 };
 
 /** The deployment values from the loaded config. */
 export function sharingDeployment(config: {
   defaultSharingMode?: "all" | "new" | "selected";
   sharingModeOverrideRoles?: readonly ("owner" | "admin")[];
+  uploadControlOverrideRoles?: readonly ("owner" | "admin")[];
 }): SharingDeployment {
-  return { defaultSharingMode: config.defaultSharingMode, overrideRoles: config.sharingModeOverrideRoles };
+  return {
+    defaultSharingMode: config.defaultSharingMode,
+    overrideRoles: config.sharingModeOverrideRoles,
+    ...(config.uploadControlOverrideRoles ? { uploadControlOverrideRoles: config.uploadControlOverrideRoles } : {}),
+  };
+}
+
+/** Whether any per-caller value is configured, so the caller's role is needed. */
+export function sharingDeploymentConfigured(deployment: SharingDeployment): boolean {
+  return deployment.defaultSharingMode !== undefined || deployment.overrideRoles !== undefined ||
+    deployment.uploadControlOverrideRoles !== undefined;
+}
+
+/**
+ * `settings` without the upload-control lock (`upload_control` and its
+ * `oops_window_seconds`, stored or defaulted) for a role exempt from it;
+ * otherwise, or with nothing to remove, `settings` itself.
+ */
+export function withoutUploadControl<T extends { upload_control?: unknown; oops_window_seconds?: unknown }>(
+  settings: T,
+  role: CallerRole,
+  deployment: SharingDeployment,
+): T {
+  const exempt = typeof role === "string" && (deployment.uploadControlOverrideRoles ?? []).some((entry) => entry === role);
+  if (!exempt || (settings.upload_control === undefined && settings.oops_window_seconds === undefined)) return settings;
+  const { upload_control: _control, oops_window_seconds: _window, ...rest } = settings;
+  return rest as T;
 }
 
 /** Whether `role` is exempt from a sharing-mode lock. Unknown or missing roles are not. */
@@ -174,14 +203,17 @@ export function sharingModeOverridden(role: CallerRole, deployment: SharingDeplo
  * stored one, else the deployment default. A caller whose role is in the
  * override roles is served no `sharing_mode` (and no `sharing_mode_since`);
  * every other caller is served the effective mode. A deployment default never
- * carries `sharing_mode_since`. The revision never moves. Returns `policy`
+ * carries `sharing_mode_since`. A role exempt from upload control is served
+ * neither `upload_control` nor `oops_window_seconds`. The revision never moves. Returns `policy`
  * itself when nothing applies; never mutates it.
  */
 export function capturePolicyForCaller(
-  policy: CapturePolicy,
+  stored: CapturePolicy,
   role: CallerRole,
   deployment: SharingDeployment,
 ): CapturePolicy {
+  const unlocked = withoutUploadControl(stored.settings, role, deployment);
+  const policy = unlocked === stored.settings ? stored : { ...stored, settings: unlocked };
   if (sharingModeOverridden(role, deployment)) {
     if (policy.settings.sharing_mode === undefined && policy.sharing_mode_since === undefined) return policy;
     const { sharing_mode: _mode, ...settings } = policy.settings;

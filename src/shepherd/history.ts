@@ -1,9 +1,10 @@
+import { configForOrganization, expectedHistoryOrigin } from "../sessions/gated-organizations.js";
 import { introspectionPeer } from "../auth/introspection-peer.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { boundedBody, presentedSecret, secretMatches } from "../auth/introspect.js";
-import { capturePolicyForCaller, readCapturePolicy, sharingDeployment } from "../capture-policy.js";
+import { capturePolicyForCaller, readCapturePolicy, sharingDeployment, type CapturePolicy } from "../capture-policy.js";
 import type { SelfhostConfig } from "../config.js";
 import { encryptSecret, decryptSecret, hashSecret, opaqueToken, type EncryptionKeyring } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
@@ -14,34 +15,48 @@ import { deliveryRequest, historyReceiptId, validReceipt, type RelayHistoryRecor
 
 export const HISTORY_CHECK = "/internal/v1/auth/shepherd-history-introspect";
 
+export type HistoryRouting = string | ((org: string, stored: string | null) => string | null);
+
+// Direct readers must still match the installation. A gated organization
+// uses its own configured audience regardless of an imported direct URL.
+function historyAudience(config: SelfhostConfig, org: string, stored: string | null) {
+  const expected = expectedHistoryOrigin(config, org, stored);
+  const configured = canonicalRelayhistoryOrigin(configForOrganization(config, org).relayhistoryPublicUrl);
+  return expected === configured ? configured : null;
+}
+
+export function shepherdHistoryRouting(config: SelfhostConfig): HistoryRouting {
+  return (org, stored) => historyAudience(config, org, stored);
+}
+
 export async function enqueueHistory(
   tx: SqlExecutor,
   b: ShepherdBinding,
   records: RelayHistoryRecord[],
   now: Date,
   keys: EncryptionKeyring,
-  historyOrigin: string | undefined,
+  historyOrigin: HistoryRouting | undefined,
   relay: string,
 ) {
   // Pin the realm observed by the producer. A rebind between reading the
   // original message and enqueue must not relabel it with the new realm.
   if (!b.historySync || !relay?.trim()) return;
-  const configured = canonicalRelayhistoryOrigin(historyOrigin ?? "");
   const workspace = (
-    await tx.query<{ origin: string | null }>(
-      `SELECT w.relayhistory_origin AS origin FROM workspaces w
+    await tx.query<{ org: string; origin: string | null }>(
+      `SELECT w.organization_id AS org, w.relayhistory_origin AS origin FROM workspaces w
        JOIN hosted_relay_participants p ON p.workspace_id=w.id AND p.relaycast_workspace_id=w.relaycast_workspace_id
        WHERE w.id=$1 AND w.relaycast_workspace_id=$2 AND p.id=$3 AND p.user_id=$4 AND p.chat_grant_id=$5
          AND p.agent_remote_id=$6 AND p.agent_name=$7 FOR SHARE OF w,p`,
       [b.workspaceId, relay, b.participantId, b.userId, b.grantId, b.agentId, b.agentName],
     )
   ).rows[0];
-  if (
-    !workspace ||
-    !configured?.startsWith("https://") ||
-    canonicalRelayhistoryOrigin(workspace.origin ?? configured) !== configured
-  )
-    return;
+  if (!workspace) return;
+  const configured = typeof historyOrigin === "function"
+    ? historyOrigin(workspace.org, workspace.origin)
+    : canonicalRelayhistoryOrigin(historyOrigin ?? "");
+  if (typeof historyOrigin === "string" && workspace.origin !== null &&
+      canonicalRelayhistoryOrigin(workspace.origin) !== configured) return;
+  if (!configured?.startsWith("https://")) return;
   for (const record of records) {
     await tx.query(
       `INSERT INTO shepherd_history_outbox
@@ -96,6 +111,19 @@ type Row = {
 
 // Require the same primary identity and live family even for an automation alias.
 // No general access token, Desktop machine or caller-supplied origin is involved.
+/**
+ * The capture policy this background worker is held to. A role in
+ * SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES controls its own Desktop's uploads;
+ * nobody can pause or undo here, so the oops window still blocks every role.
+ */
+export function historyCapturePolicy(
+  stored: CapturePolicy,
+  role: string,
+  config: Pick<SelfhostConfig, "defaultSharingMode" | "sharingModeOverrideRoles" | "uploadControlOverrideRoles">,
+): CapturePolicy {
+  return capturePolicyForCaller(stored, role, sharingDeployment({ ...config, uploadControlOverrideRoles: undefined }));
+}
+
 async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
   const b = config.mcpOAuth?.shepherds?.find((pin) => pin.identityId === row.identity_id);
   if (
@@ -140,19 +168,14 @@ async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
     )
   ).rows[0];
   if (!current) return;
-  const origin = canonicalRelayhistoryOrigin(current.origin ?? config.relayhistoryPublicUrl);
+  const origin = historyAudience(config, current.org, current.origin);
   if (
     !origin?.startsWith("https://") ||
-    origin !== canonicalRelayhistoryOrigin(config.relayhistoryPublicUrl) ||
     !config.relayhistoryAudiences?.includes(origin) ||
     origin !== row.audience
   )
     return;
-  const policy = capturePolicyForCaller(
-    await readCapturePolicy(db, current.org),
-    current.role,
-    sharingDeployment(config),
-  );
+  const policy = historyCapturePolicy(await readCapturePolicy(db, current.org), current.role, config);
   // A session_event has no session start or per-session selection proof.
   // Fail closed here even if ingest only reports violations. No undo UI yet.
   const mode = policy.settings.sharing_mode;

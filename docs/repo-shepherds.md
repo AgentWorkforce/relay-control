@@ -540,3 +540,57 @@ pins, destinations, scope and observer roles. No role transfer is required.
 
 Verify that direct messages are dispatched under PR load and that each PR
 keeps its own delivery. On rollback keep the additive table and queued rows.
+
+### Request a private handoff review
+
+For the two staging observers with event triage enabled, send the exact root
+DM `shepherd handoff` from a verified sender with reply consent. Do not append
+instructions or private evidence. In the original wake session, call
+`triage_shepherd_event` with the returned event ID before acknowledging
+receipt. Use the same event ID on a reminder. If appropriate, acknowledge
+receipt only through the returned reply route. A manual reply, an uncertain
+outcome or a refused send must never trigger a second send.
+
+The read alone creates no task. Successful triage records one unassigned
+review with a fixed checklist. A repeat triage of the same event preserves
+the original receipt. Neither triage nor acknowledgment completes the
+assessment. A pooled wake session lacks the assigned chat's ledger access.
+
+In the assigned chat, locate the review in `shepherd_ledger`. Compare live
+assignments and delivery receipts against `shepherd_evidence`, check the
+current refs and inspect callback gaps. Verify timers, subscriptions, holds,
+approvals and outstanding work independently. Record the observation time,
+evidence, unknowns and next checkpoint privately. Do not include private
+details in a DM. Keep the transfer on hold until both assessments agree at
+the same watermark and the independent writer and approval gates pass.
+
+### Review missed callbacks
+
+In the assigned chat, call `shepherd_status` with `{"includeWakeGaps":true}`.
+When active wake sources exist, `wakeHealth.gaps` summarizes the last four
+days of retained accepted callbacks on current pins. The normal timing
+window remains one hour. Each group gives an event, kind, PR number when
+available, callback count and oldest initial send. Uncertain reservations
+come first, followed by Relay messages. Each page contains up to 50 groups.
+While `truncated` is true, keep `includeWakeGaps` enabled and pass the
+returned `gaps.nextPage` object as `wakeGapPage` until the next page is null.
+On `wake_gaps_changed`, discard earlier pages and restart. Each page
+rechecks authorization and the ordered group summary. The summary cannot
+detect individual callback changes that leave all groups identical.
+A missing or empty report cannot certify coverage.
+
+- `expired_unread` means the claim expired without a recorded read.
+- `read_without_receipt` means a watched reply is overdue without a reservation or recorded message.
+- `uncertain` means a reservation is at least 90 seconds old without a recorded message.
+- `handoff_without_triage` means an eligible observer read the exact handoff
+  command and its claim expired without a matching private triage receipt.
+  Review the checklist above in the assigned chat even if someone acknowledged
+  the message. Check the ledger first to avoid duplicating manual work.
+  The count requires current sender consent and the current audience. It can
+  overlap a reply gap, so do not add the counts. It cannot establish whether
+  a person completed an assessment elsewhere.
+
+Check the current PR head, discussion, task ownership and any manual replies.
+Never resend on this evidence. A later receipt can remove a group. Rotation,
+expiry or a permission change can hide older records. Keep an independent
+handoff record for unresolved work.

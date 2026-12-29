@@ -1,3 +1,4 @@
+import { configForOrganization } from "./gated-organizations.js";
 import { syncedGroupIds, workspaceAudienceSettings } from "../teams/directory-sync.js";
 import { parseAudience, setSessionAudience, type AudienceFailure, type AudienceResult } from "./audience.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -208,7 +209,8 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
   if (!access.principal.scopes.includes("rth:read")) {
     throw ctx.httpError(403, "forbidden", "Session access requires rth:read");
   }
-  if (!sessionAccessConfigured(ctx.config) || !ctx.config.relayhistoryUrl) {
+  const config = configForOrganization(ctx.config, access.workspace.organizationId);
+  if (!sessionAccessConfigured(config) || !config.relayhistoryUrl) {
     throw ctx.httpError(404, ACCESS_HTTP.not_configured.error, "Session access management is not configured");
   }
   const sessionId = decoded(ctx, match[2]!);
@@ -220,7 +222,6 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
     callerToken: access.token,
     readerKind: readerKindOf(ctx.request),
   };
-  const config = ctx.config;
   const store = ctx.store;
   const deps: AccessDeps = {
     // With the default-audience ledger on, every write commits its fence first (audience-fence.ts).

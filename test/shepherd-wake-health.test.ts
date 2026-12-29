@@ -210,3 +210,78 @@ test("a shared DM read cannot anchor a pin's reply reservation latency", async t
   assert.equal(pin.sharedReadTimes, 1);
   assert.deepEqual(pin.timingMs.readToReservation, none);
 });
+
+test("retained gaps recover a missed PR burst without replaying or leaking callbacks",async t=>{
+  const f = await rotatingWakeFixture(t,process.env.TEST_DATABASE_URL);
+  const repo = f.binding.repo;
+  const pr = await f.sub("github.pull_request",{repo},"pr","work");
+  f.binding.wakeSubscriptionIds!.push(pr.id);
+  const status = async () => (await f.tool("shepherd_status",{includeWakeGaps:true},"work")).wakeHealth;
+  for(let i=0;i<53;i++){
+    const sourceId="burst-"+i;
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,{
+      sourceId,deliveryId:sourceId,fields:{repo,pullNumber:740,event:"pull_request",action:"opened",actor:"private-actor"},
+    })),[202,{queued:1}]);
+  }
+  for(let i=0;i<6;i++) await f.worker.deliver();
+  const before=f.callbacks.length;
+  assert.equal(before,53);
+  f.advance(3_700_000);
+  const health=await status();
+  assert.equal(health.subscriptions[1].accepted,0);
+  assert.equal(health.gaps.truncated,false);
+  assert.equal(health.gaps.groups.length,1);
+  assert.deepEqual(health.gaps.groups[0],{event:"github.pull_request",kind:"primary",pull:"740",
+    reason:"expired_unread",callbacks:53,oldest:health.gaps.groups[0].oldest});
+  assert.deepEqual(await status(),health);
+  assert.equal(f.callbacks.length,before);
+  assert.equal((await f.tool("shepherd_status",{},"work")).wakeHealth.gaps,undefined);
+  await f.deny("peer","shepherd_status",{includeWakeGaps:true});
+  // Reuse the delivered burst with distinct PRs and staggered initial sends.
+  await f.database.query(`WITH numbered AS (
+    SELECT id,row_number() OVER (ORDER BY id) AS n FROM mcp_chat_events
+    WHERE payload->>'name'='github.pull_request'
+  ) UPDATE mcp_chat_events e SET payload=jsonb_set(payload,'{data,pullNumber}',to_jsonb(n))
+    FROM numbered WHERE e.id=numbered.id`);
+  await f.database.query(`UPDATE mcp_chat_event_deliveries d SET
+    send_started_at=d.send_started_at+(e.payload#>>'{data,pullNumber}')::int * interval '1 second'
+    FROM mcp_chat_events e WHERE d.event_id=e.id AND d.subscription_id=$1`,[pr.id]);
+  const capped=(await status()).gaps;
+  assert.equal(capped.truncated,true);
+  assert.deepEqual(capped.groups.map((g:{pull:string})=>g.pull),Array.from({length:50},(_,i)=>String(i+1)));
+  assert.equal(capped.nextPage.offset,50);
+  const request={includeWakeGaps:true,wakeGapPage:capped.nextPage};
+  const tail=(await f.tool("shepherd_status",request,"work")).wakeHealth.gaps;
+  assert.deepEqual(tail.groups.map((g:{pull:string})=>g.pull),["51","52","53"]);
+  assert.equal(tail.truncated,false);
+  assert.equal(tail.nextPage,null);
+  await f.deny("peer","shepherd_status",request);
+  await f.deny("work","shepherd_status",{wakeGapPage:capped.nextPage});
+  await f.database.query("UPDATE mcp_chat_events SET relay_workspace_id='moved' WHERE payload#>>'{data,pullNumber}'='1'");
+  const changed=await f.rpc("tools/call",{name:"shepherd_status",arguments:request},"work");
+  assert.equal(changed.isError,true);
+  assert.deepEqual(changed.structuredContent,{error:"wake_gaps_changed"});
+  const refreshed=(await status()).gaps;
+  assert.notEqual(refreshed.nextPage.generation,capped.nextPage.generation);
+  assert.equal(refreshed.groups[0].pull,"2");
+  await f.database.query("UPDATE mcp_chat_events SET relay_workspace_id='moved'");
+  await f.deny("work","shepherd_status",request);
+  assert.deepEqual((await status()).gaps.groups,[]);
+  assert.equal(f.callbacks.length,before);
+});
+
+test("a watched DM moves from missing reply to uncertainty until a receipt arrives",async t=>{
+  const f=await rotatingWakeFixture(t);
+  const {alias,canonical}=await f.deliver("private request");
+  await f.get(alias,"pool");
+  const gaps=async()=> (await f.tool("shepherd_status",{includeWakeGaps:true},"work")).wakeHealth.gaps.groups;
+  f.advance(120_000);
+  assert.equal((await gaps())[0].reason,"read_without_receipt");
+  await f.database.query("UPDATE shepherd_wake_claims SET replied_at=$2 WHERE event_id=$1",[canonical,f.clock()]);
+  await f.database.query("UPDATE mcp_chat_events SET wake_reply_reserved_at=$2 WHERE id=$1",[canonical,f.clock()]);
+  assert.deepEqual(await gaps(),[]);
+  f.advance(91_000);
+  assert.equal((await gaps())[0].reason,"uncertain");
+  await f.database.query("UPDATE mcp_chat_events SET wake_reply_message_id='123' WHERE id=$1",[canonical]);
+  assert.deepEqual(await gaps(),[]);
+});

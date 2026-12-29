@@ -1168,3 +1168,43 @@ test("rotating shepherd wake can read untrusted or notes-only DMs but cannot rep
   assert.ok(![...f.world.messages.values()].some(row => row.agent_name === f.agent));
   await f.noNewIdentity();
 });
+
+test("pinned PR callbacks request a read and keep GitHub text behind get_event on first send and recovery", async t => {
+  const f = await rotatingWakeFixture(t);
+  const repo = f.binding.repo;
+  const pr = await f.sub("github.pull_request", { repo }, "pr", "work");
+  f.binding.wakeSubscriptionIds!.push(pr.id);
+  const fields = { repo, pullNumber: 10, event: "issue_comment", action: "created",
+    actor: "private-author", title: "private-title", url: "https://example.com/private-url" };
+  const summary = "private-comment";
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, {
+    eventType: "issue_comment.created", fields, summary,
+  })), [202, { queued: 1 }]);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1);
+  const first = f.callbacks[0]!;
+  assert.match(first.eventId, /^evt_w/);
+  const preview = JSON.parse(f.callbackRequests[0]!.body).data;
+  assert.match(preview.summary, /call get_event now with this eventId/i);
+  assert.deepEqual(first.data, { repo, pullNumber: 10, event: "issue_comment", action: "created",
+    agent: f.agent, summary: preview.summary });
+  f.advance(120_000);
+  await f.worker.recoverUnreadWakes();
+  assert.equal(f.callbacks.length, 2);
+  assert.equal(f.callbackRequests[1]!.webhookId, f.callbackRequests[0]!.webhookId);
+  assert.equal(f.callbackRequests[1]!.body, f.callbackRequests[0]!.body);
+  assert.doesNotMatch(f.callbackRequests[0]!.body, /private-/);
+  const read = await f.get(first.eventId, "rotating-provider-session");
+  assert.deepEqual(read.data, { ...fields, agent: f.agent, summary });
+});
+
+test("ordinary PR callbacks retain the publisher preview", async t => {
+  const f = await providerFixture(t);
+  await f.sub("github.pull_request", { repo: "Acme/Repo" }, "normal-pr");
+  const event = eventEnvelope(f.owner.workspaceId);
+  assert.deepEqual(await f.post(event), [202, { queued: 1 }]);
+  await f.worker.deliver();
+  const preview = JSON.parse(f.callbackRequests[0]!.body).data;
+  assert.equal(preview.summary, event.summary);
+  assert.equal(preview.title, event.fields.title);
+});

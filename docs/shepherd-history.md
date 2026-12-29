@@ -84,7 +84,7 @@ omit `sharing_mode` and `sharing_mode_since`, including deployment defaults.
 An unset override exempts nobody. For everyone else, selected-only blocks
 delivery and new-only requires a known policy start with the primary identity
 created at or after that cutoff. A positive `oops_window_seconds` blocks
-every role. The override does not grant consent to capture additional content.
+every role, including those in `SELFHOST_UPLOAD_CONTROL_OVERRIDE_ROLES`, which covers only a person's own Desktop. The override does not grant consent to capture additional content.
 
 Tool metadata capture failure after a completed call is logged without
 changing its result. A failure at that point can lose that activity record.
@@ -184,6 +184,7 @@ Only exact POSTs to these paths reach the existing authenticated handlers.
 - `/internal/v1/auth/introspect`
 - `/internal/v1/auth/shepherd-history-introspect`
 - `/internal/v1/auth/membership`
+- `/internal/v1/events/session-created` (still needs its own intake secret)
 
 Aliases, queries, trailing slashes, readiness checks and other API routes
 are unavailable on 8443. Continue using existing readiness probes. For

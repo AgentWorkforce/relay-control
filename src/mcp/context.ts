@@ -1,3 +1,4 @@
+import { configForOrganization } from "../sessions/gated-organizations.js";
 import type { ShepherdGithub } from "../shepherd/read-app.js";
 import type { CursorCloudDeps } from "./cursor-cloud.js";
 import type { MemoryPolicy } from "@agent-relay/spawn-placement";
@@ -294,6 +295,7 @@ export function historyReader(
   };
   // Proves the flagged mode's hop to the public session-read route is this
   // reader (see readerKindOf). Derived from the secret; never logged.
+  config = configForOrganization(config, workspace.organizationId);
   const marker = mcpReaderMarker(config.sessionReadApi.secret);
   return async (path: string, options: { timeoutMessage?: string } = {}): Promise<unknown> => {
     // MCP admission authenticates the person; content reads additionally need
@@ -366,6 +368,7 @@ export function sessionAccessDeps(
     callerToken,
     readerKind: "mcp" as const,
   };
+  config = configForOrganization(config, workspace.organizationId);
   const marker = mcpReaderMarker(config.sessionReadApi.secret);
   const direct: AccessTransport = request => accessViaSessionRead(config, identity, request, marker);
   // With the default-audience ledger on, every write commits its fence first (audience-fence.ts).
