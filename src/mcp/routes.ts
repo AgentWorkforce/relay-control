@@ -38,7 +38,7 @@ import { AGENT_IDENTITY_TOOLS, MCP_FACADE, STAFF_READ_GRANT_TOOLS, type McpAuthM
 import { hasProviderManagementProfile, PROVIDER_MANAGEMENT_PROFILE } from "./provider-management-profile.js";
 import { readerSessionVisibility } from "./relay-task-visibility.js";
 import { historyReadable, historyReader, sessionAccessDeps, type McpContext, type McpMember, type McpWorkspace } from "./context.js";
-import { sessionAccessConfigured } from "../sessions/access.js";
+import { configForOrganization, sessionAccessForOrganization } from "../sessions/gated-organizations.js";
 import { ClaudeAttestationError, claudeAttestationFor, postgresClaudeHandoffStore, type ClaudeAttestation } from "./claude-attestation.js";
 import { CopilotAttestationError, copilotAttestationFor, postgresAttestationStore, type CopilotAttestation } from "./copilot-attestation.js";
 import { desktopCallContext, DesktopCallContextError } from "./desktop-call.js";
@@ -615,7 +615,7 @@ export function createMcpHandler(input: {
     // Session access management: a person's own exchanged session only (never
     // OAuth, a Desktop provider credential, a staff grant or an agent
     // identity), on a relaygate read path.
-    const sessionAccess = !oauth && personOnly && provider === undefined && sessionAccessConfigured(config) &&
+    const sessionAccess = !oauth && personOnly && provider === undefined && sessionAccessForOrganization(config, workspace.organizationId) &&
       token.startsWith("sh_at_") && principal.scopes.includes("rth:read") && !principal.pendingHandoff
       ? sessionAccessDeps(config, principal, workspace, token, members,
         async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync, store.database) : undefined;
@@ -647,7 +647,7 @@ export function createMcpHandler(input: {
       readHistory: historyReader(config, principal, workspace, token),
       // Per-session access mode: roster session bindings follow the caller's
       // own read access (list_team_activity).
-      ...(config.sessionReadApi?.mintReaderKind
+      ...(configForOrganization(config, workspace.organizationId).sessionReadApi?.mintReaderKind
         ? { sessionBindings: historyReadable(principal, token) ? "probe" as const : "none" as const } : {}),
       agentTokens: config.sessionSearchAgentTokens,
       members,

@@ -1,3 +1,4 @@
+import { expectedHistoryOrigin as historyOriginOf } from "../sessions/gated-organizations.js";
 import { isWorkloadAccessToken, type AccessPrincipal, type WagAuthority } from "../wag/authority.js";
 import type { WagIntrospectionCredentials } from "../wag/introspection-credentials.js";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -488,9 +489,7 @@ async function introspectStaffReadGrant(
   // general-list History-origin fence of the user-token path is not needed.
   const historyAudience = matchingRelayhistoryAudience(config, request.aud);
   const requestedHistoryOrigin = canonicalRelayhistoryOrigin(request.aud);
-  const expectedHistoryOrigin = canonicalRelayhistoryOrigin(
-    grant.relayhistoryOrigin ?? config.relayhistoryPublicUrl,
-  );
+  const expectedHistoryOrigin = historyOriginOf(config, grant.organizationId, grant.relayhistoryOrigin);
   if (historyAudience === undefined || expectedHistoryOrigin === null
     || requestedHistoryOrigin !== expectedHistoryOrigin) {
     return { active: false, reason: "audience" };
@@ -667,9 +666,7 @@ export async function introspect(
   const matchedAudience = aud;
   const historyAudience = matchingRelayhistoryAudience(config, request.aud);
   const requestedHistoryOrigin = canonicalRelayhistoryOrigin(request.aud);
-  const expectedHistoryOrigin = canonicalRelayhistoryOrigin(
-    session.relayhistoryOrigin ?? config.relayhistoryPublicUrl,
-  );
+  const expectedHistoryOrigin = historyOriginOf(config, session.organizationId, session.relayhistoryOrigin);
   if (historyAudience !== undefined) {
     aud = expectedHistoryOrigin !== null && requestedHistoryOrigin === expectedHistoryOrigin
       ? historyAudience

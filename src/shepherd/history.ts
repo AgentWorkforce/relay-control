@@ -1,3 +1,4 @@
+import { expectedHistoryOrigin } from "../sessions/gated-organizations.js";
 import { introspectionPeer } from "../auth/introspection-peer.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
@@ -153,7 +154,7 @@ async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
     )
   ).rows[0];
   if (!current) return;
-  const origin = canonicalRelayhistoryOrigin(current.origin ?? config.relayhistoryPublicUrl);
+  const origin = expectedHistoryOrigin(config, current.org, current.origin);
   if (
     !origin?.startsWith("https://") ||
     origin !== canonicalRelayhistoryOrigin(config.relayhistoryPublicUrl) ||

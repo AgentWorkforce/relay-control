@@ -1,3 +1,4 @@
+import { configForOrganization } from "./gated-organizations.js";
 import type { SelfhostConfig } from "../config.js";
 import { readSessionRefusalCode, requestReadSession, SessionReadError } from "../session-read.js";
 import type { ControlPlaneStore } from "../store.js";
@@ -97,7 +98,8 @@ export class PipelineShareCheck implements SessionShareCheck {
     catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
     if (deadline.aborted) throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
     if (!role || role === "guest") return { eligible: false, reason: "not_owner" };
-    const api = this.config.sessionReadApi!;
+    const config = configForOrganization(this.config, identity.ownerOrganizationId);
+    const api = config.sessionReadApi!;
     // The owner identity is reconstructed solely from the stored row. When
     // mintReaderKind is false, no reader_kind field is sent to the issuer.
     let pair: Awaited<ReturnType<typeof requestReadSession>>;
@@ -105,7 +107,7 @@ export class PipelineShareCheck implements SessionShareCheck {
       pair = await requestReadSession(api, {
         userId: identity.ownerUserId, orgId: identity.ownerOrganizationId,
         workspaceId: identity.ownerWorkspaceId, role, readerKind: "share",
-      }, {}, { includeRole: this.config.sessionReadMintIncludeRole, signal: deadline, shareCheck: true });
+      }, {}, { includeRole: config.sessionReadMintIncludeRole, signal: deadline, shareCheck: true });
     } catch (error) {
       if (error instanceof SessionReadError &&
           (error.code === "relaygate_denied" || error.code === "relaygate_route_not_proxied")) {
@@ -114,7 +116,7 @@ export class PipelineShareCheck implements SessionShareCheck {
       }
       throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
     }
-    const url = new URL(`/v1/sessions/${encodeURIComponent(identity.sessionId)}/share-transcript`, this.config.relayhistoryUrl);
+    const url = new URL(`/v1/sessions/${encodeURIComponent(identity.sessionId)}/share-transcript`, config.relayhistoryUrl);
     url.searchParams.set("workspace", identity.ownerWorkspaceId);
     url.searchParams.set("source", identity.source);
     url.searchParams.set("limit", String(limit));

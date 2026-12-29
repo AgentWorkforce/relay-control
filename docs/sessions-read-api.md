@@ -66,6 +66,10 @@ route answers `503 not_configured`.
 
 ### Read credentials
 
+An installation can send named organizations to a second reader behind relaygate:
+see [gated-organizations.md](gated-organizations.md). For those, `reader_kind` and
+`role` are always sent, whatever the two settings below say.
+
 Control authenticates the user, refuses unexchanged Desktop handoffs, checks
 live workspace membership and `rth:read`, then calls the internal handoff
 `POST /internal/v1/session-read/sessions` (or `/sessions/refresh`) with
