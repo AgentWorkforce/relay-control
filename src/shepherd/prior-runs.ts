@@ -9,6 +9,7 @@ import type { ShepherdBinding } from "./bindings.js";
 import { eligibleIntake, intakeClaim } from "./ci-intake.js";
 import { graphRef, pinnedReader } from "./github.js";
 import { lockLedger } from "./ledger.js";
+import { checkpoint } from "./watch-state.js";
 import { pinnedSubscription } from "./subscription.js";
 
 const id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
@@ -62,6 +63,14 @@ export async function retainPriorFailures(db:Database,b:ShepherdBinding,workspac
   await db.transaction(async tx=>{
     await tx.exec("SET LOCAL lock_timeout='500ms'");
     if (!await pinnedSubscription(tx,b,clock())) return;
+    // The grant lock serializes checkpoint writers. Require a complete
+    // rotation and a valid lower bound, including earlier pages in it.
+    const state=await checkpoint(tx,b);
+    const first=state?.firstVerifiedAt;
+    if (!state?.completed_at || !state.checked_at || state.fault || state.cursor.after ||
+        state.cursor.partial || state.closures?.pending || state.closures?.lagging ||
+        +state.completed_at!==+state.checked_at || +state.checked_at>+at ||
+        typeof first!=="number" || !Number.isSafeInteger(first) || first<0 || first>+state.checked_at) return;
     await lockLedger(tx,b);
     for(const item of candidates) {
       const held=await intakeClaim(tx,b,hashSecret(item.key),item.resource);
@@ -70,9 +79,9 @@ export async function retainPriorFailures(db:Database,b:ShepherdBinding,workspac
       // observation and an earlier triage. No changes to readiness or custody.
       await tx.query(`INSERT INTO shepherd_history(task_id,actor_id,action,recorded_at,receipt_id,details)
         SELECT $1,$2,'prior_ci_failure',$3,$4,$5::jsonb
-        FROM shepherd_observations o JOIN shepherd_watch w USING(workspace_id,user_id,repo_id,workflow)
+        FROM shepherd_observations o
         WHERE o.workspace_id=$6 AND o.user_id=$7 AND o.repo_id=$8 AND o.workflow=$9 AND o.ref_key=$10
-          AND w.fault IS NULL AND w.checked_at=w.completed_at AND o.verified_at=w.checked_at
+          AND o.verified_at BETWEEN $15 AND $16
           AND o.verified_at>=($5::jsonb->>'updatedAt')::timestamptz
           AND o.verified_at BETWEEN $3::timestamptz-interval '15 minutes' AND $3
           AND o.evidence->>'key'=$10 AND o.evidence->>'branch'=$11 AND o.evidence->'errors'='[]'::jsonb
@@ -84,7 +93,8 @@ export async function retainPriorFailures(db:Database,b:ShepherdBinding,workspac
           AND EXISTS (SELECT 1 FROM shepherd_history h WHERE h.task_id=$1 AND h.action='wake_triage'
             AND h.actor_id=$2 AND h.recorded_at<=$14)
         ON CONFLICT DO NOTHING`,[held.triageId,b.agentId,at,item.receipt,JSON.stringify(item.details),
-          b.workspaceId,b.userId,b.repoId,b.workflow,item.key,item.branch,item.details.head,item.current??null,item.started]);
+          b.workspaceId,b.userId,b.repoId,b.workflow,item.key,item.branch,item.details.head,item.current??null,item.started,
+          new Date(first),state.checked_at]);
     }
   },signal);
 }

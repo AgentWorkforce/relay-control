@@ -373,7 +373,10 @@ Look in the existing triage task's history for `prior_ci_failure`. Its
 after a new push. For same-repository PRs that association must identify
 one PR and match the current observed branch and SHA. For review branches
 the push must match the repository and branch of an unlanded observation.
-The observed SHA must differ from the run's, and the same unassigned
+The observation must be at most 15 minutes old and belong to the latest
+complete, fault-free rotation, including its earlier pages. Unrelated
+delivery failures do not suppress this check. The observed SHA must
+differ from the run's, and the same unassigned
 triage task must have existed by the run's start.
 
 The receipt identifies the run and attempt. Check that attempt and any

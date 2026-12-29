@@ -178,8 +178,9 @@ export class ShepherdReconciler {
     const result=await this.sweep(b,checkedAt,undefined,{prior,scan,closures,startedAt:at,cycleStartedAt,stagingCiIntake:this.stagingCiIntake});
     // Reuse the scoped reader only. An unavailable history supplement must
     // never undo the current scan or prevent normal failure intake.
-    if (prior?.completed_at && result.health==="ok" && scan.wrapped && !scan.errors.length &&
-        scoped) {
+    // A stalled wake or unrelated delivery failure is not a GitHub fault.
+    if (scoped && prior?.completed_at && scan.wrapped && !scan.errors.length &&
+        result.health!=="subscription_unavailable" && result.health!=="writer_fenced") {
       try {
         const signal=AbortSignal.any([this.controller.signal,AbortSignal.timeout(4000)]);
         await retainPriorFailures(this.database,b,this.stagingCiIntake,{...scoped,...client},

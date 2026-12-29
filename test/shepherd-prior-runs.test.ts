@@ -36,11 +36,11 @@ for (const app of [false,true]) test("retain an earlier run without changing the
     ...app?[]:[{pull_requests:[]},{head_sha:replacement},{pull_requests:[{...association,base:{repo:{id:1}}}]}]])
     assert.equal(priorFailure({...raw,...change},b,f.clock()),undefined);
   f.advance();
-  const scan=async(head:string)=>{
+  const scan=async(head:string,wrapped=true)=>{
     const item:WatchItem={key:app?"branch:"+branch:"pull:737",...(app?{landed:false}:{number:737}),branch,head,
       base:"c".repeat(40),ci:"passing",failedChecks:[],requested:[],unresolved:0,stale:false,ready:false,errors:[]};
     const prior=await checkpoint(db,b);
-    await db.transaction(tx=>saveBatch(tx,b,f.clock(),{prior,scan:{items:[item],errors:[],wrapped:true,next:{}}}));
+    await db.transaction(tx=>saveBatch(tx,b,f.clock(),{prior,scan:{items:[item],errors:[],wrapped,next:wrapped?{}:{after:"more"}}}));
   };
   let calls=0;
   const github={allowed:true,optionalReads:["actions"] as const,token:async()=>"fixture-only",
@@ -65,7 +65,15 @@ for (const app of [false,true]) test("retain an earlier run without changing the
   await db.exec("UPDATE shepherd_observations SET verified_at=verified_at-interval '16 minutes'");
   await run();
   assert.deepEqual(await history(),[]);
-  await scan(replacement);
+  f.advance();
+  await scan(replacement,!app);
+  if (app) {
+    await run();
+    assert.deepEqual(await history(),[]);
+    f.advance(600000);
+    const prior=await checkpoint(db,b);
+    await db.transaction(tx=>saveBatch(tx,b,f.clock(),{prior,scan:{items:[],errors:[],wrapped:true,next:{}}}));
+  }
   const assertPassive=async()=>{
     await Promise.all([run(),run()]);
     assert.deepEqual(await history(),[{receipt_id:"prior-run:123:1",details:{runId:123,attempt:1,head:failed,updatedAt:raw.updated_at}}]);
@@ -96,12 +104,15 @@ for (const app of [false,true]) test("retain an earlier run without changing the
     const worker=new ShepherdReconciler(db,[b],()=>({
       ...github,fetchImpl,token:async()=>{mints++;return "fixture-only";},
     }),undefined,b.workspaceId);
-    assert.equal((await worker.runOnce(f.clock()))[0]?.health,"ok");
+    // A stalled callback is reported independently from a healthy GitHub scan.
+    await db.exec("UPDATE mcp_chat_events SET wake_stalled_at=now(),wake_read_at=NULL WHERE wake_read_at IS NOT NULL");
+    assert.equal((await worker.runOnce(f.clock()))[0]?.health,"wake_stalled");
     assert.equal(mints,1);
     assert.equal((await history()).length,1);
     await assertPassive();
 
     // Current-head intake must survive a failed supplemental read.
+    await db.exec("UPDATE mcp_chat_events SET wake_stalled_at=NULL");
     unavailable=true;
     commit.statusCheckRollup.state="FAILURE";
     commit.statusCheckRollup.contexts=page([{context:"lint",state:"FAILURE"}]);
