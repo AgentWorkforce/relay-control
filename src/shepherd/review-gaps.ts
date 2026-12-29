@@ -13,6 +13,10 @@ const latestReviews = `gaps AS (
           ELSE e.payload#>>'{detail,comment,id}' END AS "objectId",e.created_at AS "receivedAt",pos.seq,d.send_started_at,
         c.expires_at<=$6 AND c.session_hash IS NULL AND e.wake_read_at IS NULL AS missed,
         e.wake_stalled_at IS NOT NULL AS stalled,
+        -- relayEvent serializes provider time (or arrival) as UTC ISO milliseconds.
+        -- Use journal sequence only to break ties between versions.
+        coalesce(e.payload->>'timestamp',to_char(e.created_at AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) COLLATE "C" AS occurred,
         encode(sha256(convert_to(e.id,'UTF8')),'hex') AS receipt
       FROM jsonb_to_recordset($1::jsonb) pin(id text,realm text,audiences text[])
       JOIN mcp_chat_event_deliveries d ON d.subscription_id=pin.id
@@ -31,7 +35,7 @@ const latestReviews = `gaps AS (
     -- read state or receipts. A later read supersedes an earlier miss. Filtering first would resurrect earlier edits on restart.
     , latest AS (
       SELECT DISTINCT ON (pull,kind,"objectId") * FROM gaps
-      ORDER BY pull,kind,"objectId",seq DESC,missed ASC,send_started_at DESC NULLS LAST
+      ORDER BY pull,kind,"objectId",occurred DESC,seq DESC,missed ASC,send_started_at DESC NULLS LAST
     )`;
 
 // A PR snapshot can miss discussion posted after closure. Report only numeric

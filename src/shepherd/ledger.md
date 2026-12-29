@@ -399,8 +399,9 @@ subscriptions are unavailable, verify enrollment before drawing conclusions.
 
 Each page contains up to 40 PR numbers, discussion types, numeric object IDs
 and receipt times. The four-day window uses callback send time. Only the
-latest version of each discussion object qualifies, after its delivery
-expired unread. Inspection can proceed while the stall detector catches up.
+latest version of each discussion object qualifies. Versions use the stored
+provider time (arrival when unavailable), then journal order for ties.
+The latest delivery must have expired unread. Inspection can proceed while the stall detector catches up.
 The alert still requires a recorded stall. A later read of a
 summary leaves the original callback unread. Pages include these references
 so an operator can check GitHub without waiting for subsequent summaries.

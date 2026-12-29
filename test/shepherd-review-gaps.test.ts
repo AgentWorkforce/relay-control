@@ -11,12 +11,12 @@ async function setup(t:test.TestContext) {
   const sub=await f.sub("github.pull_request",{repo:b.repo},"pr","work");
   b.wakeSubscriptionIds!.push(sub.id);
   let seq=0;
-  async function post(kind="issue_comment",id:number|string=123) {
+  async function post(kind="issue_comment",id:number|string=123,occurredAt:string|null=null) {
     const review=kind==="pull_request_review";
     const info={id,body:"untrusted-private-body"};
     const sourceId="review-"+ ++seq;
     assert.deepEqual(await f.post(eventEnvelope(b.workspaceId,{
-      sourceId,deliveryId:sourceId,summary:"untrusted-private-summary",
+      sourceId,occurredAt,deliveryId:sourceId,summary:"untrusted-private-summary",
       fields:{repo:b.repo,pullNumber:690,event:kind,action:review?"submitted":"created",actor:"reviewer"},
       detail:{deliveryId:sourceId,...(review?{review:info}:{comment:info})},
     })),[202,{queued:1}]);
@@ -261,4 +261,24 @@ test("inspection sees expired claims before the stall sweep without triggering a
   assert.deepEqual(await gaps(),[]);
   await f.worker.recoverUnreadWakes();
   assert.deepEqual(await read(),page);
+});
+
+test("a late read of an older edit does not hide the newest missed discussion",async t=>{
+  const {f,post,read,expire,gaps}=await setup(t);
+  f.advance();
+  const older=f.clock().toISOString();
+  f.advance();
+  const newer=f.clock().toISOString();
+  await post("issue_comment",123,newer);
+  await f.worker.deliver();
+  f.advance();
+  await post("issue_comment",123,older);
+  await f.worker.deliver();
+  await f.get(f.callbacks.at(-1)!.eventId,"pool");
+  await expire();
+  const page=await read();
+  assert.deepEqual(page.items.map(i=>i.objectId),["123"]);
+  assert.equal(Date.parse(page.items[0]!.receivedAt),Date.parse(newer));
+  await f.reconciler.runOnce(f.clock());
+  assert.deepEqual((await gaps()).map(g=>g.items.map(i=>i.objectId)),[["123"]]);
 });
