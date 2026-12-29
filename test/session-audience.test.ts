@@ -976,7 +976,17 @@ test("all_teams keeps owners private at acceptance, decision and write, preservi
   const { defaultAudienceFor } = await import("../src/sessions/audience.js");
   assert.deepEqual(await defaultAudienceFor(w.db, w.ws, user), { audience: "private" });
   const wasOwner = event();
+  // PGlite can end the owner interval in the same millisecond as the
+  // event. Its exclusive end must be strictly after this acceptance.
+  await new Promise(resolve => setTimeout(resolve, 6));
   await role("member");
+  const ownerAtAcceptance = await w.db.query(
+    `SELECT 1 FROM session_audience_role_history
+      WHERE organization_id=$1 AND user_id=$2 AND role='owner'
+        AND effective_from <= $3 AND ended_at > $3`,
+    [w.org, user, wasOwner.accepted_at],
+  );
+  assert.equal(ownerAtAcceptance.rows.length, 1);
   assert.equal((await w.deliver(wasOwner)).body.decision, "private");
   const promoted = event();
   const armed = event();
