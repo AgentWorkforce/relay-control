@@ -38,10 +38,10 @@ test("TLS is off by default and refuses partial, unreadable, malformed or mismat
   }
 });
 
-test("TLS forwards only exact introspection and membership POSTs, with original auth and body", async t => {
+test("TLS forwards only exact introspection, membership and session-created POSTs, with original auth and body", async t => {
   const pair = fixture(t);
   const paths = ["/internal/v1/auth/introspect", "/internal/v1/auth/shepherd-history-introspect",
-    "/internal/v1/auth/membership"];
+    "/internal/v1/auth/membership", "/internal/v1/events/session-created"];
   const seen: unknown[] = [];
   const listener = createIntrospectionTlsServer((req, res) => {
     let data = "";
