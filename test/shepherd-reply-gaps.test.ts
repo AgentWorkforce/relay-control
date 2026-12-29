@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { ShepherdReconciler } from "../src/shepherd/reconcile.js";
 import { pilot } from "./shepherd-wake-evidence.fixture.js";
@@ -36,8 +37,19 @@ test("a general DM with a missed reminder becomes a single observation across co
   assert.equal(alert.replyMode,"never");
   assert.equal(alert.replyRoute,undefined);
   assert.deepEqual(alert.detail.missingReplies,items);
-  for(const secret of [dm.alias,dm.canonical,dm.event.data.text,dm.event.data.from,dm.event.data.messageId])
-    assert.ok(!JSON.stringify(alert.detail).includes(secret));
+  // A short fixture message ID (e.g. 1006) can occur inside a valid receipt.
+  // Check every allowed field against its source, including the entire receipt.
+  const {rows}=await f.database.query<{due_at:Date}>(
+    "SELECT due_at FROM shepherd_reply_watch WHERE event_id=$1",[dm.canonical]);
+  assert.equal(rows.length,1);
+  assert.deepEqual(alert.detail,{
+    repoId:f.b.repoId,
+    guidance:"No automatic reply receipt by expiry. Check manual handling or intentional silence privately. Observation only. Never replay or reply.",
+    missingReplies:[{
+      dueAt:rows[0]!.due_at.toISOString(),
+      receipt:createHash("sha256").update(dm.canonical).digest("hex"),
+    }],
+  });
   await f.deny("pool","send_relay_message",{...dm.event.replyRoute,text:"late"});
   f.advance(3_700_000);
   await f.sweep();
