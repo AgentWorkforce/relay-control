@@ -1,4 +1,4 @@
-import { audienceEngineConfig } from "./gated-organizations.js";
+import { audienceEngineConfig, teamlessAudience } from "./gated-organizations.js";
 import type { SelfhostConfig } from "../config.js";
 import type { Database } from "../database.js";
 import { AudienceEngine } from "./audience-engine.js";
@@ -10,11 +10,13 @@ import { publishWorkspaceDirectory, workspaceDirectory } from "./group-share.js"
  * off (docs/proposals/session-created-v1-control.md). Off by default.
  */
 export function sessionAudienceEngine(
-  config: SelfhostConfig,
+  installation: SelfhostConfig,
   db: Database,
   options: { writers?: ServiceWriters; log?: (event: string, fields: Record<string, unknown>) => void } = {},
 ): AudienceEngine | null {
-  config = audienceEngineConfig(config);
+  // Read from the installation's configuration: the engine's own one no longer has the list.
+  const teamless = (organizationId: string) => teamlessAudience(installation, organizationId);
+  const config = audienceEngineConfig(installation);
   const audience = config.sessionAudience;
   if (!audience) return null;
   const writers = options.writers ?? relaygateServiceWriters(config.sessionReadApi.url, {
@@ -24,6 +26,7 @@ export function sessionAudienceEngine(
   return new AudienceEngine({
     db,
     writers,
+    teamless,
     directory: async (workspaceId) => {
       const snapshot = await workspaceDirectory(db, workspaceId).snapshot().catch(() => null);
       if (!snapshot) return null;

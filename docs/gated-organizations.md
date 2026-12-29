@@ -24,8 +24,14 @@ when that variable is unset).
   and the live `role`, whatever the installation's settings are.
 - `GET /api/v1/capabilities` answers `session_access: true` for its people.
   `/readyz` has no organization and keeps the installation's value.
-- New workspaces start with team sync on. `SELFHOST_TEAM_SYNC_BACKFILL` considers
-  only listed organizations.
+- New workspaces start with team sync on and `defaultAudience: "private"`.
+  `SELFHOST_TEAM_SYNC_BACKFILL` considers only listed organizations and writes the
+  same. An owner or admin can choose another default.
+- Under `single_team`, a new session from someone in no team is private (reason
+  `no_team`), not shared with the workspace. This holds for workspaces already on
+  `single_team`, and for a default decided earlier but not yet sent. Someone in
+  exactly one team still shares with that team, and an explicit `workspace` or
+  `all_teams` works as before. It never narrows a session already shared.
 - Its History origin is the gate's, even if a workspace has a stored
   `relayhistory_origin`. Introspection refuses its tokens for the direct origin.
 - Direct-to-S3 uploads answer 404 `history_upload_direct_off`. An object sent

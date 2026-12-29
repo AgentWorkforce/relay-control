@@ -404,7 +404,8 @@ reads the current policy and writes over A's result if they differ.
      lock and is outside this ordering guarantee.
      `single_team` gives the team when the uploader was in
      exactly one, private when in several (teams are never unioned), and
-     `workspace` when in none, recorded with reason `no_team`. A guest never
+     `workspace` when in none, recorded with reason `no_team` (private, with the
+     same reason, in a [gated organization](../gated-organizations.md)). A guest never
      gets `workspace`, and missing history means private.
    - Store `decision` and `decision_inputs`. A private decision ends here
      with state `private` and no remote write, because `sessionDefaults` are

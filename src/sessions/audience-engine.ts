@@ -1,3 +1,4 @@
+import type { TeamlessAudience } from "./audience-decision.js";
 import { memberGroups } from "./member-groups.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { teamGroupsFor } from "../teams/directory-sync.js";
@@ -32,6 +33,8 @@ export type AudienceEngineDeps = {
   directory: (workspaceId: string) => Promise<DirectoryView | null>;
   /** How long a sent default with no trace stays open before the intent is left `unresolved`. */
   unresolvedAfterMs?: number;
+  /** What `single_team` gives this organization's member who is in no team. Absent: the workspace. */
+  teamless?: (organizationId: string) => TeamlessAudience;
   log?: (event: string, fields: Record<string, unknown>) => void;
 };
 
@@ -109,6 +112,9 @@ export class AudienceEngine {
       await supersede(tx, obligationId, why);
     });
     if (typeof userId !== "string") return void await endPrivate("no_creator");
+    // Decided before the organization was gated, or by an older release: the same rule holds for a write not yet sent.
+    if (intent.decision === "workspace" && intent.decisionInputs?.reason === "no_team" &&
+        this.#deps.teamless?.(key.orgId) === "private") return void await endPrivate("no_team");
     const frozen = intent.decisionInputs?.groupIds;
     const targets: string[] = [];
     if (frozen !== undefined) {

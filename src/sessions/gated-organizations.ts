@@ -1,6 +1,9 @@
 import type { SelfhostConfig } from "../config.js";
 import { canonicalRelayhistoryOrigin } from "../relayhistory-origin.js";
+import type { DefaultAudience } from "../teams/directory-sync.js";
+import type { NewWorkspaceOptions } from "../workspace-create.js";
 import { sessionAccessConfigured } from "./access.js";
+import type { TeamlessAudience } from "./audience-decision.js";
 
 /**
  * Organizations whose sessions are served through relaygate while every other
@@ -68,4 +71,29 @@ export function expectedHistoryOrigin(config: SelfhostConfig, organizationId: st
   const resolved = configForOrganization(config, organizationId);
   return canonicalRelayhistoryOrigin(resolved === config
     ? stored ?? config.relayhistoryPublicUrl : resolved.relayhistoryPublicUrl);
+}
+
+/**
+ * What a listed organization's sessions start as when nobody chose: private. Any other organization, and an
+ * installation that is behind relaygate as a whole, keeps the product default (`single_team`, and the whole
+ * workspace for someone in no team).
+ */
+const GATED_DEFAULT_AUDIENCE: DefaultAudience = "private";
+
+/** What `single_team` gives this organization's member who is in no team. */
+export function teamlessAudience(config: Pick<SelfhostConfig, "sessionGate">, organizationId: string): TeamlessAudience {
+  return organizationGated(config, organizationId) ? "private" : "workspace";
+}
+
+/** How a new workspace starts, by organization. */
+export function newWorkspaceOptions(config: SelfhostConfig): NewWorkspaceOptions {
+  return {
+    teamSync: (organizationId) => sessionAccessForOrganization(config, organizationId),
+    defaultAudience: (organizationId) => organizationGated(config, organizationId) ? GATED_DEFAULT_AUDIENCE : undefined,
+  };
+}
+
+/** Which workspaces the team-sync backfill writes, and with what default. With a gate list, only listed organizations'. */
+export function teamSyncBackfillScope(config: SelfhostConfig): { organizationIds?: string[]; defaultAudience?: DefaultAudience } {
+  return config.sessionGate ? { organizationIds: config.sessionGate.organizationIds, defaultAudience: GATED_DEFAULT_AUDIENCE } : {};
 }

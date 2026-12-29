@@ -59,6 +59,10 @@ plus one **internal members** group of every non-guest member.
 
 ## Team sync is on for new workspaces
 
+An organization listed in `SELFHOST_SESSION_GATE_ORGANIZATIONS` differs: its new
+and backfilled workspaces default to `private`, and `single_team` gives an
+uploader in no team private. See [gated-organizations.md](gated-organizations.md).
+
 Things should just work without making a team: a new workspace's sessions
 are shared with its internal members, or with the uploader's one team,
 without anyone turning anything on.
@@ -244,7 +248,7 @@ exists:
   - several: private (teams are never unioned);
   - none: the whole workspace, the same as `workspace`, so sessions are
     shared without anyone making a team. The decision records reason
-    `no_team`.
+    `no_team`. In a gated organization: private, with the same reason.
 - `private`, or `workspace` (internal members).
 - A guest's sessions stay private under every setting.
 - Team sync off, or no setting recorded as of the session's acceptance (a

@@ -1,4 +1,4 @@
-import { audienceEngineServes, configForOrganization, organizationGated, sessionAccessForOrganization } from "./sessions/gated-organizations.js";
+import { audienceEngineServes, configForOrganization, organizationGated, sessionAccessForOrganization, teamlessAudience } from "./sessions/gated-organizations.js";
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
@@ -2462,7 +2462,7 @@ export function createApp(input: {
       if (!audienceEngineServes(config, event.org_id)) return json(response, 200, { outcome: "ignored", reason: "organization_not_gated" }, true);
       let answer;
       try {
-        answer = await acceptSessionCreated(store.database, event);
+        answer = await acceptSessionCreated(store.database, event, teamlessAudience(config, event.org_id));
       } catch {
         return json(response, 503, { error: "intake_unavailable" }, true);
       }

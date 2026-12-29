@@ -1,11 +1,12 @@
 import type { Database } from "../database.js";
-import { setWorkspaceAudienceSettings, syncTeamDirectory } from "./directory-sync.js";
+import { setWorkspaceAudienceSettings, syncTeamDirectory, type DefaultAudience } from "./directory-sync.js";
 
 /**
  * Team-sync backfill (docs/team-scoped-sessions.md, "Backfilling existing
  * workspaces"): turn team sync on for every workspace that never chose a
  * setting, exactly as an owner's `PATCH .../session-audience {"teamSync": true}`
  * would, but only where a deployment opts in (SELFHOST_TEAM_SYNC_BACKFILL).
+ * Gated organizations get the default audience `private` with it (docs/gated-organizations.md).
  *
  * - Only a workspace with no `workspace_session_audience` row is written. A row,
  *   including an explicit `team_sync = false`, is never changed: the write is
@@ -55,7 +56,7 @@ export type TeamSyncBackfillResult = {
 
 export async function backfillTeamSync(
   database: Database,
-  options: { batchSize?: number; maxBatches?: number; signal?: AbortSignal; organizationIds?: string[] } = {},
+  options: { batchSize?: number; maxBatches?: number; signal?: AbortSignal; organizationIds?: string[]; defaultAudience?: DefaultAudience } = {},
 ): Promise<TeamSyncBackfillResult> {
   const batchSize = options.batchSize ?? TEAM_SYNC_BACKFILL_BATCH;
   const maxBatches = options.maxBatches ?? TEAM_SYNC_BACKFILL_MAX_BATCHES;
@@ -87,7 +88,7 @@ export async function backfillTeamSync(
       );
       const switched: string[] = [];
       for (const { id } of rows) {
-        if (await setWorkspaceAudienceSettings(tx, id, { teamSync: true }, { onlyIfUnset: true })) switched.push(id);
+        if (await setWorkspaceAudienceSettings(tx, id, { teamSync: true, defaultAudience: options.defaultAudience }, { onlyIfUnset: true })) switched.push(id);
       }
       return { seen: rows.map((row) => row.id), switched };
     });
@@ -125,6 +126,8 @@ export function teamSyncBackfill(deps: {
   sessionAccess: boolean;
   /** Only these organizations have per-session access (docs/gated-organizations.md). Absent: all of them. */
   organizationIds?: string[];
+  /** The default audience written with the switch. Absent: `single_team`. */
+  defaultAudience?: DefaultAudience;
   log: TeamSyncBackfillLog;
   intervalMs?: number;
   batchSize?: number;
@@ -145,6 +148,7 @@ export function teamSyncBackfill(deps: {
           ...(deps.batchSize === undefined ? {} : { batchSize: deps.batchSize }),
           ...(deps.maxBatches === undefined ? {} : { maxBatches: deps.maxBatches }),
           ...(deps.organizationIds === undefined ? {} : { organizationIds: deps.organizationIds }),
+          ...(deps.defaultAudience === undefined ? {} : { defaultAudience: deps.defaultAudience }),
           signal: stopping.signal,
         });
         // The first pass always reports, later ones only when they did something.
