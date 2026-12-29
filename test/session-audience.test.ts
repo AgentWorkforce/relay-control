@@ -114,7 +114,7 @@ async function world(t: test.TestContext) {
       if (!(await engine.runDue())) return;
     }
   };
-  return { db, org, ws, people, design, finance, designGid, memberGid, gate, engine, event, keyOf, intent, obligations, deliver, manual, patch, recoverAll, teams };
+  return { db, org, ws, gidOf, people, design, finance, designGid, memberGid, gate, engine, event, keyOf, intent, obligations, deliver, manual, patch, recoverAll, teams };
 }
 
 const policyOf = (gate: FakeGate, id: string) => gate.sessions.get(id)!.policy;
@@ -922,4 +922,36 @@ test("all_teams requires opt-in, never falls back to workspace and writes both r
     if (decision === "teams") assert.equal(new Set(policyOf(w.gate, e.canonical_session_id).acl.map(g => g.gid)).size, 2);
   }
   assert.equal(w.gate.writes.length, 1);
+});
+
+test("all_teams freezes manual memberships, including without team sync", async t => {
+  const w = await world(t);
+  const prior = process.env.CONTROL_ALL_TEAMS;
+  t.after(() => { if (prior === undefined) delete process.env.CONTROL_ALL_TEAMS; else process.env.CONTROL_ALL_TEAMS = prior; });
+  process.env.CONTROL_ALL_TEAMS = "true";
+  const { WorkspaceGroupDirectory } = await import("../src/group-directory/store.js");
+  const directory = new WorkspaceGroupDirectory(w.db, w.ws);
+  const user = w.people.dana!;
+  const group = await directory.createNamedGroup("Projects", [user]);
+  w.gidOf.set(group.id, 1000021);
+  await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "all_teams" });
+  const pause = () => new Promise(resolve => setTimeout(resolve, 6));
+  await pause();
+  const first = w.event();
+  await pause();
+  const later = await directory.createNamedGroup("Later", [user]);
+  w.gidOf.set(later.id, 1000022);
+  w.gate.create(first.canonical_session_id, w.ws);
+  await w.deliver(first);
+  assert.deepEqual(new Set(policyOf(w.gate, first.canonical_session_id).acl.map(g => g.gid)), new Set([w.designGid, 1000021]));
+  await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: false });
+  await syncTeamDirectory(w.db, w.ws);
+  await pause();
+  const second = w.event();
+  await pause();
+  await directory.removeGroupMember(group.id, user);
+  await directory.addMembers(group.id, [user]);
+  w.gate.create(second.canonical_session_id, w.ws);
+  await w.deliver(second);
+  assert.deepEqual(policyOf(w.gate, second.canonical_session_id).acl, [{ gid: 1000022, perm: "r" }]);
 });

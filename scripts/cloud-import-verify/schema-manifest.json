@@ -174,7 +174,7 @@
     {"name":"0178_human_inbox_dedupe_replays_created.sql","sha256":"3e67d371f04f0e5090d70d5c88ff819a491f3a032ebf1e5c6c7242b1d3c09edf"},
     {"name":"0179_approval_preference_shadow.sql","sha256":"c4c49b90802c031c4d2bc95e163a9e19a491ae839294c6d3027eb98bb37239e1"},
     {"name":"0180_linear_pipeline_plugin.sql","sha256":"2ce8f2e320578e9284de9a34b43e23a57b28b5d8c11cf0ee3efbf861e4dcd7f1"},
-    {"name":"0181_all_teams.sql","sha256":"aa13fad7dd5d88cb21db5e0c79315eeab6fa639c589ad0213af47c00d756cc77"}
+    {"name":"0181_all_teams.sql","sha256":"1fa47d56011cdd699338b96c8093ed566cdd64323429df469aee3c29038a78ef"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -2531,6 +2531,7 @@
     {"kind":"column","name":"public.workspace_api_tokens.use_count","definition":{"collation":null,"default":"0","generated":"","identity":"","not_null":true,"position":23,"type":"integer"}},
     {"kind":"column","name":"public.workspace_api_tokens.user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":16,"type":"uuid"}},
     {"kind":"column","name":"public.workspace_api_tokens.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
+    {"kind":"column","name":"public.workspace_directory_assignments.assigned_at","definition":{"collation":null,"default":"statement_timestamp()","generated":"","identity":"","not_null":true,"position":5,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.workspace_directory_assignments.group_active","definition":{"collation":null,"default":"true","generated":"","identity":"","not_null":true,"position":4,"type":"boolean"}},
     {"kind":"column","name":"public.workspace_directory_assignments.group_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.workspace_directory_assignments.user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
@@ -3724,6 +3725,7 @@
     {"kind":"function","name":"session_audience_team_archived()","definition":"CREATE OR REPLACE FUNCTION public.session_audience_team_archived()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n  IF (OLD.archived_at IS NULL) <> (NEW.archived_at IS NULL) THEN\n    INSERT INTO session_audience_team_archive_history (team_id, archived) VALUES (NEW.id, NEW.archived_at IS NOT NULL);\n  END IF;\n  RETURN NULL;\nEND\n$function$\n"},
     {"kind":"function","name":"session_audience_team_created()","definition":"CREATE OR REPLACE FUNCTION public.session_audience_team_created()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n  INSERT INTO session_audience_team_archive_history (team_id, archived) VALUES (NEW.id, NEW.archived_at IS NOT NULL);\n  RETURN NULL;\nEND\n$function$\n"},
     {"kind":"function","name":"shared_session_read_audit_append_only()","definition":"CREATE OR REPLACE FUNCTION public.shared_session_read_audit_append_only()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n  RAISE EXCEPTION 'shared_session_read_audit is append-only';\nEND;\n$function$\n"},
+    {"kind":"function","name":"stamp_directory_assignment()","definition":"CREATE OR REPLACE FUNCTION public.stamp_directory_assignment()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n  NEW.assigned_at := clock_timestamp();\n  RETURN NEW;\nEND;\n$function$\n"},
     {"kind":"index","name":"public.admin_audit_events.admin_audit_events_pkey","definition":{"definition":"CREATE UNIQUE INDEX admin_audit_events_pkey ON public.admin_audit_events USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.admin_audit_events.admin_audit_events_relay_node_self_minted","definition":{"definition":"CREATE INDEX admin_audit_events_relay_node_self_minted ON public.admin_audit_events USING btree (workspace_id) WHERE (action = 'relay_node.token.self_minted'::text)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.admin_audit_events.admin_audit_workspace_idx","definition":{"definition":"CREATE INDEX admin_audit_workspace_idx ON public.admin_audit_events USING btree (workspace_id, created_at DESC)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
@@ -4593,6 +4595,7 @@
     {"kind":"trigger","name":"public.relay_spawns.relay_task_spawn_change","definition":{"definition":"CREATE TRIGGER relay_task_spawn_change AFTER UPDATE OF state ON public.relay_spawns FOR EACH ROW WHEN ((old.state IS DISTINCT FROM new.state)) EXECUTE FUNCTION relay_task_sync_spawn()","enabled":"O"}},
     {"kind":"trigger","name":"public.shared_session_read_audit.shared_session_read_audit_no_update","definition":{"definition":"CREATE TRIGGER shared_session_read_audit_no_update BEFORE UPDATE ON public.shared_session_read_audit FOR EACH ROW EXECUTE FUNCTION shared_session_read_audit_append_only()","enabled":"O"}},
     {"kind":"trigger","name":"public.workspace_directory_assignments.directory_assignment_changed","definition":{"definition":"CREATE TRIGGER directory_assignment_changed AFTER INSERT OR DELETE OR UPDATE ON public.workspace_directory_assignments FOR EACH ROW EXECUTE FUNCTION advance_workspace_directory()","enabled":"O"}},
+    {"kind":"trigger","name":"public.workspace_directory_assignments.stamp_directory_assignment","definition":{"definition":"CREATE TRIGGER stamp_directory_assignment BEFORE INSERT OR UPDATE ON public.workspace_directory_assignments FOR EACH ROW EXECUTE FUNCTION stamp_directory_assignment()","enabled":"O"}},
     {"kind":"trigger","name":"public.workspace_directory_groups.directory_group_changed","definition":{"definition":"CREATE TRIGGER directory_group_changed AFTER INSERT OR DELETE OR UPDATE ON public.workspace_directory_groups FOR EACH ROW EXECUTE FUNCTION advance_workspace_directory()","enabled":"O"}},
     {"kind":"trigger","name":"public.workspace_directory_members.directory_member_changed","definition":{"definition":"CREATE TRIGGER directory_member_changed AFTER INSERT OR DELETE OR UPDATE ON public.workspace_directory_members FOR EACH ROW EXECUTE FUNCTION advance_workspace_directory()","enabled":"O"}},
     {"kind":"trigger","name":"public.workspace_messaging_policy_sync.messaging_policy_sync_deleted","definition":{"definition":"CREATE TRIGGER messaging_policy_sync_deleted AFTER DELETE ON public.workspace_messaging_policy_sync FOR EACH ROW EXECUTE FUNCTION messaging_policy_sync_deleted()","enabled":"O"}},
@@ -4605,5 +4608,5 @@
   "optional":{
 
   },
-  "sha256":"07debd3ea4fe776b8915c948f20e2195d4a98dd061d64a779d0850118b98a049"
+  "sha256":"3fe39d667ab0e8374b3fe0ed08930a47216151dc90e5bc7b5eb8258549a72ffb"
 }

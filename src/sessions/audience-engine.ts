@@ -1,3 +1,4 @@
+import { memberGroups } from "./member-groups.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { teamGroupsFor } from "../teams/directory-sync.js";
 import {
@@ -108,19 +109,24 @@ export class AudienceEngine {
       await supersede(tx, obligationId, why);
     });
     if (typeof userId !== "string") return void await endPrivate("no_creator");
-    const groupId = await this.#groupFor(intent, key.workspaceId);
-    if (!groupId) return void await endPrivate("no_directory_group");
+    const frozen = intent.decisionInputs?.groupIds;
+    const targets: string[] = [];
+    if (frozen !== undefined) {
+      if (process.env.CONTROL_ALL_TEAMS !== "true" || !Array.isArray(frozen) || !frozen.length || frozen.length > 64 ||
+          typeof intent.decisionInputs?.acceptedAt !== "string") return void await endPrivate("all_teams_unavailable");
+      const eligible = await memberGroups(this.#deps.db, key.workspaceId, userId, true, intent.decisionInputs.acceptedAt);
+      if (!frozen.every(id => eligible.some(g => g.group_id === id))) return void await endPrivate("membership_changed");
+      targets.push(...frozen);
+    } else {
+      const groupId = await this.#groupFor(intent, key.workspaceId);
+      if (!groupId) return void await endPrivate("no_directory_group");
+      targets.push(groupId);
+    }
     const view = await this.#deps.directory(key.workspaceId);
     if (!view) {
       if (!obligation.sentAt) await whileCurrent(this.#deps.db, obligationId, (tx) => deferObligation(tx, obligationId, { error: "directory_unavailable" }));
       return;
     }
-    const ids = intent.decisionInputs?.teamIds;
-    const groups = ids ? await teamGroupsFor(this.#deps.db, key.workspaceId) : null;
-    if (ids && (process.env.CONTROL_ALL_TEAMS !== "true" || !Array.isArray(ids) || !ids.length || ids.length > 64)) {
-      return void await endPrivate("all_teams_unavailable");
-    }
-    const targets = Array.isArray(ids) ? ids.map(id => groups?.get(id)) : [groupId];
     const gids: number[] = [];
     for (const target of targets) {
       const gid = target && view.gidOf.get(target.toLowerCase());

@@ -279,3 +279,24 @@ new from a missing audience or a first upload claim.
 - A guest or non-member: 404 `membership_not_found`. An archived team: 409
   `team_archived`.
 - Audited as `team.access_member.add` and `team.access_member.remove`.
+
+### Opt-in directory group defaults
+
+With CONTROL_ALL_TEAMS=true an owner can select all_teams. This includes active
+manual directory groups even with team sync off, plus eligible synced teams
+when sync is on. The automatic workspace group is excluded. Assignments must
+still exist and predate upload acceptance. Missing proof, guests, zero or
+more than 64 eligible groups stay private. RelayGate must support atomic
+multi-group writes and recheck membership before activation.
+
+Migration 0181 replaces the default audience CHECK and adds assigned_at to
+workspace_directory_assignments. Existing rows start at migration statement
+time. A BEFORE INSERT OR UPDATE trigger stamps each new assignment with the
+database clock. No earlier membership is inferred.
+
+For rollback stop new selections and writers, reset all_teams policies to
+private and drain pending events under compatible readers. Verify no current
+all_teams settings remain before restoring the old three-value constraint.
+Keep historical readers compatible. Retain timestamps until no consumers
+remain. Removing the trigger, function and column loses assignment evidence
+and needs separate authorization. Review existing session grants separately.
