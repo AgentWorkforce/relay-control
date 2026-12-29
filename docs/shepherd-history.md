@@ -184,6 +184,7 @@ Only exact POSTs to these paths reach the existing authenticated handlers.
 - `/internal/v1/auth/introspect`
 - `/internal/v1/auth/shepherd-history-introspect`
 - `/internal/v1/auth/membership`
+- `/internal/v1/events/session-created` (still needs its own intake secret)
 
 Aliases, queries, trailing slashes, readiness checks and other API routes
 are unavailable on 8443. Continue using existing readiness probes. For
