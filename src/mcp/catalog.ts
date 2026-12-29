@@ -100,7 +100,7 @@ export function deviceApprovalEnabled(env: Record<string, string | undefined> = 
 }
 /** Who may read one session, managed in relaygate (session-access.ts). */
 export const SESSION_ACCESS_TOOLS = ["get_session_access", "set_session_access", "reset_session_access",
-  "get_session_access_history", ...(process.env.CONTROL_TEAM_TAGGING === "true" ? ["set_session_team_audience" as const] : [])] as const;
+  "get_session_access_history", ...(process.env.CONTROL_TEAM_TAGGING === "true" ? ["set_session_group_audience" as const] : [])] as const;
 
 export type ToolGroupId =
   | "shared_session_reads" | "session_shares" | "team_activity" | "relayfacts" | "relay_messaging" | "hosted_launch" | "replicas" | "amp" | "factory" | "webhook_inbox" | "capy_binding"

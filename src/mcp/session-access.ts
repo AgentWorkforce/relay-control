@@ -87,14 +87,14 @@ function answer<T>(result: AccessResult<T>, render: (value: T) => Record<string,
 
 export function registerSessionAccessTools(server: McpServer, deps: AccessDeps & { teamAudience?: AudienceDeps }): void {
   const teams = deps.teamAudience;
-  if (teams && process.env.CONTROL_TEAM_TAGGING === "true") server.registerTool("set_session_team_audience", {
-    title: "Replace my session read audience with teams",
-    description: "Replace group and person reads on your own session with active teams you belong to. Use exact team names and the current access version. Existing writes are preserved.",
-    inputSchema: { session_id: sessionId, team_names: z.array(z.string().min(1).max(256)).min(1).max(64), expected_version: z.number().int().nonnegative() },
+  if (teams && process.env.CONTROL_TEAM_TAGGING === "true") server.registerTool("set_session_group_audience", {
+    title: "Replace my session read audience with groups",
+    description: "Replace group and person reads on your own session with active directory groups or synced teams you belong to. Use exact names and the current access version. Existing writes are preserved.",
+    inputSchema: { session_id: sessionId, group_names: z.array(z.string().min(1).max(256)).min(1).max(64), expected_version: z.number().int().nonnegative() },
     annotations: { readOnlyHint: false, destructiveHint: true },
   }, async input => {
-    const result = await setOwnedTeamAudience(teams, input.session_id, input.team_names, input.expected_version);
-    if (result.outcome !== "ok") return { isError: true, content: [{ type: "text" as const, text: "Team audience could not be confirmed. Check ownership, teams and current access." }] };
+    const result = await setOwnedTeamAudience(teams, input.session_id, input.group_names, input.expected_version);
+    if (result.outcome !== "ok") return { isError: true, content: [{ type: "text" as const, text: "Group audience could not be confirmed. Check ownership, groups and current access." }] };
     return answer(result, value => ({ version: value.version }));
   });
   server.registerTool("get_session_access", {

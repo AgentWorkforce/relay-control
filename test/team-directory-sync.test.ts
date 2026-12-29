@@ -248,3 +248,50 @@ test("team sync removes a guest from every group, manual ones too, and advances 
   const snapshot = await w.directory.snapshot();
   assert.equal(snapshot.members.some((m) => m.userId === w.people.dana), false);
 });
+
+test("named audience requires owned membership, excludes workspace group and rejects ambiguity", async t => {
+  const w = await world(t);
+  const { setOwnedTeamAudience } = await import("../src/sessions/audience.js");
+  const prior = process.env.CONTROL_TEAM_TAGGING;
+  t.after(() => { if (prior === undefined) delete process.env.CONTROL_TEAM_TAGGING; else process.env.CONTROL_TEAM_TAGGING = prior; });
+  const userId = w.people.dana!;
+  await w.directory.enable();
+  const manual = await w.directory.createNamedGroup("Projects", [userId]);
+  await w.directory.createNamedGroup("Outside", [w.people.dev!]);
+  let writes = 0;
+  let remove = false;
+  const deps: import("../src/sessions/audience.js").AudienceDeps = {
+    db: w.db, workspaceId: w.ws, userId, members: async () => [],
+    snapshot: async () => {
+      const snapshot = await w.directory.snapshot();
+      if (remove) snapshot.members = [];
+      return snapshot;
+    },
+    publish: async s => ({ outcome: "ok", directoryVersion: s.directoryVersion,
+      groups: s.groups.map((g,i) => ({ ...g, gid: 1000001 + i })) }),
+    send: async r => {
+      if (r.method === "PATCH") writes++;
+      return { kind: "response", status: 200, body: { actor: "owner", runtime: true,
+        access: { sessionId: "test-session", mode: "600", gid: 7, acl: [], users: [], label: null,
+          version: 1, updatedAt: "2026-01-01T00:00:00.000Z" } } };
+    },
+  };
+  const set = (...names: string[]) => setOwnedTeamAudience(deps, "test-session", names, 1);
+  process.env.CONTROL_TEAM_TAGGING = "false";
+  assert.notEqual((await set("Projects")).outcome, "ok");
+  process.env.CONTROL_TEAM_TAGGING = "true";
+  assert.notEqual((await set("Outside")).outcome, "ok");
+  remove = true;
+  assert.notEqual((await set("Projects")).outcome, "ok");
+  remove = false;
+  assert.equal(writes, 0);
+  assert.equal((await set("Projects")).outcome, "ok");
+  await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: true });
+  await syncTeamDirectory(w.db, w.ws);
+  assert.equal((await set("Design", "Projects")).outcome, "ok");
+  await w.directory.renameGroup(manual.id, "Design");
+  assert.notEqual((await set("Design")).outcome, "ok");
+  const { memberGroups } = await import("../src/sessions/member-groups.js");
+  assert.equal((await memberGroups(w.db, w.ws, userId, true)).length, 2);
+  assert.equal(writes, 2);
+});

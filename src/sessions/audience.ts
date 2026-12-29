@@ -1,3 +1,4 @@
+import { memberGroups } from "./member-groups.js";
 import type { Database } from "../database.js";
 import { WorkspaceGroupDirectory } from "../group-directory/store.js";
 import { currentTeamsOf, teamGroupsFor, workspaceAudienceSettings } from "../teams/directory-sync.js";
@@ -91,7 +92,7 @@ export function scopedMode(mode: string): string {
   return /^[0246]{3}$/.test(mode) ? `${mode[0]}00` : "600";
 }
 
-async function published(deps: AudienceDeps): Promise<
+async function published(deps: AudienceDeps, required?: string[]): Promise<
   { outcome: "ok"; gidOf: Map<string, number>; directoryVersion: number; directoryGids: Set<number> } | AudienceFailure
 > {
   let snapshot;
@@ -103,6 +104,12 @@ async function published(deps: AudienceDeps): Promise<
     }
     return { outcome: "directory_unavailable", message: "The workspace directory could not be read. Nothing was changed." };
   }
+  if (required) {
+    const member = snapshot.members.find(m => m.userId === deps.userId);
+    if (snapshot.workspaceId !== deps.workspaceId || !member || required.some(id => !member.groupRefs.includes(id))) {
+      return { outcome: "directory_unavailable", message: "Membership changed. Nothing was changed." };
+    }
+  }
   let result: DirectoryPublish;
   try {
     result = await deps.publish(snapshot);
@@ -112,14 +119,14 @@ async function published(deps: AudienceDeps): Promise<
   if (result.outcome === "stale") {
     return { outcome: "directory_stale", directoryVersion: result.directoryVersion, message: "The workspace directory is stale. Nothing was changed." };
   }
-  if (result.outcome !== "ok") {
+  if (result.outcome !== "ok" || (required && result.directoryVersion !== snapshot.directoryVersion)) {
     return { outcome: "directory_unavailable", message: "The workspace directory could not be published. Nothing was changed." };
   }
   const gidOf = new Map(result.groups.filter((group) => group.state === "active").map((group) => [group.groupId.toLowerCase(), group.gid]));
   return { outcome: "ok", gidOf, directoryVersion: result.directoryVersion, directoryGids: new Set(result.groups.map((group) => group.gid)) };
 }
 
-export async function setSessionAudience(deps: AudienceDeps, sessionId: string, request: AudienceRequest, ownerVersion?: number): Promise<AudienceResult> {
+export async function setSessionAudience(deps: AudienceDeps, sessionId: string, request: AudienceRequest, ownerVersion?: number, groupNames?: string[]): Promise<AudienceResult> {
   // Relaygate's 403 for anyone who may not change this session stops us before the directory.
   const card = await getAccessCard(deps, sessionId);
   if (card.outcome !== "ok") return card;
@@ -129,12 +136,21 @@ export async function setSessionAudience(deps: AudienceDeps, sessionId: string, 
   const current = { value: card.value.access };
 
   const settings = await workspaceAudienceSettings(deps.db, deps.workspaceId);
-  if (request.audience !== "private" && !settings.teamSync) {
+  if (!groupNames && request.audience !== "private" && !settings.teamSync) {
     return { outcome: "team_sync_off", message: "Team and workspace audiences need team sync on for this workspace." };
   }
 
   let wanted: string[] = [];
-  if (request.audience === "teams") {
+  if (groupNames) {
+    if (process.env.CONTROL_TEAM_TAGGING !== "true" || ownerVersion === undefined || !groupNames.length ||
+        groupNames.length > MAX_ACCESS_ENTRIES || request.audience !== "teams" || request.members) return invalid("Invalid group selection");
+    const eligible = await memberGroups(deps.db, deps.workspaceId, deps.userId, settings.teamSync);
+    for (const name of groupNames) {
+      const matches = eligible.filter(g => g.name === name || g.team_name === name);
+      if (matches.length !== 1 || wanted.includes(matches[0]!.group_id)) return invalid("Unknown or ambiguous group");
+      wanted.push(matches[0]!.group_id);
+    }
+  } else if (request.audience === "teams") {
     const groups = await teamGroupsFor(deps.db, deps.workspaceId);
     const unknown = request.teamIds!.filter((id) => !groups.has(id));
     if (unknown.length) return { outcome: "unknown_team", teamIds: unknown, message: "Some teams are not live teams of this workspace." };
@@ -154,7 +170,7 @@ export async function setSessionAudience(deps: AudienceDeps, sessionId: string, 
   // Relaygate binds the session to this workspace at the directory version, so
   // even Private needs a directory. An empty head names nobody and grants nothing.
   if (request.audience === "private") await new WorkspaceGroupDirectory(deps.db, deps.workspaceId).enable();
-  const view = await published(deps);
+  const view = await published(deps, groupNames ? wanted : undefined);
   if (view.outcome !== "ok") return view;
   const gids: number[] = [];
   for (const groupId of wanted) {
@@ -246,9 +262,5 @@ export async function setOwnedTeamAudience(deps: AudienceDeps, sessionId: string
   const refused = () => invalid("Select distinct active teams you belong to and a session you own.");
   if (process.env.CONTROL_TEAM_TAGGING !== "true" || !Number.isSafeInteger(version) || version < 0 ||
       !names.length || names.length > MAX_ACCESS_ENTRIES || new Set(names).size !== names.length) return refused();
-  const { rows } = await deps.db.query<{ id: string; name: string }>(
-    `SELECT t.id, t.name FROM organization_teams t JOIN workspaces w ON w.organization_id = t.organization_id
-      WHERE w.id = $1 AND t.archived_at IS NULL AND t.name = ANY($2::text[])`, [deps.workspaceId, names]);
-  if (rows.length !== names.length || names.some(name => rows.filter(t => t.name === name).length !== 1)) return refused();
-  return setSessionAudience(deps, sessionId, { audience: "teams", teamIds: rows.map(t => t.id) }, version);
+  return setSessionAudience(deps, sessionId, { audience: "teams" }, version, names);
 }
