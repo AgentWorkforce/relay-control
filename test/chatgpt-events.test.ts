@@ -168,7 +168,7 @@ test("a configured observation chat uses only its pinned installation token, inc
       assert.deepEqual(variables, {id:"R_12",n0:4});
       const empty = {nodes:[],totalCount:0,pageInfo:{hasNextPage:false}};
       return Response.json({data:{node:{id:"R_12",nameWithOwner:"example/repo",p0:{
-        number:4,state:"MERGED",headRefOid:finalHead,mergeCommit:{oid:"d".repeat(40)},isDraft:false,
+        number:4,state:"MERGED",headRefOid:finalHead,mergeCommit:{oid:"d".repeat(40),statusCheckRollup:{state:"PENDING"}},isDraft:false,
         reviewDecision:null,labels:empty,reviewThreads:empty,
         commits:{nodes:[{commit:{oid:finalHead,statusCheckRollup:null}}]},
       }}}});
@@ -196,6 +196,7 @@ test("a configured observation chat uses only its pinned installation token, inc
   assert.equal(calls.length,3);
   const observed = await f.tool(request.name,args,"lead");
   assert.equal(observed.evidence[0].head, finalHead);
+  assert.equal(observed.evidence[0].mergeRollup, "PENDING");
   assert.deepEqual(observed.evidence[0].gaps, ["checks"]);
   assert.equal(calls.filter(c=>c==="/graphql").length,1);
 
