@@ -468,6 +468,8 @@ async function completeReviews(pinned: NonNullable<Awaited<ReturnType<typeof pin
   }
 }
 
+// GitHub Actions has app ID 15368 on github.com. Filter at the source so
+// unrelated check providers do not consume the bounded suite page.
 const branchesQuery = `query($id:ID!,$after:String) {
   node(id:$id) { ... on Repository {
     id nameWithOwner
@@ -477,12 +479,18 @@ const branchesQuery = `query($id:ID!,$after:String) {
       nodes {
         name prefix
         compare(headRef:"refs/heads/main"){aheadBy behindBy headTarget{oid} baseTarget{oid}}
-        target { ... on Commit { oid statusCheckRollup {
-          state contexts(first:50) { pageInfo {hasNextPage} nodes {
-            ... on CheckRun { name status conclusion }
-            ... on StatusContext { context state }
-          }}
-        } } }
+        target { ... on Commit { oid
+          checkSuites(first:25,filterBy:{appId:15368}) {
+            totalCount pageInfo {hasNextPage}
+            nodes {status conclusion branch{name} commit{oid}}
+          }
+          statusCheckRollup {
+            state contexts(first:50) { pageInfo {hasNextPage} nodes {
+              ... on CheckRun { name status conclusion }
+              ... on StatusContext { context state }
+            }}
+          }
+        } }
       }
     }
   } }

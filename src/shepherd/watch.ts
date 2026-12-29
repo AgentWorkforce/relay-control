@@ -152,12 +152,39 @@ function pullItem(raw: unknown, errors: string[]): WatchItem {
   };
 }
 
+// GitHub can omit manually dispatched Actions runs from statusCheckRollup.
+// Suite order does not establish which invocation superseded another.
+// This never upgrades a missing rollup to passing or consumes a webhook as CI.
+const branchSuites = z.object({
+  totalCount: z.number().int().min(1).max(25),
+  pageInfo: z.object({ hasNextPage: z.literal(false) }),
+  nodes: z.array(z.object({
+    status: z.string(), conclusion: z.string().nullable(),
+    branch: z.object({ name: ref }).nullable(), commit: oid,
+  })).max(25),
+});
+function branchChecks(target: z.infer<typeof branch>["target"], name: string, errors: string[]) {
+  const result = checks(target, target.oid, errors);
+  if (errors.length || target.statusCheckRollup !== null) return result;
+  const suites = branchSuites.safeParse(target.checkSuites);
+  if (!suites.success || suites.data.nodes.length !== suites.data.totalCount) return result;
+  if (suites.data.nodes.some(s => !s.branch || s.commit.oid !== target.oid)) return result;
+  const candidates = suites.data.nodes.filter(s => s.branch?.name === name);
+  if (!candidates.length) return result;
+  if (candidates.some(s => s.conclusion === null &&
+      ["QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"].includes(s.status)))
+    return { ci: "pending" as const, failedChecks: [] };
+  if (candidates.every(s => s.status === "COMPLETED" && ["FAILURE", "TIMED_OUT"].includes(s.conclusion ?? "")))
+    return { ci: "failing" as const, failedChecks: ["GitHub Actions"] };
+  return result;
+}
+
 function branchItem(raw: unknown, base: string, errors: string[]): WatchItem | null {
   const b = branch.parse(raw);
   // GitHub's query is a substring filter, not a ref namespace fence.
   if (!b.name.startsWith("review/")) return null;
   const head = b.target.oid;
-  const result = checks(b.target, head, errors);
+  const result = branchChecks(b.target, b.name, errors);
   const comparison = compare.safeParse(b.compare);
   // compare is called on the review ref with main as its "head". A positive
   // aheadBy means MAIN advanced. A positive behindBy means unlanded work.
