@@ -68,6 +68,11 @@ test("the runtime rechecks rollout schema and effective privileges on every read
     "ALTER TABLE approval_preference_shadow DROP COLUMN explanation",
     "ALTER TABLE approval_preference_cursors DROP COLUMN updated_at",
     `REVOKE INSERT ON human_inbox_dedupe_replays FROM ${role}`,
+    "DROP TABLE linear_plugin_comment_bindings",
+    "ALTER TABLE linear_plugin_comment_bindings DROP COLUMN custody_token",
+    "ALTER TABLE linear_plugin_installs DROP COLUMN runner_hash",
+    `REVOKE DELETE ON linear_plugin_user_opt_outs FROM ${role}`,
+    `REVOKE UPDATE ON linear_plugin_issue_intake FROM ${role}`,
   ]) {
     assert.equal(await store.ready(), true);
     await db.exec(`BEGIN; RESET ROLE; ${change}; SET ROLE ${role}`);

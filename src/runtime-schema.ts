@@ -1,5 +1,5 @@
 /**
- * The 0.5.92 upgrade adds 0172, 0177, 0178 and 0179 out of sequence.
+ * The runtime needs the schema from migrations 0172, 0177, 0178, 0179 and 0180.
  * A highest migration number cannot prove the batch committed. Inspect
  * public objects and effective runtime privileges rather than reading the
  * migration ledger. The operator still checks exact migration checksums.
@@ -21,7 +21,14 @@ export const runtimeSchemaPresent = `
       ('approval_preference_shadow', 'SELECT INSERT',
        'request_id model_version config_hash workspace_id owner_user_id predicted actual confidence_lb ' ||
        'action_classes pattern_keys explanation request_created_at decided_at evaluated_at'),
-      ('approval_preference_cursors', 'SELECT INSERT UPDATE', 'name workspace_id decided_at request_id updated_at')
+      ('approval_preference_cursors', 'SELECT INSERT UPDATE', 'name workspace_id decided_at request_id updated_at'),
+      ('linear_plugin_installs', 'SELECT INSERT UPDATE',
+       'workspace_id provider_org_id provider_actor_id encrypted_credentials runner_hash webhook_id ' ||
+       'team_ids enabled dry_run suggestions opted_out_teams opted_out_issues'),
+      ('linear_plugin_user_opt_outs', 'SELECT INSERT DELETE', 'workspace_id user_id'),
+      ('linear_plugin_issue_intake', 'SELECT INSERT UPDATE', 'workspace_id issue_id issue_key title observed_at'),
+      ('linear_plugin_comment_bindings', 'SELECT INSERT UPDATE',
+       'workspace_id comment_id issue_id retired custody_token erased')
     ) AS required(table_name, operations, columns)
     LEFT JOIN pg_catalog.pg_class c ON c.oid = to_regclass('public.' || required.table_name)
     WHERE c.oid IS NULL OR c.relkind <> 'r'
