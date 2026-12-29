@@ -278,7 +278,11 @@ test("OAuth history HTTP step-up is explicit, scoped and precedes mixed-batch ex
   assert.equal(capabilities.status, 200);
   assert.equal(capabilities.headers.get("www-authenticate"), null);
   assert.match(await capabilities.text(), /This OAuth connection was not granted relay:history/);
-  for (const name of [...SHARED_SESSION_READ_TOOLS, ...RELAYFACTS_TOOLS]) {
+  const panel = await post(call("open_shared_sessions"));
+  assert.equal(panel.status, 200);
+  assert.equal(panel.headers.get("www-authenticate"), null);
+  assert.equal((await panel.json()).result.structuredContent.workspace_id, f.owner.workspaceId);
+  for (const name of [...SHARED_SESSION_READ_TOOLS.filter(name => name !== "open_shared_sessions"), ...RELAYFACTS_TOOLS]) {
     const result = await post(call(name));
     assert.equal(result.status, 403, name);
     const challenge = result.headers.get("www-authenticate")!;
@@ -288,6 +292,14 @@ test("OAuth history HTTP step-up is explicit, scoped and precedes mixed-batch ex
     assert.doesNotMatch(challenge, /relay:agents/);
     assert.equal((await result.json()).id, 2);
   }
+  const refusedSearch = await post({ ...call("search_shared_sessions", 6), params: {
+    name: "search_shared_sessions", arguments: { query: "q".repeat(700), cursor: "fake-private-cursor" },
+  } });
+  assert.equal(refusedSearch.status, 403);
+  const searchAudit = (await f.database.query(
+    "SELECT query_text,filters,correlation_id FROM shared_session_read_audit WHERE query_text IS NOT NULL")).rows;
+  assert.deepEqual(searchAudit, [{ query_text: "q".repeat(500), filters: { cursor: true },
+    correlation_id: refusedSearch.headers.get("x-correlation-id") }]);
   const mixed = await post([
     { ...call("send_relay_message", 7), params: { name: "send_relay_message", arguments: { to: "fake-peer", text: "not sent" } } },
     call("get_shared_session", 8),
@@ -295,6 +307,18 @@ test("OAuth history HTTP step-up is explicit, scoped and precedes mixed-batch ex
   assert.equal(mixed.status, 403);
   assert.equal((await mixed.json()).id, 8);
   assert.equal(messagingCalls, 0);
+  const refusedAudit = (await f.database.query(
+    "SELECT tool_name,outcome,error_message,oauth_client_id,oauth_grant_id,result_count FROM shared_session_read_audit WHERE tool_name=$1",
+    ["get_shared_session"])).rows;
+  assert.equal(refusedAudit.length, 2); // standalone read and mixed-batch read, once each
+  for (const row of refusedAudit) assert.deepEqual(row, {
+    tool_name: "get_shared_session", outcome: "error", error_message: "Shared session reads need separate relay:history consent.",
+    oauth_client_id: f.clientId, oauth_grant_id: f.owner.grantId, result_count: 0,
+  });
+  const panelAudit = (await f.database.query(
+    "SELECT outcome FROM shared_session_read_audit WHERE tool_name='open_shared_sessions'")).rows;
+  assert.deepEqual(panelAudit, [{ outcome: "ok" }]);
+
   assert.deepEqual((await f.database.query("SELECT scopes,agent_remote_id FROM mcp_oauth_grants WHERE id=$1",
     [f.owner.grantId])).rows[0], { scopes: ["relay:mcp", "openid"], agent_remote_id: null });
 

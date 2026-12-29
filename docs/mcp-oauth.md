@@ -200,11 +200,14 @@ workspace's shared session history on your behalf"); approving `relay:mcp`
 never implies it, and an omitted scope never includes it. The root resource
 cannot carry it.
 
-An explicit shared-session or Relayfacts read on the shared-sessions resource
+Opening the session panel needs no history permission and remains available
+with baseline access. An explicit shared-session or Relayfacts read on the shared-sessions resource
 without this scope returns HTTP 403 with a `WWW-Authenticate` challenge naming
 `relay:mcp relay:history` and `error="insufficient_scope"`. A client supporting
 scope step-up can start a fresh authorization request and show the separate
 history permission. No tool in a mixed batch executes before this challenge.
+Refused shared-session calls retain bounded error audit rows, with the admitted
+OAuth client/grant and the public correlation id; no transcript is read.
 Discovery, capability checks and messaging do not request history permission;
 the challenge does not change an existing grant. The root resource does not
 challenge for a scope it cannot issue. Clients that ignore a scope challenge

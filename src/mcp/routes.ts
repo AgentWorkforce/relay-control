@@ -65,7 +65,9 @@ import { sessionShareDashboardUrl, sessionShareLinkOrigins } from "../sessions/s
  */
 
 const MAX_BODY_BYTES = 64 * 1024;
-const HISTORY_SCOPE_TOOLS = new Set<string>([...SHARED_SESSION_READ_TOOLS, ...RELAYFACTS_TOOLS]);
+const HISTORY_SCOPE_TOOLS = new Set<string>([
+  ...SHARED_SESSION_READ_TOOLS.filter(name => name !== "open_shared_sessions"), ...RELAYFACTS_TOOLS,
+]);
 /** Copilot calls carry a signed proof of the exact arguments, so their cap is larger (Cloud's limit). */
 const COPILOT_MAX_BODY_BYTES = 128 * 1024;
 const MCP_SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -512,23 +514,6 @@ export function createMcpHandler(input: {
       return true;
     }
     const { principal, workspace, authMode, token, provider, oauth } = admitted;
-    // Discovery keeps its baseline grant. An explicit read asks an OAuth
-    // client to obtain separate history consent through the standard HTTP
-    // insufficient_scope flow, before any tool in this request can execute.
-    // The root resource cannot issue history, so never challenge it for it.
-    if (oauth && resourceFor(rawPath) === MCP_FACADE.path && !principal.scopes.includes(MCP_HISTORY_SCOPE)) {
-      const messages = Array.isArray(body) ? body : [body];
-      for (const message of messages) {
-        const parsed = JSONRPCRequestSchema.safeParse(message);
-        if (!parsed.success || parsed.data.method !== "tools/call") continue;
-        const name = parsed.data.params?.name;
-        if (typeof name !== "string" || !HISTORY_SCOPE_TOOLS.has(name)) continue;
-        rpcError(response, 403, -32003, "Shared session reads need separate relay:history consent.", parsed.data.id, {
-          "www-authenticate": challenge(rawPath, false, [MCP_RELAY_SCOPE, MCP_HISTORY_SCOPE]),
-        });
-        return true;
-      }
-    }
     // Inspect the original parsed request before attestation strips any fields.
     // Only the opt-in diagnostic queries the client here; ordinary traffic is unchanged.
     if (mcpDiagnosticKeysEnabled()) {
@@ -746,6 +731,28 @@ export function createMcpHandler(input: {
         ? { sessionShares: input.sessionShares, shareScope: () => historyReadable(principal, token) } : {}),
       readAudit: { database: store.database, handled: new Set<string>(), ...(input.now ? { now: input.now } : {}) },
     };
+    // Discovery keeps its baseline grant. An explicit read asks an OAuth
+    // client to obtain separate history consent through the standard HTTP
+    // insufficient_scope flow, before any tool in this request can execute.
+    // The root resource cannot issue history, so never challenge it for it.
+    if (oauth && resourceFor(rawPath) === MCP_FACADE.path && !principal.scopes.includes(MCP_HISTORY_SCOPE)) {
+      const startedAt = Date.now();
+      const messages = Array.isArray(body) ? body : [body];
+      for (const message of messages) {
+        const parsed = JSONRPCRequestSchema.safeParse(message);
+        if (!parsed.success || parsed.data.method !== "tools/call") continue;
+        const name = parsed.data.params?.name;
+        if (typeof name !== "string" || !HISTORY_SCOPE_TOOLS.has(name)) continue;
+        const errorMessage = "Shared session reads need separate relay:history consent.";
+        await auditUnhandledReadCalls(context, body, startedAt, {
+          errorMessage, correlationId: responseCorrelationId(response),
+        });
+        rpcError(response, 403, -32003, errorMessage, parsed.data.id, {
+          "www-authenticate": challenge(rawPath, false, [MCP_RELAY_SCOPE, MCP_HISTORY_SCOPE]),
+        });
+        return true;
+      }
+    }
     if (oauth && input.cursorCloud) context.cursorCloud = input.cursorCloud;
     if (input.agentRules && !staffGrant) context.agentRules = input.agentRules;
     if (oauth && eventsPath) {
