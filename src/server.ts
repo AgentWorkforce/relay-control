@@ -51,7 +51,7 @@ import { createCapyRuntime } from "./capy/runtime.js";
 import { buildProviderProbes } from "./providers/probes.js";
 import { McpOAuthTeardown,mcpOAuthTeardownFetch } from "./mcp/oauth/teardown.js";
 import { LaunchRetirement } from "./mcp/launch-retirement.js";
-import { HistoryPump } from "./shepherd/history.js";
+import { HistoryPump, shepherdHistoryRouting } from "./shepherd/history.js";
 import { ShepherdReconciler } from "./shepherd/reconcile.js";
 import { mcpOAuthActive } from "./mcp/oauth/config.js";
 import { mcpOAuthActiveNotice } from "./mcp/oauth/routes.js";
@@ -231,7 +231,7 @@ const historyPump = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
   ? new HistoryPump(database, config) : null;
 const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
   pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
-  shepherds: config.mcpOAuth?.shepherds, historyOrigin: config.relayhistoryPublicUrl,
+  shepherds: config.mcpOAuth?.shepherds, historyOrigin: shepherdHistoryRouting(config),
   database, keyring: config.encryptionKeyring,
   client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }),
   ...(config.relaygatePublicUrl ? { gate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }) } : {}),

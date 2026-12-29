@@ -197,12 +197,18 @@ test("pinned history captures explicit notes and opted-in trusted DMs before cal
   assert.doesNotMatch(stored.join(" "), /activity mode excluded|unverified excluded|manual send excluded/);
 });
 
-test("history requires gate and one body-bound ingest check, rechecks authorization and waits for admission",async t=>{
+for (const gated of [false, true]) test(`history requires gate and one body-bound ingest check, rechecks authorization and waits for admission (gated=${gated})`,async t=>{
   const {HistoryPump,HISTORY_CHECK}=await import("../src/shepherd/history.js");
   const {createHash}=await import("node:crypto");
   const f=await fixture(t);
-  const aud=f.config.relayhistoryPublicUrl;
-  f.config.relayhistoryAudiences=[aud];
+  const direct = f.config.relayhistoryPublicUrl;
+  const gateOrigin = "https://gate.example.test";
+  const aud = gated ? gateOrigin : direct;
+  f.config.sessionGate = {
+    organizationIds: gated ? [f.owner.organizationId] : [randomUUID()],
+    url: "http://unused-gate.test", publicUrl: gateOrigin,
+  };
+  f.config.relayhistoryAudiences = [direct, gateOrigin];
   f.config.introspectSecret=randomUUID();
   const secrets={gate:randomUUID(),ingest:randomUUID()};
   f.config.shepherdHistorySecrets=secrets;
@@ -273,13 +279,22 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
   const refused = await f.rpc("tools/call", {name:"save_shepherd_history",arguments:{
     kind:"decision",key:"restricted-selected",summary:"Use exact receipts",source:"test"}}, "lead");
   assert.equal(refused.isError,true);
+  // A routing change must never relabel a queued note, even when both
+  // destinations are allowed by the installation.
+  await save("changed-route");
+  const previousGate = f.config.sessionGate;
+  f.config.sessionGate = {...previousGate, organizationIds: gated ? [] : [f.owner.organizationId]};
+  await pump.runOnce();
+  assert.equal(attempts.length,2);
+  assert.equal((await stored()).filter(r=>r.status==="refused").length,3);
+  f.config.sessionGate = previousGate;
   await save("changed-site");
   f.config.relayhistoryPublicUrl="https://new.example.test";
   f.config.relayhistoryAudiences=[f.config.relayhistoryPublicUrl];
   await pump.runOnce();
   assert.equal(attempts.length,2);
-  f.config.relayhistoryPublicUrl=aud;
-  f.config.relayhistoryAudiences=[aud];
+  f.config.relayhistoryPublicUrl=direct;
+  f.config.relayhistoryAudiences=[direct, gateOrigin];
   await save("decision-456");
   await pump.runOnce();
   assert.equal((await stored()).filter(r=>r.status==="pending" && !r.token_hash).length,1);
@@ -287,7 +302,7 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
   await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now()");
   await pump.runOnce();
   assert.equal(attempts.length,3);
-  assert.equal((await stored()).filter(r=>r.status==="refused").length,4);
+  assert.equal((await stored()).filter(r=>r.status==="refused").length,5);
   await pump.stop();
 });
 
