@@ -363,6 +363,12 @@ test("get_event only returns the matching successful callback timing on request"
     (event_id, subscription_id, status, attempts, next_attempt_at, callback_started_at, callback_accepted_at)
     VALUES ($1, $2, 'delivered', 1, now(), now(), now())`, [eventId, second.id]);
   assert.equal((await timed()).timing, null, "two accepted callbacks are ambiguous");
+  // Rebinding one subscription leaves both completed deliveries on the event.
+  const moved = await f.database.query(`UPDATE mcp_chat_event_subscriptions s
+    SET participant_id = i.participant_id FROM mcp_chat_identities i
+    WHERE s.id = $1 AND i.grant_id = s.grant_id AND i.participant_id <> s.participant_id RETURNING s.id`, [second.id]);
+  assert.equal(moved.rows.length, 1);
+  assert.equal((await timed()).timing, null, "moving a callback cannot disambiguate a past delivery");
 });
 
 test("get_event never estimates callback timing for an in-flight or legacy delivery", async t => {

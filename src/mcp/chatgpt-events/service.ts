@@ -758,13 +758,15 @@ export class ChatEvents {
   }
 
   private async deliveryTiming(tx: SqlExecutor, grant: string, event: EventRow) {
-    // Shared inboxes can have several callbacks. Never guess which accepted
-    // delivery woke the caller or expose another inbox's timing.
-    const { rows } = await tx.query<CallbackTimes>(`SELECT d.callback_started_at, d.callback_accepted_at
-      FROM mcp_chat_event_deliveries d JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id
-      WHERE d.event_id = $1 AND d.status = 'delivered' AND s.grant_id = $2 AND s.participant_id = $3
-      LIMIT 2`, [event.id, grant, event.participant_id]);
-    return rows.length === 1 ? callbackTiming(rows[0]) : null;
+    // Count completed deliveries before checking the current inbox. A
+    // subscription can move, but its earlier delivery still counts.
+    const { rows } = await tx.query<CallbackTimes & { participant_id: string }>(
+      `SELECT d.callback_started_at, d.callback_accepted_at, s.participant_id
+       FROM mcp_chat_event_deliveries d JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id
+       WHERE d.event_id = $1 AND d.status = 'delivered' AND s.grant_id = $2
+       LIMIT 2`, [event.id, grant]);
+    const [delivery] = rows;
+    return rows.length === 1 && delivery?.participant_id === event.participant_id ? callbackTiming(delivery) : null;
   }
 
   async getEvent(oauth: McpOAuthConnection, session: string | null, relay: string, eventId: string,
