@@ -1868,6 +1868,7 @@ Control gives them no read token, and they see only sessions shared by link. Mig
 |---|---|
 | `SELFHOST_TENANCY` | `single` (the default) or `multi`. Validated at startup and logged once |
 | `SELFHOST_PERSONAL_ORG_ON_SIGNIN` | Multi mode only. A first sign-in with no invite, membership or domain creates a personal organization. Default `true` |
+| `SELFHOST_ORGANIZATION_SETUP_STEP` | Multi mode only. Asks first instead: the person names the new organization, or is told to ask for an invite. Default `false`. See [Setting up a new organization](#setting-up-a-new-organization) |
 | `SELFHOST_SELF_SERVE_ORGANIZATIONS` | Multi mode only. Any person signed in to the dashboard (the browser account session) may `POST /api/v1/organizations` and owns the result. Default `true` |
 
 The two `true` values are the multi-mode defaults; change them by editing
@@ -1890,6 +1891,39 @@ organisations exist"). The
 check runs before any bootstrap work: while mismatched the bootstrap pass
 does nothing (it does not sync domains or grant owners). Nothing is deleted.
 Either switch to `multi` or consolidate the organizations by hand.
+
+### Setting up a new organization
+
+By default, multi mode silently makes "<name>'s Workspace" for anyone who
+signs in without an invite, a membership or an assigned domain. With
+`SELFHOST_ORGANIZATION_SETUP_STEP=true` nothing is created until they choose,
+on `GET /login/organization`:
+
+- **Joining a team?** Ask an owner or admin to invite the address shown, then
+  sign in again.
+- **Set up a new organization.** They type its name and own it, with a
+  `Default` workspace, and continue to where the sign-in was going (the
+  dashboard, CLI, Desktop or an app).
+
+The proof of who they are waits in an encrypted, HttpOnly cookie scoped to
+that page, for 15 minutes. It is not a session, it works once, and a password
+changed meanwhile ends it. Invites, memberships and domains are checked again
+when the form is sent, so an invite that arrived in between wins. Creations
+are audited as `organization.signup_create` and share the limits of personal
+organizations.
+
+`POST /api/v1/auth/password/login` answers `409 organization_required` with
+`url: "/login/organization"` and the cookie; open that page (add your own
+`?next=`). It is not counted as a failed attempt. Registration links,
+temporary passwords and setup keys only go to people who already belonged
+somewhere; if that ended meanwhile they answer `403 no_organization` and
+stay unspent. So does a password set from an invite or reset link, which
+works only in its own organization.
+
+The step only replaces the silent creation:
+`SELFHOST_PERSONAL_ORG_ON_SIGNIN=false` and the kill switch below still make
+the installation invite-only. Self-serve creation by people already signed in
+has its own switch.
 
 ### Installation settings (kill switches)
 

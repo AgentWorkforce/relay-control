@@ -361,7 +361,8 @@ async function microsoftSignIn(ctx: Awaited<ReturnType<typeof setup>>, person: P
   assert(attempt, "attempt cookie");
   const approved = ctx.msIdp!.approve(start.headers.get("location")!, person);
   const callback = await call(ctx.origin, `/login/microsoft/callback?code=${approved.code}&state=${approved.state}`, {
-    cookie: `agent_relay_microsoft=${encodeURIComponent(attempt)}`,
+    cookie: Object.entries(start.cookies).filter(([name, value]) => name.startsWith("agent_relay_microsoft") && value)
+      .map(([name, value]) => `${name}=${encodeURIComponent(value)}`).join("; "),
   });
   const session = callback.cookies.agent_relay_session;
   return { start, callback, cookie: session ? `agent_relay_session=${encodeURIComponent(session)}` : null };
@@ -375,7 +376,8 @@ async function oidcSignIn(ctx: Awaited<ReturnType<typeof setup>>, person: Partia
   assert(attempt, "attempt cookie");
   const approved = ctx.idp.approve(start.headers.get("location")!, person);
   const callback = await call(ctx.origin, `/login/oidc/callback?code=${approved.code}&state=${approved.state}`, {
-    cookie: `agent_relay_oidc=${encodeURIComponent(attempt)}`,
+    cookie: Object.entries(start.cookies).filter(([name, value]) => name.startsWith("agent_relay_oidc") && value)
+      .map(([name, value]) => `${name}=${encodeURIComponent(value)}`).join("; "),
   });
   const session = callback.cookies.agent_relay_session;
   return { callback, cookie: session ? `agent_relay_session=${encodeURIComponent(session)}` : null };
@@ -2599,4 +2601,216 @@ test("multi: the self-serve and personal-organization paths pass the new-workspa
     const created = await store.createOrganizationForUser({ userId: personal.rows[0]!.user_id, email, name: `Made ${want}` });
     assert.equal(await teamSync(created.workspace.id), want);
   }
+});
+
+// ---- SELFHOST_ORGANIZATION_SETUP_STEP: ask before creating an organization ----------
+
+const STEP = { SELFHOST_ORGANIZATION_SETUP_STEP: "true" };
+const TICKET = "agent_relay_organization_setup";
+const ticketCookie = (res: Res) => Object.entries(res.cookies)
+  .filter(([name, value]) => name.startsWith(TICKET) && value).map(([name, value]) => `${name}=${encodeURIComponent(value)}`).join("; ");
+const ticketField = (page: { text: string }) => /name="ticket" value="([^"]+)"/.exec(page.text)?.[1] ?? "";
+/** Opens the page and sends its form, as a browser does. */
+const createNamed = async (origin: string, cookie: string, name: string, extra: { originHeader?: string } = {}) =>
+  call(origin, "/login/organization", { method: "POST", cookie, form: { name, ticket: ticketField(await call(origin, "/login/organization", { cookie })) }, ...extra });
+const organizationNames = async (ctx: Awaited<ReturnType<typeof setup>>) =>
+  (await ctx.database.query<{ name: string }>("SELECT name FROM organizations ORDER BY created_at")).rows.map((row) => row.name);
+const sessionOf = (res: Res) => `agent_relay_session=${encodeURIComponent(res.cookies.agent_relay_session!)}`;
+
+for (const provider of ["oidc", "microsoft"] as const) {
+  test(`organization step (${provider}): a stranger is asked, names an organization and continues to next`, async (t) => {
+    const ctx = await setup(t, { multi: true, env: STEP, ...(provider === "microsoft" ? { microsoft: {} } : {}) });
+    const creates = ctx.relaycast.state.creates;
+    // Longer than one browser cookie, like an MCP authorize URL.
+    const target = `/api/v1/mcp/oauth/authorize?state=${"s".repeat(4_000)}`;
+    const query = `?next=${encodeURIComponent(target)}`;
+    const { callback } = provider === "oidc"
+      ? await oidcSignIn(ctx, { email: "ada@elsewhere.test", name: "Ada" }, query)
+      : await microsoftSignIn(ctx, { ...msAccount("ada@elsewhere.test"), name: "Ada" }, query);
+    assert.equal(callback.status, 303);
+    assert.equal(callback.headers.get("location"), "/login/organization");
+    assert.equal(callback.cookies.agent_relay_session, undefined);
+    const raw = callback.headers.getSetCookie().find((line) => line.startsWith(`${TICKET}=`))!;
+    assert.match(raw, /Path=\/login\/organization; Max-Age=900; Secure; HttpOnly; SameSite=Lax/);
+    assert(!raw.includes("ada"), "sealed");
+    // Nothing was created by asking.
+    assert.deepEqual(await organizationNames(ctx), ["Acme"]);
+    assert.equal((await ctx.database.query("SELECT 1 FROM users WHERE email = 'ada@elsewhere.test'")).rows.length, 0);
+    assert.equal(ctx.relaycast.state.creates, creates);
+
+    const cookie = ticketCookie(callback);
+    const asked = await call(ctx.origin, "/login/organization", { cookie });
+    assert.equal(asked.status, 200);
+    assert.match(asked.text, /Signed in as <strong>ada@elsewhere\.test<\/strong>/);
+    assert.match(asked.text, /Ask an owner or admin to invite/);
+    assert.match(asked.text, /name="name"[^>]* value=""/, "never prefilled");
+    assert(!asked.text.includes("Ada's"));
+
+    // The ticket is not a session.
+    assert.equal((await whoami(ctx.origin, `agent_relay_session=${encodeURIComponent(callback.cookies[TICKET]!)}`)).status, 401);
+    // Refusals keep it usable.
+    assert.equal((await createNamed(ctx.origin, cookie, "Evil", { originHeader: "https://evil.example" })).status, 403);
+    assert.match((await createNamed(ctx.origin, cookie, "  ")).text, /Enter a name/);
+    assert.equal((await createNamed(ctx.origin, cookie, "x".repeat(121))).status, 400);
+    const escaped = await createNamed(ctx.origin, cookie, `"><script>${"x".repeat(121)}`);
+    assert(!escaped.text.includes(`"><script>x`));
+    assert.deepEqual(await organizationNames(ctx), ["Acme"]);
+
+    const done = await createNamed(ctx.origin, cookie, "  Example Company ");
+    assert.equal(done.status, 303, done.text);
+    assert.equal(done.headers.get("location"), target);
+    assert.equal(done.cookies[TICKET], "", "cleared");
+    const me = await call(ctx.origin, "/cloud/api/auth/session", { cookie: sessionOf(done) });
+    assert.equal(me.body.currentOrganization.name, "Example Company");
+    assert.equal(me.body.currentOrganization.role, "owner");
+    assert.equal(me.body.currentWorkspace.name, "Default");
+    const audit = await ctx.database.query<{ target: string }>("SELECT target FROM admin_audit_events WHERE action = 'organization.signup_create'");
+    assert.deepEqual(audit.rows.map((row) => row.target), [`Example Company via=${provider}`]);
+
+    // A copied ticket gives no second session and no second organization.
+    const replay = await createNamed(ctx.origin, cookie, "Second");
+    assert.equal(replay.status, 303);
+    assert.equal(replay.cookies.agent_relay_session, undefined);
+    assert.deepEqual(await organizationNames(ctx), ["Acme", "Example Company"]);
+    // The next sign-in goes straight in.
+    const again = provider === "oidc"
+      ? await oidcSignIn(ctx, { email: "ada@elsewhere.test" })
+      : await microsoftSignIn(ctx, msAccount("ada@elsewhere.test"));
+    assert(again.cookie, again.callback.text);
+  });
+}
+
+test("organization step: an invite that arrives before the form is sent wins; no organization is made", async (t) => {
+  const ctx = await setup(t, { multi: true, env: STEP });
+  const owner = (await oidcSignIn(ctx, { email: "admin@acme.test" })).cookie!;
+  const { callback } = await oidcSignIn(ctx, { email: "bo@elsewhere.test" });
+  const id = (await whoami(ctx.origin, owner)).body.currentOrganization.id;
+  const invited = await call(ctx.origin, `/cloud/api/v1/organizations/${id}/invitations`, { method: "POST", cookie: owner, json: { email: "bo@elsewhere.test", role: "member" } });
+  assert.equal(invited.status, 201, invited.text);
+  const done = await createNamed(ctx.origin, ticketCookie(callback), "Bo Inc");
+  assert.equal(done.status, 303, done.text);
+  const me = await whoami(ctx.origin, sessionOf(done));
+  assert.equal(me.body.currentOrganization.id, id);
+  assert.equal(me.body.currentOrganization.role, "member");
+  assert.deepEqual(await organizationNames(ctx), ["Acme"]);
+});
+
+test("organization step: a form rendered for one account never creates for another that signed in since", async (t) => {
+  const ctx = await setup(t, { multi: true, env: STEP });
+  const first = ticketCookie((await oidcSignIn(ctx, { email: "ann@elsewhere.test" })).callback);
+  const page = await call(ctx.origin, "/login/organization", { cookie: first });
+  const second = ticketCookie((await oidcSignIn(ctx, { email: "ben@elsewhere.test" })).callback);
+  const sent = await call(ctx.origin, "/login/organization", { method: "POST", cookie: second, form: { name: "Ann Studio", ticket: ticketField(page) } });
+  assert.equal(sent.status, 409);
+  assert.match(sent.text, /Check that ben@elsewhere\.test should own/);
+  assert.equal(sent.cookies.agent_relay_session, undefined);
+  assert.deepEqual(await organizationNames(ctx), ["Acme"]);
+});
+
+test("organization step: a password confined to one organization, set since, also ends an identity ticket", async (t) => {
+  const ctx = await setup(t, { multi: true, env: STEP });
+  const cookie = ticketCookie((await oidcSignIn(ctx, { email: "cal@elsewhere.test" })).callback);
+  const owner = (await oidcSignIn(ctx, { email: "admin@acme.test" })).cookie!;
+  const id = (await whoami(ctx.origin, owner)).body.currentOrganization.id;
+  const user = randomUUID();
+  const other = randomUUID();
+  await ctx.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [other]);
+  await ctx.database.query("INSERT INTO users (id, email, name) VALUES ($1, 'cal@elsewhere.test', 'Cal')", [user]);
+  await ctx.database.query(
+    "INSERT INTO password_credentials (user_id, password_hash, params, address_proven, confined_organization_id) VALUES ($1, $2, 'm=19456,t=2,p=1', false, $3)",
+    [user, `$argon2id$v=19$m=19456,t=2,p=1$${"a".repeat(22)}$${"b".repeat(43)}`, other],
+  );
+  await call(ctx.origin, `/cloud/api/v1/organizations/${id}/invitations`, { method: "POST", cookie: owner, json: { email: "cal@elsewhere.test", role: "member" } });
+  const sent = await createNamed(ctx.origin, cookie, "Cal Co");
+  assert.equal(sent.cookies.agent_relay_session, undefined);
+  assert.equal((await ctx.database.query("SELECT 1 FROM organization_memberships WHERE user_id = $1", [user])).rows.length, 0);
+  assert.equal((await ctx.database.query("SELECT 1 FROM password_credentials WHERE user_id = $1", [user])).rows.length, 1);
+});
+
+test("organization step: sent twice at once makes one organization and one session", async (t) => {
+  const ctx = await setup(t, { multi: true, env: STEP });
+  const cookie = ticketCookie((await oidcSignIn(ctx, { email: "cy@elsewhere.test" })).callback);
+  const sent = await Promise.all([createNamed(ctx.origin, cookie, "Twice"), createNamed(ctx.origin, cookie, "Twice")]);
+  assert.deepEqual(sent.map((res) => res.status), [303, 303]);
+  assert.equal(sent.filter((res) => res.cookies.agent_relay_session).length, 1);
+  assert.deepEqual(await organizationNames(ctx), ["Acme", "Twice"]);
+  // The loser's Relaycast workspace, if it made one, was released.
+  assert.equal(ctx.relaycast.state.creates - ctx.relaycast.state.deletes.length, 2);
+});
+
+test("organization step: a failed create keeps the ticket; tampered, expired, foreign and post-password-change tickets are refused", async (t) => {
+  const ctx = await setup(t, { multi: true, env: STEP });
+  const cookie = ticketCookie((await oidcSignIn(ctx, { email: "di@elsewhere.test" })).callback);
+  ctx.relaycast.state.fail = 5;
+  const failed = await createNamed(ctx.origin, cookie, "Kept & named");
+  assert.equal(failed.status, 503);
+  assert.match(failed.text, /value="Kept &amp; named"/);
+  ctx.relaycast.state.fail = 0;
+
+  const seal = (body: Record<string, unknown>) => `${TICKET}=${encodeURIComponent(encryptSecret(JSON.stringify({
+    p: "organization-setup", id: randomUUID(), email: "di@elsewhere.test", next: "/", iat: Date.now(), exp: Date.now() + 60_000,
+    proof: { kind: "identity", method: "oidc", name: null, emailVerified: true, signupSource: null }, ...body,
+  }), KEYRING.active))}`;
+  for (const bad of ["", `${cookie.slice(0, -4)}AAAA`, `${TICKET}=junk`, seal({ exp: Date.now() - 1 }), seal({ p: "oidc-attempt" })]) {
+    for (const res of [await call(ctx.origin, "/login/organization", { cookie: bad }), await createNamed(ctx.origin, bad, "Nope")]) {
+      assert.equal(res.status, 400);
+      assert.match(res.text, /Sign-in expired/);
+      assert.equal(res.cookies.agent_relay_session, undefined);
+    }
+  }
+  const restart = await call(ctx.origin, "/login/organization?restart=1", { cookie });
+  assert.equal(restart.headers.get("location"), "/login?next=%2F");
+  assert.equal(restart.cookies[TICKET], "");
+
+  const done = await createNamed(ctx.origin, cookie, "Kept");
+  assert(done.cookies.agent_relay_session, done.text);
+  // A password set after the ticket was issued ends it.
+  const user = (await ctx.database.query<{ id: string }>("SELECT id FROM users WHERE email = 'di@elsewhere.test'")).rows[0]!.id;
+  await ctx.database.query("INSERT INTO password_credentials (user_id, password_hash, params) VALUES ($1, $2, 'm=19456,t=2,p=1')", [user, `$argon2id$v=19$m=19456,t=2,p=1$${"a".repeat(22)}$${"b".repeat(43)}`]);
+  const stale = await createNamed(ctx.origin, seal({ iat: Date.now() - 60_000 }), "Stale");
+  assert.equal(stale.status, 303);
+  assert.equal(stale.cookies.agent_relay_session, undefined);
+  assert.deepEqual(await organizationNames(ctx), ["Acme", "Kept"]);
+});
+
+test("organization step: the kill switch and SELFHOST_PERSONAL_ORG_ON_SIGNIN=false stay invite-only; limits apply", async (t) => {
+  const ctx = await setup(t, { multi: true, env: STEP });
+  const cookie = ticketCookie((await oidcSignIn(ctx, { email: "ed@elsewhere.test" })).callback);
+  await settings(ctx.origin, { personalOrgSignupEnabled: false });
+  assert.equal((await oidcSignIn(ctx, { email: "ed@elsewhere.test" })).callback.status, 403);
+  // Turned off while the page was open.
+  const refused = await createNamed(ctx.origin, cookie, "Late");
+  assert.equal(refused.status, 403);
+  assert.match(refused.text, /member of any organization/);
+  assert.deepEqual(await organizationNames(ctx), ["Acme"]);
+  await settings(ctx.origin, { personalOrgSignupEnabled: null });
+  // Three new organizations an hour per address.
+  ctx.relaycast.state.fail = 100;
+  const limited = ticketCookie((await oidcSignIn(ctx, { email: "ed@elsewhere.test" })).callback);
+  const statuses = [];
+  for (let i = 0; i < 4; i += 1) statuses.push((await createNamed(ctx.origin, limited, "Many")).status);
+  assert.deepEqual(statuses, [503, 503, 503, 429]);
+
+  const invites = await setup(t, { multi: true, env: { ...STEP, SELFHOST_PERSONAL_ORG_ON_SIGNIN: "false" } });
+  assert.equal((await oidcSignIn(invites, { email: "ed@elsewhere.test" })).callback.status, 403);
+  // Single mode ignores the step.
+  const single = await setup(t, { env: STEP });
+  const stranger = (await oidcSignIn(single, { email: "ed@elsewhere.test" })).callback;
+  assert.equal(stranger.status, 403);
+  assert.match(stranger.text, /have access to Acme/);
+});
+
+test("organization step: an emailed sign-in link whose invite was canceled meanwhile asks too", async (t) => {
+  const ctx = await setup(t, { multi: true, mailer: true, env: STEP });
+  const owner = (await oidcSignIn(ctx, { email: "admin@acme.test" })).cookie!;
+  const id = (await whoami(ctx.origin, owner)).body.currentOrganization.id;
+  await call(ctx.origin, `/cloud/api/v1/organizations/${id}/invitations`, { method: "POST", cookie: owner, json: { email: "fay@elsewhere.test", role: "member" } });
+  await call(ctx.origin, "/login/email", { method: "POST", form: { email: "fay@elsewhere.test", next: "/flows" } });
+  const token = new URL(/Sign in: (\S+)/.exec(ctx.mailer.sent.at(-1)!.text)![1]!).searchParams.get("token")!;
+  await ctx.database.query("UPDATE organization_invitations SET revoked_at = now()");
+  const asked = await call(ctx.origin, "/login/email/verify", { method: "POST", form: { token } });
+  assert.equal(asked.headers.get("location"), "/login/organization", asked.text);
+  const done = await createNamed(ctx.origin, ticketCookie(asked), "Fay Co");
+  assert.equal(done.headers.get("location"), "/flows");
+  assert.equal((await whoami(ctx.origin, sessionOf(done))).body.currentOrganization.name, "Fay Co");
 });

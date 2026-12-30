@@ -14,6 +14,7 @@ import {
   type TenancyConfig,
 } from "../tenancy.js";
 import type { RelaycastProvisioner } from "./bootstrap.js";
+import type { OrganizationSetupTicket } from "./organization-setup.js";
 import type { SignupSource } from "./signup-source.js";
 
 /** `guest` is the limited role: a member of the organization with the least authority. */
@@ -27,6 +28,24 @@ export class IdentityError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
     super(message);
   }
+}
+
+/**
+ * The person is proven but belongs nowhere here, and the installation asks
+ * before creating an organization. Nothing was written: the same sign-in
+ * with `organizationName` creates it.
+ */
+export class OrganizationRequired extends IdentityError {
+  constructor(readonly email: string) {
+    super(409, "organization_required", `${email} isn't in an organization here yet. Continue at /login/organization to set up a new one, or ask an owner or admin to invite you.`);
+  }
+}
+
+/** The one-time ticket behind /login/organization was already used, or the password changed since. */
+export class OrganizationSetupSpent extends Error {}
+
+export function noOrganization(email: string): IdentityError {
+  return new IdentityError(403, "no_organization", `${email} isn't a member of any organization here. Ask an owner or admin to invite you.`);
 }
 
 export type Invitation = {
@@ -898,7 +917,9 @@ export class IdentityStore {
    *   3. otherwise the organization the operator assigned the (verified)
    *      email's domain to, as member;
    *   4. otherwise a personal organization "<name>'s Workspace" with a
-   *      "Default" workspace, when enabled (else 403 no_organization).
+   *      "Default" workspace, when enabled (else 403 no_organization). With
+   *      tenancy.organizationSetupStep the person names it first: without
+   *      `organizationName` this throws OrganizationRequired.
    * The workspace is users.last_workspace_id when it is in that organization,
    * else its oldest.
    *
@@ -911,6 +932,10 @@ export class IdentityStore {
     email: string;
     /** Multi mode: runs before a personal organization is provisioned (rate limit). */
     beforePersonalOrganization?: () => void;
+    /** Multi mode: the name the person chose for a new organization, used only if nothing else matches. */
+    organizationName?: string;
+    /** Multi mode: checked first in each transaction, before a membership is written. Throws to refuse. */
+    beforeSelect?: (tx: SqlExecutor) => Promise<void>;
   }): Promise<SignInResult> {
     const email = normalizeEmailAddress(input.email);
     if (!email) throw new IdentityError(400, "email_invalid", "That email address is not valid.");
@@ -935,16 +960,20 @@ export class IdentityStore {
     }
 
     const provisioner = this.options.provisioner;
+    const chosenName = input.organizationName === undefined ? null : cleanName(input.organizationName);
+    if (chosenName === "") throw new IdentityError(400, "invalid_request", "Enter a name for the organization.");
     const selected = await this.database.transaction(async (tx) => {
+      await input.beforeSelect?.(tx);
       const resolved = await this.selectOrganization(tx, email, input);
       if (resolved.kind === "organization") return this.finishSignIn(tx, resolved.context, resolved.organizationId, input.method, input.onSignedIn);
       // Refusals roll back, so a refused address leaves no user row.
       if (!await this.personalOrgOnSignInEnabled(tx)) {
-        throw new IdentityError(403, "no_organization", `${email} isn't a member of any organization here. Ask an owner or admin to invite you.`);
+        throw noOrganization(email);
       }
       if (!provisioner) {
         throw new IdentityError(503, "not_ready", "This installation can't create personal organizations yet (RELAYCAST_INTERNAL_SECRET is not set). Ask your administrator to invite you.");
       }
+      if (this.tenancy.organizationSetupStep && chosenName === null) throw new OrganizationRequired(email);
       return null;
     });
     if (selected) return selected;
@@ -956,7 +985,7 @@ export class IdentityStore {
     input.beforePersonalOrganization?.();
     const existingName = await this.database.query<{ name: string }>("SELECT name FROM users WHERE email = $1", [email]);
     const displayName = cleanName(input.name ?? existingName.rows[0]?.name ?? "") || email.slice(0, email.indexOf("@"));
-    const organizationName = `${displayName}'s Workspace`.slice(0, 120);
+    const organizationName = chosenName ?? `${displayName}'s Workspace`.slice(0, 120);
     const relaycast = await provisioner.create(organizationName).catch((error: unknown) => {
       throw new IdentityError(503, "not_ready", `Agent Relay couldn't create your workspace yet. Try again in a minute. (${error instanceof Error ? error.message : String(error)})`);
     });
@@ -970,6 +999,7 @@ export class IdentityStore {
       signedIn = await this.database.transaction(async (tx) => {
         inserted = false;
         bodyCompleted = false;
+        await input.beforeSelect?.(tx);
         const resolved = await this.selectOrganization(tx, email, input);
         if (resolved.kind === "organization") {
           const result = await this.finishSignIn(tx, resolved.context, resolved.organizationId, input.method, input.onSignedIn);
@@ -977,7 +1007,7 @@ export class IdentityStore {
           return result;
         }
         if (!await this.personalOrgOnSignInEnabled(tx)) {
-          throw new IdentityError(403, "no_organization", `${email} isn't a member of any organization here. Ask an owner or admin to invite you.`);
+          throw noOrganization(email);
         }
         const context = resolved.context;
         const user = { id: context.userId! };
@@ -1002,7 +1032,7 @@ export class IdentityStore {
         await recordAudit(tx, {
           organizationId,
           actor: { kind: "user", userId: user.id },
-          action: "organization.personal_create",
+          action: chosenName === null ? "organization.personal_create" : "organization.signup_create",
           target: `${organizationName} via=${input.method}`,
         });
         const result = await this.finishSignIn(tx, context, organizationId, input.method, input.onSignedIn);
@@ -1366,6 +1396,11 @@ export class IdentityStore {
     return token;
   }
 
+  /** Whether a person with no organization is asked to set one up (SELFHOST_ORGANIZATION_SETUP_STEP). */
+  get asksForOrganization(): boolean {
+    return this.tenancy.organizationSetupStep;
+  }
+
   /**
    * Whether an address may register a password: an existing member, an open
    * invite to it, an auto-join domain, or an admin email. Unlike email links,
@@ -1431,12 +1466,47 @@ export class IdentityStore {
    * hour of sign-ins without a background job.
    */
   async burnCloudBridgeAssertion(jti: string, expiresAt: Date): Promise<boolean> {
-    await this.database.query("DELETE FROM cloud_bridge_assertions WHERE expires_at < $1", [new Date(this.now() - 60 * 60 * 1_000)]);
+    await this.sweepSpentAssertions();
     const result = await this.database.query<{ jti: string }>(
       "INSERT INTO cloud_bridge_assertions (jti, expires_at) VALUES ($1, $2) ON CONFLICT (jti) DO NOTHING RETURNING jti",
       [jti, expiresAt],
     );
     return result.rows.length === 1;
+  }
+
+  /**
+   * Inside the sign-in transaction: spends the one-time ticket behind
+   * /login/organization, so it signs in once however often it is sent, and a
+   * sign-in that rolls back leaves it usable.
+   * The id shares the Cloud bridge's spent-assertion table (0083), under
+   * its own prefix.
+   */
+  async spendOrganizationSetup(tx: SqlExecutor, ticket: OrganizationSetupTicket): Promise<void> {
+    const spent = await tx.query(
+      "INSERT INTO cloud_bridge_assertions (jti, expires_at) VALUES ($1, $2) ON CONFLICT (jti) DO NOTHING RETURNING jti",
+      [`organization-setup:${ticket.id}`, new Date(ticket.exp)],
+    );
+    if (!spent.rows.length) throw new OrganizationSetupSpent();
+  }
+
+  /**
+   * A password set or changed since an identity ticket was issued ends it,
+   * as it ends emailed sign-in links (a password ticket is checked against
+   * the exact stored hash instead). Runs before memberships are written:
+   * joining another organization deletes a confined password (0112).
+   */
+  async assertOrganizationSetupFresh(tx: SqlExecutor, ticket: OrganizationSetupTicket): Promise<void> {
+    await lockIdentity(tx, ticket.email);
+    const changed = await tx.query(
+      "SELECT 1 FROM password_credentials c JOIN users u ON u.id = c.user_id WHERE u.email = $1 AND c.updated_at > $2",
+      [ticket.email, new Date(ticket.iat)],
+    );
+    if (changed.rows.length) throw new OrganizationSetupSpent();
+  }
+
+  /** Forgets spent ids that expired more than an hour ago. */
+  async sweepSpentAssertions(): Promise<void> {
+    await this.database.query("DELETE FROM cloud_bridge_assertions WHERE expires_at < $1", [new Date(this.now() - 60 * 60 * 1_000)]);
   }
 
   /**

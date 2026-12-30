@@ -16,6 +16,12 @@ export type TenancyConfig = {
    */
   personalOrgOnSignIn: boolean;
   /**
+   * Multi mode: instead of creating that organisation silently, ask the
+   * person to name it or to get invited (/login/organization). Only applies
+   * while personalOrgOnSignIn is effective.
+   */
+  organizationSetupStep: boolean;
+  /**
    * Multi mode: any signed-in user may POST /api/v1/organizations (false:
    * bootstrap bearer only). The installation settings column overrides it.
    */
@@ -25,6 +31,7 @@ export type TenancyConfig = {
 export const SINGLE_TENANCY: TenancyConfig = {
   mode: "single",
   personalOrgOnSignIn: false,
+  organizationSetupStep: false,
   selfServeOrganizations: false,
 };
 
@@ -56,6 +63,7 @@ export function loadTenancyConfig(env: Env = process.env): TenancyConfig {
   return {
     mode: "multi",
     personalOrgOnSignIn: optionalFlag(env, "SELFHOST_PERSONAL_ORG_ON_SIGNIN", DEFAULT_PERSONAL_ORG_ON_SIGNIN),
+    organizationSetupStep: optionalFlag(env, "SELFHOST_ORGANIZATION_SETUP_STEP", false),
     selfServeOrganizations: optionalFlag(env, "SELFHOST_SELF_SERVE_ORGANIZATIONS", DEFAULT_SELF_SERVE_ORGANIZATIONS),
   };
 }

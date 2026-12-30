@@ -18,19 +18,20 @@ const BOOTSTRAP_ENV = {
 };
 
 test("SELFHOST_TENANCY: single by default, multi validated", () => {
-  assert.deepEqual(loadTenancyConfig({}), { mode: "single", personalOrgOnSignIn: false, selfServeOrganizations: false });
+  assert.deepEqual(loadTenancyConfig({}), { mode: "single", personalOrgOnSignIn: false, organizationSetupStep: false, selfServeOrganizations: false });
   // Single mode ignores the multi-mode flags, even malformed ones.
   assert.equal(loadTenancyConfig({ SELFHOST_PERSONAL_ORG_ON_SIGNIN: "maybe" }).mode, "single");
   assert.deepEqual(loadTenancyConfig({ SELFHOST_TENANCY: "multi" }), {
     mode: "multi",
     personalOrgOnSignIn: DEFAULT_PERSONAL_ORG_ON_SIGNIN,
+    organizationSetupStep: false,
     selfServeOrganizations: DEFAULT_SELF_SERVE_ORGANIZATIONS,
   });
   assert.deepEqual(loadTenancyConfig({
     SELFHOST_TENANCY: "MULTI",
     SELFHOST_PERSONAL_ORG_ON_SIGNIN: "false",
     SELFHOST_SELF_SERVE_ORGANIZATIONS: "0",
-  }), { mode: "multi", personalOrgOnSignIn: false, selfServeOrganizations: false });
+  }), { mode: "multi", personalOrgOnSignIn: false, organizationSetupStep: false, selfServeOrganizations: false });
   assert.throws(() => loadTenancyConfig({ SELFHOST_TENANCY: "many" }), /SELFHOST_TENANCY must be single or multi/);
   assert.throws(
     () => loadTenancyConfig({ SELFHOST_TENANCY: "multi", SELFHOST_SELF_SERVE_ORGANIZATIONS: "maybe" }),

@@ -15,7 +15,8 @@ import {
   type Mailer,
   type OutgoingEmail,
 } from "../mailer.js";
-import { IdentityError, type IdentityStore, type SignInResult } from "../store.js";
+import { ORGANIZATION_SETUP_PATH, type OrganizationSetupProof } from "../organization-setup.js";
+import { IdentityError, noOrganization, OrganizationRequired, OrganizationSetupSpent, type IdentityStore, type SignInResult } from "../store.js";
 import { HasherBusy, type PasswordHasher, type StoredPassword } from "./hashing.js";
 import { checkPasswordPolicy, hibpCheck, POLICY_MESSAGES, type HibpFetch } from "./policy.js";
 import {
@@ -66,6 +67,13 @@ import {
  */
 
 export const PASSWORD_PATH_PREFIX = "/api/v1/auth/password/";
+
+/** OrganizationRequired after a right password, with the proof /login/organization continues from. */
+export class PasswordOrganizationRequired extends OrganizationRequired {
+  constructor(email: string, readonly proof: OrganizationSetupProof) {
+    super(email);
+  }
+}
 
 export class PasswordHttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -166,6 +174,8 @@ export type PasswordRoutesInput = {
   /** SELFHOST_SETUP_KEY: recorded (hashed) the first time it is needed. */
   setupKey?: string | null;
   sessionCookie: (tokens: SignInResult["tokens"]) => string;
+  /** Set-Cookie strings that let a proven person continue at /login/organization. */
+  organizationSetupCookies: (email: string, proof: OrganizationSetupProof) => string[];
   clearSessionCookie: () => string;
   /** Test seam for the Have I Been Pwned range API. */
   hibpFetch?: HibpFetch;
@@ -188,6 +198,17 @@ export type PasswordRoutes = {
    * the origin emailed links point at.
    */
   formLogin(request: IncomingMessage, input: { email: string; password: string; invite: string | null }, site: string): Promise<SignInResult | ChangeRequired | null>;
+  /**
+   * Finishes a password sign-in that found no organization: creates the one
+   * the person named (or joins the one they were invited to meanwhile).
+   * `credential` is the proof's digest; `redeem` runs in the transaction.
+   * Throws OrganizationSetupSpent when the password changed since.
+   */
+  signInWithOrganization(
+    request: IncomingMessage,
+    form: { email: string; credential: string; organizationName: string },
+    redeem: (tx: Parameters<PasswordStore["redeemSetup"]>[0]) => Promise<void>,
+  ): Promise<SignInResult>;
   /**
    * Replaces a temporary password: the same lockout and audit as a login.
    * Null means refused. Throws PasswordHttpError (policy) or IdentityError.
@@ -342,8 +363,11 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
      * domain (migration 0112, address_proven).
      */
     addressProven = true,
+    /** Set only where the person can continue at /login/organization; elsewhere they are told to ask for an invite. */
+    setup?: { organizationName?: string },
   ): Promise<SignInResult> {
     return identityStore.signIn({
+      ...(setup?.organizationName === undefined ? {} : { organizationName: setup.organizationName }),
       email,
       name: null,
       inviteTokenHash,
@@ -357,6 +381,12 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
           throw new IdentityError(429, "rate_limited", "Too many new organizations were created. Try again later.");
         }
       },
+    }).catch((error: unknown) => {
+      // Registration, temporary passwords and setup keys only reach people
+      // who had an invite, a membership or a domain when they were issued:
+      // without one now, the way on is a new invite.
+      if (error instanceof OrganizationRequired && !setup) throw noOrganization(email);
+      throw error;
     });
   }
 
@@ -440,9 +470,17 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
       // Inside the sign-in transaction, which holds the identity lock a
       // reset also takes: the hash must still be the one just verified, or
       // the session rolls back (see PasswordStore.completeReset).
-      result = await signInFor(request, email!, inviteTokenHash, (tx, userId) => passwords.assertCredentialUnchanged(tx, userId, credential.hash), false, credential.addressProven);
+      result = await signInFor(request, email!, inviteTokenHash, (tx, userId) => passwords.assertCredentialUnchanged(tx, userId, credential.hash), false, credential.addressProven, {});
     } catch (error) {
       if (error instanceof CredentialChanged) return fail("credential_changed");
+      if (error instanceof OrganizationRequired) {
+        // The password was right: this is not a failed attempt.
+        await guard.proven();
+        // A password an invite or reset link set works only in that
+        // organization (migration 0112), so it cannot own a new one.
+        if (!credential.addressProven) throw noOrganization(error.email);
+        throw new PasswordOrganizationRequired(error.email, { kind: "password", credential: hashSecret(credential.hash) });
+      }
       throw error;
     }
     await guard.proven();
@@ -519,6 +557,28 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
         throw error;
       },
     };
+  }
+
+  /** See PasswordRoutes.signInWithOrganization. */
+  async function signInWithOrganization(
+    request: IncomingMessage,
+    form: { email: string; credential: string; organizationName: string },
+    redeem: (tx: Parameters<PasswordStore["redeemSetup"]>[0]) => Promise<void>,
+  ): Promise<SignInResult> {
+    const credential = await passwords.credentialByEmail(form.email);
+    if (!credential?.addressProven || !secureEqual(hashSecret(credential.hash), form.credential)) throw new OrganizationSetupSpent();
+    let result: SignInResult;
+    try {
+      result = await signInFor(request, form.email, null, async (tx, userId) => {
+        await redeem(tx);
+        await passwords.assertCredentialUnchanged(tx, userId, credential.hash);
+      }, false, true, { organizationName: form.organizationName });
+    } catch (error) {
+      if (error instanceof CredentialChanged) throw new OrganizationSetupSpent();
+      throw error;
+    }
+    await audit(result.userId, "login.password.success", `email=${form.email} ip=${clientIp(request).slice(0, 64)}`);
+    return result;
   }
 
   /**
@@ -779,6 +839,8 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     // Checked before the link is spent, so a rejected password can be retried.
     const pending = await passwords.peekRegistration(form.token);
     if (!pending) throw new PasswordHttpError(410, "token_invalid", TOKEN_GONE);
+    // Checked before the link is spent too: it works again after a new invite.
+    if (identityStore.asksForOrganization && !await identityStore.passwordRegistrationEligible(pending.email)) throw noOrganization(pending.email);
     await policyOrThrow(form.password, pending.email);
     const stored = await hashOrBusy(form.password);
     const verified = await redeemRegistration(form.token);
@@ -939,7 +1001,14 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
       else if (route === "setup-key") {
         const body = parse(SetupKey, raw);
         setupKeyResponse(response, await completeSetupKey(request, { key: body.setupKey, password: body.password }));
-      } else if (route === "login") await login(request, response, parse(Login, raw), site);
+      } else if (route === "login") {
+        try {
+          await login(request, response, parse(Login, raw), site);
+        } catch (error) {
+          if (!(error instanceof PasswordOrganizationRequired)) throw error;
+          sendJson(response, 409, { error: error.code, message: error.message, url: ORGANIZATION_SETUP_PATH }, input.organizationSetupCookies(error.email, error.proof));
+        }
+      }
       else if (route === "invite") await inviteSet(request, response, parse(InvitePassword, raw), site);
       else if (route === "register") await register(request, response, parse(Register, raw), site);
       else if (route === "verify") await verify(request, response, parse(TokenOnly, raw));
@@ -952,6 +1021,7 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
       const invite = form.invite && INVITE_TOKEN.test(form.invite) ? hashSecret(form.invite) : null;
       return attempt(request, form.email.slice(0, 320), form.password.slice(0, 1_024), invite, site);
     },
+    signInWithOrganization,
     async formChangeTemporary(request, form, site) {
       return changeTemporary(request, {
         email: form.email.slice(0, 320),
