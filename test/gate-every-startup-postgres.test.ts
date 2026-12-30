@@ -58,11 +58,29 @@ test("a start that fails before it serves leaves the previous configuration usab
   assert.equal(failed.served, false);
   assert.match(failed.output, /startup failed.*EADDRINUSE/s);
   await serves(list);
+  // The list variable went missing, and nothing else is set.
+  const missing = await start({});
+  assert.equal(missing.served, false);
+  assert.match(missing.output, /session_gate.*is empty, but 1 organization/s);
 
   await serves(every);
   const refused = await start(list);
   assert.equal(refused.served, false);
   assert.match(refused.output, /session_gate.*direct reader/s);
-  assert.match(await serves({ ...list, ...ended }), /EVERY_ENDED=true turns off the check.*Remove it/s);
+  const closed = await serves({ ...list, ...ended });
+  // The list left organizations without history. Without the setting they would be on the direct reader.
+  const opened = await start(list);
+  assert.equal(opened.served, false);
+  assert.match(opened.output, /session_gate.*direct reader/s);
+  assert.match(closed, /EVERY_ENDED=true with a list.*no session history/s);
+  // Nor does a list that went missing open it, with the setting still on.
+  for (const lost of [ended, { ...ended, SELFHOST_SESSION_GATE_ORGANIZATIONS: "" }]) {
+    const blank = await start(lost);
+    assert.equal(blank.served, false);
+    assert.match(blank.output, /session_gate.*direct reader/s);
+  }
+  assert.doesNotMatch(await serves(every), /EVERY_ENDED/);
+  // Ending the gate for everyone is the operator's own step, and its own value.
+  assert.match(await serves({ SELFHOST_SESSION_GATE_EVERY_ENDED: "everyone-direct" }), /EVERY_ENDED=everyone-direct.*restart once more with it and then remove it/s);
   assert.doesNotMatch(await serves(list), /EVERY_ENDED/);
 });

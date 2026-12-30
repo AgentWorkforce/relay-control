@@ -28,10 +28,16 @@ const sessionPair = z.object({
 
 /** Contains fixed metadata only: never retain upstream bodies, tokens or fetch errors. */
 export class SessionReadError extends Error {
-  constructor(readonly status: 401 | 502 | 503, readonly code: string) {
-    super("Session read credential handoff failed");
+  constructor(readonly status: 401 | 502 | 503, readonly code: string, message = "Session read credential handoff failed") {
+    super(message);
   }
 }
+
+export const HISTORY_UNAVAILABLE = "history_unavailable";
+export const HISTORY_UNAVAILABLE_MESSAGE = "Session history is unavailable for this organization until an administrator of this installation restores it. Trying again does not help.";
+
+/** This organization has no reader now (docs/gated-organizations.md, "Rolling back"). */
+export const historyUnavailable = (): SessionReadError => new SessionReadError(503, HISTORY_UNAVAILABLE, HISTORY_UNAVAILABLE_MESSAGE);
 
 /**
  * How the person behind a read-token mint reached Control. It is derived from
@@ -147,6 +153,7 @@ export async function requestReadSession(
   input: { label?: string } | { refreshToken: string },
   options: { includeRole?: boolean; signal?: AbortSignal; shareCheck?: boolean } = {},
 ) {
+  if (config.unavailable) throw historyUnavailable();
   const refreshing = "refreshToken" in input;
   const path = refreshing ? "/internal/v1/session-read/sessions/refresh" : "/internal/v1/session-read/sessions";
   let response: Response;

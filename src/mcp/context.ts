@@ -13,7 +13,7 @@ import { readWorkspaceHistory, SESSION_NOT_READABLE_MESSAGE, sessionNotReadable 
 import { accessViaSessionRead, readViaSessionRead } from "./session-read-reader.js";
 import type { AccessDeps, AccessTransport } from "../sessions/access.js";
 import { DESKTOP_MCP_SCOPE, DESKTOP_MCP_TOKEN } from "../auth/desktop-mcp-credentials.js";
-import { mcpReaderMarker } from "../session-read.js";
+import { HISTORY_UNAVAILABLE_MESSAGE, mcpReaderMarker } from "../session-read.js";
 import { fencedTransport } from "../sessions/audience-fence.js";
 import { MCP_HISTORY_SCOPE } from "./oauth/protocol.js";
 import type { EncryptionKeyring } from "../crypto.js";
@@ -308,6 +308,7 @@ export function historyReader(
         ? "Session reads need the relay:history scope on this OAuth connection."
         : "Session reads require an exchanged user session with rth:read.");
     }
+    if (config.sessionReadApi.unavailable) throw new SharedSessionsToolError(HISTORY_UNAVAILABLE_MESSAGE);
     const url = new URL(path, "https://relayhistory.invalid");
     try {
       // The per-user session-read route is a dashboard route that refuses a

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { DEFAULT_SESSION_READ_TIMEOUT_MS, type SelfhostConfig } from "../config.js";
 import type { Principal } from "../store.js";
 import { ReadCursorExpiredError, UpstreamError } from "../relayhistory.js";
-import { readSessionRefusalCode, requestReadSession, SessionReadError, type ReaderKind } from "../session-read.js";
+import { HISTORY_UNAVAILABLE, readSessionRefusalCode, requestReadSession, SessionReadError, type ReaderKind } from "../session-read.js";
 import type { AccessReply, AccessRequest } from "./access.js";
 
 /**
@@ -95,6 +95,8 @@ async function nativeReadToken(
       : null;
     session ??= await requestReadSession(api, readIdentity, { label: "relay-dashboard" }, options);
   } catch (error) {
+    // Not an outage: the caller is told so, instead of being asked to try again.
+    if (error instanceof SessionReadError && error.code === HISTORY_UNAVAILABLE) throw error;
     if (error instanceof SessionReadError) throw new UpstreamError("exchange", error.status, undefined, error.status === 503);
     throw error;
   }

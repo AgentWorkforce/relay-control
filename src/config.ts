@@ -92,14 +92,18 @@ export type SelfhostConfig = {
    * before proxying, and the read API's strict mint schema rejects it, which is
    * why it stays off by default without relaygate. Absent means false.
    */
-  sessionReadApi: { url: string; publicUrl: string; secret: string; mintReaderKind?: boolean };
+  sessionReadApi: { url: string; publicUrl: string; secret: string; mintReaderKind?: boolean;
+    /** Set only by configForOrganization, for an organization whose history is refused: no read token is ever requested. */
+    unavailable?: true };
   /**
    * Organizations served through relaygate while the installation's reader
    * stays direct (docs/gated-organizations.md). Null: no organization is.
    * With `exceptOrganizationIds` (the list is `*`) every organization is, new
    * ones included, apart from those; `organizationIds` is then empty.
+   * With `unlistedUnavailable` (a list plus SELFHOST_SESSION_GATE_EVERY_ENDED=true)
+   * an organization that is not listed has no history, instead of the direct reader.
    */
-  sessionGate?: { organizationIds: string[]; exceptOrganizationIds?: string[]; url: string; publicUrl: string } | null;
+  sessionGate?: { organizationIds: string[]; exceptOrganizationIds?: string[]; unlistedUnavailable?: true; url: string; publicUrl: string } | null;
   /** Session pipeline per-session erase; null keeps the hard-delete routes at 501. */
   sessionErasureApi?: { url: string; secret: string } | null;
   /** SESSION_READ_API_MCP_READS: MCP session reads use the read API. Default off. */
@@ -1152,6 +1156,18 @@ function loadSessionReadApiConfig(env: Env): SelfhostConfig["sessionReadApi"] {
   return { url, publicUrl, secret };
 }
 
+export type SessionGateEnded = "true" | "everyone-direct" | null;
+
+/** SELFHOST_SESSION_GATE_EVERY_ENDED. A value nobody defined stops startup: it could have been meant to open the direct reader or to keep it shut. */
+export function loadSessionGateEnded(env: Env): SessionGateEnded {
+  const value = env.SELFHOST_SESSION_GATE_EVERY_ENDED;
+  if (!value) return null;
+  if (value !== "true" && value !== "everyone-direct") {
+    throw new Error("SELFHOST_SESSION_GATE_EVERY_ENDED must be true or everyone-direct");
+  }
+  return value;
+}
+
 /**
  * SELFHOST_SESSION_GATE_ORGANIZATIONS: comma-separated organization UUIDs whose
  * sessions go through relaygate at SESSION_GATE_READ_API_URL (its internal
@@ -1159,7 +1175,8 @@ function loadSessionReadApiConfig(env: Env): SelfhostConfig["sessionReadApi"] {
  * origin). Empty: off, and the two URLs are not read. Anything malformed or
  * missing stops startup, so a listed organization is never served ungated.
  * `*` is every organization, new ones included, except those in
- * SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS.
+ * SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS. SELFHOST_SESSION_GATE_EVERY_ENDED=true
+ * with a list closes every organization it leaves out.
  */
 function loadSessionGate(env: Env, direct: SelfhostConfig["sessionReadApi"]): SelfhostConfig["sessionGate"] {
   const raw = env.SELFHOST_SESSION_GATE_ORGANIZATIONS?.trim();
@@ -1167,7 +1184,11 @@ function loadSessionGate(env: Env, direct: SelfhostConfig["sessionReadApi"]): Se
   if (except && raw !== "*") {
     throw new Error("SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS needs SELFHOST_SESSION_GATE_ORGANIZATIONS=*");
   }
+  const ended = loadSessionGateEnded(env);
   if (!raw) return null;
+  if (ended === "everyone-direct") {
+    throw new Error("SELFHOST_SESSION_GATE_EVERY_ENDED=everyone-direct ends the gate for everyone, so SELFHOST_SESSION_GATE_ORGANIZATIONS must be empty");
+  }
   const list = (value: string, name: string, or = "") => {
     const ids = [...new Set(value.split(",").map((id) => id.trim().toLowerCase()))];
     if (ids.some((id) => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))) {
@@ -1177,7 +1198,8 @@ function loadSessionGate(env: Env, direct: SelfhostConfig["sessionReadApi"]): Se
   };
   const organizations = raw === "*"
     ? { organizationIds: [], exceptOrganizationIds: except ? list(except, "SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS") : [] }
-    : { organizationIds: list(raw, "SELFHOST_SESSION_GATE_ORGANIZATIONS", ", or * alone") };
+    : { organizationIds: list(raw, "SELFHOST_SESSION_GATE_ORGANIZATIONS", ", or * alone"),
+      ...(ended === "true" ? { unlistedUnavailable: true as const } : {}) };
   if (direct.mintReaderKind) {
     throw new Error("SELFHOST_SESSION_GATE_ORGANIZATIONS is only for an installation whose session reader is direct; this one is already behind relaygate");
   }
@@ -1968,7 +1990,8 @@ export function configFingerprint(config: SelfhostConfig): string {
       config.sessionReadApi.url,
       config.sessionReadApi.publicUrl,
       ...(config.sessionGate ? [config.sessionGate.url, config.sessionGate.publicUrl, ...config.sessionGate.organizationIds,
-        ...(config.sessionGate.exceptOrganizationIds ? ["*", ...config.sessionGate.exceptOrganizationIds] : [])] : []),
+        ...(config.sessionGate.exceptOrganizationIds ? ["*", ...config.sessionGate.exceptOrganizationIds] : []),
+        ...(config.sessionGate.unlistedUnavailable ? ["unlisted-unavailable"] : [])] : []),
       ...(config.sessionErasureApi ? [config.sessionErasureApi.url] : []),
       ...(config.flowsWorkspaceDelete ? [config.flowsWorkspaceDelete.url] : []),
     ].join("\n"))

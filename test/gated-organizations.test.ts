@@ -7,18 +7,22 @@ import { configFingerprint, loadConfig, type SelfhostConfig } from "../src/confi
 import { migrate } from "../src/migrations.js";
 import { sessionAccessConfigured } from "../src/sessions/access.js";
 import {
-  audienceEngineConfig, audienceEngineServes, configForOrganization, expectedHistoryOrigin, sessionAccessForOrganization,
+  audienceEngineConfig, audienceEngineServes, configForOrganization, expectedHistoryOrigin, newWorkspaceOptions, sessionAccessForOrganization, teamlessAudience,
 } from "../src/sessions/gated-organizations.js";
 import { readWorkspaceHistory, type HistoryIdentity } from "../src/sessions/history.js";
 import { historyReader, type McpWorkspace } from "../src/mcp/context.js";
 import { UpstreamError } from "../src/relayhistory.js";
 import { ControlPlaneStore, type Principal } from "../src/store.js";
+import { HISTORY_UNAVAILABLE_MESSAGE } from "../src/session-read.js";
 import { readWorkGroups } from "../src/session-intel-work-groups.js";
 import type { Database } from "../src/database.js";
 import { renewWorkspaceDirectory } from "../src/sessions/directory-renewal.js";
 import { PipelineShareCheck } from "../src/sessions/pipeline-share-check.js";
 import { setWorkspaceAudienceSettings, workspaceAudienceSettings } from "../src/teams/directory-sync.js";
-import { peopleReport } from "../src/usage/people.js";
+import { peopleReport, personSessions, UsagePeopleStore } from "../src/usage/people.js";
+import { usageReport } from "../src/usage/routes.js";
+import { UsageStore } from "../src/usage/store.js";
+import { teamsReport } from "../src/usage/teams.js";
 import { backfillTeamSync } from "../src/teams/team-sync-backfill.js";
 import { insertWorkspace } from "../src/workspace-create.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
@@ -393,4 +397,109 @@ test("unlisting an organization: turning team sync off is what gives its workspa
   assert.equal(off.status, 200);
   assert.doesNotMatch(await topics(), /team_scoped_sessions/);
   assert.ok(w.direct.state.reads.some((path) => /work-groups/.test(path)));
+});
+
+/** After `*`, a list with SELFHOST_SESSION_GATE_EVERY_ENDED=true: what it leaves out has no history (docs, "Rolling back"). */
+async function endedWorld(t: TestContext) {
+  const w = await world(t);
+  w.config.sessionGate = {
+    ...loadConfig({ ...gateEnv, SELFHOST_SESSION_GATE_ORGANIZATIONS: w.listed.org, SELFHOST_SESSION_GATE_EVERY_ENDED: "true" }).sessionGate!,
+    url: w.gate.origin,
+  };
+  /** Nothing was minted or read anywhere for the unlisted organization. */
+  const untouched = () => {
+    assert.deepEqual([w.direct.state.mints, w.direct.state.reads], [[], []]);
+    assert.deepEqual(w.gate.state.mints.filter((mint) => mint.orgId === w.other.org), []);
+  };
+  return { ...w, untouched };
+}
+
+test("ended with a list: an unlisted organization gets no token, no upload credential and no read, and never the direct reader", async (t) => {
+  const w = await endedWorld(t);
+  const at = (path: string) => `/api/v1/workspaces/${w.other.ws}${path}`;
+  const calls = [
+    ["read", await w.history(w.other, "read")],
+    ["sync", await w.history(w.other, "sync")],
+    ["reader token", await request(w.origin, at("/session-read/session"), { method: "POST", token: w.other.token, body: {} })],
+    ["upload credentials", await request(w.origin, at("/relayhistory/upload-credentials"), { method: "POST", token: w.other.token, body: {} })],
+    ["origin", await request(w.origin, at("/relayhistory/origin"), { token: w.other.token })],
+  ] as const;
+  for (const [name, answer] of calls) {
+    assert.deepEqual([name, answer.status, answer.body.error], [name, 503, "history_unavailable"]);
+    assert.match(answer.body.message, /unavailable for this organization/);
+  }
+  for (const aud of [DIRECT, GATE]) assert.equal(await w.introspect(w.other, aud), false, aud);
+  await assert.rejects(readWorkspaceHistory(w.config, identityOf(w.other), "/v1/sessions", new URLSearchParams()), { code: "history_unavailable" });
+  const mcp = historyReader(w.config, { userId: w.other.user, scopes: ["rth:read"] } as Principal,
+    { id: w.other.ws, organizationId: w.other.org, role: "owner" } as McpWorkspace, w.other.token);
+  await assert.rejects(mcp(`/v1/sessions?workspace=${w.other.ws}`), /unavailable for this organization/);
+  assert.equal(new PipelineShareCheck(w.config, {} as ControlPlaneStore).available(w.other.org), false);
+  w.untouched();
+
+  // The listed one is served as before.
+  assert.equal((await w.history(w.listed, "read")).body.baseUrl, GATE);
+  assert.equal(await w.introspect(w.listed, GATE), true);
+  assert.equal((await readWorkspaceHistory(w.config, identityOf(w.listed), "/v1/sessions", new URLSearchParams())).status, "ok");
+  assert.equal(w.direct.state.mints.length, 0);
+});
+
+test("ended with a list: the rest of Control works for an unlisted organization, and what needs history says it is unavailable", async (t) => {
+  const w = await endedWorld(t);
+  const store = new ControlPlaneStore(w.database, w.config.encryptionKeyring, 0, { tenancy: "multi" });
+  const owner = { userId: w.other.user, token: w.other.token, readerKind: "browser" as const };
+  const range = { config: w.config, store, organizationId: w.other.org, owner, days: 7, now: new Date() };
+  const people = new UsagePeopleStore(w.database);
+  assert.deepEqual((await usageReport({ ...range, usage: new UsageStore(w.database) })).unavailable, ["sessionsUploaded", "summaries"]);
+  assert.deepEqual((await peopleReport({ ...range, people })).unavailable, ["sessionsUploaded"]);
+  assert.deepEqual((await teamsReport({ ...range, people })).unavailable, ["sessions", "spend"]);
+  await assert.rejects(personSessions({ ...range, subjectUserId: w.other.user }), { code: "history_unavailable" });
+  assert.equal((await request(w.origin, `/api/v1/workspaces/${w.other.ws}/shared-session-read-audit`, { token: w.other.token })).status, 200);
+  assert.equal((await request(w.origin, "/api/v1/capabilities", { token: w.other.token })).body.capabilities.session_access, true);
+  // Messaging and every other tool share this endpoint with the session tools.
+  const tools = await fetch(`${w.origin}/api/v1/mcp/shared-sessions`, { method: "POST",
+    headers: { authorization: `Bearer ${w.other.token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) });
+  assert.equal(tools.status, 200);
+  assert.match(await tools.text(), /send_relay_message/);
+  // Desktop Topics keeps its own nested error body; a read that really failed is still its 502.
+  const topics = await request(w.origin, `/api/v1/workspaces/${w.other.ws}/session-intel/work-groups`, { token: w.other.token });
+  assert.deepEqual([topics.status, topics.body.error.code, topics.body.error.message], [503, "history_unavailable", HISTORY_UNAVAILABLE_MESSAGE]);
+  assert.equal((await readWorkGroups({ ...w.config, sessionGate: { ...w.config.sessionGate!, url: "http://127.0.0.1:1" } },
+    identityOf(w.listed), undefined, 1)).status, 502);
+  w.untouched();
+});
+
+test("ended with a list: a workspace made meanwhile starts gated, and its audience stays the gate's to write", async (t) => {
+  const w = await endedWorld(t);
+  const id = randomUUID();
+  await w.database.transaction((tx) => insertWorkspace(tx, {
+    id, organizationId: w.other.org, name: id, relaycastWorkspaceId: id, relaycastApiKeyCiphertext: "fixture",
+  }, newWorkspaceOptions(w.config)));
+  const settings = await workspaceAudienceSettings(w.database, id);
+  assert.deepEqual([settings.teamSync, settings.defaultAudience], [true, "all_teams"]);
+  assert.equal(teamlessAudience(w.config, w.other.org), "private");
+  assert.equal(audienceEngineServes(w.config, w.other.org), true);
+});
+
+test("ending the gate for everyone serves both organizations from the direct reader; with * the setting refuses nobody", async (t) => {
+  const w = await world(t);
+  const gateFor = (more: Record<string, string>) => loadConfig({ ...gateEnv, ...more }).sessionGate ?? null;
+  const reads = async (who: typeof w.listed) => {
+    const [direct, gate] = [w.direct.state.mints.length, w.gate.state.mints.length];
+    const answer = await w.history(who, "read");
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    return [answer.body.baseUrl, w.direct.state.mints.length - direct, w.gate.state.mints.length - gate];
+  };
+  w.config.sessionGate = gateFor({ SELFHOST_SESSION_GATE_ORGANIZATIONS: "", SELFHOST_SESSION_GATE_EVERY_ENDED: "everyone-direct" });
+  for (const who of [w.listed, w.other]) {
+    assert.deepEqual(await reads(who), [DIRECT, 1, 0]);
+    assert.equal(await w.introspect(who, DIRECT), true);
+    assert.equal(await w.introspect(who, GATE), false);
+  }
+  w.config.sessionGate = { ...gateFor({ SELFHOST_SESSION_GATE_ORGANIZATIONS: "*", SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS: w.other.org,
+    SELFHOST_SESSION_GATE_EVERY_ENDED: "true" })!, url: w.gate.origin };
+  assert.deepEqual(await reads(w.listed), [GATE, 0, 1]);
+  assert.deepEqual(await reads(w.other), [DIRECT, 1, 0]);
+  assert.equal(await w.introspect(w.other, DIRECT), true);
+  assert.notEqual(configFingerprint(loadConfig({ ...gateEnv, SELFHOST_SESSION_GATE_EVERY_ENDED: "true" })), configFingerprint(loadConfig(gateEnv)));
 });

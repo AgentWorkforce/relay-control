@@ -2,6 +2,7 @@ import { configForOrganization } from "./sessions/gated-organizations.js";
 import { z } from "zod";
 import type { SelfhostConfig } from "./config.js";
 import { ReadCursorExpiredError, UpstreamError } from "./relayhistory.js";
+import { HISTORY_UNAVAILABLE, HISTORY_UNAVAILABLE_MESSAGE, SessionReadError } from "./session-read.js";
 import { sessionAccessConfigured } from "./sessions/access.js";
 import { isRecord, readWorkspaceHistory, type HistoryIdentity } from "./sessions/history.js";
 
@@ -20,7 +21,9 @@ import { isRecord, readWorkspaceHistory, type HistoryIdentity } from "./sessions
  *   one of unsupported_by_backend (501), forbidden (403), unauthenticated
  *   (401: the caller's own sign-in only), stale_cursor (409) or
  *   upstream_failed (502). Only 501 carries a reason. Self-host adds
- *   rate_limited (429), the per-user rate limit every session read has here.
+ *   rate_limited (429), the per-user rate limit every session read has here,
+ *   and history_unavailable (503), an organization refused its history
+ *   (docs/gated-organizations.md): no Reader was asked.
  */
 type WorkGroupsVersion = 1 | 2;
 
@@ -30,13 +33,14 @@ export const WORK_GROUPS_READER_PATH = "/v1/session-intel/work-groups";
 export const WORK_GROUPS_NOT_CONFIGURED = "work_groups_not_configured";
 
 export type WorkGroupsErrorCode =
-  | "unsupported_by_backend" | "forbidden" | "unauthenticated" | "stale_cursor" | "rate_limited" | "upstream_failed";
+  | "unsupported_by_backend" | "forbidden" | "unauthenticated" | "stale_cursor" | "rate_limited" | "upstream_failed"
+  | "history_unavailable";
 
 export type WorkGroupsError = { code: WorkGroupsErrorCode; message: string; reason?: string };
 
 export type WorkGroupsOutcome =
   | { status: 200; body: Record<string, unknown> }
-  | { status: 401 | 403 | 409 | 429 | 501 | 502; error: WorkGroupsError };
+  | { status: 401 | 403 | 409 | 429 | 501 | 502 | 503; error: WorkGroupsError };
 
 /** Opaque, but bounded: printable ASCII only, so it cannot smuggle anything into the Reader's query. */
 const CURSOR = /^[\x21-\x7e]{1,2048}$/;
@@ -57,6 +61,7 @@ const MESSAGES: Record<WorkGroupsErrorCode, string> = {
   stale_cursor: "This work groups cursor can no longer be used. Restart from the first page.",
   rate_limited: "Too many work groups requests",
   upstream_failed: "The sessions pipeline could not be read",
+  history_unavailable: HISTORY_UNAVAILABLE_MESSAGE,
 };
 
 export function workGroupsError(
@@ -161,6 +166,7 @@ export async function readWorkGroups(
     });
   } catch (error) {
     if (error instanceof ReadCursorExpiredError) return workGroupsError(409, "stale_cursor");
+    if (error instanceof SessionReadError && error.code === HISTORY_UNAVAILABLE) return workGroupsError(503, "history_unavailable");
     if (error instanceof UpstreamError && error.stage === "read") {
       // A 401 here refuses Control's read token (after one fresh retry), not
       // the caller's sign-in, so it is an upstream failure, as in Cloud.

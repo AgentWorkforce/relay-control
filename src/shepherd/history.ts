@@ -1,4 +1,4 @@
-import { configForOrganization, expectedHistoryOrigin } from "../sessions/gated-organizations.js";
+import { configForOrganization, expectedHistoryOrigin, historyRefused } from "../sessions/gated-organizations.js";
 import { introspectionPeer } from "../auth/introspection-peer.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
@@ -25,8 +25,15 @@ function historyAudience(config: SelfhostConfig, org: string, stored: string | n
   return expected === configured ? configured : null;
 }
 
+/**
+ * Where a new record goes. An organization refused its history has no audience
+ * now, but its sessions are the gate's, so its records are queued for the gate
+ * and wait there (HistoryPump). Nothing is sent before authorize() accepts it.
+ */
 export function shepherdHistoryRouting(config: SelfhostConfig): HistoryRouting {
-  return (org, stored) => historyAudience(config, org, stored);
+  return (org, stored) => historyRefused(config, org)
+    ? canonicalRelayhistoryOrigin(configForOrganization(config, org).relayhistoryPublicUrl)
+    : historyAudience(config, org, stored);
 }
 
 export async function enqueueHistory(
@@ -124,6 +131,11 @@ export function historyCapturePolicy(
   return capturePolicyForCaller(stored, role, sharingDeployment({ ...config, uploadControlOverrideRoles: undefined }));
 }
 
+/** authorize(): not a refusal. The organization has no history for now (gated-organizations.ts), so nothing may be sent, and the record waits. */
+const UNAVAILABLE = "unavailable";
+/** How long a waiting record rests before it is checked again. Its 24 hours keep running. */
+const UNAVAILABLE_RECHECK_SECONDS = 300;
+
 async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
   const b = config.mcpOAuth?.shepherds?.find((pin) => pin.identityId === row.identity_id);
   if (
@@ -168,6 +180,8 @@ async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
     )
   ).rows[0];
   if (!current) return;
+  // Before the audience: without one, every record would look like it changed destination.
+  if (historyRefused(config, current.org)) return UNAVAILABLE;
   const origin = historyAudience(config, current.org, current.origin);
   if (
     !origin?.startsWith("https://") ||
@@ -236,7 +250,7 @@ export async function checkHistoryToken(db: Database, config: SelfhostConfig, re
     ).rows[0];
     if (!row) return inactive;
     const auth = await authorize(tx, config, row);
-    if (!auth || auth.origin !== input.aud) return inactive;
+    if (!auth || auth === UNAVAILABLE || auth.origin !== input.aud) return inactive;
     // The gateway checks before admitting a body. Only the ingest service redeems.
     const change =
       input.stage === "gate"
@@ -360,7 +374,7 @@ export class HistoryPump {
       // Release before network I/O. Gate and ingest each recheck independently.
       const prepared = await this.db.transaction(async tx => {
         const auth = await authorize(tx, this.config, row);
-        if (!auth) return;
+        if (!auth || auth === UNAVAILABLE) return auth;
         const request = deliveryRequest(auth.owner, [auth.record]);
         const body = JSON.stringify(request);
         const digest = createHash("sha256").update(body).digest("hex");
@@ -374,6 +388,15 @@ export class HistoryPump {
         if (!lease.rows.length) throw new Error("History lease lost");
         return { auth, request, body };
       });
+      if (prepared === UNAVAILABLE) {
+        // Keep the text and give the attempt back: nothing was sent.
+        await this.db.query(
+          `UPDATE shepherd_history_outbox SET attempts=attempts-1,token_hash=NULL,due_at=now()+($2::int * interval '1 second')
+          WHERE token_hash=$1 AND status='pending'`,
+          [hash, UNAVAILABLE_RECHECK_SECONDS],
+        );
+        return true;
+      }
       if (!prepared) status = "refused";
       else {
         const { auth, request, body } = prepared;
