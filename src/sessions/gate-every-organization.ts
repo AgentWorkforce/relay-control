@@ -8,12 +8,14 @@ const LOCK = "installation:session-gate";
 /** Logged at every start with the setting on. */
 export function sessionGateEndedWarning(ended: "true" | "everyone-direct", gate: SelfhostConfig["sessionGate"]): string {
   const docs = '(docs/gated-organizations.md, "Rolling back")';
+  // A replica of the earlier configuration that restarts during the rollout records it again.
+  const remove = 'Once no replica of the earlier configuration is left, restart once more with it and then remove it (docs/gated-organizations.md, "Ending the gate")';
   if (ended === "everyone-direct") {
-    return `SELFHOST_SESSION_GATE_EVERY_ENDED=everyone-direct: every organization is on the direct reader, where every member of a workspace reads all its sessions. Remove it once every replica runs this configuration ${docs}`;
+    return `SELFHOST_SESSION_GATE_EVERY_ENDED=everyone-direct: every organization is on the direct reader, where every member of a workspace reads all its sessions. ${remove}`;
   }
   if (!gate) return `SELFHOST_SESSION_GATE_EVERY_ENDED=true does nothing without SELFHOST_SESSION_GATE_ORGANIZATIONS. Remove it ${docs}`;
   return gate.exceptOrganizationIds
-    ? `SELFHOST_SESSION_GATE_EVERY_ENDED=true turns off the check that keeps gated organizations out of SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS. Remove it once every replica runs this configuration ${docs}`
+    ? `SELFHOST_SESSION_GATE_EVERY_ENDED=true turns off the check that keeps gated organizations out of SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS. ${remove}`
     : `SELFHOST_SESSION_GATE_EVERY_ENDED=true with a list in SELFHOST_SESSION_GATE_ORGANIZATIONS: organizations that are not on the list have no session history. Keep it for as long as the list is used, and remove it when SELFHOST_SESSION_GATE_ORGANIZATIONS is * again ${docs}`;
 }
 
