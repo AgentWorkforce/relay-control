@@ -10326,6 +10326,139 @@ paths:
                   grant: { $ref: "#/components/schemas/StaffReadGrant" }
         "403": { description: "csrf_rejected: a cookie write from another origin" }
         "404": { description: "not_found: not staff, or no such grant in this workspace" }
+  /api/v1/workspaces/{workspaceId}/support-status-grants:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listSupportStatusGrants
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      description: |
+        Staff only (see `docs/staff-read-grants.md`): an owner of the operator
+        organization whose email is on one of its domains, signed in with a
+        CLI token or the browser session. Lists the workspace's support status
+        grants, newest first. Never contains token material. Every other
+        caller, including a missing or invalid credential, gets 404.
+      responses:
+        "200":
+          description: Grants of the workspace
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workspace_id, grants]
+                properties:
+                  workspace_id: { type: string, format: uuid }
+                  grants:
+                    type: array
+                    items: { $ref: "#/components/schemas/StaffReadGrant" }
+        "404": { description: "not_found: not staff, or no such workspace" }
+    post:
+      operationId: mintSupportStatusGrant
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      description: |
+        Staff only. Mints an `sh_ss_` credential that reads this workspace's
+        machine status at `/api/v1/support/workspace-status` and nothing else
+        (`docs/support-status.md`). The token is returned once; only its SHA-256 is stored.
+        Audited as `support_status_grant.minted`. At most 10 mints per staff
+        person per hour, staff read grants included.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500, description: Trimmed before the length check }
+                expires_in_days: { type: integer, minimum: 1, maximum: 365, default: 90 }
+      responses:
+        "201":
+          description: Minted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant, token]
+                properties:
+                  grant: { $ref: "#/components/schemas/StaffReadGrant" }
+                  token:
+                    type: object
+                    required: [accessToken, workspaceId, expiresAt]
+                    properties:
+                      accessToken: { type: string, description: "sh_ss_..., shown once" }
+                      workspaceId: { type: string, format: uuid }
+                      expiresAt: { type: string, format: date-time }
+        "400": { description: "invalid_request: bad reason or expires_in_days" }
+        "403": { description: "csrf_rejected: a cookie write from another origin" }
+        "404": { description: "not_found: not staff, or no such workspace" }
+        "429": { description: rate_limited }
+  /api/v1/workspaces/{workspaceId}/support-status-grants/{grantId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+    delete:
+      operationId: revokeSupportStatusGrant
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      description: |
+        Staff only. Revokes the grant; the credential stops working on its next
+        request. Idempotent: revoking a revoked grant answers it unchanged and
+        writes no second `support_status_grant.revoked` audit row.
+      responses:
+        "200":
+          description: The revoked grant
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant]
+                properties:
+                  grant: { $ref: "#/components/schemas/StaffReadGrant" }
+        "403": { description: "csrf_rejected: a cookie write from another origin" }
+        "404": { description: "not_found: not staff, or no such grant in this workspace" }
+  /api/v1/support/workspace-status:
+    get:
+      operationId: getSupportWorkspaceStatus
+      security:
+        - bearerAuth: []
+      description: |
+        The Desktop machines of the one workspace a support status grant
+        (`sh_ss_`) names, for our support staff (`docs/support-status.md`). Only
+        that grant is accepted. No session content, names, emails, host names
+        or ids. Every read writes a `support_status.viewed` audit row in the
+        customer's workspace. At most 30 reads a minute per grant.
+      responses:
+        "200":
+          description: Machine status, most recently seen first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [as_of, machines, unidentified_sign_ins, truncated]
+                properties:
+                  as_of: { type: string, format: date-time }
+                  machines:
+                    type: array
+                    maxItems: 200
+                    items:
+                      type: object
+                      required: [ref, platform, client_version, last_seen_at, sign_in]
+                      properties:
+                        ref: { type: string, pattern: "^[0-9a-f]{12}$" }
+                        platform: { type: [string, "null"] }
+                        client_version: { type: [string, "null"] }
+                        last_seen_at: { type: string, format: date-time, description: Not proof that the machine's agents are running }
+                        sign_in: { enum: [active, expired, revoked] }
+                  unidentified_sign_ins: { type: integer, minimum: 0, description: "Active sign-ins that are a CLI or a Desktop too old to say so" }
+                  truncated: { type: boolean }
+        "400": { description: "invalid_request: the route takes no parameters" }
+        "401": { description: "unauthorized: not a live support status grant" }
+        "429": { description: rate_limited }
   /api/v1/workspaces/{workspaceId}/shared-session-read-audit:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"

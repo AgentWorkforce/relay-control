@@ -597,3 +597,113 @@ test("introspection activates a grant only through the History audience fence", 
     assert.equal(refused.body.reason, "audience", aud);
   }
 });
+
+test("a support status grant reads its own workspace's machines, with no identity, and audits each read", async (t) => {
+  const env = await setup(t);
+  const path = (workspaceId = env.customerWorkspace) => `/api/v1/workspaces/${workspaceId}/support-status-grants`;
+  const minted = await request(env.origin, path(), { method: "POST", token: env.staffToken, body: { reason: "cs-1 outage", expires_in_days: 7 } });
+  assert.equal(minted.status, 201, minted.raw);
+  const token = minted.body.token.accessToken as string;
+  assert.match(token, /^sh_ss_/);
+  const status = (bearer?: string, query = "") => request(env.origin, `/api/v1/support/workspace-status${query}`, bearer ? { token: bearer } : {});
+
+  // One machine in the granted workspace, one in the customer's other workspace, and a person's browser session.
+  const mine = await env.deviceToken(env.customer.ownerId, env.customerWorkspace, "anas-laptop");
+  await env.deviceToken(env.customer.ownerId, env.otherCustomerWorkspace, "other-laptop");
+  await request(env.origin, `/api/v1/workspaces/${env.customerWorkspace}/access/me`,
+    { token: mine, headers: { "user-agent": "AgentRelayDesktop/2026.12.26 (macos)" } });
+
+  // Neither is a Desktop machine: a CLI login is only counted, an iOS sign-in is left out.
+  await env.deviceToken(env.customer.ownerId, env.customerWorkspace);
+  await env.iosToken(env.customer.ownerId, env.customerWorkspace);
+
+  const read = await status(token);
+  assert.equal(read.status, 200, read.raw);
+  assert.equal(read.body.unidentified_sign_ins, 1);
+  assert.deepEqual(Object.keys(read.body).sort(), ["as_of", "machines", "truncated", "unidentified_sign_ins"]);
+  assert.equal(read.body.machines.length, 1);
+  const [machine] = read.body.machines;
+  assert.deepEqual(Object.keys(machine).sort(), ["client_version", "last_seen_at", "platform", "ref", "sign_in"]);
+  assert.deepEqual([machine.client_version, machine.platform, machine.sign_in], ["2026.12.26", "macos", "active"]);
+  assert.match(machine.ref, /^[0-9a-f]{12}$/);
+  assert.ok(Math.abs(Date.now() - Date.parse(machine.last_seen_at)) < 60_000);
+  for (const secret of ["laptop", "customer.test", env.customer.id, env.customer.ownerId, env.customerWorkspace]) {
+    assert.equal(read.raw.includes(secret), false, secret);
+  }
+  assert.equal((await status(token)).body.machines[0].ref, machine.ref, "stable between reads");
+
+  await env.database.query("UPDATE token_sessions SET revoked_at = now() WHERE workspace_id = $1 AND desktop_host_name = 'anas-laptop'", [env.customerWorkspace]);
+  assert.equal((await status(token)).body.machines[0].sign_in, "revoked");
+
+  const audit = (await env.database.query<{ action: string; actor_id: string; workspace_id: string; target: string }>(
+    `SELECT action, actor_id, workspace_id, target FROM admin_audit_events WHERE action LIKE 'support_status%' ORDER BY created_at, id`)).rows;
+  assert.deepEqual(audit.map((row) => row.action), ["support_status_grant.minted", ...Array(3).fill("support_status.viewed")]);
+  for (const row of audit) assert.deepEqual([row.actor_id, row.workspace_id], [env.operator.ownerId, env.customerWorkspace]);
+  assert.equal(audit[1]!.target, `grant ${minted.body.grant.id}`);
+  assert.equal(JSON.stringify(audit).includes(token), false);
+});
+
+test("support status and session grants never stand in for each other or for anyone else", async (t) => {
+  const env = await setup(t);
+  const path = `/api/v1/workspaces/${env.customerWorkspace}/support-status-grants`;
+  const mint = (token: string) => request(env.origin, path, { method: "POST", token, body: { reason: "cs-1" } });
+  const status = (token?: string, query = "") => request(env.origin, `/api/v1/support/workspace-status${query}`, token ? { token } : {});
+  const minted = await mint(env.staffToken);
+  const token = minted.body.token.accessToken as string;
+  const session = (await env.mintGrant()).token.accessToken;
+  const customerOwner = await env.deviceToken(env.customer.ownerId, env.customerWorkspace);
+
+  for (const other of [undefined, session, env.staffToken, customerOwner, BOOTSTRAP, SERVICE, `${token}x`, "sh_ss_"]) {
+    assert.equal((await status(other)).status, 401);
+  }
+  const cookie = await request(env.origin, "/api/v1/support/workspace-status", { cookie: `agent_relay_session=${token}` });
+  assert.equal(cookie.status, 401);
+
+  // No sessions, no routes, no introspection, no minting.
+  assert.equal((await env.rpc(token, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status, 401);
+  assert.equal((await env.rpc(token, { jsonrpc: "2.0", id: 1, method: "tools/list" }, `/cloud${MCP_PATH}`)).status, 401);
+  assert.equal((await env.introspect({ token, aud: HISTORY })).body.active, false);
+  assert.equal((await request(env.origin, `/api/v1/workspaces/${env.customerWorkspace}/access/me`, { token })).status, 401);
+  for (const refused of [token, session, customerOwner, BOOTSTRAP]) assert.equal((await mint(refused)).status, 404);
+
+  // Each kind is listed and revoked only through its own route.
+  const listed = (await request(env.origin, path, { token: env.staffToken })).body.grants;
+  assert.deepEqual(listed.map((grant: any) => grant.id), [minted.body.grant.id]);
+  assert.equal((await request(env.origin, `${env.grantsPath()}/${minted.body.grant.id}`, { method: "DELETE", token: env.staffToken })).status, 404);
+
+  assert.equal((await status(token, "?workspace_id=x")).status, 400);
+  assert.equal((await status(token)).status, 200);
+  // Losing the staff rule, expiry and revocation each end it on the next request.
+  await env.database.query("UPDATE organization_memberships SET role = 'member' WHERE user_id = $1", [env.operator.ownerId]);
+  assert.equal((await status(token)).status, 401);
+  await env.database.query("UPDATE organization_memberships SET role = 'owner' WHERE user_id = $1", [env.operator.ownerId]);
+  assert.equal((await status(token)).status, 200);
+  const revoked = await request(env.origin, `${path}/${minted.body.grant.id}`, { method: "DELETE", token: env.staffToken });
+  assert.equal(revoked.body.grant.status, "revoked");
+  assert.equal((await status(token)).status, 401);
+  const expiring = (await mint(env.staffToken)).body;
+  await env.database.query("UPDATE support_status_grants SET created_at = now() - interval '2 days', expires_at = now() - interval '1 day' WHERE id = $1", [expiring.grant.id]);
+  assert.equal((await status(expiring.token.accessToken)).status, 401);
+});
+
+test("support status reads are rate limited per grant", async (t) => {
+  const env = await setup(t);
+  const minted = await request(env.origin, `/api/v1/workspaces/${env.customerWorkspace}/support-status-grants`,
+    { method: "POST", token: env.staffToken, body: { reason: "cs-1" } });
+  const token = minted.body.token.accessToken as string;
+  const statuses: number[] = [];
+  for (let i = 0; i < 31; i += 1) statuses.push((await request(env.origin, "/api/v1/support/workspace-status", { token })).status);
+  assert.deepEqual(statuses, [...Array(30).fill(200), 429]);
+});
+
+test("a year-long support status grant can be minted across a clock change", async (t) => {
+  const env = await setup(t);
+  await env.database.query("SET TIME ZONE 'Europe/Oslo'");
+  // 2026-03-28 to 2027-03-28 crosses an uneven number of clock changes.
+  const insert = (hours: number) => env.database.query(
+    `INSERT INTO support_status_grants (id, workspace_id, organization_id, staff_user_id, staff_organization_id, reason, token_hash, created_at, expires_at)
+     VALUES ($1, $2, $3, $4, $5, 'a year', $6, '2026-03-28T12:00:00Z', '2026-03-28T12:00:00Z'::timestamptz + make_interval(hours => $7))`,
+    [randomUUID(), env.customerWorkspace, env.customer.id, env.operator.ownerId, env.operator.id, sha256(String(hours)), hours]);
+  await insert(365 * 24);
+  await assert.rejects(insert(365 * 24 + 1), /support_status_grant_lifetime/);
+});

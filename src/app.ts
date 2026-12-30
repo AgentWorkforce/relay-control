@@ -147,8 +147,10 @@ import {
   parseMintRequest,
   StaffReadGrantError,
   StaffReadGrants,
+  SUPPORT_STATUS_GRANTS,
   type StaffPerson,
 } from "./admin/staff-read-grants.js";
+import { SUPPORT_STATUS_AUDIT_ACTION, supportWorkspaceStatus } from "./support/workspace-status.js";
 import type { TelemetryModule } from "./telemetry/module.js";
 import { identityErrorResponse, type IdentityModule } from "./identity/routes.js";
 import { isRole, ROLE_INVALID } from "./identity/store.js";
@@ -1192,10 +1194,13 @@ export function createApp(input: {
 
   const organizationTeams = new OrganizationTeams(store.database);
   const staffReadGrants = new StaffReadGrants(store.database, store.tenancy, () => input.now?.() ?? new Date());
+  const supportStatusGrants = new StaffReadGrants(store.database, store.tenancy, () => input.now?.() ?? new Date(), SUPPORT_STATUS_GRANTS);
+  const SUPPORT_STATUS_RATE = { limit: 30, windowMs: 60_000 };
   const STAFF_READ_GRANT_MINT_RATE = { limit: 10, windowMs: 3_600_000 };
 
   /**
-   * /api/v1/workspaces/{id}/staff-read-grants (docs/staff-read-grants.md):
+   * /api/v1/workspaces/{id}/staff-read-grants (docs/staff-read-grants.md)
+   * and .../support-status-grants (docs/support-status.md):
    * the staff rule, presented by a browser account session or an interactive
    * CLI login. Not a Desktop session (including a device code Desktop
    * started), an enrollment-key session, a handoff,
@@ -4022,12 +4027,35 @@ finally {button.disabled=false}
       return;
     }
 
-    // Staff read grants (docs/staff-read-grants.md): list, mint, revoke.
-    const staffGrantsRoute = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/staff-read-grants$/);
+    // One workspace's machine status for our support staff (docs/support-status.md).
+    // A support status grant in the Authorization header is the only credential.
+    if (path === "/api/v1/support/workspace-status" && method === "GET") {
+      const admitted = await supportStatusGrants.admit(bearer(request) ?? "");
+      if (!admitted) throw new HttpError(401, "unauthorized", "A support status grant is required");
+      if (url.searchParams.size > 0) throw new HttpError(400, "invalid_request", "This route takes no parameters");
+      const { grant } = admitted;
+      rateLimit(response, `support-status:${grant.id}`, SUPPORT_STATUS_RATE, "rate_limited", "Too many requests. Try again shortly.");
+      const status = await supportWorkspaceStatus(store.database, grant.workspaceId, input.now?.() ?? new Date());
+      // Audited in the customer's own workspace before anything leaves Control.
+      await recordAudit(store.database, {
+        organizationId: grant.organizationId,
+        workspaceId: grant.workspaceId,
+        actor: { kind: "user", userId: grant.staffUserId },
+        action: SUPPORT_STATUS_AUDIT_ACTION,
+        target: `grant ${grant.id}`,
+      });
+      json(response, 200, status, true);
+      return;
+    }
+
+    // Staff read grants (docs/staff-read-grants.md) and support status grants
+    // (docs/support-status.md): list, mint, revoke.
+    const staffGrantsRoute = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/(staff-read|support-status)-grants$/);
     if (staffGrantsRoute && (method === "GET" || method === "POST")) {
       const { staff, workspace } = await staffReadGrantCaller(request, staffGrantsRoute[0]!);
+      const grantStore = staffGrantsRoute[1] === "support-status" ? supportStatusGrants : staffReadGrants;
       if (method === "GET") {
-        const grants = await staffReadGrants.list(workspace.id);
+        const grants = await grantStore.list(workspace.id);
         json(response, 200, { workspace_id: workspace.id, grants: grants.map(grantJson) }, true);
         return;
       }
@@ -4039,8 +4067,8 @@ finally {button.disabled=false}
         throw error;
       }
       rateLimit(response, `staff-read-grant-mint:${staff.userId}`, STAFF_READ_GRANT_MINT_RATE, "rate_limited",
-        "Too many staff read grants minted; try again later");
-      const minted = await staffReadGrants.mint({
+        "Too many staff grants minted; try again later");
+      const minted = await grantStore.mint({
         workspaceId: workspace.id,
         organizationId: workspace.organizationId,
         staff,
@@ -4053,11 +4081,12 @@ finally {button.disabled=false}
       }, true);
       return;
     }
-    const staffGrantRoute = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/staff-read-grants\/([^/]+)$/);
+    const staffGrantRoute = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/(staff-read|support-status)-grants\/([^/]+)$/);
     if (staffGrantRoute && method === "DELETE") {
       const { staff, workspace } = await staffReadGrantCaller(request, staffGrantRoute[0]!);
-      const grantId = staffGrantRoute[1]!;
-      const grant = isUuid(grantId) ? await staffReadGrants.revoke(workspace.id, grantId, staff.userId) : null;
+      const grantStore = staffGrantRoute[1] === "support-status" ? supportStatusGrants : staffReadGrants;
+      const grantId = staffGrantRoute[2]!;
+      const grant = isUuid(grantId) ? await grantStore.revoke(workspace.id, grantId, staff.userId) : null;
       if (!grant) throw new HttpError(404, "not_found", "Route not found");
       json(response, 200, { grant: grantJson(grant) }, true);
       return;

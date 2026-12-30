@@ -210,6 +210,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "spawned_desktop_actors",
   "spawned_claude_actors",
   "staff_read_grants",
+  "support_status_grants",
   "telemetry_counters",
   "telemetry_error_index",
   "telemetry_errors",
