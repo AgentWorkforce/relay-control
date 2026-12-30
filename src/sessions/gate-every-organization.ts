@@ -1,14 +1,21 @@
 import { randomUUID } from "node:crypto";
-import type { SelfhostConfig } from "../config.js";
+import type { SelfhostConfig, SessionGateEnded } from "../config.js";
 import type { Database, SqlExecutor } from "../database.js";
 
 const ACTION = "installation.session_gate";
 const LOCK = "installation:session-gate";
 
-/** Logged at every start with the setting on and no list: while it is, nothing stops a configuration from sending an organization back. */
-const ENDED_WARNING = "SELFHOST_SESSION_GATE_EVERY_ENDED=true turns off the check that keeps gated organizations off the direct reader. Remove it once every replica runs this configuration (docs/gated-organizations.md, \"Rolling back\")";
-const UNLISTED_WARNING = "SELFHOST_SESSION_GATE_EVERY_ENDED=true with a list in SELFHOST_SESSION_GATE_ORGANIZATIONS: organizations that are not on the list have no session history. Keep it for as long as the list is used, and remove it when SELFHOST_SESSION_GATE_ORGANIZATIONS is * again (docs/gated-organizations.md, \"Rolling back\")";
-export const sessionGateEndedWarning = (gate: SelfhostConfig["sessionGate"]): string => gate?.unlistedUnavailable ? UNLISTED_WARNING : ENDED_WARNING;
+/** Logged at every start with the setting on. */
+export function sessionGateEndedWarning(ended: "true" | "everyone-direct", gate: SelfhostConfig["sessionGate"]): string {
+  const docs = '(docs/gated-organizations.md, "Rolling back")';
+  if (ended === "everyone-direct") {
+    return `SELFHOST_SESSION_GATE_EVERY_ENDED=everyone-direct: every organization is on the direct reader, where every member of a workspace reads all its sessions. Remove it once every replica runs this configuration ${docs}`;
+  }
+  if (!gate) return `SELFHOST_SESSION_GATE_EVERY_ENDED=true does nothing without SELFHOST_SESSION_GATE_ORGANIZATIONS. Remove it ${docs}`;
+  return gate.exceptOrganizationIds
+    ? `SELFHOST_SESSION_GATE_EVERY_ENDED=true turns off the check that keeps gated organizations out of SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS. Remove it once every replica runs this configuration ${docs}`
+    : `SELFHOST_SESSION_GATE_EVERY_ENDED=true with a list in SELFHOST_SESSION_GATE_ORGANIZATIONS: organizations that are not on the list have no session history. Keep it for as long as the list is used, and remove it when SELFHOST_SESSION_GATE_ORGANIZATIONS is * again ${docs}`;
+}
 
 type Recorded = { every: boolean; ids: string[] };
 
@@ -22,13 +29,17 @@ async function latest(tx: SqlExecutor): Promise<Recorded | null> {
   return { every: rows[0].target.startsWith("every"), ids: rows[0].target.split(" ").at(-1)!.split(",").filter((id) => id.includes("-")) };
 }
 
-function refusal(before: Recorded | null, gate: SelfhostConfig["sessionGate"]): string | null {
-  const accept = gate && !gate.exceptOrganizationIds
-    ? "or set SELFHOST_SESSION_GATE_EVERY_ENDED=true and keep it set: the organizations this list leaves out then have no session history, instead of the direct reader"
-    : "or set SELFHOST_SESSION_GATE_EVERY_ENDED=true for one start to accept that";
+function refusal(before: Recorded | null, gate: SelfhostConfig["sessionGate"], ended: SessionGateEnded): string | null {
+  const accept = !gate ? "or set SELFHOST_SESSION_GATE_EVERY_ENDED=everyone-direct for one start to accept that for every organization"
+    : gate.exceptOrganizationIds ? "or set SELFHOST_SESSION_GATE_EVERY_ENDED=true for one start to accept that"
+    : "or set SELFHOST_SESSION_GATE_EVERY_ENDED=true and keep it set: the organizations this list leaves out then have no session history, instead of the direct reader";
   const except = gate?.exceptOrganizationIds;
   if (before?.every && !except) {
     return `Every organization went through relaygate, and this configuration would send some back to the direct reader, where every member of a workspace reads all its sessions. Restore SELFHOST_SESSION_GATE_ORGANIZATIONS=*, ${accept}`;
+  }
+  // The setting says there is a list. Losing it by mistake would open the direct reader to the ones it named.
+  if (!gate && ended && before?.ids.length) {
+    return `SELFHOST_SESSION_GATE_EVERY_ENDED=true needs SELFHOST_SESSION_GATE_ORGANIZATIONS, which is empty: every member would read all sessions of the organizations that went through relaygate. Restore it, ${accept}`;
   }
   const returned = before && except ? except.filter((id) => before.every !== before.ids.includes(id)) : [];
   return returned.length
@@ -51,31 +62,33 @@ function refusal(before: Recorded | null, gate: SelfhostConfig["sessionGate"]): 
  * Under `*`, exceptions may only be taken away, and none may be an organization
  * that was listed. A shorter list on its own stays a deliberate step and is not
  * refused, but what it dropped stays recorded. `ended` is
- * SELFHOST_SESSION_GATE_EVERY_ENDED=true, the operator accepting all of it: the
- * record then starts afresh from this configuration.
+ * SELFHOST_SESSION_GATE_EVERY_ENDED, the operator accepting all of it: `true` for
+ * exceptions to `*`, `everyone-direct` for no gate at all. The record then starts
+ * afresh from this configuration. `true` without a list accepts nothing.
  *
- * Not with a list. That configuration refuses the organizations it leaves out
+ * Not with a list. `true` then refuses the organizations it leaves out
  * their history instead of sending them back, so `*` stays recorded and the list
  * never starts without the setting. An exception that is on the list is gated
  * now, so it is an exception no longer.
  */
 export async function sessionGateRefusal(database: Database, config: Pick<SelfhostConfig, "sessionGate">,
-  options: { ended: boolean; record: boolean }): Promise<string | null> {
-  const gate = config.sessionGate;
-  if (!options.record) return options.ended ? null : refusal(await latest(database), gate);
+  options: { ended?: SessionGateEnded; record: boolean }): Promise<string | null> {
+  const gate = config.sessionGate, ended = options.ended ?? null;
+  const accepted = ended === (gate ? "true" : "everyone-direct");
+  if (!options.record) return accepted ? null : refusal(await latest(database), gate, ended);
   return database.transaction(async (tx) => {
     await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [LOCK]);
     const before = await latest(tx);
-    const refused = options.ended ? null : refusal(before, gate);
+    const refused = accepted ? null : refusal(before, gate, ended);
     if (refused) return refused;
     // An installation that never gated anyone writes nothing.
-    if (!gate && !(before && options.ended)) return null;
+    if (!gate && !(before && accepted)) return null;
     const every = gate?.exceptOrganizationIds !== undefined;
-    const closing = options.ended && gate !== null && gate !== undefined && !every;
+    const closing = accepted && gate !== null && gate !== undefined && !every;
     const now: Recorded = before?.every && closing
       ? { every: true, ids: before.ids.filter((id) => !gate.organizationIds.includes(id)) }
       : { every, ids: every ? gate!.exceptOrganizationIds! : [
-        ...new Set([...(gate?.organizationIds ?? []), ...(before && !before.every && (!options.ended || closing) ? before.ids : [])])] };
+        ...new Set([...(gate?.organizationIds ?? []), ...(before && !before.every && (!accepted || closing) ? before.ids : [])])] };
     if (!before || text(before) !== text(now)) {
       // clock_timestamp(), not the column's now(): that is when the transaction began, before it waited for the lock,
       // so a replica that waited would sort behind the one it waited for. Never at or before the last one either, whatever

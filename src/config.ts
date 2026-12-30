@@ -1156,6 +1156,18 @@ function loadSessionReadApiConfig(env: Env): SelfhostConfig["sessionReadApi"] {
   return { url, publicUrl, secret };
 }
 
+export type SessionGateEnded = "true" | "everyone-direct" | null;
+
+/** SELFHOST_SESSION_GATE_EVERY_ENDED. A value nobody defined stops startup: it could have been meant to open the direct reader or to keep it shut. */
+export function loadSessionGateEnded(env: Env): SessionGateEnded {
+  const value = env.SELFHOST_SESSION_GATE_EVERY_ENDED;
+  if (!value) return null;
+  if (value !== "true" && value !== "everyone-direct") {
+    throw new Error("SELFHOST_SESSION_GATE_EVERY_ENDED must be true or everyone-direct");
+  }
+  return value;
+}
+
 /**
  * SELFHOST_SESSION_GATE_ORGANIZATIONS: comma-separated organization UUIDs whose
  * sessions go through relaygate at SESSION_GATE_READ_API_URL (its internal
@@ -1172,7 +1184,11 @@ function loadSessionGate(env: Env, direct: SelfhostConfig["sessionReadApi"]): Se
   if (except && raw !== "*") {
     throw new Error("SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS needs SELFHOST_SESSION_GATE_ORGANIZATIONS=*");
   }
+  const ended = loadSessionGateEnded(env);
   if (!raw) return null;
+  if (ended === "everyone-direct") {
+    throw new Error("SELFHOST_SESSION_GATE_EVERY_ENDED=everyone-direct ends the gate for everyone, so SELFHOST_SESSION_GATE_ORGANIZATIONS must be empty");
+  }
   const list = (value: string, name: string, or = "") => {
     const ids = [...new Set(value.split(",").map((id) => id.trim().toLowerCase()))];
     if (ids.some((id) => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))) {
@@ -1183,7 +1199,7 @@ function loadSessionGate(env: Env, direct: SelfhostConfig["sessionReadApi"]): Se
   const organizations = raw === "*"
     ? { organizationIds: [], exceptOrganizationIds: except ? list(except, "SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS") : [] }
     : { organizationIds: list(raw, "SELFHOST_SESSION_GATE_ORGANIZATIONS", ", or * alone"),
-      ...(env.SELFHOST_SESSION_GATE_EVERY_ENDED === "true" ? { unlistedUnavailable: true as const } : {}) };
+      ...(ended === "true" ? { unlistedUnavailable: true as const } : {}) };
   if (direct.mintReaderKind) {
     throw new Error("SELFHOST_SESSION_GATE_ORGANIZATIONS is only for an installation whose session reader is direct; this one is already behind relaygate");
   }

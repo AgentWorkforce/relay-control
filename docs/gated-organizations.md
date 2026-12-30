@@ -9,7 +9,7 @@ exactly as before. Off by default.
 |---|---|
 | `SELFHOST_SESSION_GATE_ORGANIZATIONS` | Comma-separated organization UUIDs, or `*` for every organization ([below](#every-organization)). Empty: off, and the two URLs below are not read. |
 | `SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS` | Only with `*`: comma-separated organization UUIDs that keep the direct reader |
-| `SELFHOST_SESSION_GATE_EVERY_ENDED` | `true` only when leaving `*` ([Rolling back](#rolling-back)). With a list, an organization that is not on it has no history. Without one, the gate ends for everyone. |
+| `SELFHOST_SESSION_GATE_EVERY_ENDED` | `true` only when leaving `*` ([Rolling back](#rolling-back)). With a list, an organization that is not on it has no history. `everyone-direct` ends the gate for everyone. Any other value stops startup. |
 | `SESSION_GATE_READ_API_URL` | relaygate's internal Sessions listener (http is allowed inside the cluster) |
 | `SESSION_GATE_READ_API_PUBLIC_URL` | The gate's public History origin, a bare origin. It is also the audience of these organizations' tokens. |
 
@@ -81,16 +81,24 @@ history** until it is added or `*` returns:
    ones that signed up in between.
 4. **Keep `SELFHOST_SESSION_GATE_EVERY_ENDED=true` for as long as the list is
    used.** `*` stays the recorded state, so without the setting Control refuses to
-   start and the replicas that are running stay up. Every start logs a warning.
+   start. In a rolling update the old replicas keep serving. A single replica with
+   the `Recreate` strategy is stopped first, so there Control is **down for
+   everyone** until the setting is back. Every start with it logs a warning.
 
 To return to `*`, set `SELFHOST_SESSION_GATE_ORGANIZATIONS=*` and remove
 `SELFHOST_SESSION_GATE_EVERY_ENDED` in the same deploy. An organization that was
 on the list cannot be an exception to it again.
 
-**With the setting and no list**, the gate is ended on purpose for everyone:
-every organization goes to the direct reader and the record starts afresh. So
-never empty the list while the setting is on. With `*`, the setting turns off the
-check of the exceptions for that start.
+A list that goes missing opens nothing: with the setting on `true` and no list,
+Control refuses to start if anyone was gated before. With `*`, `true` turns off
+the check of the exceptions for that start.
+
+**To end the gate for everyone on purpose**, leave
+`SELFHOST_SESSION_GATE_ORGANIZATIONS` empty and set
+`SELFHOST_SESSION_GATE_EVERY_ENDED=everyone-direct` for one start. Every
+organization then goes to the direct reader, where every member reads all its
+sessions, and the record starts afresh. Remove the setting afterwards: Control
+refuses it next to a list or `*`.
 
 Control 0.5.108 reads the same settings differently: it sends the unlisted
 organizations to the direct reader. Don't use the setting with a list on that

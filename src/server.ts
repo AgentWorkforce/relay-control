@@ -22,7 +22,7 @@ import { browserOriginsFor, createApp } from "./app.js";
 import { createFactoryModule } from "./factory/routes.js";
 import { createAdminModule } from "./admin/routes.js";
 import { recordAudit } from "./admin/audit.js";
-import { configFingerprint, loadConfig, SELFHOST_API_VERSION } from "./config.js";
+import { configFingerprint, loadConfig, loadSessionGateEnded, SELFHOST_API_VERSION } from "./config.js";
 import { PostgresDatabase } from "./database.js";
 import { ControlPlaneStore } from "./store.js";
 import { createFlowsStore } from "./flows/factory.js";
@@ -111,8 +111,8 @@ if (!startupReadiness.ready) {
   await database.close();
   throw new Error(`Control startup refused (${startupReadiness.reason}): ${startupReadiness.message}`);
 }
-const gateEveryEnded = process.env.SELFHOST_SESSION_GATE_EVERY_ENDED === "true";
-if (gateEveryEnded) console.warn(`[selfhost-api] ${sessionGateEndedWarning(config.sessionGate)}`);
+const gateEveryEnded = loadSessionGateEnded(process.env);
+if (gateEveryEnded) console.warn(`[selfhost-api] ${sessionGateEndedWarning(gateEveryEnded, config.sessionGate)}`);
 const gateRefusal = await sessionGateRefusal(database, config, { ended: gateEveryEnded, record: false });
 if (gateRefusal) {
   await database.close();

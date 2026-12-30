@@ -476,13 +476,25 @@ test("ended with a list: a workspace made meanwhile starts gated, and its audien
   assert.equal(audienceEngineServes(w.config, w.other.org), true);
 });
 
-test("the setting without a list keeps today's behaviour, and * is unaffected by it", () => {
-  const ended = { ...gateEnv, SELFHOST_SESSION_GATE_EVERY_ENDED: "true" };
-  const off = loadConfig({ ...ended, SELFHOST_SESSION_GATE_ORGANIZATIONS: "" });
-  assert.equal(configForOrganization(off, OTHER), off);
-  assert.equal(expectedHistoryOrigin(off, OTHER, null), DIRECT);
-  const every = loadConfig({ ...ended, SELFHOST_SESSION_GATE_ORGANIZATIONS: "*", SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS: OTHER });
-  assert.equal(configForOrganization(every, OTHER), every);
-  assert.equal(expectedHistoryOrigin(every, LISTED, null), GATE);
-  assert.notEqual(configFingerprint(loadConfig(ended)), configFingerprint(loadConfig(gateEnv)));
+test("ending the gate for everyone serves both organizations from the direct reader; with * the setting refuses nobody", async (t) => {
+  const w = await world(t);
+  const gateFor = (more: Record<string, string>) => loadConfig({ ...gateEnv, ...more }).sessionGate ?? null;
+  const reads = async (who: typeof w.listed) => {
+    const [direct, gate] = [w.direct.state.mints.length, w.gate.state.mints.length];
+    const answer = await w.history(who, "read");
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    return [answer.body.baseUrl, w.direct.state.mints.length - direct, w.gate.state.mints.length - gate];
+  };
+  w.config.sessionGate = gateFor({ SELFHOST_SESSION_GATE_ORGANIZATIONS: "", SELFHOST_SESSION_GATE_EVERY_ENDED: "everyone-direct" });
+  for (const who of [w.listed, w.other]) {
+    assert.deepEqual(await reads(who), [DIRECT, 1, 0]);
+    assert.equal(await w.introspect(who, DIRECT), true);
+    assert.equal(await w.introspect(who, GATE), false);
+  }
+  w.config.sessionGate = { ...gateFor({ SELFHOST_SESSION_GATE_ORGANIZATIONS: "*", SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS: w.other.org,
+    SELFHOST_SESSION_GATE_EVERY_ENDED: "true" })!, url: w.gate.origin };
+  assert.deepEqual(await reads(w.listed), [GATE, 0, 1]);
+  assert.deepEqual(await reads(w.other), [DIRECT, 1, 0]);
+  assert.equal(await w.introspect(w.other, DIRECT), true);
+  assert.notEqual(configFingerprint(loadConfig({ ...gateEnv, SELFHOST_SESSION_GATE_EVERY_ENDED: "true" })), configFingerprint(loadConfig(gateEnv)));
 });
