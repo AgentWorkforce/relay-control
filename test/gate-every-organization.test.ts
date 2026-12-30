@@ -71,26 +71,71 @@ test("a new organization's workspace starts with its groups in the transaction t
   assert.equal(await setting(kept), null);
 });
 
+const targets = async (db: PGliteDatabase) =>
+  (await db.query<{ target: string }>("SELECT target FROM admin_audit_events WHERE action = 'installation.session_gate' ORDER BY created_at")).rows.map((row) => row.target);
+
 test("once every organization was gated, startup refuses to send one back unless told so", async (t) => {
   const db = await database(t);
-  const other = randomUUID();
-  const refusal = (config: ReturnType<typeof loadConfig>, ended = false) => sessionGateRefusal(db, config, ended);
-  // Nothing changes for an installation that never used *.
-  assert.equal(await refusal(listing(KEPT)), null);
-  assert.equal(await refusal(loadConfig(env)), null);
-  assert.equal((await db.query("SELECT 1 FROM admin_audit_events")).rows.length, 0);
+  const [A, B, C] = [KEPT, randomUUID(), randomUUID()];
+  const start = (config: ReturnType<typeof loadConfig>, ended = false) => sessionGateRefusal(db, config, { ended, record: true });
+  // Nothing changes for an installation that never gated anyone.
+  assert.equal(await start(loadConfig(env)), null);
+  assert.deepEqual(await targets(db), []);
 
-  assert.equal(await refusal(every(`${KEPT},${other}`)), null);
-  assert.equal(await refusal(every(`${other},${KEPT}`)), null);
-  assert.equal((await db.query("SELECT 1 FROM admin_audit_events")).rows.length, 1);
-  assert.equal(await refusal(every(KEPT)), null);
+  assert.equal(await start(every(`${A},${B}`)), null);
+  assert.equal(await start(every(`${B},${A}`)), null);
+  assert.equal((await targets(db)).length, 1);
+  assert.equal(await start(every(A)), null);
   // Gated a moment ago: an exception again would open its sessions to every member.
-  assert.match((await refusal(every(`${KEPT},${other}`)))!, /adds 1 organization/);
-  for (const back of [listing(other), loadConfig(env)]) assert.match((await refusal(back))!, /direct reader/);
-  assert.equal(await refusal(every(KEPT)), null);
+  assert.match((await start(every(`${A},${B}`)))!, /names 1 organization/);
+  for (const back of [listing(B), loadConfig(env)]) assert.match((await start(back))!, /direct reader/);
+  assert.equal(await start(every(A)), null);
 
-  assert.equal(await refusal(listing(other), true), null);
-  assert.equal(await refusal(listing(other)), null);
-  assert.equal(await refusal(every()), null);
-  assert.match((await refusal(listing(other)))!, /direct reader/);
+  assert.equal(await start(listing(`${B},${C}`), true), null);
+  assert.equal(await start(listing(`${B},${C}`)), null);
+  // And the way back up is checked against that list.
+  assert.match((await start(every(B)))!, /names 1 organization/);
+  assert.equal(await start(every()), null);
+  assert.match((await start(listing(B)))!, /direct reader/);
+});
+
+test("an organization that was listed cannot become an exception to *, even after it left the list", async (t) => {
+  const db = await database(t);
+  const [listed, dropped, never] = [randomUUID(), randomUUID(), randomUUID()];
+  const start = (config: ReturnType<typeof loadConfig>, ended = false) => sessionGateRefusal(db, config, { ended, record: true });
+  assert.equal(await start(listing(`${listed},${dropped}`)), null);
+  // Taking one off a list stays the operator's own step, as before.
+  assert.equal(await start(listing(listed)), null);
+  assert.equal(await start(loadConfig(env)), null);
+  for (const id of [listed, dropped]) assert.match((await start(every(`${id},${never}`)))!, /names 1 organization/);
+  assert.deepEqual(await targets(db), [`list ${[listed, dropped].sort().join(",")}`]);
+  assert.equal(await start(every(never)), null);
+  assert.deepEqual((await targets(db)).at(-1), `every except ${never}`);
+});
+
+test("asking without recording leaves nothing behind, so the configuration before it still starts", async (t) => {
+  const db = await database(t);
+  assert.equal(await sessionGateRefusal(db, every(), { ended: false, record: false }), null);
+  assert.deepEqual(await targets(db), []);
+  assert.equal(await sessionGateRefusal(db, listing(KEPT), { ended: false, record: true }), null);
+  assert.match((await sessionGateRefusal(db, every(KEPT), { ended: false, record: false }))!, /names 1 organization/);
+});
+
+test("a replica that waited for another's record sorts after it", async (t) => {
+  const db = await database(t);
+  // PGlite has one connection, so what the other replica commits during the wait is written by the lock query itself.
+  const waited = { transaction: (run: Parameters<PGliteDatabase["transaction"]>[0]) => db.transaction((tx) => run({
+    query: async (sql: string, params?: unknown[]) => {
+      const result = await tx.query(sql, params);
+      if (sql.includes("pg_advisory_xact_lock")) {
+        await tx.query("SELECT pg_sleep(0.02)");
+        await tx.query(`INSERT INTO admin_audit_events (id, actor_kind, actor_id, action, target, created_at)
+          VALUES ($1, 'service', 'relay-control', 'installation.session_gate', $2, clock_timestamp())`, [randomUUID(), `every except ${KEPT}`]);
+      }
+      return result;
+    },
+  } as typeof tx)) } as unknown as PGliteDatabase;
+  assert.equal(await sessionGateRefusal(waited, every(), { ended: false, record: true }), null);
+  assert.deepEqual(await targets(db), [`every except ${KEPT}`, "every"]);
+  assert.match((await sessionGateRefusal(db, every(KEPT), { ended: false, record: true }))!, /names 1 organization/);
 });

@@ -35,14 +35,46 @@ everyone. Then take it out and restart. Compare the organizations in the databas
 with the exceptions right after the switch: one that signed up just before it, and
 uploaded, needs adopting too.
 
-Control records the switch and its exceptions in the installation's audit events
-(`installation.session_gate_every_organization`). Afterwards it refuses to start
-with a configuration that would send a gated organization back to the direct
-reader: no `*`, or a new exception. An organization that signed up in between is in
-no list, so nothing else would notice. `SELFHOST_SESSION_GATE_EVERY_ENDED=true`
-accepts that on purpose. **A Control image without this check does not refuse**, so
-run one that has it before switching to `*`, and don't go back past it. An older
-image given `*` doesn't start.
+Compare them once the last replica of the previous configuration is gone, not
+before: until then someone can still sign up through it.
+
+Control records what goes through relaygate in the installation's audit events
+(`installation.session_gate`), the explicit list as well as `*` and its
+exceptions. With `*` configured it refuses to start if an exception was gated
+before, by `*` or by a list, and after `*` it refuses to start without it. An
+organization that signed up in between is in no list, so nothing else would
+notice. Taking an organization off an explicit list is still not refused, but it
+stays recorded. An installation that never gated anyone records nothing.
+
+The record is written last, just before a replica serves. A rollout whose first
+replica never gets that far changes nothing: put the previous configuration back.
+Once one replica has served, the previous configuration no longer starts, and its
+remaining replicas run only until they restart.
+
+**A Control image without this check does not refuse**, and leaves no record of
+its list. Run one that has it, with the explicit list, before switching to `*`,
+and don't go back past it. An older image given `*` doesn't start.
+
+### Rolling back
+
+Going back from `*` to a list sends every organization that is not on the list to
+the direct reader, where every member reads all its sessions.
+
+1. List every organization in the database except the current exceptions,
+   including the ones that signed up under `*`.
+2. Set `SELFHOST_SESSION_GATE_ORGANIZATIONS` to that list, clear
+   `SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS`, set
+   `SELFHOST_SESSION_GATE_EVERY_ENDED=true` and deploy. Leave relaygate as it is:
+   its `*` settings also cover a list.
+3. Wait until the last replica with `*` is gone. Then compare the organizations in
+   the database with the list again: one that signed up through such a replica
+   during the rollout was gated and is now on the direct reader. Add it and deploy.
+   Checking earlier can miss one.
+4. Remove `SELFHOST_SESSION_GATE_EVERY_ENDED` and deploy again. While it is set
+   nothing is checked, and every start logs a warning. Don't remove it before step
+   3: a replica with `*` that restarts would record `*` again.
+
+After that `*` can be set again, and the list protects its organizations as before.
 
 ## What changes for a listed organization
 
