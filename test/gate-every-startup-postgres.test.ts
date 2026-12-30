@@ -81,6 +81,6 @@ test("a start that fails before it serves leaves the previous configuration usab
   }
   assert.doesNotMatch(await serves(every), /EVERY_ENDED/);
   // Ending the gate for everyone is the operator's own step, and its own value.
-  assert.match(await serves({ SELFHOST_SESSION_GATE_EVERY_ENDED: "everyone-direct" }), /EVERY_ENDED=everyone-direct.*Remove it/s);
+  assert.match(await serves({ SELFHOST_SESSION_GATE_EVERY_ENDED: "everyone-direct" }), /EVERY_ENDED=everyone-direct.*restart once more with it and then remove it/s);
   assert.doesNotMatch(await serves(list), /EVERY_ENDED/);
 });
