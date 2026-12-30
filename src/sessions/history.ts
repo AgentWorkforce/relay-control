@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { DEFAULT_SESSION_READ_TIMEOUT_MS, type SelfhostConfig } from "../config.js";
 import type { Principal } from "../store.js";
 import { ReadCursorExpiredError, UpstreamError } from "../relayhistory.js";
-import { requestReadSession, SessionReadError, type ReaderKind } from "../session-read.js";
+import { readSessionRefusalCode, requestReadSession, SessionReadError, type ReaderKind } from "../session-read.js";
 import type { AccessReply, AccessRequest } from "./access.js";
 
 /**
@@ -192,14 +192,30 @@ const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/u;
 const RETRY_SECONDS = /^\d{1,6}$/u;
 
 /**
+ * relaygate's one answer for a session this person may not read and for one that does not exist, so
+ * neither can be told from the other. The read API's own 404 (`not_found`) is not this: it also means
+ * a session with nothing to show yet.
+ */
+export const SESSION_NOT_READABLE = "session_not_readable";
+export const SESSION_NOT_READABLE_MESSAGE = "This session doesn't exist, or it isn't shared with you.";
+export function sessionNotReadable(error: unknown): boolean {
+  return error instanceof UpstreamError && error.stage === "read" && error.status === 404 && error.reason === SESSION_NOT_READABLE;
+}
+
+/**
  * The error for a read API answer that is not ok (and not 401/404/410/501,
  * which callers handle first). A 503 keeps its code and Retry-After, so a
  * session that is still indexing (`session_partial`) reaches clients as a
  * bounded retry rather than a plain outage. Only a code token and whole
- * seconds are kept; nothing else from the body leaves here. Any other status
+ * seconds are kept; nothing else from the body leaves here. A 404 only says
+ * whether relaygate refused the session (SESSION_NOT_READABLE). Any other status
  * releases the body and carries only its status.
  */
 export async function upstreamReadFailure(response: Response, signal?: AbortSignal): Promise<UpstreamError> {
+  if (response.status === 404) {
+    const refused = await readSessionRefusalCode(response) === "relaygate_not_found";
+    return new UpstreamError("read", 404, undefined, false, refused ? SESSION_NOT_READABLE : null);
+  }
   if (response.status !== 503) {
     await response.body?.cancel().catch(() => {});
     return new UpstreamError("read", response.status);

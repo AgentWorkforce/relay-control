@@ -72,7 +72,7 @@ import { GitHubDesktopReleases } from "./desktop-releases.js";
 import {
   listReadAudit, parseReadAuditQuery, readAuditCsv, ReadAuditQueryError, restrictReadAudit, type ReadAuditAccessProbe,
 } from "./mcp/read-audit.js";
-import { accessViaDashboardReader, readWorkspaceHistory, type HistoryIdentity } from "./sessions/history.js";
+import { accessViaDashboardReader, readWorkspaceHistory, SESSION_NOT_READABLE, SESSION_NOT_READABLE_MESSAGE, sessionNotReadable, type HistoryIdentity } from "./sessions/history.js";
 import { accessAdministratorProbe, confirmsAccessAdministrator, sessionAccessConfigured } from "./sessions/access.js";
 import {
   PeopleInputError, PersonNotFoundError, peopleAudit, peopleReport, personSessions, recordPeopleView, UsagePeopleStore,
@@ -5547,6 +5547,10 @@ finally {button.disabled=false}
       }
       if (error instanceof SessionReadError) {
         json(response, error.status, { error: error.code, message: error.message }, true);
+        return;
+      }
+      if (sessionNotReadable(error)) {
+        json(response, 404, { error: SESSION_NOT_READABLE, message: SESSION_NOT_READABLE_MESSAGE }, true);
         return;
       }
       if (error instanceof UpstreamError) {
