@@ -2609,8 +2609,10 @@ const STEP = { SELFHOST_ORGANIZATION_SETUP_STEP: "true" };
 const TICKET = "agent_relay_organization_setup";
 const ticketCookie = (res: Res) => Object.entries(res.cookies)
   .filter(([name, value]) => name.startsWith(TICKET) && value).map(([name, value]) => `${name}=${encodeURIComponent(value)}`).join("; ");
-const createNamed = (origin: string, cookie: string, name: string, extra: { originHeader?: string } = {}) =>
-  call(origin, "/login/organization", { method: "POST", cookie, form: { name }, ...extra });
+const ticketField = (page: { text: string }) => /name="ticket" value="([^"]+)"/.exec(page.text)?.[1] ?? "";
+/** Opens the page and sends its form, as a browser does. */
+const createNamed = async (origin: string, cookie: string, name: string, extra: { originHeader?: string } = {}) =>
+  call(origin, "/login/organization", { method: "POST", cookie, form: { name, ticket: ticketField(await call(origin, "/login/organization", { cookie })) }, ...extra });
 const organizationNames = async (ctx: Awaited<ReturnType<typeof setup>>) =>
   (await ctx.database.query<{ name: string }>("SELECT name FROM organizations ORDER BY created_at")).rows.map((row) => row.name);
 const sessionOf = (res: Res) => `agent_relay_session=${encodeURIComponent(res.cookies.agent_relay_session!)}`;
@@ -2691,6 +2693,38 @@ test("organization step: an invite that arrives before the form is sent wins; no
   assert.equal(me.body.currentOrganization.id, id);
   assert.equal(me.body.currentOrganization.role, "member");
   assert.deepEqual(await organizationNames(ctx), ["Acme"]);
+});
+
+test("organization step: a form rendered for one account never creates for another that signed in since", async (t) => {
+  const ctx = await setup(t, { multi: true, env: STEP });
+  const first = ticketCookie((await oidcSignIn(ctx, { email: "ann@elsewhere.test" })).callback);
+  const page = await call(ctx.origin, "/login/organization", { cookie: first });
+  const second = ticketCookie((await oidcSignIn(ctx, { email: "ben@elsewhere.test" })).callback);
+  const sent = await call(ctx.origin, "/login/organization", { method: "POST", cookie: second, form: { name: "Ann Studio", ticket: ticketField(page) } });
+  assert.equal(sent.status, 409);
+  assert.match(sent.text, /Check that ben@elsewhere\.test should own/);
+  assert.equal(sent.cookies.agent_relay_session, undefined);
+  assert.deepEqual(await organizationNames(ctx), ["Acme"]);
+});
+
+test("organization step: a password confined to one organization, set since, also ends an identity ticket", async (t) => {
+  const ctx = await setup(t, { multi: true, env: STEP });
+  const cookie = ticketCookie((await oidcSignIn(ctx, { email: "cal@elsewhere.test" })).callback);
+  const owner = (await oidcSignIn(ctx, { email: "admin@acme.test" })).cookie!;
+  const id = (await whoami(ctx.origin, owner)).body.currentOrganization.id;
+  const user = randomUUID();
+  const other = randomUUID();
+  await ctx.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [other]);
+  await ctx.database.query("INSERT INTO users (id, email, name) VALUES ($1, 'cal@elsewhere.test', 'Cal')", [user]);
+  await ctx.database.query(
+    "INSERT INTO password_credentials (user_id, password_hash, params, address_proven, confined_organization_id) VALUES ($1, $2, 'm=19456,t=2,p=1', false, $3)",
+    [user, `$argon2id$v=19$m=19456,t=2,p=1$${"a".repeat(22)}$${"b".repeat(43)}`, other],
+  );
+  await call(ctx.origin, `/cloud/api/v1/organizations/${id}/invitations`, { method: "POST", cookie: owner, json: { email: "cal@elsewhere.test", role: "member" } });
+  const sent = await createNamed(ctx.origin, cookie, "Cal Co");
+  assert.equal(sent.cookies.agent_relay_session, undefined);
+  assert.equal((await ctx.database.query("SELECT 1 FROM organization_memberships WHERE user_id = $1", [user])).rows.length, 0);
+  assert.equal((await ctx.database.query("SELECT 1 FROM password_credentials WHERE user_id = $1", [user])).rows.length, 1);
 });
 
 test("organization step: sent twice at once makes one organization and one session", async (t) => {

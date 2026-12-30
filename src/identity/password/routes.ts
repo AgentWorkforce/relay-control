@@ -207,7 +207,7 @@ export type PasswordRoutes = {
   signInWithOrganization(
     request: IncomingMessage,
     form: { email: string; credential: string; organizationName: string },
-    redeem: (tx: Parameters<PasswordStore["redeemSetup"]>[0], userId: string) => Promise<void>,
+    redeem: (tx: Parameters<PasswordStore["redeemSetup"]>[0]) => Promise<void>,
   ): Promise<SignInResult>;
   /**
    * Replaces a temporary password: the same lockout and audit as a login.
@@ -563,14 +563,14 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
   async function signInWithOrganization(
     request: IncomingMessage,
     form: { email: string; credential: string; organizationName: string },
-    redeem: (tx: Parameters<PasswordStore["redeemSetup"]>[0], userId: string) => Promise<void>,
+    redeem: (tx: Parameters<PasswordStore["redeemSetup"]>[0]) => Promise<void>,
   ): Promise<SignInResult> {
     const credential = await passwords.credentialByEmail(form.email);
     if (!credential?.addressProven || !secureEqual(hashSecret(credential.hash), form.credential)) throw new OrganizationSetupSpent();
     let result: SignInResult;
     try {
       result = await signInFor(request, form.email, null, async (tx, userId) => {
-        await redeem(tx, userId);
+        await redeem(tx);
         await passwords.assertCredentialUnchanged(tx, userId, credential.hash);
       }, false, true, { organizationName: form.organizationName });
     } catch (error) {
@@ -839,6 +839,8 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     // Checked before the link is spent, so a rejected password can be retried.
     const pending = await passwords.peekRegistration(form.token);
     if (!pending) throw new PasswordHttpError(410, "token_invalid", TOKEN_GONE);
+    // Checked before the link is spent too: it works again after a new invite.
+    if (identityStore.asksForOrganization && !await identityStore.passwordRegistrationEligible(pending.email)) throw noOrganization(pending.email);
     await policyOrThrow(form.password, pending.email);
     const stored = await hashOrBusy(form.password);
     const verified = await redeemRegistration(form.token);

@@ -433,9 +433,15 @@ export function createIdentityModule(input: {
     }
     const raw = form?.get("name") ?? "";
     const show = (status: number, error: string | null) =>
-      sendHtml(response, status, organizationSetupPage({ email: ticket.email, next, name: raw, error }));
+      sendHtml(response, status, organizationSetupPage({ id: ticket.id, email: ticket.email, next, name: raw, error }));
     if (!form) {
       show(200, null);
+      return;
+    }
+    // Another account started this step in a second tab: its cookie replaced
+    // the one this form was rendered for. Show whose it is now.
+    if (form.get("ticket") !== ticket.id) {
+      show(409, `This page was for a different sign-in. Check that ${ticket.email} should own the new organization, then try again.`);
       return;
     }
     if (limited(`organization-setup:${limiterKey(clientIp(request))}`, RATE.verify)) {
@@ -452,7 +458,7 @@ export function createIdentityModule(input: {
       return;
     }
     const { proof } = ticket;
-    const redeem = (tx: Parameters<IdentityStore["spendOrganizationSetup"]>[0], userId: string) => store.spendOrganizationSetup(tx, userId, ticket);
+    const redeem = (tx: Parameters<IdentityStore["spendOrganizationSetup"]>[0]) => store.spendOrganizationSetup(tx, ticket);
     try {
       await store.sweepSpentAssertions();
       let result: Awaited<ReturnType<IdentityStore["signIn"]>>;
@@ -468,6 +474,7 @@ export function createIdentityModule(input: {
           method: proof.method,
           emailVerified: proof.emailVerified,
           organizationName,
+          beforeSelect: (tx) => store.assertOrganizationSetupFresh(tx, ticket),
           onSignedIn: redeem,
           beforePersonalOrganization: () => {
             if (limited(`personal-org-addr:${ticket.email}`, RATE.personalOrgPerAddress) || limited(`personal-org-ip:${limiterKey(clientIp(request))}`, RATE.personalOrgPerIp)) {

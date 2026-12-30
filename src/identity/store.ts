@@ -934,6 +934,8 @@ export class IdentityStore {
     beforePersonalOrganization?: () => void;
     /** Multi mode: the name the person chose for a new organization, used only if nothing else matches. */
     organizationName?: string;
+    /** Multi mode: checked first in each transaction, before a membership is written. Throws to refuse. */
+    beforeSelect?: (tx: SqlExecutor) => Promise<void>;
   }): Promise<SignInResult> {
     const email = normalizeEmailAddress(input.email);
     if (!email) throw new IdentityError(400, "email_invalid", "That email address is not valid.");
@@ -961,6 +963,7 @@ export class IdentityStore {
     const chosenName = input.organizationName === undefined ? null : cleanName(input.organizationName);
     if (chosenName === "") throw new IdentityError(400, "invalid_request", "Enter a name for the organization.");
     const selected = await this.database.transaction(async (tx) => {
+      await input.beforeSelect?.(tx);
       const resolved = await this.selectOrganization(tx, email, input);
       if (resolved.kind === "organization") return this.finishSignIn(tx, resolved.context, resolved.organizationId, input.method, input.onSignedIn);
       // Refusals roll back, so a refused address leaves no user row.
@@ -996,6 +999,7 @@ export class IdentityStore {
       signedIn = await this.database.transaction(async (tx) => {
         inserted = false;
         bodyCompleted = false;
+        await input.beforeSelect?.(tx);
         const resolved = await this.selectOrganization(tx, email, input);
         if (resolved.kind === "organization") {
           const result = await this.finishSignIn(tx, resolved.context, resolved.organizationId, input.method, input.onSignedIn);
@@ -1392,6 +1396,11 @@ export class IdentityStore {
     return token;
   }
 
+  /** Whether a person with no organization is asked to set one up (SELFHOST_ORGANIZATION_SETUP_STEP). */
+  get asksForOrganization(): boolean {
+    return this.tenancy.organizationSetupStep;
+  }
+
   /**
    * Whether an address may register a password: an existing member, an open
    * invite to it, an auto-join domain, or an admin email. Unlike email links,
@@ -1468,22 +1477,29 @@ export class IdentityStore {
   /**
    * Inside the sign-in transaction: spends the one-time ticket behind
    * /login/organization, so it signs in once however often it is sent, and a
-   * sign-in that rolls back leaves it usable. A password set or changed
-   * since an identity ticket was issued ends it, as it ends emailed sign-in
-   * links (a password ticket is checked against the exact stored hash).
+   * sign-in that rolls back leaves it usable.
    * The id shares the Cloud bridge's spent-assertion table (0083), under
    * its own prefix.
    */
-  async spendOrganizationSetup(tx: SqlExecutor, userId: string, ticket: OrganizationSetupTicket): Promise<void> {
+  async spendOrganizationSetup(tx: SqlExecutor, ticket: OrganizationSetupTicket): Promise<void> {
     const spent = await tx.query(
       "INSERT INTO cloud_bridge_assertions (jti, expires_at) VALUES ($1, $2) ON CONFLICT (jti) DO NOTHING RETURNING jti",
       [`organization-setup:${ticket.id}`, new Date(ticket.exp)],
     );
     if (!spent.rows.length) throw new OrganizationSetupSpent();
-    if (ticket.proof.kind === "password") return;
+  }
+
+  /**
+   * A password set or changed since an identity ticket was issued ends it,
+   * as it ends emailed sign-in links (a password ticket is checked against
+   * the exact stored hash instead). Runs before memberships are written:
+   * joining another organization deletes a confined password (0112).
+   */
+  async assertOrganizationSetupFresh(tx: SqlExecutor, ticket: OrganizationSetupTicket): Promise<void> {
+    await lockIdentity(tx, ticket.email);
     const changed = await tx.query(
-      "SELECT 1 FROM password_credentials WHERE user_id = $1 AND updated_at > $2",
-      [userId, new Date(ticket.iat)],
+      "SELECT 1 FROM password_credentials c JOIN users u ON u.id = c.user_id WHERE u.email = $1 AND c.updated_at > $2",
+      [ticket.email, new Date(ticket.iat)],
     );
     if (changed.rows.length) throw new OrganizationSetupSpent();
   }

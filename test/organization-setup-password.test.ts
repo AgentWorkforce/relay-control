@@ -13,7 +13,10 @@ const provisioner: RelaycastProvisioner = {
 };
 const ENV = { SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "", SELFHOST_ORGANIZATION_SETUP_STEP: "true" };
 const ticket = (res: Res) => `${TICKET}=${encodeURIComponent(res.cookies[TICKET]!)}`;
-const create = (ctx: Ctx, cookie: string, form: Record<string, string>) => call(ctx.origin, "/login/organization", { cookie, form });
+const create = async (ctx: Ctx, cookie: string, form: Record<string, string>) => {
+  const page = await call(ctx.origin, "/login/organization", { cookie });
+  return call(ctx.origin, "/login/organization", { cookie, form: { ...form, ticket: /name="ticket" value="([^"]+)"/.exec(page.text)?.[1] ?? "" } });
+};
 const names = async (ctx: Ctx) => (await ctx.database.query<{ name: string }>("SELECT name FROM organizations ORDER BY created_at")).rows.map((row) => row.name);
 
 const owners = new WeakMap<Ctx, string>();
@@ -54,6 +57,7 @@ test("password login: 409 organization_required with a ticket, not a failed atte
 
   // A JSON client passes its own next.
   assert.match((await call(ctx.origin, "/login/organization?next=%2Fflows", { cookie: ticket(asked) })).text, /name="next" value="\/flows"/);
+  assert.equal((await call(ctx.origin, "/login/organization?restart=1&next=%2Fflows", { cookie: ticket(asked) })).location, "/login?next=%2Fflows");
   const evil = await call(ctx.origin, "/login/organization?next=https%3A%2F%2Fevil.example", { cookie: ticket(asked) });
   assert(!evil.text.includes("evil.example"));
   const done = await create(ctx, ticket(asked), { name: "Gus Co", next: "/flows" });
@@ -105,6 +109,16 @@ test("invites, registration, temporary and invite-set passwords: join, or are to
   // Invited again, the same set-password token still works.
   await invite(ctx, "jo@elsewhere.test");
   assert.equal((await call(ctx.origin, `${API}/set`, set)).status, 200);
+
+  // The emailed page's link is not spent by the refusal either.
+  await invite(ctx, "lee@elsewhere.test");
+  const link = { form: { token: await verifyLink(ctx, "lee@elsewhere.test"), password: PASSWORD } };
+  await ctx.database.query("UPDATE organization_invitations SET revoked_at = now() WHERE email = 'lee@elsewhere.test'");
+  assert.equal((await call(ctx.origin, "/login/password/verify", link)).status, 403);
+  await invite(ctx, "lee@elsewhere.test");
+  const finished = await call(ctx.origin, "/login/password/verify", link);
+  assert.equal(finished.status, 303, finished.text);
+  assert.ok(finished.cookies.agent_relay_session);
 
   // A live temporary password of someone removed meanwhile is not spent.
   const user = (await ctx.database.query<{ id: string }>("SELECT id FROM users WHERE email = 'jo@elsewhere.test'")).rows[0]!.id;
