@@ -156,3 +156,139 @@ test("blocked reply diagnostics cannot roll back a due ledger wake or suppress t
     await f.sweep();
     assert.equal((await f.alerts()).length,1);
   });
+
+test("the minute check waits for expiry and runs independently of a slow provider", async t => {
+  const f = await setup(t, true);
+  const reserved = await f.read("unknown send outcome");
+  await f.database.query("UPDATE mcp_chat_events SET wake_reply_reserved_at=$2 WHERE id=$1", [reserved.canonical, f.clock()]);
+  const watched = await f.read("unanswered");
+  const expiry = async () => new Date((await f.database.query<{expires_at: Date}>(
+    "SELECT expires_at FROM shepherd_wake_claims WHERE event_id=$1", [watched.canonical])).rows[0]!.expires_at).getTime();
+  const expires = await expiry();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: expires - 30_001 });
+  let release!: () => void, polling!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { polling = resolve; });
+  let polls = 0;
+  const runner = new ShepherdReconciler(f.database, [f.b], {
+    token: async () => { polls++; polling(); await blocked; return null; },
+    fetchImpl: async () => { throw Error("unexpected request"); },
+  });
+  runner.start();
+  runner.start();
+  try {
+    await Promise.race([started, runner["active"]]);
+    assert.equal(polls, 1);
+    t.mock.timers.tick(30_000);
+    await runner["replyActive"];
+    assert.deepEqual(await f.alerts(), []);
+    t.mock.timers.tick(59_999);
+    assert.deepEqual(await f.alerts(), []);
+    t.mock.timers.tick(1);
+    await runner["replyActive"];
+    const alerts = await f.alerts();
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0]!.items.length, 1);
+    assert.equal(alerts[0]!.items[0]!.receipt, createHash("sha256").update(watched.canonical).digest("hex"));
+    t.mock.timers.tick(60_000);
+    await runner["replyActive"];
+    assert.deepEqual(await f.alerts(), alerts);
+    assert.equal(await expiry(), expires);
+    assert.equal(polls, 1);
+    assert.deepEqual((await f.database.query("SELECT 1 FROM relay_tasks")).rows, []);
+    assert.equal(f.callbacks.length, 2);
+  } finally {
+    release();
+    await runner.stop();
+  }
+});
+
+test("the minute check revalidates consent and the live grant after a diagnostic outage", async t => {
+  const f = await setup(t);
+  await f.read("a direct question");
+  f.advance(901_000);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: +f.clock() });
+  const warnings: unknown[] = [];
+  t.mock.method(console, "warn", (warning: unknown) => warnings.push(warning));
+  await f.database.query("ALTER TABLE shepherd_reply_watch RENAME TO offline_reply_watch");
+  const runner = new ShepherdReconciler(f.database, [f.b]);
+  runner.start();
+  try {
+    await runner["active"];
+    t.mock.timers.tick(30_000);
+    await runner["replyActive"];
+    assert.equal(warnings.filter(w => w === "[shepherd-wake] reply_gap_alert_unavailable").length, 2);
+    await f.database.query("ALTER TABLE offline_reply_watch RENAME TO shepherd_reply_watch");
+    await f.consent(false);
+    t.mock.timers.tick(60_000);
+    await runner["replyActive"];
+    assert.deepEqual(await f.alerts(), []);
+    await f.consent(true);
+    await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=$2 WHERE id=$1", [f.b.grantId, f.clock()]);
+    t.mock.timers.tick(60_000);
+    await runner["replyActive"];
+    assert.deepEqual(await f.alerts(), []);
+    await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=NULL WHERE id=$1", [f.b.grantId]);
+    t.mock.timers.tick(60_000);
+    await runner["replyActive"];
+    assert.equal((await f.alerts()).length, 1);
+  } finally {
+    await runner.stop();
+  }
+});
+
+test("a blocked minute check cannot overlap, survive shutdown or restart", { skip: !process.env.TEST_DATABASE_URL }, async t => {
+  const f = await setup(t);
+  await f.read("expires during the blocked check");
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: +f.clock() });
+  const runner = new ShepherdReconciler(f.database, [f.b]);
+  runner.start();
+  await runner["active"];
+  const transactions = t.mock.method(f.database, "transaction");
+  await f.database.transaction(async tx => {
+    await tx.query("LOCK TABLE shepherd_reply_watch IN ACCESS EXCLUSIVE MODE");
+    t.mock.timers.tick(30_000);
+    const pending = runner["replyActive"];
+    assert.ok(pending);
+    assert.equal(transactions.mock.callCount(), 2);
+    // Establish real contention before exercising timer coalescing and
+    // cancellation. A pending pool checkout alone would not prove either.
+    let blocked = false;
+    for (let attempt = 0; attempt < 100 && !blocked; attempt++) {
+      blocked = (await tx.query("SELECT 1 FROM pg_locks WHERE relation='shepherd_reply_watch'::regclass AND NOT granted")).rows.length > 0;
+      if (!blocked) await tx.query("SELECT pg_sleep(0.005)");
+    }
+    assert.ok(blocked);
+    t.mock.timers.tick(120_000);
+    assert.equal(runner["replyActive"], pending);
+    // Same diagnostic entry point used by the normal ten-minute cycle.
+    assert.equal(await runner["alertMissingReplies"](f.b, new Date()), 0);
+    assert.equal(transactions.mock.callCount(), 2);
+    await runner.stop();
+    assert.equal(runner["replyActive"], undefined);
+    runner.start();
+    t.mock.timers.tick(600_000);
+    assert.equal(transactions.mock.callCount(), 2);
+  }, AbortSignal.timeout(8_000));
+  assert.deepEqual(await f.alerts(), []);
+});
+
+test("only pinned staging observers with reminders enabled get a minute timer", async t => {
+  const f = await setup(t);
+  t.mock.method(console, "warn", () => {});
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: +f.clock() });
+  for (const change of [
+    { stagingReplyReminder: undefined }, { stagingEventTriageWorkspace: undefined },
+    { wakeSubscriptionIds: [] }, { repoId: "42" }, { mode: "lead" }, { writerEpoch: "1" },
+    { stagingWriterReplies: true }, { assignmentWorkers: [] }, { assignmentTrial: {} }, { workerPilot: {} },
+  ]) {
+    const binding = { ...f.b, ...change } as typeof f.b;
+    const runner = new ShepherdReconciler(f.database, [binding]);
+    runner.start();
+    try {
+      assert.equal(runner["replyTimer"], undefined);
+    } finally {
+      await runner.stop();
+    }
+  }
+});

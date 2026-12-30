@@ -21,6 +21,13 @@ import { deliverFollowUp, type FollowUpTransport } from "./follow-up.js";
 import { pendingAssignments, sweepLedger, type FollowUp } from "./ledger.js";
 
 const PERIOD = 10 * 60_000;
+const REPLY_CHECK_MS = 60_000;
+
+function watchesReplies(b: ShepherdBinding) {
+  return b.stagingReplyReminder === true && eligibleIntake(b, b.stagingEventTriageWorkspace) &&
+    !b.stagingWriterReplies && b.writerEpoch === undefined && !b.assignmentTrial && !b.assignmentWorkers;
+}
+
 type Health = "ok" | "writer_fenced" | "subscription_unavailable" | "delivery_failed" | "wake_stalled" | "sweep_failed";
 type Result = { health: Health; queued: number };
 
@@ -114,6 +121,9 @@ export class ShepherdReconciler {
   private readonly recoveryAfter = new WeakMap<ShepherdBinding,string>();
   private timer?: ReturnType<typeof setTimeout>;
   private active?: Promise<void>;
+  private replyTimer?: ReturnType<typeof setTimeout>;
+  private replyActive?: Promise<void>;
+  private readonly checkingReplies = new WeakSet<ShepherdBinding>();
   private readonly controller = new AbortController();
 
   constructor(private readonly database: Database, private readonly bindings: readonly ShepherdBinding[],
@@ -238,6 +248,10 @@ export class ShepherdReconciler {
   }
 
   private async alertMissingReplies(b:ShepherdBinding, now:Date):Promise<number> {
+    // A slow poll may bring either pass to this binding while the other
+    // is checking it. The grant lock still serializes different replicas.
+    if (!watchesReplies(b) || this.controller.signal.aborted || this.checkingReplies.has(b)) return 0;
+    this.checkingReplies.add(b);
     // Cancellation destroys the connection. Keep this diagnostic outside
     // the ledger transaction and reacquire the active grant and pin here.
     const signal=AbortSignal.any([this.controller.signal,AbortSignal.timeout(2_000)]);
@@ -254,8 +268,17 @@ export class ShepherdReconciler {
         });
       },signal);
     } catch {
-      console.warn("[shepherd-wake] reply_gap_alert_unavailable");
+      if (!this.controller.signal.aborted) console.warn("[shepherd-wake] reply_gap_alert_unavailable");
       return 0;
+    } finally {
+      this.checkingReplies.delete(b);
+    }
+  }
+
+  private async checkReplies() {
+    for (const binding of this.bindings) {
+      if (this.controller.signal.aborted) break;
+      if (watchesReplies(binding)) await this.alertMissingReplies(binding, new Date());
     }
   }
 
@@ -267,9 +290,7 @@ export class ShepherdReconciler {
         const at=now??new Date();
         const result=await this.sweep(binding,at,now);
         if(result.health!=="subscription_unavailable" && result.health!=="writer_fenced") {
-          if (binding.stagingReplyReminder && eligibleIntake(binding,binding.stagingEventTriageWorkspace)) {
-            result.queued += await this.alertMissingReplies(binding,now??new Date());
-          }
+          result.queued += await this.alertMissingReplies(binding,now??new Date());
           try {
             const polled=await this.poll(binding,at,cycleStartedAt);
             if(polled) {
@@ -317,11 +338,29 @@ export class ShepherdReconciler {
       });
     };
     cycle();
+    if (!this.bindings.some(watchesReplies)) return;
+    // Offset from the ten-minute sweep. Never wait on GitHub or run the
+    // ledger, CI intake, assignment or provider paths on this timer.
+    const check = () => {
+      this.replyTimer = undefined;
+      if (this.controller.signal.aborted) return;
+      const started = Date.now();
+      this.replyActive = this.checkReplies().catch(() => {
+        console.warn("[shepherd-wake] reply_gap_alert_unavailable");
+      }).finally(() => {
+        this.replyActive = undefined;
+        if (!this.controller.signal.aborted) {
+          this.replyTimer = setTimeout(check, Math.max(1000, started + REPLY_CHECK_MS - Date.now())).unref();
+        }
+      });
+    };
+    this.replyTimer = setTimeout(check, REPLY_CHECK_MS / 2).unref();
   }
 
   async stop() {
     clearTimeout(this.timer);
+    clearTimeout(this.replyTimer);
     this.controller.abort();
-    await this.active;
+    await Promise.all([this.active, this.replyActive]);
   }
 }

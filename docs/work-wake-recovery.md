@@ -27,7 +27,12 @@ Count reminders that arrive while the first turn is still composing its reply se
 ## Recovering missed automatic replies after expiry
 
 For these same opted-in staging observers, the reconciler checks retained
-reply watches after the main ledger sweep commits. A separate transaction
+reply watches after the main ledger sweep commits. An independent check
+starts 30 seconds after worker startup and then runs every 60 seconds,
+even during a slow GitHub poll. It skips a binding already being checked
+and never runs a ledger sweep, polls GitHub, dispatches work or sends a reply.
+It does not change proof expiry or the ten-minute notification limit.
+Writer, assignment and pilot bindings are excluded. A separate transaction
 rechecks the grant and subscription with a 500 ms lock timeout and a
 two-second cancellation signal. Diagnostic failure leaves the committed
 ledger wake intact and allows GitHub polling to continue.
