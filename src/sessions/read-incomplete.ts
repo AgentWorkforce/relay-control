@@ -26,3 +26,7 @@ export function normalizeReadIncomplete(
   // sessions/count fields; deliberately project only the allowlisted reason.
   return incomplete ? { ...body, incomplete } : body;
 }
+
+/** History returns only what the caller may read, so a page can come back empty with matches further on. */
+export const NEXT_CURSOR_GUIDANCE =
+  "A page can be short or empty and still have next_cursor; that is not a no-match. Call again with it as cursor, and report no matches only when next_cursor is null and no page was marked incomplete.";

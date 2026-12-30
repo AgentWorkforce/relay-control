@@ -1,4 +1,4 @@
-import { normalizeReadIncomplete, ReadIncompleteSchema } from "../sessions/read-incomplete.js";
+import { NEXT_CURSOR_GUIDANCE, normalizeReadIncomplete, ReadIncompleteSchema } from "../sessions/read-incomplete.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -223,7 +223,7 @@ const SearchOutputSchema = z.object({
     citation_url: z.string().url(),
   })).optional(),
   ignored_agents: z.array(z.string()).optional(),
-  next_cursor: z.string().nullable(),
+  next_cursor: z.string().nullable().describe(NEXT_CURSOR_GUIDANCE),
   correlation_id: z.string(),
   /** Wall time of the RelayHistory read, in milliseconds. */
   history_ms: z.number().int().nonnegative().optional(),
@@ -512,7 +512,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
     _meta: { ui: { visibility: ["model", "app"] } },
     title: "Search shared session transcripts",
     description:
-      "Search the actual transcript event content shared in an authorized workspace. Returns bounded matching excerpts and source-session citation links, not merely session metadata. Set agent to instead list one agent's sessions, newest first, returned in sessions. Transcript searches default to the last 90 days before until (or now); pass an earlier since to search older transcripts. Narrowing with since makes searches markedly faster.",
+      "Search the actual transcript event content shared in an authorized workspace. Returns bounded matching excerpts and source-session citation links, not merely session metadata. Set agent to instead list one agent's sessions, newest first, returned in sessions. Transcript searches default to the last 90 days before until (or now); pass an earlier since to search older transcripts. Narrowing with since makes searches markedly faster. " + NEXT_CURSOR_GUIDANCE,
     inputSchema: {
       query: z.string().trim().min(1).max(500).optional().describe("Case-insensitive transcript text to find. Required unless agent is set."),
       agent: z.string().trim().min(1).max(MAX_AGENT_LENGTH).regex(AGENT_VALUE).optional().describe("One agent's Relay name, without a leading @, to list that agent's sessions. Exact and case-insensitive. Cannot be combined with query text."),
