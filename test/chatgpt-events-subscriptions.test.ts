@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { SelfhostConfig } from "../src/config.js";
 import { decryptSecret, encryptSecret, hashSecret } from "../src/crypto.js";
 import { CHATGPT_CALLBACK_REFUSED } from "../src/mcp/chatgpt-events/callback.js";
-import { deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS } from "../src/mcp/chatgpt-events/protocol.js";
+import { automationPrompt, deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS } from "../src/mcp/chatgpt-events/protocol.js";
 import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { type SqlExecutor } from "../src/database.js";
 import {
@@ -20,6 +20,7 @@ import {
   assertCallbackSignatures,
   fixture,
   providerFixture,
+  shepherdFixture,
 } from "./chatgpt-events.fixture.js";
 
 test("provider subscription ids still hash the same normalized filters", async t => {
@@ -151,6 +152,22 @@ test("binds when its own check callback is still in flight", async t => {
   }
 });
 
+test("staging setup keeps subscription instructions in both shepherd prompt variants", async t => {
+  const f = await shepherdFixture(t);
+  await f.unsubscribe("shepherd");
+  f.binding.wakeSubscriptionIds = [f.subscription.id];
+  const steps = async () => JSON.stringify((await f.tool("relay_events_status", {}, "work")).next_steps);
+  const keep = "Never unsubscribe, pause or change this subscription unless the person asks.";
+  const observer = await steps();
+  assert.match(observer, /Never select another identity or subscribe/);
+  assert.ok(observer.includes(keep));
+  f.binding.mode = "lead";
+  f.binding.writerEpoch = "1";
+  const fenced = await steps();
+  assert.match(fenced, /Do not send replies or assignments/);
+  assert.ok(fenced.includes(keep));
+});
+
 test("a Work chat passes its identity to the automation it runs, which ignores another agent's event", async t => {
   const f = await fixture(t);
   const discovered = await f.rpc("server/discover");
@@ -159,10 +176,16 @@ test("a Work chat passes its identity to the automation it runs, which ignores a
   assert.doesNotMatch(JSON.stringify(named.next_steps), /subscribe_to_events|subscribe this chat/i);
   const setup = await f.tool("relay_events_status", { delivery: "events" }, "work");
   assert.match(JSON.stringify(setup.next_steps), /Use the Relay identity strategy-advisor\..*Never subscribe to events from this automation\./);
+  const keep = "Never unsubscribe, pause or change this subscription unless the person asks.";
+  assert.ok(JSON.stringify(setup.next_steps).includes(keep));
+  assert.ok(automationPrompt().endsWith(keep));
   const sub = await f.subscribe("automation");
   await f.worker.deliver();
   const check = f.callbacks[0]!;
   assert.equal(check.subscriptionHeader, sub.id);
+  const summary = (check.data as Record<string, unknown>).summary;
+  assert.equal(summary, "Agent Relay identity check, not a message: call get_event with this eventId only if this chat uses its own Relay identity. Otherwise ignore it: no reply, no note. Keep the subscription unless asked.");
+  assert.ok(summary.length <= 200);
   await f.dm(DEFAULT_AGENT, "for the default agent");
   await f.worker.runOnce();
   const forDefault = f.callbacks.at(-1)!;

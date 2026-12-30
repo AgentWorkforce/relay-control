@@ -93,7 +93,7 @@ type EventRow = {
 const RECENT_IDENTITY_MS = 30 * 60_000;
 const MAX_CALLBACKS_PER_GRANT = 50;
 const RELEASED_CALLBACK = "This subscription's Relay chat identity was removed. Set up a new subscription for the chat you want to receive messages.";
-const CHECK_TEXT = "Agent Relay identity check. Fetch this event so Agent Relay can identify the chat. Do not reply or leave a note.";
+const CHECK_TEXT = "Agent Relay identity check, not a message: call get_event with this eventId only if this chat uses its own Relay identity. Otherwise ignore it: no reply, no note. Keep the subscription unless asked.";
 
 export function relayEvent(id: string, now: Date, data: Record<string, unknown>, name: string = RELAY_MESSAGE_EVENT,
   detail?: Record<string, unknown>, recordRef?: RelayEvent["recordRef"]): RelayEvent {
