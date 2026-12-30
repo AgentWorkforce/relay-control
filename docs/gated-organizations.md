@@ -69,10 +69,13 @@ the direct reader, where every member reads all its sessions.
 3. Wait until the last replica with `*` is gone. Then compare the organizations in
    the database with the list again: one that signed up through such a replica
    during the rollout was gated and is now on the direct reader. Add it and deploy.
-   Checking earlier can miss one.
+   Checking earlier can miss one. If nothing had to be added, restart Control once
+   anyway, with the override still set: a replica with `*` that restarted during the
+   rollout recorded `*` after the list did, and only a start after it was gone makes
+   the list the latest record.
 4. Remove `SELFHOST_SESSION_GATE_EVERY_ENDED` and deploy again. While it is set
    nothing is checked, and every start logs a warning. Don't remove it before step
-   3: a replica with `*` that restarts would record `*` again.
+   3: if `*` is still the latest record, Control refuses to start.
 
 After that `*` can be set again, and the list protects its organizations as before.
 
