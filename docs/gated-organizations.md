@@ -7,7 +7,8 @@ exactly as before. Off by default.
 
 | Variable | Meaning |
 |---|---|
-| `SELFHOST_SESSION_GATE_ORGANIZATIONS` | Comma-separated organization UUIDs. Empty: off, and the two URLs below are not read. |
+| `SELFHOST_SESSION_GATE_ORGANIZATIONS` | Comma-separated organization UUIDs, or `*` for every organization ([below](#every-organization)). Empty: off, and the two URLs below are not read. |
+| `SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS` | Only with `*`: comma-separated organization UUIDs that keep the direct reader |
 | `SESSION_GATE_READ_API_URL` | relaygate's internal Sessions listener (http is allowed inside the cluster) |
 | `SESSION_GATE_READ_API_PUBLIC_URL` | The gate's public History origin, a bare origin. It is also the audience of these organizations' tokens. |
 
@@ -16,6 +17,67 @@ malformed id, a missing URL, a URL equal to the direct reader's, a list on an
 installation whose reader is already relaygate, and a
 `SELFHOST_RELAYHISTORY_AUDIENCES` that leaves out the gate's origin (it is added
 when that variable is unset).
+
+## Every organization
+
+With `SELFHOST_SESSION_GATE_ORGANIZATIONS=*` every organization counts as listed,
+including one that signs up later: its first workspace is made with team sync and
+the default audience in the same transaction, its tokens are only ever minted for
+the gate, and none of its sessions is readable by the whole workspace at any
+point. relaygate must be ready for organizations nobody named: policy rules
+without `orgIds`, `SESSIONS_CLAIM_CHECK_MINT=on`,
+`RELAYGATE_SESSION_CREATED_ORGANIZATIONS=*` and, for owners,
+`organizationOwnerReads.orgIds: ["*"]`.
+
+An existing organization with sessions that relaygate has not adopted belongs in
+`SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS` until they are, or they disappear for
+everyone. Then take it out and restart. Compare the organizations in the database
+with the exceptions right after the switch: one that signed up just before it, and
+uploaded, needs adopting too.
+
+Compare them once the last replica of the previous configuration is gone, not
+before: until then someone can still sign up through it.
+
+Control records what goes through relaygate in the installation's audit events
+(`installation.session_gate`), the explicit list as well as `*` and its
+exceptions. With `*` configured it refuses to start if an exception was gated
+before, by `*` or by a list, and after `*` it refuses to start without it. An
+organization that signed up in between is in no list, so nothing else would
+notice. Taking an organization off an explicit list is still not refused, but it
+stays recorded. An installation that never gated anyone records nothing.
+
+The record is written last, just before a replica serves. A rollout whose first
+replica never gets that far changes nothing: put the previous configuration back.
+Once one replica has served, the previous configuration no longer starts, and its
+remaining replicas run only until they restart.
+
+**A Control image without this check does not refuse**, and leaves no record of
+its list. Run one that has it, with the explicit list, before switching to `*`,
+and don't go back past it. An older image given `*` doesn't start.
+
+### Rolling back
+
+Going back from `*` to a list sends every organization that is not on the list to
+the direct reader, where every member reads all its sessions.
+
+1. List every organization in the database except the current exceptions,
+   including the ones that signed up under `*`.
+2. Set `SELFHOST_SESSION_GATE_ORGANIZATIONS` to that list, clear
+   `SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS`, set
+   `SELFHOST_SESSION_GATE_EVERY_ENDED=true` and deploy. Leave relaygate as it is:
+   its `*` settings also cover a list.
+3. Wait until the last replica with `*` is gone. Then compare the organizations in
+   the database with the list again: one that signed up through such a replica
+   during the rollout was gated and is now on the direct reader. Add it and deploy.
+   Checking earlier can miss one. If nothing had to be added, restart Control once
+   anyway, with the override still set: a replica with `*` that restarted during the
+   rollout recorded `*` after the list did, and only a start after it was gone makes
+   the list the latest record.
+4. Remove `SELFHOST_SESSION_GATE_EVERY_ENDED` and deploy again. While it is set
+   nothing is checked, and every start logs a warning. Don't remove it before step
+   3: if `*` is still the latest record, Control refuses to start.
+
+After that `*` can be set again, and the list protects its organizations as before.
 
 ## What changes for a listed organization
 

@@ -56,7 +56,7 @@ export type TeamSyncBackfillResult = {
 
 export async function backfillTeamSync(
   database: Database,
-  options: { batchSize?: number; maxBatches?: number; signal?: AbortSignal; organizationIds?: string[]; defaultAudience?: DefaultAudience } = {},
+  options: { batchSize?: number; maxBatches?: number; signal?: AbortSignal; organizationIds?: string[]; exceptOrganizationIds?: string[]; defaultAudience?: DefaultAudience } = {},
 ): Promise<TeamSyncBackfillResult> {
   const batchSize = options.batchSize ?? TEAM_SYNC_BACKFILL_BATCH;
   const maxBatches = options.maxBatches ?? TEAM_SYNC_BACKFILL_MAX_BATCHES;
@@ -80,11 +80,12 @@ export async function backfillTeamSync(
         `SELECT w.id FROM workspaces w
           WHERE w.id > $1::uuid
             AND ($3::uuid[] IS NULL OR w.organization_id = ANY($3::uuid[]))
+            AND ($4::uuid[] IS NULL OR w.organization_id <> ALL($4::uuid[]))
             AND NOT EXISTS (SELECT 1 FROM workspace_session_audience a WHERE a.workspace_id = w.id)
           ORDER BY w.id
           LIMIT $2
           FOR KEY SHARE OF w SKIP LOCKED`,
-        [after, batchSize, options.organizationIds ?? null],
+        [after, batchSize, options.organizationIds ?? null, options.exceptOrganizationIds ?? null],
       );
       const switched: string[] = [];
       for (const { id } of rows) {
@@ -126,6 +127,8 @@ export function teamSyncBackfill(deps: {
   sessionAccess: boolean;
   /** Only these organizations have per-session access (docs/gated-organizations.md). Absent: all of them. */
   organizationIds?: string[];
+  /** These have none, when every other organization has. */
+  exceptOrganizationIds?: string[];
   /** The default audience written with the switch. Absent: `single_team`. */
   defaultAudience?: DefaultAudience;
   log: TeamSyncBackfillLog;
@@ -148,6 +151,7 @@ export function teamSyncBackfill(deps: {
           ...(deps.batchSize === undefined ? {} : { batchSize: deps.batchSize }),
           ...(deps.maxBatches === undefined ? {} : { maxBatches: deps.maxBatches }),
           ...(deps.organizationIds === undefined ? {} : { organizationIds: deps.organizationIds }),
+          ...(deps.exceptOrganizationIds === undefined ? {} : { exceptOrganizationIds: deps.exceptOrganizationIds }),
           ...(deps.defaultAudience === undefined ? {} : { defaultAudience: deps.defaultAudience }),
           signal: stopping.signal,
         });

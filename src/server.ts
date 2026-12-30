@@ -70,6 +70,7 @@ import { createTaskLoop, taskLoopConfig } from "./mcp/relay-task-loop.js";
 import { RELAY_TASKS_SENDER, sendAsSystemSender } from "./messaging/support-identity.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { sessionAccessConfigured } from "./sessions/access.js";
+import { SESSION_GATE_ENDED_WARNING, sessionGateRefusal } from "./sessions/gate-every-organization.js";
 import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
 import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_INTERVAL_MS, renewalQueue, renewWorkspaceDirectory } from "./sessions/directory-renewal.js";
 import { directoryRenewalWorkspaceIds } from "./teams/directory-sync.js";
@@ -109,6 +110,13 @@ const startupReadiness = await store.readiness();
 if (!startupReadiness.ready) {
   await database.close();
   throw new Error(`Control startup refused (${startupReadiness.reason}): ${startupReadiness.message}`);
+}
+const gateEveryEnded = process.env.SELFHOST_SESSION_GATE_EVERY_ENDED === "true";
+if (gateEveryEnded) console.warn(`[selfhost-api] ${SESSION_GATE_ENDED_WARNING}`);
+const gateRefusal = await sessionGateRefusal(database, config, { ended: gateEveryEnded, record: false });
+if (gateRefusal) {
+  await database.close();
+  throw new Error(`Control startup refused (session_gate): ${gateRefusal}`);
 }
 
 const identityStore = new IdentityStore(database, config.encryptionKeyring, {
@@ -447,6 +455,10 @@ async function start(): Promise<void> {
   }
   else if(config.mcpOAuth?.unavailable) console.warn("[selfhost-api] hosted MCP OAuth unavailable", { reason: config.mcpOAuth.unavailable.reason, detail: config.mcpOAuth.unavailable.detail });
   factory.start();
+  // Last, so that a start which fails before it can serve leaves the previous configuration usable.
+  const gateRefused = await sessionGateRefusal(database, config, { ended: gateEveryEnded, record: true });
+  if (gateRefused) throw new Error(`Control startup refused (session_gate): ${gateRefused}`);
+  if (bootstrapAbort.signal.aborted) return;
   server.listen(config.port, config.host);
   await once(server, "listening");
   if (bootstrapAbort.signal.aborted) return;
