@@ -17,6 +17,8 @@ function fixture() {
     repo: "relay-app",
     connectionId: randomUUID(),
     authorizationRevision: "0",
+    subscriptionId: "subscription-1",
+    subscriptionRevision: "version-93",
     teamId: "TTEST0001",
     channel: "CTEST0001",
     appId: "ATEST0001",
@@ -168,6 +170,8 @@ test("binding and responder changes block old incident delivery and acknowledgme
     { appId: "ATEST0002" },
     { botUserId: "UTEST0999" },
     { authorizationRevision: "1" },
+    { subscriptionId: "subscription-2" },
+    { subscriptionRevision: "version-94" },
     { connectionId: randomUUID() },
     { responders: ["UTEST0003"] },
   ]) {
@@ -196,6 +200,8 @@ test("only verified later human thread reply acknowledges once", async () => {
     { ts: f.ts },
     { threadTs: "1798600000.123455" },
     { route: { ...f.config, authorizationRevision: "1" } },
+    { route: { ...f.config, subscriptionRevision: "version-94" } },
+    { route: { ...f.config, subscriptionId: "subscription-2" } },
   ]) {
     f.provider.verifiedReply = async () => ({ ...f.reply(), ...patch });
     assert.equal(await f.start().acknowledge(f.watch, "ref"), "refused");
@@ -227,4 +233,18 @@ test("revocation during the acknowledgment transaction is not a duplicate", asyn
   f.store.acknowledge = async () => "refused";
   assert.equal(await f.start().acknowledge(f.watch, "ref"), "refused");
   assert.equal(f.acknowledged.size, 0);
+});
+
+test("missing or rotated subscription cannot inherit the original reservation", async () => {
+  const f = fixture();
+  assert.throws(() => incidentAdapter({ ...f.config, subscriptionRevision: "" }, f.store, f.provider));
+  assert.equal(await f.start().deliver(f.watch), "recorded");
+  const changed = { ...f.config, subscriptionRevision: "version-94" };
+  f.provider.currentRoute = async () => changed;
+  f.provider.verifiedReply = async () => ({ ...f.reply(), route: changed });
+  const restarted = incidentAdapter(changed, f.store, f.provider);
+  assert.equal(await restarted.acknowledge(f.watch, "ref"), "unconfirmed");
+  assert.equal(await restarted.deliver(f.watch), "refused");
+  assert.equal(f.acknowledged.size, 0);
+  assert.equal(f.posts.length, 1);
 });

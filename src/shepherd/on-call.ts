@@ -4,6 +4,7 @@ import { z } from "zod";
 
 const member = z.string().regex(/^[UW][A-Z0-9]{6,}$/);
 const timestamp = z.string().regex(/^[1-9][0-9]{9}\.[0-9]{6}$/);
+const subscriptionPin = z.string().regex(/^[a-zA-Z0-9._:-]{1,128}$/);
 const route = z
   .strictObject({
     environment: z.literal("staging"),
@@ -14,6 +15,9 @@ const route = z
     channel: z.string().regex(/^C[A-Z0-9]{8,}$/),
     connectionId: z.uuid(),
     authorizationRevision: z.string().regex(/^(0|[1-9][0-9]*)$/),
+    // Independent of the connection. Re-enrollment cannot inherit an incident.
+    subscriptionId: subscriptionPin,
+    subscriptionRevision: subscriptionPin,
     appId: z.string().regex(/^A[A-Z0-9]{6,}$/),
     botUserId: member,
     responders: z.array(member).min(1).max(10),
@@ -53,6 +57,8 @@ export interface IncidentStore {
   find(key: string): Promise<Reservation | Posted | null>;
   // Compare and set the exact reservation. Never replace a different timestamp.
   confirm(post: Posted): Promise<boolean>;
+  // Atomically check the original subscription ID and revision and connection
+  // authorization revision at commit, including on duplicate acknowledgments.
   // Unique event per team and first acknowledgement per incident in one transaction.
   // A duplicate requires a positive match. A revoked binding or mismatched event is refused.
   acknowledge(post: Posted, evidence: Pick<Reply, "eventId" | "sender" | "ts">):
