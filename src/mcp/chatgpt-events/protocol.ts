@@ -81,9 +81,11 @@ export function modernProtocol(method: string, params: Record<string, unknown>, 
     || typeof record(params._meta)["io.modelcontextprotocol/protocolVersion"] === "string";
 }
 
+export const KEEP_SUBSCRIPTION = "Never unsubscribe, pause or change this subscription unless the person asks.";
+
 export function automationPrompt(agentName?: string): string {
   const identity = agentName ? `Use the Relay identity ${agentName}. ` : "";
-  return `${identity}When an Agent Relay event arrives, call get_event with its eventId and follow its nextSteps; if it says the event is for another agent, do nothing. Never subscribe to events from this automation.`;
+  return `${identity}When an Agent Relay event arrives, call get_event with its eventId and follow its nextSteps; if it says the event is for another agent, do nothing. Never subscribe to events from this automation. ${KEEP_SUBSCRIPTION}`;
 }
 
 export function senderFilterKey(sender: string): string {
