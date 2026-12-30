@@ -30,8 +30,11 @@ export function organizationGated(config: Pick<SelfhostConfig, "sessionGate">, o
   return gate.exceptOrganizationIds ? !gate.exceptOrganizationIds.includes(id) : gate.organizationIds.includes(id);
 }
 
-/** Whether this organization is refused its history: neither listed nor allowed on the direct reader. */
-function historyRefused(config: Pick<SelfhostConfig, "sessionGate">, organizationId: string): boolean {
+/**
+ * Whether this organization is refused its history for now: neither listed nor allowed on the direct reader.
+ * Queued work must wait for it rather than give up: listing the organization, or `*`, ends it.
+ */
+export function historyRefused(config: Pick<SelfhostConfig, "sessionGate">, organizationId: string): boolean {
   return config.sessionGate?.unlistedUnavailable === true && !organizationGated(config, organizationId);
 }
 

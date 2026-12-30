@@ -13,6 +13,7 @@ import { readWorkspaceHistory, type HistoryIdentity } from "../src/sessions/hist
 import { historyReader, type McpWorkspace } from "../src/mcp/context.js";
 import { UpstreamError } from "../src/relayhistory.js";
 import { ControlPlaneStore, type Principal } from "../src/store.js";
+import { HISTORY_UNAVAILABLE_MESSAGE } from "../src/session-read.js";
 import { readWorkGroups } from "../src/session-intel-work-groups.js";
 import type { Database } from "../src/database.js";
 import { renewWorkspaceDirectory } from "../src/sessions/directory-renewal.js";
@@ -460,7 +461,11 @@ test("ended with a list: the rest of Control works for an unlisted organization,
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) });
   assert.equal(tools.status, 200);
   assert.match(await tools.text(), /send_relay_message/);
-  assert.equal((await readWorkGroups(w.config, identityOf(w.other), undefined, 1)).status, 502);
+  // Desktop Topics keeps its own nested error body; a read that really failed is still its 502.
+  const topics = await request(w.origin, `/api/v1/workspaces/${w.other.ws}/session-intel/work-groups`, { token: w.other.token });
+  assert.deepEqual([topics.status, topics.body.error.code, topics.body.error.message], [503, "history_unavailable", HISTORY_UNAVAILABLE_MESSAGE]);
+  assert.equal((await readWorkGroups({ ...w.config, sessionGate: { ...w.config.sessionGate!, url: "http://127.0.0.1:1" } },
+    identityOf(w.listed), undefined, 1)).status, 502);
   w.untouched();
 });
 

@@ -306,6 +306,98 @@ for (const gated of [false, true]) test(`history requires gate and one body-boun
   await pump.stop();
 });
 
+for (const back of ["listed", "exception"] as const) test(`history of an organization refused it for now waits, and is authorized again once it is back (${back})`, async t => {
+  const { HistoryPump, HISTORY_CHECK } = await import("../src/shepherd/history.js");
+  const f = await fixture(t);
+  const direct = f.config.relayhistoryPublicUrl, gateOrigin = "https://gate.example.test";
+  const aud = back === "listed" ? gateOrigin : direct;
+  const org = f.owner.organizationId;
+  const gate = { url: "http://unused-gate.test", publicUrl: gateOrigin };
+  const served = back === "listed" ? { ...gate, organizationIds: [org] }
+    : { ...gate, organizationIds: [], exceptOrganizationIds: [org] };
+  // The rollback list: this organization was left out.
+  const refused = { ...gate, organizationIds: [randomUUID()], unlistedUnavailable: true as const };
+  f.config.sessionGate = served;
+  f.config.relayhistoryAudiences = [direct, gateOrigin];
+  f.config.introspectSecret = randomUUID();
+  const secrets = { gate: randomUUID(), ingest: randomUUID() };
+  f.config.shepherdHistorySecrets = secrets;
+  await f.name("lead", "gpt-repo-history");
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  f.shepherds.push(parseShepherds(JSON.stringify([{ ...enrollment, repo: "example/repo", repoId: "12", historySync: "activity" }]))[0]!);
+  const save = (key: string) => f.tool("save_shepherd_history", { kind: "decision", summary: "Use exact receipts", source: "test", key }, "lead");
+  const check = async (token: string, stage?: "gate") => {
+    const res = await fetch(f.base + HISTORY_CHECK, { method: "POST", headers: { "content-type": "application/json",
+      authorization: "Bearer " + secrets[stage ?? "ingest"] }, body: JSON.stringify({ token, aud, stage }) });
+    return (await res.json() as { active: boolean }).active;
+  };
+  const due = () => f.database.query("UPDATE shepherd_history_outbox SET due_at=now() WHERE status='pending'");
+  const rows = async () => (await f.database.query<{ status: string; attempts: number; kept: boolean; leased: boolean; waits: boolean }>(
+    `SELECT status,attempts,payload_ciphertext IS NOT NULL AS kept,token_hash IS NOT NULL AS leased,due_at>now()+interval '1 minute' AS waits
+     FROM shepherd_history_outbox ORDER BY created_at,event_id`)).rows;
+  const sent: string[] = [], checks: boolean[] = [];
+  const pump = new HistoryPump(f.database, f.config, async (url, init) => {
+    sent.push(String(url));
+    const token = new Headers(init?.headers).get("authorization")!.slice(7);
+    // The first send is under way when the organization is left out.
+    if (sent.length === 1) f.config.sessionGate = refused;
+    checks.push(await check(token, "gate"), await check(token));
+    if (sent.length === 1) return new Response(null, { status: 401 });
+    const { batch } = JSON.parse(String(init?.body));
+    return Response.json({ protocolVersion: 1, receiptId: "rhr_" + "1".repeat(64), batchId: batch.batch_id,
+      acceptedRevisionIds: [batch.records[0].revision_id], unsupportedRevisionIds: [], acceptanceLevel: "durable" },
+      { headers: { "x-relay-admission": JSON.stringify({ version: 1, state: "admitted" }) } });
+  });
+  t.after(() => pump.stop());
+
+  await save("before");
+  await pump.runOnce();
+  assert.deepEqual(checks, [false, false]);
+  // More rounds than the 12 attempts a record has.
+  for (let round = 0; round < 13; round += 1) {
+    await due();
+    assert.equal(await pump.runOnce(), true);
+  }
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await rows(), [{ status: "pending", attempts: 1, kept: true, leased: false, waits: true }]);
+
+  // One saved meanwhile waits for the gate, where this organization's sessions are.
+  assert.equal((await save("meanwhile")).queued, true);
+  await due();
+  await pump.runOnce();
+  await pump.runOnce();
+  assert.equal(sent.length, 1);
+  assert.deepEqual((await rows()).map(row => [row.status, row.kept]), [["pending", true], ["pending", true]]);
+
+  f.config.sessionGate = served;
+  await due();
+  await pump.runOnce();
+  await pump.runOnce();
+  // An exception's direct reader never gets what was queued for the gate.
+  assert.deepEqual(sent.slice(1), back === "listed" ? [aud, aud].map(origin => origin + "/v1/delivery/batches") : [aud + "/v1/delivery/batches"]);
+  assert.deepEqual(checks.slice(2), sent.slice(1).flatMap(() => [true, true]));
+  assert.deepEqual((await rows()).map(row => row.status).sort(), back === "listed" ? ["delivered", "delivered"] : ["delivered", "refused"]);
+
+  // Waiting never outlives a revoked authorization or the 24 hours.
+  await save("late");
+  const late = sent.length;
+  f.config.sessionGate = refused;
+  await pump.runOnce();
+  await f.database.query("UPDATE shepherd_history_outbox SET created_at=now()-interval '25 hours',due_at=now() WHERE status='pending'");
+  const sweep = new HistoryPump(f.database, f.config, async () => { throw new Error("unexpected send"); });
+  await sweep.runOnce();
+  await sweep.stop();
+  assert.equal((await rows()).filter(row => row.status === "failed" && !row.kept).length, 1);
+  await save("revoked");
+  await pump.runOnce();
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now()");
+  f.config.sessionGate = served;
+  await due();
+  await pump.runOnce();
+  assert.equal(sent.length, late);
+  assert.equal((await rows()).some(row => row.kept), false);
+});
+
 test("only an authenticated queued receipt for this batch extends the History retry window", async t => {
   const { HistoryPump, HISTORY_CHECK } = await import("../src/shepherd/history.js");
   const { historyReceiptId } = await import("../src/shepherd/history-records.js");

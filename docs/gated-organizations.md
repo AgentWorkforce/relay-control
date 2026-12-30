@@ -69,6 +69,12 @@ history** until it is added or `*` returns:
 - Reads, read tokens, uploads and upload credentials answer 503
   `history_unavailable`. Introspection refuses its tokens for every History
   origin, so the ingest edges refuse its uploads too.
+- Desktop Topics answers the same 503 `history_unavailable`, in its own error body.
+- Shepherd history that is already queued, or captured meanwhile, waits in
+  Control and is checked again every five minutes. It is sent once the
+  organization is back, if its chat is still authorized. Its limit of 24 hours
+  keeps running: after that Control deletes it. What was captured meanwhile is for
+  the gate only, so it is dropped if the organization returns as an exception.
 - The rest of Control works for it. Usage shows its session numbers as
   unavailable. New workspaces still get a gated organization's defaults.
 
