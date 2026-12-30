@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Changed: `search_shared_sessions` and `list_session_summaries` tell agents that a short or empty page with a `next_cursor` is not a no-match: call again with the cursor before reporting that nothing matched.
 - Added: `SELFHOST_ORGANIZATION_SETUP_STEP=true` (multi mode, off by default) stops a first sign-in without an invite from silently creating "<name>'s Workspace". The person is asked to get invited or to name a new organization at `/login/organization`, then continues where they were going. `POST /api/v1/auth/password/login` answers 409 `organization_required` in that case. No migration.
 - Changed: for organizations in `SELFHOST_SESSION_GATE_ORGANIZATIONS`, new workspaces and ones that never chose now start with `defaultAudience: "all_teams"`: a new session is shared with its uploader's groups. It stays private for owners, guests and anyone in no group, and where `CONTROL_ALL_TEAMS` is off. A workspace that already has a setting keeps it. No migration.
 - Fixed: opening a session that relaygate refuses, or that does not exist, now answers 404 `session_not_readable` in the dashboard API, and the shared-session tools say "This session doesn't exist, or it isn't shared with you." Both used to report a temporary outage. The two cases stay indistinguishable.
