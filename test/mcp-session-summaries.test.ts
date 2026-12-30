@@ -52,6 +52,10 @@ test("summary tools are plain discoverable reads in the existing catalog and aud
     assert.equal(tool.annotations?.readOnlyHint, true);
     assert.equal(tool._meta, undefined, "no widget activation required");
   }
+  for (const name of ["list_session_summaries", "search_shared_sessions"]) {
+    assert.match(tools.find(tool => tool.name === name)!.description!, /empty and still have next_cursor; that is not a no-match/,
+      `${name}: an empty page with a cursor must not read as a no-match`);
+  }
   assert.deepEqual(f.paths, [], "discovery does not query sessions");
 });
 

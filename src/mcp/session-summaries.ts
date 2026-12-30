@@ -3,7 +3,7 @@ import { z } from "zod";
 import { BackendUnsupportedError, type McpContext, SharedSessionsToolError, sessionCitation, toolError } from "./context.js";
 import { noteResultOwners } from "./read-audit.js";
 import { recordedSummaryResponse } from "../sessions/summary.js";
-import { normalizeReadIncomplete, ReadIncompleteSchema } from "../sessions/read-incomplete.js";
+import { NEXT_CURSOR_GUIDANCE, normalizeReadIncomplete, ReadIncompleteSchema } from "../sessions/read-incomplete.js";
 
 const timestamp = z.iso.datetime({ offset: true });
 const id = z.string().trim().min(1).max(512);
@@ -55,7 +55,7 @@ function success(value: Record<string, unknown>) {
 export function registerSessionSummaries(server: McpServer, context: McpContext): void {
   server.registerTool("list_session_summaries", {
     title: "List recent session summaries",
-    description: "Start here to discover recent shared workspace sessions and their recorded short summaries. Directory publication can precede transcript indexing, so every row reports transcript_status not_verified until a transcript read succeeds. Open a relevant session with get_session_summary or get_shared_session. A null summary is unknown, not an inferred task title. Historical activity does not prove an agent is online.",
+    description: "Start here to discover recent shared workspace sessions and their recorded short summaries. Directory publication can precede transcript indexing, so every row reports transcript_status not_verified until a transcript read succeeds. Open a relevant session with get_session_summary or get_shared_session. A null summary is unknown, not an inferred task title. Historical activity does not prove an agent is online. " + NEXT_CURSOR_GUIDANCE,
     inputSchema: {
       since: timestamp.optional().describe("Select sessions last active after this ISO timestamp."),
       project: z.string().trim().min(1).max(200).optional().describe("Project substring filter applied by the session directory."),
@@ -64,7 +64,7 @@ export function registerSessionSummaries(server: McpServer, context: McpContext)
       limit: z.number().int().min(1).max(50).default(20),
       cursor: cursor.optional().describe("Opaque next_cursor from the preceding call; keep the same filters."),
     },
-    outputSchema: { workspace_id: z.string(), sessions: z.array(session).max(50), next_cursor: cursor.nullable(),
+    outputSchema: { workspace_id: z.string(), sessions: z.array(session).max(50), next_cursor: cursor.nullable().describe(NEXT_CURSOR_GUIDANCE),
       incomplete: ReadIncompleteSchema.optional().describe("Present when the directory reported this page's coverage as incomplete: an empty or short page then does not mean nothing matched.") },
     annotations,
   }, async input => {
