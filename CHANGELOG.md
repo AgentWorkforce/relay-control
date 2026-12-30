@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Fixed: opening a session that relaygate refuses, or that does not exist, now answers 404 `session_not_readable` in the dashboard API, and the shared-session tools say "This session doesn't exist, or it isn't shared with you." Both used to report a temporary outage. The two cases stay indistinguishable.
 - OAuth calls to shared-history tools now request separate history permission through a standard scope challenge when the connection has messaging access only. Discovery and existing grants keep their current permissions.
 - GitHub wake instructions now explain how to record a follow-up without sending a reply.
 - Staging wake diagnostics now distinguish triage requests, refusals, errors and successful recording without logging message data.

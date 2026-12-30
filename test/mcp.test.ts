@@ -136,6 +136,10 @@ async function startHistory(t: TestContext) {
     }
     const detail = /^\/v1\/sessions\/([^/]+)\/events$/.exec(url.pathname);
     if (detail) {
+      if (eventsFailure) {
+        send(eventsFailure.status, eventsFailure.body);
+        return;
+      }
       const sessionId = decodeURIComponent(detail[1]!);
       const source = url.searchParams.get("source");
       const own = visible.filter((event) => event.sessionId === sessionId && (!source || event.source === source));
@@ -956,6 +960,24 @@ test("a session still being indexed says so instead of a generic outage", async 
   const text = (result.content as Array<{ text?: string }>).map((part) => part.text ?? "").join("\n");
   assert.match(text, /still being indexed/);
   assert.equal(text.includes("SECRET"), false);
+});
+
+test("a session the caller may not read says so instead of a generic outage", async (t) => {
+  const env = await setup(t);
+  const client = await connect(t, `${env.origin}${MCP_PATH}`, { authorization: `Bearer ${env.accessToken}` });
+  await client.listTools();
+  const ask = async () => {
+    const result = await client.callTool({ name: "get_shared_session", arguments: { session_id: "sess-1", source: "codex" } });
+    assert.equal(result.isError, true);
+    return (result.content as Array<{ text?: string }>).map((part) => part.text ?? "").join("\n");
+  };
+  env.history.failEvents(404, { ok: false, error: { code: "relaygate_not_found", detail: "SECRET detail" } });
+  const refused = await ask();
+  assert.match(refused, /This session doesn't exist, or it isn't shared with you\./);
+  assert.equal(refused.includes("temporarily unavailable"), false);
+  assert.equal(refused.includes("SECRET"), false);
+  env.history.failEvents(404, { error: { code: "not_found" } });
+  assert.match(await ask(), /temporarily unavailable/);
 });
 
 test("a failed transcript search is text, so clients do not check it against the success schema", async (t) => {

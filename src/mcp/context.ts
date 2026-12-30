@@ -9,7 +9,7 @@ import type { AgentLinkDeps } from "../events-shim/agent-link.js";
 import type { FactoryMcpDeps } from "../factory/mcp-tools.js";
 import type { SelfhostConfig } from "../config.js";
 import { ReadCursorExpiredError, UpstreamError } from "../relayhistory.js";
-import { readWorkspaceHistory } from "../sessions/history.js";
+import { readWorkspaceHistory, SESSION_NOT_READABLE_MESSAGE, sessionNotReadable } from "../sessions/history.js";
 import { accessViaSessionRead, readViaSessionRead } from "./session-read-reader.js";
 import type { AccessDeps, AccessTransport } from "../sessions/access.js";
 import { DESKTOP_MCP_SCOPE, DESKTOP_MCP_TOKEN } from "../auth/desktop-mcp-credentials.js";
@@ -326,6 +326,7 @@ export function historyReader(
     } catch (error) {
       if (error instanceof SharedSessionsToolError) throw error;
       if (error instanceof ReadCursorExpiredError) throw new SharedSessionsToolError(error.message);
+      if (sessionNotReadable(error)) throw new SharedSessionsToolError(SESSION_NOT_READABLE_MESSAGE);
       if (error instanceof UpstreamError) {
         if (error.status === 401) {
           throw new SharedSessionsToolError("Reader credentials were refused. Reauthenticate before reading again.");

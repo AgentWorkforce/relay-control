@@ -1498,6 +1498,33 @@ test("session events: a session still indexing (503 session_partial) keeps its c
   assert.deepEqual(failed.body, { error: "relayhistory_session_failed", stage: "read", upstreamStatus: 500 });
 });
 
+test("session events and turns: relaygate's refusal is a 404 that says so; any other 404 stays an upstream failure", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  for (const resource of ["events", "turns"]) {
+    const path = `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1/${resource}?source=claude`;
+    const upstream = `/v1/sessions/alpha-1/${resource}`;
+    for (const body of [
+      { ok: false, error: { code: "relaygate_not_found", detail: "Beta secret" } },
+      { error: "relaygate_not_found" },
+    ]) {
+      env.history.overrides.set(upstream, () => ({ status: 404, headers: { "x-relayhistory-workspace-id": null }, body }));
+      const refused = await call(env.origin, path, { token });
+      assert.equal(refused.status, 404, resource);
+      assert.equal(refused.headers.get("cache-control"), "no-store");
+      assert.deepEqual(refused.body, {
+        error: "session_not_readable",
+        message: "This session doesn't exist, or it isn't shared with you.",
+      });
+    }
+    // The read API's own 404 can mean a session with nothing to show yet.
+    env.history.overrides.set(upstream, () => ({ status: 404, body: { error: { code: "not_found" } } }));
+    const empty = await call(env.origin, path, { token });
+    assert.equal(empty.status, 502, resource);
+    assert.deepEqual(empty.body, { error: "relayhistory_session_failed", stage: "read", upstreamStatus: 404 });
+  }
+});
+
 test("read API: a dormant read API (503) is a retryable upstream failure and keeps the cached token", async (t) => {
   const env = await setup(t);
   const token = await env.login(env.ownerId, env.alpha);
