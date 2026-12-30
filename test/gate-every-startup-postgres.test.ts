@@ -63,6 +63,13 @@ test("a start that fails before it serves leaves the previous configuration usab
   const refused = await start(list);
   assert.equal(refused.served, false);
   assert.match(refused.output, /session_gate.*direct reader/s);
-  assert.match(await serves({ ...list, ...ended }), /EVERY_ENDED=true turns off the check.*Remove it/s);
+  assert.match(await serves({ ...list, ...ended }), /EVERY_ENDED=true with a list.*no session history/s);
+  // The list left organizations without history. Without the setting they would be on the direct reader.
+  const opened = await start(list);
+  assert.equal(opened.served, false);
+  assert.match(opened.output, /session_gate.*direct reader/s);
+  assert.doesNotMatch(await serves(every), /EVERY_ENDED/);
+  // Ending the gate for everyone stays the operator's own step.
+  assert.match(await serves(ended), /EVERY_ENDED=true turns off the check.*Remove it/s);
   assert.doesNotMatch(await serves(list), /EVERY_ENDED/);
 });

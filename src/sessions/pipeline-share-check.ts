@@ -84,7 +84,7 @@ export class PipelineShareCheck implements SessionShareCheck {
 
   private serves(reader: SelfhostConfig): boolean {
     const api = reader.sessionReadApi;
-    return this.now() >= this.paused(reader).shares && !!reader.relayhistoryUrl && !!api?.url && !!api.publicUrl && !!api.secret;
+    return this.now() >= this.paused(reader).shares && !!reader.relayhistoryUrl && !!api?.url && !!api.publicUrl && !!api.secret && !api.unavailable;
   }
 
   /** Someone without an account can start a preview read, so what it finds pauses only previews. */

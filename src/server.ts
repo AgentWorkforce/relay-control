@@ -70,7 +70,7 @@ import { createTaskLoop, taskLoopConfig } from "./mcp/relay-task-loop.js";
 import { RELAY_TASKS_SENDER, sendAsSystemSender } from "./messaging/support-identity.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { sessionAccessConfigured } from "./sessions/access.js";
-import { SESSION_GATE_ENDED_WARNING, sessionGateRefusal } from "./sessions/gate-every-organization.js";
+import { sessionGateEndedWarning, sessionGateRefusal } from "./sessions/gate-every-organization.js";
 import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
 import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_INTERVAL_MS, renewalQueue, renewWorkspaceDirectory } from "./sessions/directory-renewal.js";
 import { directoryRenewalWorkspaceIds } from "./teams/directory-sync.js";
@@ -112,7 +112,7 @@ if (!startupReadiness.ready) {
   throw new Error(`Control startup refused (${startupReadiness.reason}): ${startupReadiness.message}`);
 }
 const gateEveryEnded = process.env.SELFHOST_SESSION_GATE_EVERY_ENDED === "true";
-if (gateEveryEnded) console.warn(`[selfhost-api] ${SESSION_GATE_ENDED_WARNING}`);
+if (gateEveryEnded) console.warn(`[selfhost-api] ${sessionGateEndedWarning(config.sessionGate)}`);
 const gateRefusal = await sessionGateRefusal(database, config, { ended: gateEveryEnded, record: false });
 if (gateRefusal) {
   await database.close();

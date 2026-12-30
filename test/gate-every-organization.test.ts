@@ -91,12 +91,27 @@ test("once every organization was gated, startup refuses to send one back unless
   for (const back of [listing(B), loadConfig(env)]) assert.match((await start(back))!, /direct reader/);
   assert.equal(await start(every(A)), null);
 
-  assert.equal(await start(listing(`${B},${C}`), true), null);
+  // Ending the gate on purpose, for everyone: the record starts afresh.
+  assert.equal(await start(loadConfig(env), true), null);
   assert.equal(await start(listing(`${B},${C}`)), null);
   // And the way back up is checked against that list.
   assert.match((await start(every(B)))!, /names 1 organization/);
   assert.equal(await start(every()), null);
   assert.match((await start(listing(B)))!, /direct reader/);
+});
+
+test("* stays recorded under a list, so taking the setting away never opens the direct reader", async (t) => {
+  const db = await database(t);
+  const [excepted, B, C] = [KEPT, randomUUID(), randomUUID()];
+  const start = (config: ReturnType<typeof loadConfig>, ended = false) => sessionGateRefusal(db, config, { ended, record: true });
+  assert.equal(await start(every(`${excepted},${C}`)), null);
+  for (const list of [`${B},${excepted}`, B]) assert.equal(await start(listing(list), true), null);
+  for (const back of [listing(B), listing(`${B},${excepted}`), loadConfig(env)]) assert.match((await start(back))!, /direct reader/);
+  assert.match((await start(listing(B)))!, /keep it set/);
+  // It was on the list meanwhile, so it is an exception no longer. The other one still may be.
+  assert.match((await start(every(`${excepted},${C}`)))!, /names 1 organization/);
+  assert.equal(await start(every(C)), null);
+  assert.deepEqual((await targets(db)).at(-1), `every except ${C}`);
 });
 
 test("an organization that was listed cannot become an exception to *, even after it left the list", async (t) => {

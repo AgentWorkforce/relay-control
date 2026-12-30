@@ -1,4 +1,4 @@
-import { audienceEngineServes, configForOrganization, organizationGated, sessionAccessForOrganization, teamlessAudience } from "./sessions/gated-organizations.js";
+import { audienceEngineServes, configForOrganization, sessionAccessForOrganization, teamlessAudience } from "./sessions/gated-organizations.js";
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
@@ -78,7 +78,7 @@ import {
   PeopleInputError, PersonNotFoundError, peopleAudit, peopleReport, personSessions, recordPeopleView, UsagePeopleStore,
 } from "./usage/people.js";
 import { recordTeamsView, teamsAudit, teamsReport } from "./usage/teams.js";
-import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
+import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, historyUnavailable, requestReadSession, SessionReadError } from "./session-read.js";
 import { readWorkGroups, workGroupsCursor, workGroupsError, workGroupsUnsupported, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
 import { isLinearOperation, linearPlugin } from "./pipeline-plugins/linear.js";
@@ -663,9 +663,9 @@ export function createApp(input: {
     fallback: string,
   ): string => {
     // A gated organization has one History origin, the gate's, whatever an import stored.
-    if (organizationGated(config, workspace.organizationId)) {
-      return configForOrganization(config, workspace.organizationId).relayhistoryPublicUrl;
-    }
+    const reader = configForOrganization(config, workspace.organizationId);
+    if (reader.sessionReadApi.unavailable) throw historyUnavailable();
+    if (reader !== config) return reader.relayhistoryPublicUrl;
     const stored = workspace.relayhistoryOrigin;
     const imported = stored === null ? null : canonicalRelayhistoryOrigin(stored);
     if (stored !== null && (
@@ -5241,7 +5241,7 @@ finally {button.disabled=false}
       const { principal, workspace } = access;
       // An object sent straight to S3 never passes relaygate, so nothing claims its session and
       // nobody could read it. Off for a gated organization: Desktop then posts through the gate.
-      if (organizationGated(config, workspace.organizationId)) {
+      if (configForOrganization(config, workspace.organizationId) !== config) {
         throw new HttpError(404, "history_upload_direct_off", "Direct session uploads are not enabled");
       }
       if (uploadConfig.mode === "allowlist" && !uploadConfig.allowlist.includes(principal.userId)) {

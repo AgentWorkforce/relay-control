@@ -9,6 +9,7 @@ exactly as before. Off by default.
 |---|---|
 | `SELFHOST_SESSION_GATE_ORGANIZATIONS` | Comma-separated organization UUIDs, or `*` for every organization ([below](#every-organization)). Empty: off, and the two URLs below are not read. |
 | `SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS` | Only with `*`: comma-separated organization UUIDs that keep the direct reader |
+| `SELFHOST_SESSION_GATE_EVERY_ENDED` | `true` only when leaving `*` ([Rolling back](#rolling-back)). With a list, an organization that is not on it has no history. Without one, the gate ends for everyone. |
 | `SESSION_GATE_READ_API_URL` | relaygate's internal Sessions listener (http is allowed inside the cluster) |
 | `SESSION_GATE_READ_API_PUBLIC_URL` | The gate's public History origin, a bare origin. It is also the audience of these organizations' tokens. |
 
@@ -57,27 +58,43 @@ and don't go back past it. An older image given `*` doesn't start.
 
 ### Rolling back
 
-Going back from `*` to a list sends every organization that is not on the list to
-the direct reader, where every member reads all its sessions.
+Going back from `*` to a list never sends an organization to the direct reader,
+where every member reads all its sessions. An organization that is not on the
+list, such as one that signed up after the list was made, has **no session
+history** until it is added or `*` returns:
 
-1. List every organization in the database except the current exceptions,
-   including the ones that signed up under `*`.
+- Reads, read tokens, uploads and upload credentials answer 503
+  `history_unavailable`. Introspection refuses its tokens for every History
+  origin, so the ingest edges refuse its uploads too.
+- The rest of Control works for it. Usage shows its session numbers as
+  unavailable. New workspaces still get a gated organization's defaults.
+
+1. List every organization in the database that should keep its history,
+   including the ones that signed up under `*`. A current exception that is left
+   out loses its history as well; one that is put on the list goes through
+   relaygate, so its sessions must be adopted first.
 2. Set `SELFHOST_SESSION_GATE_ORGANIZATIONS` to that list, clear
    `SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS`, set
    `SELFHOST_SESSION_GATE_EVERY_ENDED=true` and deploy. Leave relaygate as it is:
    its `*` settings also cover a list.
-3. Wait until the last replica with `*` is gone. Then compare the organizations in
-   the database with the list again: one that signed up through such a replica
-   during the rollout was gated and is now on the direct reader. Add it and deploy.
-   Checking earlier can miss one. If nothing had to be added, restart Control once
-   anyway, with the override still set: a replica with `*` that restarted during the
-   rollout recorded `*` after the list did, and only a start after it was gone makes
-   the list the latest record.
-4. Remove `SELFHOST_SESSION_GATE_EVERY_ENDED` and deploy again. While it is set
-   nothing is checked, and every start logs a warning. Don't remove it before step
-   3: if `*` is still the latest record, Control refuses to start.
+3. Compare the organizations in the database with the list again, and add the
+   ones that signed up in between.
+4. **Keep `SELFHOST_SESSION_GATE_EVERY_ENDED=true` for as long as the list is
+   used.** `*` stays the recorded state, so without the setting Control refuses to
+   start and the replicas that are running stay up. Every start logs a warning.
 
-After that `*` can be set again, and the list protects its organizations as before.
+To return to `*`, set `SELFHOST_SESSION_GATE_ORGANIZATIONS=*` and remove
+`SELFHOST_SESSION_GATE_EVERY_ENDED` in the same deploy. An organization that was
+on the list cannot be an exception to it again.
+
+**With the setting and no list**, the gate is ended on purpose for everyone:
+every organization goes to the direct reader and the record starts afresh. So
+never empty the list while the setting is on. With `*`, the setting turns off the
+check of the exceptions for that start.
+
+Control 0.5.108 reads the same settings differently: it sends the unlisted
+organizations to the direct reader. Don't use the setting with a list on that
+version, and don't go back to it while the setting is on.
 
 ## What changes for a listed organization
 
