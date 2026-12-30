@@ -9,7 +9,8 @@ import type { TeamlessAudience } from "./audience-decision.js";
  * Organizations whose sessions are served through relaygate while every other
  * organization keeps the installation's direct reader
  * (docs/gated-organizations.md). Off unless SELFHOST_SESSION_GATE_ORGANIZATIONS
- * names one.
+ * names one, or `*` for every organization except
+ * SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS. "Listed" below means either.
  *
  * Every History call resolves its configuration here with the organization
  * Control authorized. A listed organization never falls back to the direct
@@ -19,7 +20,10 @@ import type { TeamlessAudience } from "./audience-decision.js";
 const gatedConfigs = new WeakMap<SelfhostConfig, SelfhostConfig>();
 
 export function organizationGated(config: Pick<SelfhostConfig, "sessionGate">, organizationId: string): boolean {
-  return config.sessionGate?.organizationIds.includes(organizationId.toLowerCase()) ?? false;
+  const gate = config.sessionGate;
+  if (!gate) return false;
+  const id = organizationId.toLowerCase();
+  return gate.exceptOrganizationIds ? !gate.exceptOrganizationIds.includes(id) : gate.organizationIds.includes(id);
 }
 
 /** The installation's configuration with the gate as its reader. The same object every time: the token caches are keyed on it. */
@@ -95,6 +99,9 @@ export function newWorkspaceOptions(config: SelfhostConfig): NewWorkspaceOptions
 }
 
 /** Which workspaces the team-sync backfill writes, and with what default. With a gate list, only listed organizations'. */
-export function teamSyncBackfillScope(config: SelfhostConfig): { organizationIds?: string[]; defaultAudience?: DefaultAudience } {
-  return config.sessionGate ? { organizationIds: config.sessionGate.organizationIds, defaultAudience: GATED_DEFAULT_AUDIENCE } : {};
+export function teamSyncBackfillScope(config: SelfhostConfig): { organizationIds?: string[]; exceptOrganizationIds?: string[]; defaultAudience?: DefaultAudience } {
+  const gate = config.sessionGate;
+  if (!gate) return {};
+  return { ...(gate.exceptOrganizationIds ? { exceptOrganizationIds: gate.exceptOrganizationIds } : { organizationIds: gate.organizationIds }),
+    defaultAudience: GATED_DEFAULT_AUDIENCE };
 }

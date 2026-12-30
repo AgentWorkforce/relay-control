@@ -7,7 +7,8 @@ exactly as before. Off by default.
 
 | Variable | Meaning |
 |---|---|
-| `SELFHOST_SESSION_GATE_ORGANIZATIONS` | Comma-separated organization UUIDs. Empty: off, and the two URLs below are not read. |
+| `SELFHOST_SESSION_GATE_ORGANIZATIONS` | Comma-separated organization UUIDs, or `*` for every organization ([below](#every-organization)). Empty: off, and the two URLs below are not read. |
+| `SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS` | Only with `*`: comma-separated organization UUIDs that keep the direct reader |
 | `SESSION_GATE_READ_API_URL` | relaygate's internal Sessions listener (http is allowed inside the cluster) |
 | `SESSION_GATE_READ_API_PUBLIC_URL` | The gate's public History origin, a bare origin. It is also the audience of these organizations' tokens. |
 
@@ -16,6 +17,32 @@ malformed id, a missing URL, a URL equal to the direct reader's, a list on an
 installation whose reader is already relaygate, and a
 `SELFHOST_RELAYHISTORY_AUDIENCES` that leaves out the gate's origin (it is added
 when that variable is unset).
+
+## Every organization
+
+With `SELFHOST_SESSION_GATE_ORGANIZATIONS=*` every organization counts as listed,
+including one that signs up later: its first workspace is made with team sync and
+the default audience in the same transaction, its tokens are only ever minted for
+the gate, and none of its sessions is readable by the whole workspace at any
+point. relaygate must be ready for organizations nobody named: policy rules
+without `orgIds`, `SESSIONS_CLAIM_CHECK_MINT=on`,
+`RELAYGATE_SESSION_CREATED_ORGANIZATIONS=*` and, for owners,
+`organizationOwnerReads.orgIds: ["*"]`.
+
+An existing organization with sessions that relaygate has not adopted belongs in
+`SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS` until they are, or they disappear for
+everyone. Then take it out and restart. Compare the organizations in the database
+with the exceptions right after the switch: one that signed up just before it, and
+uploaded, needs adopting too.
+
+Control records the switch and its exceptions in the installation's audit events
+(`installation.session_gate_every_organization`). Afterwards it refuses to start
+with a configuration that would send a gated organization back to the direct
+reader: no `*`, or a new exception. An organization that signed up in between is in
+no list, so nothing else would notice. `SELFHOST_SESSION_GATE_EVERY_ENDED=true`
+accepts that on purpose. **A Control image without this check does not refuse**, so
+run one that has it before switching to `*`, and don't go back past it. An older
+image given `*` doesn't start.
 
 ## What changes for a listed organization
 

@@ -70,6 +70,7 @@ import { createTaskLoop, taskLoopConfig } from "./mcp/relay-task-loop.js";
 import { RELAY_TASKS_SENDER, sendAsSystemSender } from "./messaging/support-identity.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { sessionAccessConfigured } from "./sessions/access.js";
+import { sessionGateRefusal } from "./sessions/gate-every-organization.js";
 import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
 import { DIRECTORY_RENEW_CONCURRENCY, DIRECTORY_RENEW_INTERVAL_MS, renewalQueue, renewWorkspaceDirectory } from "./sessions/directory-renewal.js";
 import { directoryRenewalWorkspaceIds } from "./teams/directory-sync.js";
@@ -109,6 +110,11 @@ const startupReadiness = await store.readiness();
 if (!startupReadiness.ready) {
   await database.close();
   throw new Error(`Control startup refused (${startupReadiness.reason}): ${startupReadiness.message}`);
+}
+const gateRefusal = await sessionGateRefusal(database, config, process.env.SELFHOST_SESSION_GATE_EVERY_ENDED === "true");
+if (gateRefusal) {
+  await database.close();
+  throw new Error(`Control startup refused (session_gate): ${gateRefusal}`);
 }
 
 const identityStore = new IdentityStore(database, config.encryptionKeyring, {

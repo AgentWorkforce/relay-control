@@ -96,8 +96,10 @@ export type SelfhostConfig = {
   /**
    * Organizations served through relaygate while the installation's reader
    * stays direct (docs/gated-organizations.md). Null: no organization is.
+   * With `exceptOrganizationIds` (the list is `*`) every organization is, new
+   * ones included, apart from those; `organizationIds` is then empty.
    */
-  sessionGate?: { organizationIds: string[]; url: string; publicUrl: string } | null;
+  sessionGate?: { organizationIds: string[]; exceptOrganizationIds?: string[]; url: string; publicUrl: string } | null;
   /** Session pipeline per-session erase; null keeps the hard-delete routes at 501. */
   sessionErasureApi?: { url: string; secret: string } | null;
   /** SESSION_READ_API_MCP_READS: MCP session reads use the read API. Default off. */
@@ -1156,14 +1158,26 @@ function loadSessionReadApiConfig(env: Env): SelfhostConfig["sessionReadApi"] {
  * Sessions listener) and SESSION_GATE_READ_API_PUBLIC_URL (its public History
  * origin). Empty: off, and the two URLs are not read. Anything malformed or
  * missing stops startup, so a listed organization is never served ungated.
+ * `*` is every organization, new ones included, except those in
+ * SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS.
  */
 function loadSessionGate(env: Env, direct: SelfhostConfig["sessionReadApi"]): SelfhostConfig["sessionGate"] {
   const raw = env.SELFHOST_SESSION_GATE_ORGANIZATIONS?.trim();
-  if (!raw) return null;
-  const organizationIds = [...new Set(raw.split(",").map((value) => value.trim().toLowerCase()))];
-  if (organizationIds.some((id) => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))) {
-    throw new Error("SELFHOST_SESSION_GATE_ORGANIZATIONS must be comma-separated organization UUIDs");
+  const except = env.SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS?.trim();
+  if (except && raw !== "*") {
+    throw new Error("SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS needs SELFHOST_SESSION_GATE_ORGANIZATIONS=*");
   }
+  if (!raw) return null;
+  const list = (value: string, name: string, or = "") => {
+    const ids = [...new Set(value.split(",").map((id) => id.trim().toLowerCase()))];
+    if (ids.some((id) => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))) {
+      throw new Error(`${name} must be comma-separated organization UUIDs${or}`);
+    }
+    return ids;
+  };
+  const organizations = raw === "*"
+    ? { organizationIds: [], exceptOrganizationIds: except ? list(except, "SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS") : [] }
+    : { organizationIds: list(raw, "SELFHOST_SESSION_GATE_ORGANIZATIONS", ", or * alone") };
   if (direct.mintReaderKind) {
     throw new Error("SELFHOST_SESSION_GATE_ORGANIZATIONS is only for an installation whose session reader is direct; this one is already behind relaygate");
   }
@@ -1173,7 +1187,7 @@ function loadSessionGate(env: Env, direct: SelfhostConfig["sessionReadApi"]): Se
   if (publicUrl === direct.publicUrl || url === direct.url) {
     throw new Error("SESSION_GATE_READ_API_URL and SESSION_GATE_READ_API_PUBLIC_URL must differ from the direct reader's");
   }
-  return { organizationIds, url, publicUrl };
+  return { ...organizations, url, publicUrl };
 }
 
 /** The ingest edge authorizes every upload through introspection of this audience. */
@@ -1953,7 +1967,8 @@ export function configFingerprint(config: SelfhostConfig): string {
       config.relayhistoryPublicUrl,
       config.sessionReadApi.url,
       config.sessionReadApi.publicUrl,
-      ...(config.sessionGate ? [config.sessionGate.url, config.sessionGate.publicUrl, ...config.sessionGate.organizationIds] : []),
+      ...(config.sessionGate ? [config.sessionGate.url, config.sessionGate.publicUrl, ...config.sessionGate.organizationIds,
+        ...(config.sessionGate.exceptOrganizationIds ? ["*", ...config.sessionGate.exceptOrganizationIds] : [])] : []),
       ...(config.sessionErasureApi ? [config.sessionErasureApi.url] : []),
       ...(config.flowsWorkspaceDelete ? [config.flowsWorkspaceDelete.url] : []),
     ].join("\n"))
