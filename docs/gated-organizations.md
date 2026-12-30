@@ -2,7 +2,7 @@
 
 An installation can keep its direct session reader for everyone and send named
 organizations through relaygate. A listed organization gets per-session access
-(private by default, groups, audiences); every other organization is served
+(shared with the uploader's groups by default, otherwise private); every other organization is served
 exactly as before. Off by default.
 
 | Variable | Meaning |
@@ -24,7 +24,9 @@ when that variable is unset).
   and the live `role`, whatever the installation's settings are.
 - `GET /api/v1/capabilities` answers `session_access: true` for its people.
   `/readyz` has no organization and keeps the installation's value.
-- New workspaces start with team sync on and `defaultAudience: "private"`.
+- New workspaces start with team sync on and `defaultAudience: "all_teams"`: a new
+  session goes to every group its uploader is in, and stays private for owners,
+  guests and anyone in no group. Without `CONTROL_ALL_TEAMS=true` it stays private.
   `SELFHOST_TEAM_SYNC_BACKFILL` considers only listed organizations and writes the
   same. An owner or admin can choose another default.
 - Under `single_team`, a new session from someone in no team is private (reason

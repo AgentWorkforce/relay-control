@@ -60,8 +60,8 @@ plus one **internal members** group of every non-guest member.
 ## Team sync is on for new workspaces
 
 An organization listed in `SELFHOST_SESSION_GATE_ORGANIZATIONS` differs: its new
-and backfilled workspaces default to `private`, and `single_team` gives an
-uploader in no team private. See [gated-organizations.md](gated-organizations.md).
+and backfilled workspaces default to `all_teams` (the uploader's groups, otherwise
+private), and `single_team` gives an uploader in no team private. See [gated-organizations.md](gated-organizations.md).
 
 Things should just work without making a team: a new workspace's sessions
 are shared with its internal members, or with the uploader's one team,
