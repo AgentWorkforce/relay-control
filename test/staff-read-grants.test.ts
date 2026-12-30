@@ -613,9 +613,14 @@ test("a support status grant reads its own workspace's machines, with no identit
   await request(env.origin, `/api/v1/workspaces/${env.customerWorkspace}/access/me`,
     { token: mine, headers: { "user-agent": "AgentRelayDesktop/2026.12.26 (macos)" } });
 
+  // Neither is a Desktop machine: a CLI login is only counted, an iOS sign-in is left out.
+  await env.deviceToken(env.customer.ownerId, env.customerWorkspace);
+  await env.iosToken(env.customer.ownerId, env.customerWorkspace);
+
   const read = await status(token);
   assert.equal(read.status, 200, read.raw);
-  assert.deepEqual(Object.keys(read.body).sort(), ["as_of", "machines", "truncated"]);
+  assert.equal(read.body.unidentified_sign_ins, 1);
+  assert.deepEqual(Object.keys(read.body).sort(), ["as_of", "machines", "truncated", "unidentified_sign_ins"]);
   assert.equal(read.body.machines.length, 1);
   const [machine] = read.body.machines;
   assert.deepEqual(Object.keys(machine).sort(), ["client_version", "last_seen_at", "platform", "ref", "sign_in"]);
@@ -689,4 +694,16 @@ test("support status reads are rate limited per grant", async (t) => {
   const statuses: number[] = [];
   for (let i = 0; i < 31; i += 1) statuses.push((await request(env.origin, "/api/v1/support/workspace-status", { token })).status);
   assert.deepEqual(statuses, [...Array(30).fill(200), 429]);
+});
+
+test("a year-long support status grant can be minted across a clock change", async (t) => {
+  const env = await setup(t);
+  await env.database.query("SET TIME ZONE 'Europe/Oslo'");
+  // 2026-03-28 to 2027-03-28 crosses an uneven number of clock changes.
+  const insert = (hours: number) => env.database.query(
+    `INSERT INTO support_status_grants (id, workspace_id, organization_id, staff_user_id, staff_organization_id, reason, token_hash, created_at, expires_at)
+     VALUES ($1, $2, $3, $4, $5, 'a year', $6, '2026-03-28T12:00:00Z', '2026-03-28T12:00:00Z'::timestamptz + make_interval(hours => $7))`,
+    [randomUUID(), env.customerWorkspace, env.customer.id, env.operator.ownerId, env.operator.id, sha256(String(hours)), hours]);
+  await insert(365 * 24);
+  await assert.rejects(insert(365 * 24 + 1), /support_status_grant_lifetime/);
 });

@@ -22,7 +22,8 @@ CREATE TABLE support_status_grants (
   last_used_at timestamptz,
   CONSTRAINT support_status_grant_workspace FOREIGN KEY (workspace_id, organization_id)
     REFERENCES workspaces(id, organization_id) ON DELETE CASCADE,
-  CONSTRAINT support_status_grant_lifetime CHECK (expires_at > created_at AND expires_at <= created_at + interval '365 days')
+  -- 365 days in hours: '365 days' is calendar time and comes up an hour short across a clock change.
+  CONSTRAINT support_status_grant_lifetime CHECK (expires_at > created_at AND expires_at <= created_at + interval '8760 hours')
 );
 
 CREATE INDEX support_status_grants_workspace_created

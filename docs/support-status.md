@@ -32,13 +32,19 @@ the grant, so the route takes no parameters.
     "ref": "3f9c0a1b7d2e", "platform": "macos", "client_version": "2026.12.26",
     "last_seen_at": "2026-12-30T19:55:00.000Z", "sign_in": "active"
   }],
+  "unidentified_sign_ins": 0,
   "truncated": false
 }
 ```
 
-Machines come most recently seen first, at most 200, from the same sign-ins as
-the [fleet view](fleet.md), but only this workspace's. Revoked and expired
-ones are listed for 30 days.
+Machines come most recently seen first, at most 200, and only this
+workspace's. Revoked and expired ones are listed for 30 days. A sign-in counts
+as a Desktop machine when Desktop marked it: by its session scope, host name,
+enrollment key or reported version. iOS sign-ins are left out.
+
+- `unidentified_sign_ins` counts active sign-ins with none of those marks: a
+  CLI, or a Desktop too old to leave one. When it isn't 0, an empty `machines`
+  doesn't show that nobody uses Desktop.
 
 - `ref` tells machines apart between reads. It isn't an id anywhere else, and
   changes when the machine signs in again.

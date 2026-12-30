@@ -10439,7 +10439,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [as_of, machines, truncated]
+                required: [as_of, machines, unidentified_sign_ins, truncated]
                 properties:
                   as_of: { type: string, format: date-time }
                   machines:
@@ -10454,6 +10454,7 @@ paths:
                         client_version: { type: [string, "null"] }
                         last_seen_at: { type: string, format: date-time, description: Not proof that the machine's agents are running }
                         sign_in: { enum: [active, expired, revoked] }
+                  unidentified_sign_ins: { type: integer, minimum: 0, description: "Active sign-ins that are a CLI or a Desktop too old to say so" }
                   truncated: { type: boolean }
         "400": { description: "invalid_request: the route takes no parameters" }
         "401": { description: "unauthorized: not a live support status grant" }
