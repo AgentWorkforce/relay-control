@@ -282,6 +282,24 @@ export function messagePage(input: { title: string; message: string; kind?: "err
 ${input.back === null ? "" : `<a class="btn secondary" href="${escapeHtml(input.back ?? "/login")}">Back to sign in</a>`}`);
 }
 
+/**
+ * GET /login/organization: the person is proven but in no organization. The
+ * name is never prefilled with theirs, so nobody makes one by reflex.
+ */
+export function organizationSetupPage(input: { email: string; next: string; name: string; error: string | null }): string {
+  const email = `<strong>${escapeHtml(input.email)}</strong>`;
+  return page("Join or set up an organization", `<h1>You're not in an organization yet</h1>
+<p class="muted">Signed in as ${email}. <a href="/login/organization?restart=1">Use a different account</a></p>
+<div class="notice"><strong>Joining a team?</strong><br>Ask an owner or admin to invite ${email}, then sign in again. Don't set up a new organization.</div>
+<div class="or">or</div>
+<form method="post" action="/login/organization"><input type="hidden" name="next" value="${escapeHtml(input.next)}">
+<label for="name">Set up a new organization</label>
+${input.error ? `<div class="notice error" role="alert">${escapeHtml(input.error)}</div>` : ""}<input type="text" id="name" name="name" required maxlength="120" autocomplete="organization" placeholder="Company or team name" value="${escapeHtml(input.name)}">
+<button class="btn" type="submit">Create organization</button></form>
+<p class="muted" style="margin:14px 0 0">You'll be its owner and can invite people.</p>`,
+  `document.querySelector("form").addEventListener("submit",e=>{e.target.querySelector("button").disabled=true});addEventListener("pageshow",()=>{document.querySelector("button").disabled=false})`);
+}
+
 export function confirmEmailPage(input: { email: string; token: string }): string {
   return page("Sign in to Agent Relay", `<h1>Sign in to Agent Relay</h1>
 <p class="muted">Continue as <strong>${escapeHtml(input.email)}</strong>.</p>

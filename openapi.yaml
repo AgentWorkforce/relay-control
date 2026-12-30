@@ -3582,6 +3582,21 @@ paths:
               schema: { $ref: "#/components/schemas/PasswordError" }
         "403": { $ref: "#/components/responses/PasswordCsrfRejected" }
         "404": { $ref: "#/components/responses/SignInMethodDisabled" }
+        "409":
+          description: |
+            `organization_required`: the password was right, but the person is in no organization
+            and `SELFHOST_ORGANIZATION_SETUP_STEP` is on. Nothing was created. The response sets a
+            15-minute single-use cookie for `url`, where they name a new organization or are told to
+            ask for an invite.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, message, url]
+                properties:
+                  error: { type: string, enum: [organization_required] }
+                  message: { type: string }
+                  url: { type: string, enum: [/login/organization] }
         "429": { description: "`rate_limited`: more than 60 attempts per IP in a minute, or every password-hashing slot is busy (answered at once, nothing is hashed)" }
   /api/v1/auth/password/reset:
     post:

@@ -17,14 +17,17 @@ import {
   type CloudBridgeClaims,
   type CloudBridgeRefusalReason,
 } from "./cloud-bridge.js";
-import { choosePasswordPage, confirmEmailPage, invitePasswordPage, loginPage, messagePage, PAGE_CSP, passwordLinkPage, type InviteBanner } from "./pages.js";
+import { choosePasswordPage, confirmEmailPage, invitePasswordPage, loginPage, messagePage, organizationSetupPage, PAGE_CSP, passwordLinkPage, type InviteBanner } from "./pages.js";
 import {
-  IdentityError, IdentityStore, isRole, ROLE_INVALID, roleAtLeast, type CloudBridgeAccountReason, type Role,
+  clearOrganizationSetupCookies, ORGANIZATION_SETUP_PATH, organizationSetupCookies, readOrganizationSetup, type OrganizationSetupProof,
+} from "./organization-setup.js";
+import {
+  IdentityError, IdentityStore, isRole, OrganizationRequired, OrganizationSetupSpent, ROLE_INVALID, roleAtLeast, type CloudBridgeAccountReason, type Role,
 } from "./store.js";
 import type { Database } from "../database.js";
 import { PasswordHasher } from "./password/hashing.js";
 import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, type HibpFetch } from "./password/policy.js";
-import { createPasswordRoutes, disabledMethod, isChangeRequired, PASSWORD_PATH_PREFIX, PasswordHttpError, type PasswordRoutes } from "./password/routes.js";
+import { createPasswordRoutes, disabledMethod, isChangeRequired, PASSWORD_PATH_PREFIX, PasswordHttpError, PasswordOrganizationRequired, type PasswordRoutes } from "./password/routes.js";
 import { PasswordStore, TEMPORARY_PASSWORD_MAX_TTL_MS, TEMPORARY_PASSWORD_TTL_MS } from "./password/store.js";
 import { signupSourceFromNext } from "./signup-source.js";
 
@@ -328,6 +331,7 @@ export function createIdentityModule(input: {
       setupKey: config.setupKey,
       sessionCookie: (tokens) => sessionCookie(tokens),
       clearSessionCookie: () => clearCookie(SESSION_COOKIE, "/cloud"),
+      organizationSetupCookies: (email, proof) => organizationSetupCookies(keyring, now(), { email, proof, next: null }) ?? [],
       ...(input.hibpFetch ? { hibpFetch: input.hibpFetch } : {}),
       ...(input.now ? { now: input.now } : {}),
       log,
@@ -387,6 +391,106 @@ export function createIdentityModule(input: {
       // Recipient domain only, never the address or the link.
       log("invite email failed", { domain: emailDomain(invitation.email), error: error instanceof Error ? error.message : String(error) });
       return "failed";
+    }
+  }
+
+  /**
+   * The sign-in proved the person but found no organization: keep the proof
+   * in an encrypted cookie and ask. False when `error` is anything else.
+   */
+  function askForOrganization(response: ServerResponse, error: unknown, proof: OrganizationSetupProof | null, next: string, clear: string[] = []): boolean {
+    if (!(error instanceof OrganizationRequired) || !proof) return false;
+    const cookies = organizationSetupCookies(keyring, now(), { email: error.email, proof, next });
+    if (!cookies) {
+      sendHtml(response, 400, messagePage({ title: "Unable to sign in", message: "The sign-in return target is too large." }), clear);
+      return true;
+    }
+    redirect(response, 303, ORGANIZATION_SETUP_PATH, [...cookies, ...clear]);
+    return true;
+  }
+
+  /** GET and POST /login/organization: be invited, or name a new organization and sign in to it. */
+  async function organizationSetup(request: IncomingMessage, response: ServerResponse, url: URL, helpers: IdentityRouteHelpers): Promise<void> {
+    const post = request.method === "POST";
+    if (post && !sameOriginForm(request, helpers)) {
+      sendHtml(response, 403, messagePage({ title: "Unable to continue", message: "Cross-origin request refused." }));
+      return;
+    }
+    const clear = clearOrganizationSetupCookies();
+    const form = post ? await formBody(request) : null;
+    const ticket = readOrganizationSetup((name) => cookie(request, name), keyring, now());
+    // A JSON client has no `next` in its ticket and may pass its own.
+    const next = ticket?.next ?? safeNextPath(form ? form.get("next") : url.searchParams.get("next"));
+    const back = `/login?next=${encodeURIComponent(next)}`;
+    if (!ticket) {
+      sendHtml(response, 400, messagePage({ title: "Sign-in expired", message: "This sign-in expired or was already used. Sign in again to continue.", back }), clear);
+      return;
+    }
+    // "Use a different account": forget this one first.
+    if (!form && url.searchParams.has("restart")) {
+      redirect(response, 303, back, clear);
+      return;
+    }
+    const raw = form?.get("name") ?? "";
+    const show = (status: number, error: string | null) =>
+      sendHtml(response, status, organizationSetupPage({ email: ticket.email, next, name: raw, error }));
+    if (!form) {
+      show(200, null);
+      return;
+    }
+    if (limited(`organization-setup:${limiterKey(clientIp(request))}`, RATE.verify)) {
+      show(429, "Too many attempts. Try again in a few minutes.");
+      return;
+    }
+    const organizationName = raw.trim();
+    if (!organizationName.replace(/[\p{C}\s]/gu, "")) {
+      show(400, "Enter a name for the organization.");
+      return;
+    }
+    if (organizationName.length > 120) {
+      show(400, "Use a name of at most 120 characters.");
+      return;
+    }
+    const { proof } = ticket;
+    const redeem = (tx: Parameters<IdentityStore["spendOrganizationSetup"]>[0], userId: string) => store.spendOrganizationSetup(tx, userId, ticket);
+    try {
+      await store.sweepSpentAssertions();
+      let result: Awaited<ReturnType<IdentityStore["signIn"]>>;
+      if (proof.kind === "password") {
+        if (!passwordRoutes) throw new OrganizationSetupSpent();
+        result = await passwordRoutes.signInWithOrganization(request, { email: ticket.email, credential: proof.credential, organizationName }, redeem);
+      } else {
+        result = await store.signIn({
+          email: ticket.email,
+          name: proof.name,
+          signupSource: proof.signupSource,
+          inviteTokenHash: null,
+          method: proof.method,
+          emailVerified: proof.emailVerified,
+          organizationName,
+          onSignedIn: redeem,
+          beforePersonalOrganization: () => {
+            if (limited(`personal-org-addr:${ticket.email}`, RATE.personalOrgPerAddress) || limited(`personal-org-ip:${limiterKey(clientIp(request))}`, RATE.personalOrgPerIp)) {
+              throw new IdentityError(429, "rate_limited", "Too many new organizations were created. Try again later.");
+            }
+          },
+        });
+      }
+      if (result.joined) log("member joined", { via: result.joined.via, role: result.joined.role, domain: emailDomain(result.email) });
+      redirect(response, 303, next, [sessionCookie(result.tokens), ...clear]);
+    } catch (error) {
+      if (error instanceof OrganizationSetupSpent) {
+        // Sent twice (the first one signed in) or the password changed since:
+        // `next` opens with that session, or asks to sign in again.
+        redirect(response, 303, next, clear);
+        return;
+      }
+      if (error instanceof IdentityError && (error.status === 429 || error.status === 503)) {
+        show(error.status, error.message);
+        return;
+      }
+      if (!(error instanceof IdentityError)) throw error;
+      sendHtml(response, error.status, messagePage({ title: "Unable to continue", message: error.message, back }), clear);
     }
   }
 
@@ -566,8 +670,10 @@ export function createIdentityModule(input: {
       sendHtml(response, 400, messagePage({ title: "Unable to sign in", message: "The identity provider returned no authorization code.", back }), clear);
       return;
     }
+    let identity: Awaited<ReturnType<OidcClient["complete"]>> | null = null;
     try {
-      const identity = await client.complete({ code, redirectUri: attempt.redirectUri, codeVerifier: attempt.verifier, nonce: attempt.nonce });
+      identity = await client.complete({ code, redirectUri: attempt.redirectUri, codeVerifier: attempt.verifier, nonce: attempt.nonce });
+      const email = identity.email.toLowerCase();
       const allowed = client.config.allowedDomains;
       if (allowed.length && !allowed.includes(emailDomain(identity.email))) {
         throw new IdentityError(403, "domain_not_allowed", `Accounts from ${emailDomain(identity.email)} can't sign in here. Use your ${allowed.join(" or ")} account.`);
@@ -580,7 +686,7 @@ export function createIdentityModule(input: {
         method: provider.method,
         emailVerified: identity.emailVerified,
         beforePersonalOrganization: () => {
-          if (limited(`personal-org-addr:${identity.email.toLowerCase()}`, RATE.personalOrgPerAddress) || limited(`personal-org-ip:${limiterKey(clientIp(request))}`, RATE.personalOrgPerIp)) {
+          if (limited(`personal-org-addr:${email}`, RATE.personalOrgPerAddress) || limited(`personal-org-ip:${limiterKey(clientIp(request))}`, RATE.personalOrgPerIp)) {
             throw new IdentityError(429, "rate_limited", "Too many new organizations were created. Try again later.");
           }
         },
@@ -588,6 +694,9 @@ export function createIdentityModule(input: {
       if (result.joined) log("member joined", { via: result.joined.via, role: result.joined.role, domain: emailDomain(result.email) });
       redirect(response, 303, attempt.next, [sessionCookie(result.tokens), ...clear]);
     } catch (error) {
+      if (identity && askForOrganization(response, error, {
+        kind: "identity", method: provider.method, name: identity.name, emailVerified: identity.emailVerified, signupSource: signupSourceFromNext(attempt.next),
+      }, attempt.next, clear)) return;
       signInErrorPage(response, error, back, provider);
     }
   }
@@ -840,6 +949,12 @@ export function createIdentityModule(input: {
       return true;
     }
 
+    // ---- signed in, but in no organization yet -----------------------------
+    if (publicPath === ORGANIZATION_SETUP_PATH && (method === "GET" || method === "POST")) {
+      await organizationSetup(request, response, url, helpers);
+      return true;
+    }
+
     // ---- OIDC and Microsoft ------------------------------------------------------
     for (const provider of providers) {
       if (method === "GET" && publicPath === `/login/${provider.slug}/start`) {
@@ -906,6 +1021,7 @@ export function createIdentityModule(input: {
         }
         redirect(response, 303, next, [sessionCookie(result.tokens)]);
       } catch (error) {
+        if (askForOrganization(response, error, error instanceof PasswordOrganizationRequired ? error.proof : null, next)) return true;
         signInErrorPage(response, error, back);
       }
       return true;
@@ -1228,6 +1344,9 @@ export function createIdentityModule(input: {
         if (result.joined) log("member joined", { via: result.joined.via, role: result.joined.role, domain: emailDomain(result.email) });
         redirect(response, 303, safeNextPath(consumed.next), [sessionCookie(result.tokens)]);
       } catch (error) {
+        if (askForOrganization(response, error, {
+          kind: "identity", method: "email", name: null, emailVerified: true, signupSource: signupSourceFromNext(consumed.next),
+        }, safeNextPath(consumed.next))) return true;
         signInErrorPage(response, error, "/login");
       }
       return true;
