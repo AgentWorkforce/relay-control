@@ -9,7 +9,7 @@ exactly as before. Off by default.
 |---|---|
 | `SELFHOST_SESSION_GATE_ORGANIZATIONS` | Comma-separated organization UUIDs, or `*` for every organization ([below](#every-organization)). Empty: off, and the two URLs below are not read. |
 | `SELFHOST_SESSION_GATE_EXCEPT_ORGANIZATIONS` | Only with `*`: comma-separated organization UUIDs that keep the direct reader |
-| `SELFHOST_SESSION_GATE_EVERY_ENDED` | `true` only when leaving `*` ([Rolling back](#rolling-back)). With a list, an organization that is not on it has no history. `everyone-direct` ends the gate for everyone. Any other value stops startup. |
+| `SELFHOST_SESSION_GATE_EVERY_ENDED` | `true` only when leaving `*` ([Rolling back](#rolling-back)). With a list, an organization that is not on it has no history. `everyone-direct` ends the gate for everyone, from `*` or from a list ([Ending the gate](#ending-the-gate)). Any other value stops startup. |
 | `SESSION_GATE_READ_API_URL` | relaygate's internal Sessions listener (http is allowed inside the cluster) |
 | `SESSION_GATE_READ_API_PUBLIC_URL` | The gate's public History origin, a bare origin. It is also the audience of these organizations' tokens. |
 
@@ -45,7 +45,10 @@ exceptions. With `*` configured it refuses to start if an exception was gated
 before, by `*` or by a list, and after `*` it refuses to start without it. An
 organization that signed up in between is in no list, so nothing else would
 notice. Taking an organization off an explicit list is still not refused, but it
-stays recorded. An installation that never gated anyone records nothing.
+stays recorded. An empty or missing list is refused while any organization is
+recorded, because that is also what a lost variable looks like
+([Ending the gate](#ending-the-gate)). An installation that never gated anyone
+records nothing and starts without a list.
 
 The record is written last, just before a replica serves. A rollout whose first
 replica never gets that far changes nothing: put the previous configuration back.
@@ -89,20 +92,27 @@ To return to `*`, set `SELFHOST_SESSION_GATE_ORGANIZATIONS=*` and remove
 `SELFHOST_SESSION_GATE_EVERY_ENDED` in the same deploy. An organization that was
 on the list cannot be an exception to it again.
 
-A list that goes missing opens nothing: with the setting on `true` and no list,
-Control refuses to start if anyone was gated before. With `*`, `true` turns off
-the check of the exceptions for that start.
-
-**To end the gate for everyone on purpose**, leave
-`SELFHOST_SESSION_GATE_ORGANIZATIONS` empty and set
-`SELFHOST_SESSION_GATE_EVERY_ENDED=everyone-direct` for one start. Every
-organization then goes to the direct reader, where every member reads all its
-sessions, and the record starts afresh. Remove the setting afterwards: Control
-refuses it next to a list or `*`.
+With `*`, `true` turns off the check of the exceptions for that start.
 
 Control 0.5.108 reads the same settings differently: it sends the unlisted
 organizations to the direct reader. Don't use the setting with a list on that
 version, and don't go back to it while the setting is on.
+
+### Ending the gate
+
+This is the same from `*` and from a list, also for an installation that only
+ever used a list. Without this step, Control refuses to start with an empty or
+missing `SELFHOST_SESSION_GATE_ORGANIZATIONS` once anyone was gated.
+
+1. Empty `SELFHOST_SESSION_GATE_ORGANIZATIONS`, set
+   `SELFHOST_SESSION_GATE_EVERY_ENDED=everyone-direct` and deploy. **Every
+   organization goes to the direct reader, where every member reads all its
+   sessions**, and the record starts afresh.
+2. Once every replica runs this, remove the setting. Control refuses it next to a
+   list or `*`.
+
+An installation that emptied its list on 0.5.108 still has the old list on
+record, so it needs this once when it upgrades.
 
 ## What changes for a listed organization
 
@@ -155,7 +165,8 @@ To switch an organization on, in order:
 
 Removing an organization from the list sends it back to the direct reader, where
 **every member of a workspace can read all its sessions again**, including ones
-made private while it was gated.
+made private while it was gated. To remove the last one, see
+[Ending the gate](#ending-the-gate).
 
 Its workspaces keep team sync on, and Desktop Topics (`directReaderWorkGroups`)
 answers 501 `team_scoped_sessions` for a team-synced workspace on the direct

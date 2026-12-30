@@ -127,7 +127,7 @@ test("* stays recorded under a list, so taking the setting away never opens the 
   assert.deepEqual((await targets(db)).at(-1), `every except ${C}`);
 });
 
-test("the setting with a blank list opens nothing and leaves the record alone", async (t) => {
+test("a blank list opens nothing and leaves the record alone, with the setting or without it", async (t) => {
   const db = await database(t);
   const listed = randomUUID();
   const blank = (record: boolean, ended?: Ended) => sessionGateRefusal(db, listing(" "), { ended, record });
@@ -136,14 +136,33 @@ test("the setting with a blank list opens nothing and leaves the record alone", 
   assert.deepEqual(await targets(db), []);
   for (const [config, ended, recorded] of [[listing(listed), "true", `list ${listed}`], [every(), undefined, "every"], [listing(listed), "true", "every"]] as const) {
     assert.equal(await sessionGateRefusal(db, config, { ended, record: true }), null);
-    for (const record of [false, true]) assert.match((await blank(record, "true"))!, /everyone-direct for one start/);
+    for (const record of [false, true]) {
+      for (const setting of [undefined, "true"] as const) assert.match((await blank(record, setting))!, /direct reader|read all their sessions/);
+      assert.match((await blank(record))!, /everyone-direct for one start/);
+    }
     assert.deepEqual((await targets(db)).at(-1), recorded);
   }
-  assert.match((await blank(true))!, /everyone-direct for one start/);
   assert.equal(await blank(true, "everyone-direct"), null);
   // Ended on purpose: nothing is left to open, so neither value matters any more.
   for (const ended of [undefined, "true", "everyone-direct"] as const) assert.equal(await blank(true, ended), null);
   assert.deepEqual((await targets(db)).at(-1), "list");
+});
+
+test("an installation that only ever used a list: shortening it works, losing it does not, ending it takes everyone-direct", async (t) => {
+  const db = await database(t);
+  const [A, B] = [randomUUID(), randomUUID()];
+  const start = (config: ReturnType<typeof loadConfig>, ended?: Ended) => sessionGateRefusal(db, config, { ended, record: true });
+  // Never gated anyone: starts, and records nothing.
+  for (const config of [loadConfig(env), listing("")]) assert.equal(await start(config), null);
+  assert.deepEqual(await targets(db), []);
+  const recorded = `list ${[A, B].sort().join(",")}`;
+  for (const list of [`${A},${B}`, A, B]) assert.equal(await start(listing(list)), null);
+  for (const config of [loadConfig(env), listing(""), listing(" ")]) assert.match((await start(config))!, /is empty, but 2 organization\(s\)/);
+  assert.deepEqual(await targets(db), [recorded]);
+  assert.equal(await start(loadConfig(env), "everyone-direct"), null);
+  assert.deepEqual(await targets(db), [recorded, "list"]);
+  // Once is enough: the next start needs no setting.
+  assert.equal(await start(loadConfig(env)), null);
 });
 
 test("an organization that was listed cannot become an exception to *, even after it left the list", async (t) => {
@@ -153,7 +172,6 @@ test("an organization that was listed cannot become an exception to *, even afte
   assert.equal(await start(listing(`${listed},${dropped}`)), null);
   // Taking one off a list stays the operator's own step, as before.
   assert.equal(await start(listing(listed)), null);
-  assert.equal(await start(loadConfig(env)), null);
   for (const id of [listed, dropped]) assert.match((await start(every(`${id},${never}`)))!, /names 1 organization/);
   assert.deepEqual(await targets(db), [`list ${[listed, dropped].sort().join(",")}`]);
   assert.equal(await start(every(never)), null);

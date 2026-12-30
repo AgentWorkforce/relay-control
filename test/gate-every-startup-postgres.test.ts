@@ -58,6 +58,10 @@ test("a start that fails before it serves leaves the previous configuration usab
   assert.equal(failed.served, false);
   assert.match(failed.output, /startup failed.*EADDRINUSE/s);
   await serves(list);
+  // The list variable went missing, and nothing else is set.
+  const missing = await start({});
+  assert.equal(missing.served, false);
+  assert.match(missing.output, /session_gate.*is empty, but 1 organization/s);
 
   await serves(every);
   const refused = await start(list);

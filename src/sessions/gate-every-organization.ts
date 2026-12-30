@@ -29,7 +29,7 @@ async function latest(tx: SqlExecutor): Promise<Recorded | null> {
   return { every: rows[0].target.startsWith("every"), ids: rows[0].target.split(" ").at(-1)!.split(",").filter((id) => id.includes("-")) };
 }
 
-function refusal(before: Recorded | null, gate: SelfhostConfig["sessionGate"], ended: SessionGateEnded): string | null {
+function refusal(before: Recorded | null, gate: SelfhostConfig["sessionGate"]): string | null {
   const accept = !gate ? "or set SELFHOST_SESSION_GATE_EVERY_ENDED=everyone-direct for one start to accept that for every organization"
     : gate.exceptOrganizationIds ? "or set SELFHOST_SESSION_GATE_EVERY_ENDED=true for one start to accept that"
     : "or set SELFHOST_SESSION_GATE_EVERY_ENDED=true and keep it set: the organizations this list leaves out then have no session history, instead of the direct reader";
@@ -37,9 +37,9 @@ function refusal(before: Recorded | null, gate: SelfhostConfig["sessionGate"], e
   if (before?.every && !except) {
     return `Every organization went through relaygate, and this configuration would send some back to the direct reader, where every member of a workspace reads all its sessions. Restore SELFHOST_SESSION_GATE_ORGANIZATIONS=*, ${accept}`;
   }
-  // The setting says there is a list. Losing it by mistake would open the direct reader to the ones it named.
-  if (!gate && ended && before?.ids.length) {
-    return `SELFHOST_SESSION_GATE_EVERY_ENDED=true needs SELFHOST_SESSION_GATE_ORGANIZATIONS, which is empty: every member would read all sessions of the organizations that went through relaygate. Restore it, ${accept}`;
+  // A list that is gone altogether looks like one that was lost, and would open the direct reader to everyone it named.
+  if (!gate && before?.ids.length) {
+    return `SELFHOST_SESSION_GATE_ORGANIZATIONS is empty, but ${before.ids.length} organization(s) went through relaygate: every member would read all their sessions. Restore the list, ${accept}`;
   }
   const returned = before && except ? except.filter((id) => before.every !== before.ids.includes(id)) : [];
   return returned.length
@@ -61,7 +61,8 @@ function refusal(before: Recorded | null, gate: SelfhostConfig["sessionGate"], e
  *
  * Under `*`, exceptions may only be taken away, and none may be an organization
  * that was listed. A shorter list on its own stays a deliberate step and is not
- * refused, but what it dropped stays recorded. `ended` is
+ * refused, but what it dropped stays recorded. No list at all is refused while
+ * anyone is recorded: it is what a lost variable looks like. `ended` is
  * SELFHOST_SESSION_GATE_EVERY_ENDED, the operator accepting all of it: `true` for
  * exceptions to `*`, `everyone-direct` for no gate at all. The record then starts
  * afresh from this configuration. `true` without a list accepts nothing.
@@ -75,11 +76,11 @@ export async function sessionGateRefusal(database: Database, config: Pick<Selfho
   options: { ended?: SessionGateEnded; record: boolean }): Promise<string | null> {
   const gate = config.sessionGate, ended = options.ended ?? null;
   const accepted = ended === (gate ? "true" : "everyone-direct");
-  if (!options.record) return accepted ? null : refusal(await latest(database), gate, ended);
+  if (!options.record) return accepted ? null : refusal(await latest(database), gate);
   return database.transaction(async (tx) => {
     await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [LOCK]);
     const before = await latest(tx);
-    const refused = accepted ? null : refusal(before, gate, ended);
+    const refused = accepted ? null : refusal(before, gate);
     if (refused) return refused;
     // An installation that never gated anyone writes nothing.
     if (!gate && !(before && accepted)) return null;
