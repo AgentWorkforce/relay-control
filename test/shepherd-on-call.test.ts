@@ -30,7 +30,7 @@ function fixture() {
     receipt: "a".repeat(64),
   };
   const rows = new Map<string, NonNullable<Awaited<ReturnType<IncidentStore["find"]>>>>();
-  const acknowledged = new Set<string>();
+  const acknowledged = new Map<string, string>();
   const events = new Set<string>();
   const posts: string[] = [];
   const ts = "1798600000.123456";
@@ -49,10 +49,12 @@ function fixture() {
       return true;
     },
     async acknowledge(r, e) {
-      if (acknowledged.has(r.key) || events.has(e.eventId)) return false;
+      const proof = JSON.stringify([e.eventId, e.sender, e.ts]);
+      if (acknowledged.has(r.key)) return acknowledged.get(r.key) === proof ? "duplicate" : "refused";
+      if (events.has(e.eventId)) return "refused";
       events.add(e.eventId);
-      acknowledged.add(r.key);
-      return true;
+      acknowledged.set(r.key, proof);
+      return "acknowledged";
     },
   };
   const reply = () => ({
@@ -202,6 +204,8 @@ test("only verified later human thread reply acknowledges once", async () => {
   f.provider.verifiedReply = async () => f.reply();
   assert.equal(await f.start().acknowledge(f.watch, "ref"), "acknowledged");
   assert.equal(await f.start().acknowledge(f.watch, "ref"), "duplicate");
+  f.provider.verifiedReply = async () => ({ ...f.reply(), sender: "UTEST0003" });
+  assert.equal(await f.start().acknowledge(f.watch, "ref"), "refused");
   assert.equal(f.acknowledged.size, 1);
   assert.equal(f.posts.length, 1);
 });
@@ -215,4 +219,12 @@ test("a revoked watch before the post leaves the reservation inert", async () =>
   f.provider.eligible = async () => true;
   assert.equal(await f.start().deliver(f.watch), "uncertain");
   assert.equal(f.posts.length, 0);
+});
+
+test("revocation during the acknowledgment transaction is not a duplicate", async () => {
+  const f = fixture();
+  assert.equal(await f.start().deliver(f.watch), "recorded");
+  f.store.acknowledge = async () => "refused";
+  assert.equal(await f.start().acknowledge(f.watch, "ref"), "refused");
+  assert.equal(f.acknowledged.size, 0);
 });

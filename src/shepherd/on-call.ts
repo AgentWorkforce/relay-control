@@ -54,7 +54,9 @@ export interface IncidentStore {
   // Compare and set the exact reservation. Never replace a different timestamp.
   confirm(post: Posted): Promise<boolean>;
   // Unique event per team and first acknowledgement per incident in one transaction.
-  acknowledge(post: Posted, evidence: Pick<Reply, "eventId" | "sender" | "ts">): Promise<boolean>;
+  // A duplicate requires a positive match. A revoked binding or mismatched event is refused.
+  acknowledge(post: Posted, evidence: Pick<Reply, "eventId" | "sender" | "ts">):
+    Promise<"acknowledged" | "duplicate" | "refused">;
 }
 
 // Trusted host ports. The provider must recheck the exact binding, bot and public
@@ -173,7 +175,8 @@ export function incidentAdapter(
     )
       return "refused";
     const { eventId, sender, ts } = r;
-    return (await store.acknowledge(row, { eventId, sender, ts })) ? "acknowledged" : "duplicate";
+    const outcome = await store.acknowledge(row, { eventId, sender, ts });
+    return outcome === "acknowledged" || outcome === "duplicate" ? outcome : "refused";
   }
   return { deliver, acknowledge };
 }
