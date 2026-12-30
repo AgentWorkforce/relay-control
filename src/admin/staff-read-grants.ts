@@ -24,6 +24,16 @@ export const STAFF_READ_GRANT_DEFAULT_DAYS = 90;
 export const STAFF_READ_GRANT_REASON_MAX = 500;
 const DAY_MS = 86_400_000;
 
+/** Which credential a StaffReadGrants instance issues. Fixed values: `table` is written into SQL. */
+export type StaffGrantKind = {
+  table: "staff_read_grants" | "support_status_grants";
+  prefix: string;
+  action: "staff_read_grant" | "support_status_grant";
+};
+export const SESSION_GRANTS: StaffGrantKind = { table: "staff_read_grants", prefix: STAFF_READ_GRANT_PREFIX, action: "staff_read_grant" };
+/** Reads one workspace's machine status and nothing else (docs/support-status.md, migration 0183). */
+export const SUPPORT_STATUS_GRANTS: StaffGrantKind = { table: "support_status_grants", prefix: "sh_ss_", action: "support_status_grant" };
+
 export type StaffReadGrant = {
   id: string;
   workspaceId: string;
@@ -153,6 +163,7 @@ export class StaffReadGrants {
     private readonly database: Database,
     private readonly tenancy: TenancyMode,
     private readonly now: () => Date = () => new Date(),
+    private readonly kind: StaffGrantKind = SESSION_GRANTS,
   ) {}
 
   /**
@@ -199,7 +210,7 @@ export class StaffReadGrants {
 
   async list(workspaceId: string): Promise<StaffReadGrant[]> {
     const result = await this.database.query<GrantRow>(
-      `SELECT ${GRANT_COLUMNS} FROM staff_read_grants WHERE workspace_id = $1 ORDER BY created_at DESC, id`,
+      `SELECT ${GRANT_COLUMNS} FROM ${this.kind.table} WHERE workspace_id = $1 ORDER BY created_at DESC, id`,
       [workspaceId],
     );
     const now = this.now().getTime();
@@ -215,12 +226,12 @@ export class StaffReadGrants {
     expiresInDays: number;
   }): Promise<{ grant: StaffReadGrant; accessToken: string }> {
     const id = randomUUID();
-    const accessToken = opaqueToken(STAFF_READ_GRANT_PREFIX);
+    const accessToken = opaqueToken(this.kind.prefix);
     const createdAt = this.now();
     const expiresAt = new Date(createdAt.getTime() + input.expiresInDays * DAY_MS);
     const row = await this.database.transaction(async (tx) => {
       const inserted = await tx.query<GrantRow>(
-        `INSERT INTO staff_read_grants
+        `INSERT INTO ${this.kind.table}
            (id, workspace_id, organization_id, staff_user_id, staff_organization_id, reason, token_hash, created_at, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING ${GRANT_COLUMNS}`,
@@ -231,7 +242,7 @@ export class StaffReadGrants {
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
         actor: { kind: "user", userId: input.staff.userId },
-        action: "staff_read_grant.minted",
+        action: `${this.kind.action}.minted`,
         target: `${id} workspace ${input.workspaceId} (expires ${expiresAt.toISOString()})`,
       });
       return inserted.rows[0]!;
@@ -246,7 +257,7 @@ export class StaffReadGrants {
   async revoke(workspaceId: string, grantId: string, userId: string): Promise<StaffReadGrant | null> {
     return this.database.transaction(async (tx) => {
       const revoked = await tx.query<GrantRow>(
-        `UPDATE staff_read_grants SET revoked_at = $4, revoked_by = $3
+        `UPDATE ${this.kind.table} SET revoked_at = $4, revoked_by = $3
           WHERE id = $1 AND workspace_id = $2 AND revoked_at IS NULL
           RETURNING ${GRANT_COLUMNS}`,
         [grantId, workspaceId, userId, this.now()],
@@ -257,13 +268,13 @@ export class StaffReadGrants {
           organizationId: row.organization_id,
           workspaceId,
           actor: { kind: "user", userId },
-          action: "staff_read_grant.revoked",
+          action: `${this.kind.action}.revoked`,
           target: `${grantId} workspace ${workspaceId}`,
         });
         return grantFrom(row, this.now().getTime());
       }
       const existing = await tx.query<GrantRow>(
-        `SELECT ${GRANT_COLUMNS} FROM staff_read_grants WHERE id = $1 AND workspace_id = $2`,
+        `SELECT ${GRANT_COLUMNS} FROM ${this.kind.table} WHERE id = $1 AND workspace_id = $2`,
         [grantId, workspaceId],
       );
       return existing.rows[0] ? grantFrom(existing.rows[0], this.now().getTime()) : null;
@@ -271,14 +282,13 @@ export class StaffReadGrants {
   }
 
   /**
-   * The per-use fence for MCP admission: one UPDATE refuses a revoked or
-   * expired grant and records the use, then the staff rule is re-read. Null
-   * unless both hold. The principal and workspace come only from the row.
+   * The per-use fence: one UPDATE refuses a revoked or expired grant and
+   * records the use, then the staff rule is re-read. Null unless both hold.
    */
-  async use(token: string): Promise<StaffReadGrantAdmission | null> {
-    if (!token.startsWith(STAFF_READ_GRANT_PREFIX)) return null;
+  async admit(token: string): Promise<{ grant: StaffReadGrant; staff: StaffPerson } | null> {
+    if (!token.startsWith(this.kind.prefix)) return null;
     const fenced = await this.database.query<GrantRow>(
-      `UPDATE staff_read_grants SET last_used_at = now()
+      `UPDATE ${this.kind.table} SET last_used_at = now()
         WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > now()
         RETURNING ${GRANT_COLUMNS}`,
       [hashSecret(token)],
@@ -286,7 +296,15 @@ export class StaffReadGrants {
     const row = fenced.rows[0];
     if (!row) return null;
     const staff = await this.staff(row.staff_user_id);
-    if (!staff) return null;
+    return staff ? { grant: grantFrom(row), staff } : null;
+  }
+
+  /** MCP admission, for session grants only. The principal and workspace come only from the row. */
+  async use(token: string): Promise<StaffReadGrantAdmission | null> {
+    if (this.kind !== SESSION_GRANTS) return null;
+    const admitted = await this.admit(token);
+    if (!admitted) return null;
+    const { grant, staff } = admitted;
     const workspace = await this.database.query<{
       name: string;
       relaycast_workspace_id: string;
@@ -295,11 +313,10 @@ export class StaffReadGrants {
       `SELECT w.name, w.relaycast_workspace_id, o.name AS organization_name
          FROM workspaces w JOIN organizations o ON o.id = w.organization_id
         WHERE w.id = $1 AND w.organization_id = $2`,
-      [row.workspace_id, row.organization_id],
+      [grant.workspaceId, grant.organizationId],
     );
     const pinned = workspace.rows[0];
     if (!pinned) return null;
-    const grant = grantFrom(row);
     return {
       grant,
       principal: {

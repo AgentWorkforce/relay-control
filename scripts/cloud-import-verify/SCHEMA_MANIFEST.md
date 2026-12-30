@@ -444,3 +444,9 @@ PostgreSQL 15 harness adds 58 catalogue objects: three tables, 36 columns,
 13 constraints and six indexes. All 4,315 prior definitions and 170 migration
 hashes are unchanged. The only new migration hash is 0179. These derived tables
 start empty, cascade with their source/tenant as applicable and grant no authority.
+
+0183 adds `support_status_grants` (docs/support-status.md). The disposable
+PostgreSQL 15 harness adds 23 catalogue objects: one table, 12 columns, seven
+constraints and three indexes. Every prior definition and migration hash is
+unchanged. The migration is additive; the new table starts empty and grants no
+authority.
