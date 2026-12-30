@@ -4,6 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Changed: for organizations in `SELFHOST_SESSION_GATE_ORGANIZATIONS`, new workspaces and ones that never chose now start with `defaultAudience: "all_teams"`: a new session is shared with its uploader's groups. It stays private for owners, guests and anyone in no group, and where `CONTROL_ALL_TEAMS` is off. A workspace that already has a setting keeps it. No migration.
 - Fixed: opening a session that relaygate refuses, or that does not exist, now answers 404 `session_not_readable` in the dashboard API, and the shared-session tools say "This session doesn't exist, or it isn't shared with you." Both used to report a temporary outage. The two cases stay indistinguishable.
 - OAuth calls to shared-history tools now request separate history permission through a standard scope challenge when the connection has messaging access only. Discovery and existing grants keep their current permissions.
 - GitHub wake instructions now explain how to record a follow-up without sending a reply.

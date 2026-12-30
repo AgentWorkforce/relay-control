@@ -84,20 +84,34 @@ async function intakeWorld(t: TestContext) {
   return { database, config, listed, other, create, event, send, serve, intent };
 }
 
-test("a listed organization's new and backfilled workspaces start private", async (t) => {
+test("a listed organization's new and backfilled workspaces share with the uploader's groups, and with nobody else", async (t) => {
+  const before = process.env.CONTROL_ALL_TEAMS;
+  t.after(() => { if (before === undefined) delete process.env.CONTROL_ALL_TEAMS; else process.env.CONTROL_ALL_TEAMS = before; });
+  process.env.CONTROL_ALL_TEAMS = "true";
   const w = await intakeWorld(t);
   const fresh = await w.create(w.listed.org);
-  assert.deepEqual(await workspaceAudienceSettings(w.database, fresh), { teamSync: true, defaultAudience: "private" });
+  assert.deepEqual(await workspaceAudienceSettings(w.database, fresh), { teamSync: true, defaultAudience: "all_teams" });
   // The server's own pass: the listed organization's workspace that never chose, and no other.
   const pass = teamSyncBackfill({ database: w.database, enabled: true, sessionAccess: true, ...teamSyncBackfillScope(w.config), log: () => {} });
   assert.deepEqual((await pass.run())!.switched, [w.listed.ws]);
-  assert.deepEqual(await workspaceAudienceSettings(w.database, w.listed.ws), { teamSync: true, defaultAudience: "private" });
+  assert.deepEqual(await workspaceAudienceSettings(w.database, w.listed.ws), { teamSync: true, defaultAudience: "all_teams" });
+  await syncTeamDirectory(w.database, fresh);
   await tick();
-  // The intake and the backfill agree, for someone with a team and without.
-  for (const ws of [fresh, w.listed.ws]) for (const user of [w.listed.solo, w.listed.dana]) {
-    assert.equal((await w.send(w.event(w.listed.org, ws, user))).decision, "private");
-    assert.deepEqual(await defaultAudienceFor(w.database, ws, user, teamlessAudience(w.config, w.listed.org)), { audience: "private" });
+  const teamless = teamlessAudience(w.config, w.listed.org);
+  for (const ws of [fresh, w.listed.ws]) {
+    assert.equal((await w.send(w.event(w.listed.org, ws, w.listed.dana))).decision, "teams");
+    assert.equal((await defaultAudienceFor(w.database, ws, w.listed.dana, teamless)).audience, "groups");
+    assert.equal((await w.send(w.event(w.listed.org, ws, w.listed.solo))).decision, "private");
+    assert.deepEqual(await defaultAudienceFor(w.database, ws, w.listed.solo, teamless), { audience: "private" });
   }
+  // An owner's own sessions stay private, and nothing is shared where the feature is off.
+  await w.database.query("UPDATE organization_memberships SET role='owner' WHERE user_id=$1", [w.listed.dana]);
+  await tick();
+  assert.equal((await w.send(w.event(w.listed.org, fresh, w.listed.dana))).decision, "private");
+  await w.database.query("UPDATE organization_memberships SET role='member' WHERE user_id=$1", [w.listed.dana]);
+  delete process.env.CONTROL_ALL_TEAMS;
+  await tick();
+  assert.equal((await w.send(w.event(w.listed.org, fresh, w.listed.dana))).decision, "private");
 });
 
 test("a listed workspace already on single_team keeps team sharing and stops sharing a teamless person's sessions", async (t) => {

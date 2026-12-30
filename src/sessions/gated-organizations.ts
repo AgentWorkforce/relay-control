@@ -74,11 +74,12 @@ export function expectedHistoryOrigin(config: SelfhostConfig, organizationId: st
 }
 
 /**
- * What a listed organization's sessions start as when nobody chose: private. Any other organization, and an
+ * What a listed organization's workspaces start with when nobody chose: a new session goes to its uploader's groups,
+ * and stays private for owners, guests and anyone in no group (audience-decision.ts). Any other organization, and an
  * installation that is behind relaygate as a whole, keeps the product default (`single_team`, and the whole
  * workspace for someone in no team).
  */
-const GATED_DEFAULT_AUDIENCE: DefaultAudience = "private";
+const GATED_DEFAULT_AUDIENCE: DefaultAudience = "all_teams";
 
 /** What `single_team` gives this organization's member who is in no team. */
 export function teamlessAudience(config: Pick<SelfhostConfig, "sessionGate">, organizationId: string): TeamlessAudience {
