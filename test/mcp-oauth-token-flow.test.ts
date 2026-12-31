@@ -144,6 +144,21 @@ test("Events continuation retains grant/family; old-code replay retires only its
   assert.ok(await f.store.sessions.resolveAccessToken(next.access_token,request.resource));
 });
 
+test("Muse events-to-messaging consent keeps its grant, polling baseline and hint sequence", async t => {
+  const f=await fixture(t,["https://muse.ai/callback"]),request={resource:`${ORIGIN}/cloud${EVENTS}`,scope:"relay:events"};
+  const code=await f.create(request),old=issued(await f.exchange(code)),id=await f.grantId(code);
+  await f.database.query("INSERT INTO grok_bot_routines(grant_id,delivery_mode,polling_since,cloud_copy) VALUES ($1,'polling','2026-12-01',true)",[id]);
+  await f.database.query("INSERT INTO muse_polling(grant_id,feed_id,enabled,hint_enabled,sequence) VALUES ($1,$2,true,true,7)",[id,`sub_${"a".repeat(32)}`]);
+  const nextCode=await f.create({...request,scope:"relay:events relay:mcp"},id),next=issued(await f.exchange(nextCode));
+  assert.equal((await f.store.sessions.resolveAccessToken(next.access_token,request.resource))!.grantId,id);
+  assert.deepEqual((await f.store.sessions.resolveAccessToken(old.access_token,request.resource))!.principal.scopes,["relay:events"]);
+  assert.equal(await f.count("grants"),1);
+  const state=(await f.database.query("SELECT feed_id,sequence,polling_since FROM muse_polling JOIN grok_bot_routines USING(grant_id) WHERE grant_id=$1",[id])).rows[0]!;
+  assert.equal(state.feed_id,`sub_${"a".repeat(32)}`);
+  assert.equal(Number(state.sequence),7);
+  assert.equal(new Date(state.polling_since as string).toISOString(),"2026-12-01T00:00:00.000Z");
+});
+
 test("personal re-consent does not promote an older OAuth token in the same grant",async t=>{
   const f=await fixture(t),request={ resource:`${ORIGIN}/cloud${EVENTS}`,scope:"relay:events" };
   const oldCode=await f.create(request),old=issued(await f.exchange(oldCode)),id=await f.grantId(oldCode);

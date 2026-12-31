@@ -1,6 +1,6 @@
 {
   "version":1,
-  "baseline":"control-main-b79cb5f",
+  "baseline":"control-main-0ba9476-muse",
   "migrations":[
     {"name":"0001_control_plane.sql","sha256":"30a2c24ba04ba97831e5de03698b6d71a7c426fd48cbc6c69e896b142a5b8ea2"},
     {"name":"0002_single_organization.sql","sha256":"e5cd55596675a2035121811c605a9ae6febaf2aad4066f7c2651a0692cfc9859"},
@@ -176,7 +176,8 @@
     {"name":"0180_linear_pipeline_plugin.sql","sha256":"2ce8f2e320578e9284de9a34b43e23a57b28b5d8c11cf0ee3efbf861e4dcd7f1"},
     {"name":"0181_all_teams.sql","sha256":"1fa47d56011cdd699338b96c8093ed566cdd64323429df469aee3c29038a78ef"},
     {"name":"0182_mcp_chat_callback_timing.sql","sha256":"9215e11496d497dd96c42d6706ffe45cf418af15e565c910cad38cebd9bb2be1"},
-    {"name":"0183_support_status_grants.sql","sha256":"862de27aee2e3795b280d6f072b879cf7bec43c643e7350ab31a3f76467671e4"}
+    {"name":"0183_support_status_grants.sql","sha256":"862de27aee2e3795b280d6f072b879cf7bec43c643e7350ab31a3f76467671e4"},
+    {"name":"0184_muse_polling.sql","sha256":"ce1d71236b3c7cdbf307b9cfc16c05c68648b7247566b2a66569c0e74970fa5a"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1555,6 +1556,19 @@
     {"kind":"column","name":"public.messaging_policy_retirements.reason","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
     {"kind":"column","name":"public.messaging_policy_retirements.relaycast_workspace_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
     {"kind":"column","name":"public.messaging_policy_retirements.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
+    {"kind":"column","name":"public.muse_hint_limits.feed_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
+    {"kind":"column","name":"public.muse_hint_limits.requests","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"integer"}},
+    {"kind":"column","name":"public.muse_hint_limits.window_start","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.muse_polling.delivery_paused","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":10,"type":"boolean"}},
+    {"kind":"column","name":"public.muse_polling.enabled","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":3,"type":"boolean"}},
+    {"kind":"column","name":"public.muse_polling.feed_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"text"}},
+    {"kind":"column","name":"public.muse_polling.grant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
+    {"kind":"column","name":"public.muse_polling.hint_enabled","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":4,"type":"boolean"}},
+    {"kind":"column","name":"public.muse_polling.interval_minutes","definition":{"collation":null,"default":"15","generated":"","identity":"","not_null":true,"position":6,"type":"integer"}},
+    {"kind":"column","name":"public.muse_polling.last_polled_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":7,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.muse_polling.reply_consent","definition":{"collation":"pg_catalog.default","default":"'unasked'::text","generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
+    {"kind":"column","name":"public.muse_polling.reply_mode","definition":{"collation":"pg_catalog.default","default":"'answer'::text","generated":"","identity":"","not_null":true,"position":8,"type":"text"}},
+    {"kind":"column","name":"public.muse_polling.sequence","definition":{"collation":null,"default":"0","generated":"","identity":"","not_null":true,"position":5,"type":"bigint"}},
     {"kind":"column","name":"public.op_runtime_enrollments.agent_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":8,"type":"text"}},
     {"kind":"column","name":"public.op_runtime_enrollments.claim_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
     {"kind":"column","name":"public.op_runtime_enrollments.enrollment_ref","definition":{"collation":null,"default":"gen_random_uuid()","generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
@@ -3227,6 +3241,15 @@
     {"kind":"constraint","name":"public.messaging_policy_retirements.messaging_policy_retirements_last_error_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK (((last_error IS NULL) OR (length(last_error) <= 200)))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.messaging_policy_retirements.messaging_policy_retirements_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (relaycast_workspace_id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
     {"kind":"constraint","name":"public.messaging_policy_retirements.messaging_policy_retirements_reason_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((reason = ANY (ARRAY['rebound'::text, 'deleted'::text])))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
+    {"kind":"constraint","name":"public.muse_hint_limits.muse_hint_limits_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (feed_id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
+    {"kind":"constraint","name":"public.muse_polling.muse_polling_feed_id_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((feed_id ~ '^sub_[a-f0-9]{32}$'::text))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
+    {"kind":"constraint","name":"public.muse_polling.muse_polling_feed_id_key","definition":{"deferrable":false,"deferred":false,"definition":"UNIQUE (feed_id)","no_inherit":true,"triggers":[],"type":"u","validated":true}},
+    {"kind":"constraint","name":"public.muse_polling.muse_polling_grant_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (grant_id) REFERENCES mcp_oauth_grants(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.mcp_oauth_grants","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.mcp_oauth_grants","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.muse_polling","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.muse_polling","type":17}],"type":"f","validated":true}},
+    {"kind":"constraint","name":"public.muse_polling.muse_polling_interval_minutes_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK (((interval_minutes >= 1) AND (interval_minutes <= 1440)))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
+    {"kind":"constraint","name":"public.muse_polling.muse_polling_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (grant_id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
+    {"kind":"constraint","name":"public.muse_polling.muse_polling_reply_consent_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((reply_consent = ANY (ARRAY['unasked'::text, 'yes'::text, 'no'::text])))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
+    {"kind":"constraint","name":"public.muse_polling.muse_polling_reply_mode_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((reply_mode = ANY (ARRAY['answer'::text, 'acknowledge'::text, 'notes-only'::text])))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
+    {"kind":"constraint","name":"public.muse_polling.muse_polling_sequence_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((sequence >= 0))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.op_runtime_enrollments.op_runtime_enrollments_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((valid_until > valid_from))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.op_runtime_enrollments.op_runtime_enrollments_claim_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (claim_id) REFERENCES delegation_claims(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.delegation_claims","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.delegation_claims","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.op_runtime_enrollments","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.op_runtime_enrollments","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.op_runtime_enrollments.op_runtime_enrollments_epoch_key","definition":{"deferrable":false,"deferred":false,"definition":"UNIQUE (epoch)","no_inherit":true,"triggers":[],"type":"u","validated":true}},
@@ -4070,6 +4093,9 @@
     {"kind":"index","name":"public.mcp_oauth_sessions.mcp_oauth_sessions_pkey","definition":{"definition":"CREATE UNIQUE INDEX mcp_oauth_sessions_pkey ON public.mcp_oauth_sessions USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.mcp_oauth_sessions.mcp_oauth_sessions_refresh_token_hash_key","definition":{"definition":"CREATE UNIQUE INDEX mcp_oauth_sessions_refresh_token_hash_key ON public.mcp_oauth_sessions USING btree (refresh_token_hash)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.messaging_policy_retirements.messaging_policy_retirements_pkey","definition":{"definition":"CREATE UNIQUE INDEX messaging_policy_retirements_pkey ON public.messaging_policy_retirements USING btree (relaycast_workspace_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.muse_hint_limits.muse_hint_limits_pkey","definition":{"definition":"CREATE UNIQUE INDEX muse_hint_limits_pkey ON public.muse_hint_limits USING btree (feed_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.muse_polling.muse_polling_feed_id_key","definition":{"definition":"CREATE UNIQUE INDEX muse_polling_feed_id_key ON public.muse_polling USING btree (feed_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.muse_polling.muse_polling_pkey","definition":{"definition":"CREATE UNIQUE INDEX muse_polling_pkey ON public.muse_polling USING btree (grant_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.op_runtime_enrollments.op_consumed_predecessor","definition":{"definition":"CREATE UNIQUE INDEX op_consumed_predecessor ON public.op_runtime_enrollments USING btree (predecessor_epoch) WHERE (predecessor_epoch IS NOT NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.op_runtime_enrollments.op_current_actor","definition":{"definition":"CREATE UNIQUE INDEX op_current_actor ON public.op_runtime_enrollments USING btree (relay_workspace_id, agent_id) WHERE (revoked_at IS NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.op_runtime_enrollments.op_current_family","definition":{"definition":"CREATE UNIQUE INDEX op_current_family ON public.op_runtime_enrollments USING btree (family_id) WHERE (revoked_at IS NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
@@ -4481,6 +4507,8 @@
     {"kind":"table","name":"public.mcp_oauth_revocations","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.mcp_oauth_sessions","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.messaging_policy_retirements","definition":{"force_row_security":false,"kind":"r","row_security":false}},
+    {"kind":"table","name":"public.muse_hint_limits","definition":{"force_row_security":false,"kind":"r","row_security":false}},
+    {"kind":"table","name":"public.muse_polling","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.op_runtime_enrollments","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.op_runtime_profile_grants","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.organization_domains","definition":{"force_row_security":false,"kind":"r","row_security":false}},
@@ -4635,5 +4663,5 @@
   "optional":{
 
   },
-  "sha256":"8318aeb775fdce34ac48f2ebd758212ef25f92ea18f594a7888f7037994a5cfe"
+  "sha256":"805de1436bb338d0284b01ab8d55ed838a880a465cad8a64ffe2c2d9548b89a3"
 }

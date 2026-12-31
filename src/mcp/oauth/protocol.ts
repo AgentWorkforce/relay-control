@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { connectorKind } from "./connector-kind.js";
 import { isReservedClientName } from "../../reserved-client-names.js";
 import { hasProviderManagementProfile, PROVIDER_MANAGEMENT_PROFILE_PARAM } from "../provider-management-profile.js";
 
@@ -303,7 +304,7 @@ export function createMcpOAuthProtocol(config: McpOAuthProtocolConfig) {
     return isEventsLaunchConsent(request) || (
       parseMcpResource(request.resource) === "/api/v1/mcp/relay-events" &&
       request.scopes.includes(MCP_EVENTS_SCOPE) &&
-      isGrokRedirect(request.redirectUri)
+      (isGrokRedirect(request.redirectUri) || connectorKind({ clientName: null, redirectUris: [request.redirectUri] }) === "muse")
     );
   }
 
