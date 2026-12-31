@@ -1,6 +1,6 @@
 {
   "version":1,
-  "baseline":"control-main-0ba9476-muse",
+  "baseline":"control-muse-partner",
   "migrations":[
     {"name":"0001_control_plane.sql","sha256":"30a2c24ba04ba97831e5de03698b6d71a7c426fd48cbc6c69e896b142a5b8ea2"},
     {"name":"0002_single_organization.sql","sha256":"e5cd55596675a2035121811c605a9ae6febaf2aad4066f7c2651a0692cfc9859"},
@@ -177,7 +177,8 @@
     {"name":"0181_all_teams.sql","sha256":"1fa47d56011cdd699338b96c8093ed566cdd64323429df469aee3c29038a78ef"},
     {"name":"0182_mcp_chat_callback_timing.sql","sha256":"9215e11496d497dd96c42d6706ffe45cf418af15e565c910cad38cebd9bb2be1"},
     {"name":"0183_support_status_grants.sql","sha256":"862de27aee2e3795b280d6f072b879cf7bec43c643e7350ab31a3f76467671e4"},
-    {"name":"0184_muse_polling.sql","sha256":"ce1d71236b3c7cdbf307b9cfc16c05c68648b7247566b2a66569c0e74970fa5a"}
+    {"name":"0184_muse_polling.sql","sha256":"ce1d71236b3c7cdbf307b9cfc16c05c68648b7247566b2a66569c0e74970fa5a"},
+    {"name":"0185_muse_assistant_provider.sql","sha256":"172b91681e1d50bb5322b1cc9a891d9c5560ffafca001daa97ce9c28c2e6e24c"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -2717,7 +2718,7 @@
     {"kind":"constraint","name":"public.assistant_connect_sessions.assistant_connect_sessions_link_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (link_id) REFERENCES assistant_links(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.assistant_connect_sessions","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.assistant_connect_sessions","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.assistant_links","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.assistant_links","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.assistant_connect_sessions.assistant_connect_sessions_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
     {"kind":"constraint","name":"public.assistant_connections.assistant_connections_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (scope, id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
-    {"kind":"constraint","name":"public.assistant_connections.assistant_connections_provider_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((provider = ANY (ARRAY['dot'::text, 'grok-bot'::text])))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
+    {"kind":"constraint","name":"public.assistant_connections.assistant_connections_provider_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((provider = ANY (ARRAY['dot'::text, 'grok-bot'::text, 'muse'::text])))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.assistant_events.assistant_events_app_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (app_id) REFERENCES assistant_apps(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.assistant_apps","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.assistant_apps","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.assistant_events","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.assistant_events","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.assistant_events.assistant_events_app_id_type_subject_id_key","definition":{"deferrable":false,"deferred":false,"definition":"UNIQUE (app_id, type, subject_id)","no_inherit":true,"triggers":[],"type":"u","validated":true}},
     {"kind":"constraint","name":"public.assistant_events.assistant_events_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
@@ -4663,5 +4664,5 @@
   "optional":{
 
   },
-  "sha256":"805de1436bb338d0284b01ab8d55ed838a880a465cad8a64ffe2c2d9548b89a3"
+  "sha256":"e24097de4238ea59ff3f00656b3c3b499204e41848acc968671a88a09320627e"
 }

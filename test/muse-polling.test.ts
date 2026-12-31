@@ -69,6 +69,7 @@ test("Muse OAuth polling works without the Grok flag; hints, formats, consent, c
   assert.equal(typeof legacy.nextSteps, "string");
   assert.equal(typeof legacy.reply.instruction, "string");
   const cleanResult = await f.tool("get_event", { eventId, ...format });
+  assert.equal(data(await f.tool("get_event", { eventId, ...format, private_drafts: true })).private_drafts, true);
   const clean = data(cleanResult);
   assert.equal(clean.replyConsent, "unasked");
   assert.equal(clean.autoReplyTo, "trusted");

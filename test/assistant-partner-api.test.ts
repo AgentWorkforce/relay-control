@@ -7,8 +7,29 @@ import { assistantSetup, deadline, WEBHOOK_ORIGIN } from "./support/assistants.j
 import { copilotDesktopSetup } from "./support/copilot-desktop.js";
 import { testFeatures } from "./support/features.js";
 import { request } from "./support/harness.js";
+import { eventFromDelivery, insertEvent, getEvent } from "../src/mcp/grok-events.js";
+import { museEventView } from "../src/mcp/muse-event-view.js";
+import { museSettings } from "../src/mcp/muse-service.js";
 
-test("hosted connect, private review, approval, webhook and follow-up for Dot and Grok Bot", { timeout: 60_000 }, async t => {
+test("Muse partner discovery requires both scopes, active delivery and the private-inbox sender", async t => {
+  const { env, cookie, call, newApp, assistant, start } = await assistantSetup(t);
+  const bot = await assistant("muse"), app = await newApp("Muse restrictions"), setup = await start(app);
+  const claimed = await call(`/assistant-connect/${setup.id}/claim`, { cookie, body: { secret: setup.secret } });
+  const path = `/assistant-connect/${setup.id}/v1/me`;
+  const choices = async () => (await call(path, { cookie })).choices;
+  assert.equal((await choices()).length, 1);
+  await env.database.query("UPDATE muse_polling SET delivery_paused=true WHERE grant_id=$1", [bot.grantId]);
+  assert.equal((await choices()).length, 0);
+  await env.database.query("UPDATE muse_polling SET delivery_paused=false WHERE grant_id=$1", [bot.grantId]);
+  await env.database.query("UPDATE grok_bot_routines SET from_filter='excluded' WHERE grant_id=$1", [bot.grantId]);
+  assert.equal((await choices()).length, 0);
+  await env.database.query("UPDATE grok_bot_routines SET from_filter=$2 WHERE grant_id=$1", [bot.grantId, claimed.inboxName.toUpperCase()]);
+  assert.equal((await choices()).length, 1);
+  await env.database.query("UPDATE mcp_oauth_grants SET scopes=ARRAY['relay:events'] WHERE id=$1", [bot.grantId]);
+  assert.equal((await choices()).length, 0);
+});
+
+test("hosted connect, private review, approval, webhook and follow-up for Dot, Grok Bot and Muse", { timeout: 120_000 }, async t => {
   const { env, cookie, call, newApp, assistant, hosted, start, draft } = await assistantSetup(t);
   const app = await newApp("CRM", { webhookUrl: `${WEBHOOK_ORIGIN}/relay` });
   const received: Array<{ headers: Headers; body: string }> = [];
@@ -19,7 +40,7 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot an
   }) as unknown as typeof fetch);
   const base = "/assistants/organizations/acme/users/maya";
 
-  for (const provider of ["dot", "grok-bot"] as const) {
+  for (const provider of ["dot", "grok-bot", "muse"] as const) {
     const bot = await assistant(provider);
     const setupLink = await start(app);
     assert.ok(!setupLink.url.split("#")[0]!.includes(setupLink.secret), "the secret is only in the fragment");
@@ -48,6 +69,31 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot an
         { senderAgentId: env.world.agents.get(sent.agent_name)!.id, text: sent.text });
     };
     assert.deepEqual(await recognized(asked.id), { id: asked.id, live: true });
+    if (provider === "muse") {
+      const sent = [...env.world.messages.values()].find(message => message.text.includes(asked.id))!;
+      const event = eventFromDelivery({ grantId: bot.grantId, agent: bot.peer.name, channel: null, senderKind: "agent", now: new Date(),
+        message: { delivery_id: "draft-delivery", message_id: sent.id, sender: sent.agent_name, sender_id: sent.agent_id,
+          text: sent.text, thread_id: sent.thread_id ?? null, conversation_id: sent.conversation_id, channel_id: null,
+          reason: null, created_at: new Date().toISOString() } });
+      const keyring = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
+      await insertEvent(env.database, keyring, bot.grantId, event, false, new Date(), "rw_primary");
+      const fetchDraft = (supportsDrafts = false) => getEvent(env.database, keyring, { id: bot.grantId, agent_name: bot.peer.name }, "acknowledge", event.eventId,
+        new Date(0), { userId: env.ownerId, workspaceId: env.workspaceId, relaycastWorkspaceId: "rw_primary" },
+        { ...museSettings(), replyMode: "acknowledge", replyConsent: "yes" }, supportsDrafts);
+      await assert.rejects(fetchDraft(), /private_drafts=true/);
+      assert.equal((await env.database.query("SELECT 1 FROM grok_bot_answered_messages WHERE grant_id=$1", [bot.grantId])).rows.length, 0);
+      const fetched = await fetchDraft(true);
+      assert.ok(fetched);
+      const view = museEventView(fetched) as any;
+      assert.equal(view.replyConsent, "yes", "partner consent never changes ordinary reply consent");
+      assert.equal(view.replyMode, "acknowledge");
+      assert.equal(view.alreadyAnswered, false);
+      assert.deepEqual(view.privateDraft, { requestId: asked.id, live: true, consent: "owner-connected", responsePrefix: `[draft ${asked.id}]` });
+      assert.equal(view.reply.tool, "send_relay_message");
+      assert.equal(view.reply.arguments.to, sent.agent_name);
+      assert.equal(view.reply.instruction, undefined);
+      assert.equal(view.nextSteps, undefined);
+    }
     // Another person's inbox and an inbox of another Relay workspace are ordinary senders.
     assert.equal(await recognized(asked.id, { userId: randomUUID() }), null);
     assert.equal(await recognized(asked.id, { relaycastWorkspaceId: "rw_other" }), null);
@@ -56,15 +102,35 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot an
       assert.deepEqual(await recognized(asked.id, {}, reader), { id: asked.id, live: false });
     }
     draft(bot.peer, asked.id, "PRIVATE Thursday 10am");
+    if (provider === "muse") await env.database.query("UPDATE muse_polling SET delivery_paused=true WHERE grant_id=$1", [bot.grantId]);
     const links = `/assistant-links/${claimed.linkId}/v1/me`;
     const shown = (await call(`${links}/requests/${asked.id}/preview`, { cookie })).draft;
     assert.equal(shown.text, "PRIVATE Thursday 10am");
+    if (provider === "muse") {
+      await env.database.query("UPDATE muse_polling SET delivery_paused=false WHERE grant_id=$1", [bot.grantId]);
+      env.config.mcpOAuth!.eventsEnabled = false;
+      const offline = hosted(), identity = { organizationId: env.orgId, workspaceId: env.workspaceId, userId: env.ownerId };
+      assert.ok(!(await offline.choices(identity)).choices.some(item => item.provider === "muse"));
+      const scoped = await offline.ownerRelay(identity, { linkId: claimed.linkId });
+      assert.deepEqual(await scoped.relay.owner(scoped.actor).preview(asked.id), shown);
+      const sentBefore = env.world.messages.size;
+      await assert.rejects(scoped.relay.user(scoped.actor).ask(connection.id,
+        { text: "Cannot send", idempotencyKey: "events-off", expiresAt: deadline() }), /Assistant unavailable/);
+      assert.equal(env.world.messages.size, sentBefore);
+      // Failed sends retain their idempotency record for a later retry. Cancel
+      // this synthetic one so the webhook checks below cover the actual sends.
+      const failed = (await env.database.query<{ id: string }>("SELECT id FROM assistant_requests WHERE request_key='events-off'")).rows[0]!;
+      await scoped.relay.user(scoped.actor).requests.cancel(failed.id);
+      env.config.mcpOAuth!.eventsEnabled = true;
+      await env.database.query("UPDATE muse_polling SET delivery_paused=true WHERE grant_id=$1", [bot.grantId]);
+    }
     // Nothing about the private draft is visible to the partner before approval.
     assert.deepEqual(await call(`${base}/requests/${asked.id}`, { token: app.apiKey }), asked);
     await call(`${links}/requests/${asked.id}/approve`, { cookie, body: { ...shown, text: "changed" } }, 409);
     await call(`${links}/requests/${asked.id}/approve`, { cookie, body: shown });
     assert.equal((await call(`${base}/requests/${asked.id}`, { token: app.apiKey })).answer.text, "PRIVATE Thursday 10am");
     await call(`${links}/requests/${asked.id}/approve`, { cookie, body: shown }, 409);
+    if (provider === "muse") await env.database.query("UPDATE muse_polling SET delivery_paused=false WHERE grant_id=$1", [bot.grantId]);
 
     // A follow-up stays in the thread, needs its own decision and expires with no hint of the private choice.
     const next = await call(`${base}/threads/${asked.threadId}/requests`, { token: app.apiKey,
@@ -88,10 +154,10 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot an
   await env.database.query("UPDATE assistant_events SET next_attempt_at=now()");
   await relay.deliver(); await relay.deliver();
   const events = received.map(item => JSON.parse(item.body));
-  assert.equal(received.length, 7, "six events, one retried after a 500");
-  assert.equal(new Set(events.map(event => event.id)).size, 6);
+  assert.equal(received.length, 10, "nine events, one retried after a 500");
+  assert.equal(new Set(events.map(event => event.id)).size, 9);
   assert.deepEqual(events.map(event => event.type).filter((type, index) => events.findIndex(e => e.id === events[index].id) === index).sort(),
-    ["connection.created", "connection.created", "request.answered", "request.answered", "request.expired", "request.expired"]);
+    ["connection.created", "connection.created", "connection.created", "request.answered", "request.answered", "request.answered", "request.expired", "request.expired", "request.expired"]);
   for (const item of received) {
     const headers = { id: item.headers.get("webhook-id"), timestamp: item.headers.get("webhook-timestamp"), signature: item.headers.get("webhook-signature") };
     assert.ok(verifyWebhook(app.webhookSecret, headers, item.body, Math.floor(Date.now() / 1000)));

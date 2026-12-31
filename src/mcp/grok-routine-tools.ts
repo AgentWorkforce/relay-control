@@ -152,15 +152,17 @@ export function registerGrokEventTools(server: McpServer, context: McpContext): 
     ? { response_format: z.literal(MUSE_EVENT_RESPONSE_FORMAT).optional() } : {};
   server.registerTool("get_event", {
     description: "Fetch the full content of one Agent Relay event by eventId, including the complete message text and sender, or the full GitHub pull request activity. Call this whenever an event wakes you, because event payloads are summaries and may arrive without data.",
-    inputSchema: { eventId: z.string().regex(/^evt_[a-f0-9]{32}$/), ...format },
+    inputSchema: { eventId: z.string().regex(/^evt_[a-f0-9]{32}$/), ...format,
+      ...(context.muse ? { private_drafts: z.literal(true).optional().describe("The worker understands privateDraft consent and owner-only draft routing.") } : {}) },
     annotations,
-  }, async ({ eventId, response_format }: { eventId: string; response_format?: "muse-v1" }) => {
-    const found = await run(() => routines.event(grantId, owner, eventId).then(event => ({ event })));
+  }, async ({ eventId, response_format, private_drafts }: { eventId: string; response_format?: "muse-v1"; private_drafts?: true }) => {
+    const supportsDrafts = context.muse && response_format === MUSE_EVENT_RESPONSE_FORMAT && private_drafts === true;
+    const found = await run(() => routines.event(grantId, owner, eventId, supportsDrafts).then(event => ({ event })));
     if (found.isError) return found;
     const event = (found.structuredContent as { event: Awaited<ReturnType<typeof routines.event>> }).event;
     if (!event) return { isError: true, content: [{ type: "text" as const, text: "No event with that id belongs to you." }] };
     if (context.muse && response_format === MUSE_EVENT_RESPONSE_FORMAT) return respond({
-      ...museEventView(event), response_format: MUSE_EVENT_RESPONSE_FORMAT });
+      ...museEventView(event), response_format: MUSE_EVENT_RESPONSE_FORMAT, ...(supportsDrafts ? { private_drafts: true } : {}) });
     // The app's steps and the sender's message go in separate blocks: steps
     // inside the block marked untrusted were read as an injection.
     const { nextSteps, reply, detail, earlierMessages, trustedSender, trustedSenderReason, ...view } = event as typeof event & {

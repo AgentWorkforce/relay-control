@@ -265,7 +265,7 @@ export class GrokRoutines {
     });
   }
 
-  async event(grantId: string, owner: Owner, eventId: string) {
+  async event(grantId: string, owner: Owner, eventId: string, privateDrafts = false) {
     return this.options.database.transaction(async tx => {
       const grant = await this.grant(tx, grantId, owner);
       const routine = (await tx.query<Routine>("SELECT * FROM grok_bot_routines WHERE grant_id=$1", [grantId])).rows[0];
@@ -275,7 +275,7 @@ export class GrokRoutines {
       const muse = grant.kind === "muse" ? (await tx.query<MusePollingRow>("SELECT * FROM muse_polling WHERE grant_id=$1", [grantId])).rows[0] : undefined;
       return getEvent(tx, this.options.keyring, grant, muse?.reply_mode ?? routine?.reply_mode ?? "notes-only", eventId, this.retainedSince(),
         { userId: owner.userId, workspaceId: owner.workspaceId, relaycastWorkspaceId: workspace.relaycast_workspace_id },
-        grant.kind === "muse" ? museSettings(muse) : undefined);
+        grant.kind === "muse" ? museSettings(muse) : undefined, privateDrafts);
     });
   }
 
