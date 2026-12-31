@@ -17,17 +17,18 @@ retention. Production is **not qualified** by the local checks below.
   Runtime encryption uses Control's existing encryption keyring. Customer
   operations require full personal sign-in; an agent or partner key cannot substitute.
 - Existing migrations: `0130_assistant_connections.sql`,
-  `0149_assistant_partner_api.sql`, `0163_assistant_notices.sql`.
+  `0149_assistant_partner_api.sql`, `0163_assistant_notices.sql`, plus the merged
+  Muse migrations `0184_muse_polling.sql` and `0185_muse_assistant_provider.sql`.
   This beta change adds no migration. Verify the deployed image's complete
   migration ledger through the normal Control deploy path; do not apply just
-  these three files to an unknown database.
+  these selected files to an unknown database.
 - Infra #820 supplies chart gating and dashboard ingress routing. Umbrella
   `relay-control.selectedFeatures` adds `/cloud/assistants` on its supported
   edges. A standalone webapp ingress needs `ingress.assistantPages: true`.
 - `SELFHOST_ASSISTANT_WEBHOOK_ORIGINS` is optional; without it use polling.
   SMTP is optional; without it the customer opens the review page.
-- Muse support is separate, coordinated with the Muse port agent. Do not claim
-  availability until its provider PR, runtime and real round trip are qualified.
+- Muse support is merged through #782/#783 and included in this branch's base.
+  Do not claim availability until its runtime and real round trip are qualified.
 
 ## Observed staging state
 
