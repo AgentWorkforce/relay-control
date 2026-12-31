@@ -178,7 +178,7 @@ export async function fixture(t: test.TestContext, scopes = ["relay:events", "re
     "SELECT id, agent_name, status, chat_identity_id FROM mcp_chat_event_subscriptions WHERE id = $1", [id])).rows[0]!;
   const checks = async () => (await database.query<Check>(`SELECT id, check_subscription_id AS subscription_id, check_trigger
     FROM mcp_chat_events WHERE check_subscription_id IS NOT NULL ORDER BY created_at, id`)).rows;
-  const name = (session: string, agent = NAMED) => tool("use_relay_identity", { name: agent }, session);
+  const name = (session: string, agent = NAMED, makeDefault = false) => tool("use_relay_identity", { name: agent, ...(makeDefault ? { make_default: true } : {}) }, session);
   const get = (eventId: string, session?: string) => tool("get_event", { eventId }, session);
   const getUnavailable = async (eventId: string, session?: string) => {
     const result = await rpc("tools/call",{name:"get_event",arguments:{eventId}},session);

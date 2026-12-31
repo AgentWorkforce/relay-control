@@ -121,7 +121,16 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     return relayService(context).chatInbox();
   };
   try {
-    if (session && ((method === "tools/call" && params.name !== "use_relay_identity") || method.startsWith("events/"))) {
+    if (session && method === "tools/call" && params.name === "relay_events_status") {
+      const pruned = await service.withGrant(oauth, async (tx, grant) => {
+        const result = await tx.query(`SELECT 1 FROM mcp_oauth_grants WHERE id=$1
+          AND coalesce(chat_identity_tombstones ? $2::text, false)
+          AND NOT EXISTS (SELECT 1 FROM mcp_chat_identities WHERE grant_id=$1 AND session_hash=$2)`, [grant, session]);
+        return result.rows.length > 0;
+      });
+      if (pruned) return ok(toolResult({ identity_state: "pruned", next_steps: ["Call use_relay_identity to choose this chat's identity again before messaging or subscribing. Omit make_default unless the person explicitly requests a new connection-wide default."] }));
+    }
+    if (session && ((method === "tools/call" && !["use_relay_identity", "relay_events_status", "get_event", "get_recent_events", "list_relay_identities"].includes(String(params.name))) || method.startsWith("events/"))) {
       await service.withGrant(oauth, (tx, grant) => assertChatSessionNotPruned(tx, grant, session));
     }
     // A rotating session that has redeemed a callback must not fall back
@@ -419,19 +428,20 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     const canReply = oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE);
     const channelKeyFor = (identity: ChatIdentity | null) => canReply && identity
       ? chatChannelKey(service.keyring, oauth.access.grantId, identity) : undefined;
-    const channelKeyStep = "New chats on this connection use the last selected name for channels and DMs. Chats with an explicit identity keep it. An unbound chat can also pass this private channel_key to select this actor for a channel call.";
+    const channelKeyStep = "New chats on this connection use the explicitly selected messaging default for channels and DMs. Chats with an explicit identity keep it. An unbound chat can also pass this private channel_key to select this actor for a channel call.";
     sdk.registerTool("use_relay_identity", {
-      description: "ChatGPT only. Give this chat its own Relay agent name, so it can message the person's other chats and dots on this same connection (an agent cannot message itself). Only when the person asks for it and names the agent: never pick a name yourself. Several chats may use the same name. This selection also becomes the messaging default for new chats on this connection; explicitly named chats keep their own identity. Pass the connection's own agent name to return this chat to it and clear that default. Other agents then see and message this chat as that name.",
-      inputSchema: { name: identityName.describe("The agent name the person chose for this chat.") },
+      description: "ChatGPT only. Give this chat its own Relay agent name, so it can message the person's other chats and dots on this same connection (an agent cannot message itself). Only when the person asks for it and names the agent: never pick a name yourself. Several chats may use the same name. Set make_default=true only when the person explicitly asks to make this name the connection-wide messaging default for new chats. Automations must omit make_default. Naming or reusing a name alone never changes that default; explicitly named chats keep their identity. Selecting the connection's agent clears the default only with make_default=true. Other agents then see and message this chat as that name.",
+      inputSchema: { name: identityName.describe("The agent name the person chose for this chat."),
+        make_default: z.boolean().optional().describe("Only true when the person explicitly asks to change the messaging default for new chats on this connection. Automations must omit this.") },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    }, async ({ name }) => {
+    }, async ({ name, make_default }) => {
       if (!session) {
         return identityError("This chat can't have its own Relay identity: only ChatGPT chats can, and this request did not say which chat it came from. Connect a separate Agent Relay app for it instead.");
       }
       const wakeOnlyIds = service.shepherds.flatMap(b =>
         b.grantId === oauth.access.grantId && b.wakeOnlyIdentityId ? [b.wakeOnlyIdentityId] : []);
       const named = await relayService(context).nameChat(session, name, service.clock(),
-        (...args) => service.moveNamedChat(...args), wakeOnlyIds)
+        (...args) => service.moveNamedChat(...args), wakeOnlyIds, undefined, make_default === true)
         .catch((error: unknown) => error instanceof RelayToolError ? error : new Error("Couldn't set this chat's Relay identity. Try again."));
       if (named instanceof Error) return identityError(named.message);
       if (named.own && !named.previous) {

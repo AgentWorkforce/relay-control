@@ -721,19 +721,32 @@ test("bounded tombstones refuse pruned sessions until explicit rebind while new 
   assert.equal(Object.keys(await tombstones()).length, MAX_CHAT_SESSION_TOMBSTONES);
   assert.match((await tombstones())[hash]!, /^20\d\d-/);
   assert.ok(Object.values(await tombstones()).every(value => typeof value === "string"));
-  const named = await f.name("new-owner", "new-default");
+  const named = await f.name("new-owner", "new-default", true);
   assert.equal((await f.tool("list_relay_channels", {}, "never-bound")).you, "new-default");
   for (const [name, args] of [
     ["list_relay_channels", {}], ["post_relay_channel", { channel: "shared", text: "refuse" }],
     ["list_relay_channels", { channel_key: named.channel_key }], ["list_relay_channels", { as: DEFAULT_AGENT }],
     ["send_relay_message", { to: DEFAULT_AGENT, text: "refuse" }],
     ["send_relay_message", { to: DEFAULT_AGENT, text: "refuse", as: "new-default", reply_to: "old-message" }],
-    ["get_event", { eventId: "old-event", channel_key: named.channel_key }],
   ] as const) assert.match((await f.requestRpc("tools/call", { name, arguments: args }, "returning")).error.message, /binding was pruned/);
   assert.match((await f.requestRpc("events/subscribe", { name: "relay.message" }, "returning")).error.message, /binding was pruned/);
+  assert.equal((await f.tool("relay_events_status", {}, "returning")).identity_state, "pruned");
+  await f.tool("list_relay_identities", {}, "returning");
+  assert.doesNotMatch(JSON.stringify(await f.requestRpc("tools/call", { name: "get_event", arguments: { eventId: "old-event" } }, "returning")), /binding was pruned/);
   await f.name("returning", "prior-name");
   assert.equal((await tombstones())[hash], undefined);
   assert.equal((await f.tool("list_relay_channels", {}, "returning")).you, "prior-name");
+});
+
+test("automations alternating fast and reused names never move the explicitly selected grant default", async t => {
+  const f = await fixture(t);
+  await f.name("bot-b", "automation-b");
+  assert.match((await f.requestRpc("tools/call", { name: "list_relay_channels", arguments: { as: "automation-b" } }, "no-default")).error.message, /cannot act/);
+  await f.name("chat-a", "chosen-a", true);
+  for (const [session, name] of [["bot-b", "automation-b"], ["bot-c", "automation-c"], ["bot-b", "automation-b"], ["bot-reuse", "automation-c"], ["bot-c", DEFAULT_AGENT]]) {
+    await f.name(session!, name!);
+    assert.equal((await f.tool("list_relay_channels", {}, "fresh")).you, "chosen-a");
+  }
 });
 
 test("grant default survives chat A ending, routes a new chat without a key and clears on rename, release and rotation", async t => {
@@ -741,7 +754,7 @@ test("grant default survives chat A ending, routes a new chat without a key and 
   await f.tool("relay_events_status", {}, "chat-b");
   await f.name("chat-c", "explicit-c");
   await f.name("explicit-original", DEFAULT_AGENT);
-  const named = await f.name("chat-a", "default-a");
+  const named = await f.name("chat-a", "default-a", true);
   const list = async (session = "chat-b") => (await f.tool("list_relay_channels", {}, session)).you;
   assert.equal(await list(), "default-a");
   assert.equal(await list("chat-c"), "explicit-c");
@@ -800,12 +813,12 @@ test("grant default survives chat A ending, routes a new chat without a key and 
   assert.equal(await list("chat-a"), "renamed-a");
   assert.equal(await stored(), null);
   assert.equal(await list(), DEFAULT_AGENT);
-  await f.name("chat-a", "renamed-a");
+  await f.name("chat-a", "renamed-a", true);
   assert.equal(await list(), "renamed-a");
   await f.tool("release_relay_identity", { name: "renamed-a" });
   assert.equal(await stored(), null);
   assert.equal(await list(), DEFAULT_AGENT);
-  await f.name("chat-a", "default-after-release");
+  await f.name("chat-a", "default-after-release", true);
   assert.equal(await list(), "default-after-release");
   const rotated = { active: { id: "rotated-default-key", key: Buffer.alloc(32, 7) }, previous: KEYRING.active };
   const connection = await f.connection();
@@ -817,7 +830,7 @@ test("grant default survives chat A ending, routes a new chat without a key and 
   assert.equal(await stored(), null);
   assert.equal(await list(), DEFAULT_AGENT);
   assert.equal(await list("chat-a"), "default-after-release");
-  await f.name("chat-a", "default-after-release");
+  await f.name("chat-a", "default-after-release", true);
   assert.equal(await list(), "default-after-release");
   assert.equal((await f.connection()).access.agentName, DEFAULT_AGENT);
 });
@@ -825,7 +838,7 @@ test("grant default survives chat A ending, routes a new chat without a key and 
 test("channel tools keep separate named ChatGPT actors when the host changes or omits its session", async t => {
   const f = await fixture(t);
   const alpha = await f.name("alpha", "named-alpha");
-  const beta = await f.name("beta", "named-beta");
+  const beta = await f.name("beta", "named-beta", true);
   assert.match(alpha.channel_key, /^rcc1_/);
   assert.match(beta.channel_key, /^rcc1_/);
   assert.equal((await f.tool("relay_events_status", {}, "alpha")).channel_key, alpha.channel_key);
@@ -884,7 +897,7 @@ test("channel tools keep separate named ChatGPT actors when the host changes or 
   assert.match((await result.json()).error.message, /does not match/);
   await f.name("alpha", DEFAULT_AGENT);
   assert.match((await request("post_relay_channel", { ...selection, text: "released chat" })).error.message, /does not match/);
-  const restored = await f.name("alpha", "named-alpha");
+  const restored = await f.name("alpha", "named-alpha", true);
   assert.match(restored.channel_key, /^rcc1_/);
   assert.notEqual(restored.channel_key, alpha.channel_key);
   assert.match((await request("subscribe_relay_channel", selection)).error.message, /does not match/);

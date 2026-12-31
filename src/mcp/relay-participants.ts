@@ -2327,7 +2327,7 @@ function createRelayService(context: McpContext) {
 
   async function nameChat(sessionHash: string, name: string, now: Date,
     moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>,
-    wakeOnlyIds: readonly string[] = [], description?: string) {
+    wakeOnlyIds: readonly string[] = [], description?: string, makeDefault = false) {
     if (!oauth || oauth.chatIdentity) throw new RelayToolError("This connection cannot name a chat.");
     const grant = oauth.access.grantId;
     const objective = description ?? (context.claudeChat ? "Hosted Claude Chat inbox" : "Hosted ChatGPT inbox");
@@ -2376,7 +2376,7 @@ function createRelayService(context: McpContext) {
               participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at`,
             [randomUUID(), grant, sessionHash, defaultInbox!.id, now]);
           }
-          if (!context.claudeChat) await setChatIdentityDefault(tx, grant, sessionHash, relayWorkspaceId, keyring, now);
+          if (!context.claudeChat) await setChatIdentityDefault(tx, grant, sessionHash, relayWorkspaceId, keyring, now, makeDefault);
           return { name, previous: previous?.agent_name, own: false };
         }
         const rows = (await tx.query<{ id: string; agent_name: string; agent_remote_id: string; token_ciphertext: string; chat_ensured_at: Date | string | null }>(
@@ -2420,7 +2420,7 @@ function createRelayService(context: McpContext) {
           [randomUUID(), grant, sessionHash, participantId, now])).rows[0]!;
         if (previous && previous.agent_name !== name) await moveSubscriptions(tx, grant, identity.id, { id: participantId, name }, now);
         await pruneChatSessions(tx, grant, participantId, sessionHash, now, wakeOnlyIds, !context.claudeChat);
-        if (!context.claudeChat) await setChatIdentityDefault(tx, grant, sessionHash, relayWorkspaceId, keyring, now);
+        if (!context.claudeChat) await setChatIdentityDefault(tx, grant, sessionHash, relayWorkspaceId, keyring, now, makeDefault);
         return { name, previous: previous?.agent_name, own: true };
       });
       if (named === needsDefaultInbox) {
