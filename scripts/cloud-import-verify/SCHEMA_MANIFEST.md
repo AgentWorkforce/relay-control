@@ -1,5 +1,11 @@
 # Reviewed target schema and verification scope
 
+0185 replaces only the assistant provider check constraint to also accept Muse.
+The PostgreSQL 15 manifest retains 4,479 catalogue objects; every other definition
+and prior migration hash is unchanged. Existing connections and provider values
+remain valid. This constraint replacement requires the repository's owner merge
+gate; no production migration was applied by this PR.
+
 0184 adds Muse polling state and shared hint-rate admission (27 catalogue
 objects), generated from a fresh local PostgreSQL 15 database. All 4,452 prior
 objects and their definitions are unchanged; the manifest now has 4,479 objects.
