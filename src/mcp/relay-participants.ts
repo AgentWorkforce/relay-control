@@ -2419,7 +2419,7 @@ function createRelayService(context: McpContext) {
             participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at RETURNING id`,
           [randomUUID(), grant, sessionHash, participantId, now])).rows[0]!;
         if (previous && previous.agent_name !== name) await moveSubscriptions(tx, grant, identity.id, { id: participantId, name }, now);
-        await pruneChatSessions(tx, grant, participantId, sessionHash, now, wakeOnlyIds);
+        await pruneChatSessions(tx, grant, participantId, sessionHash, now, wakeOnlyIds, !context.claudeChat);
         if (!context.claudeChat) await setChatIdentityDefault(tx, grant, sessionHash, relayWorkspaceId, keyring, now);
         return { name, previous: previous?.agent_name, own: true };
       });

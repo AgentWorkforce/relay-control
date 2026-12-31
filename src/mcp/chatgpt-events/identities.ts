@@ -137,7 +137,7 @@ export async function providerChatIdentity(tx: SqlExecutor, grant: string, relay
 }
 
 export async function pruneChatSessions(tx: SqlExecutor, grant: string, participant: string, sessionHash: string, now: Date,
-  wakeOnlyIds: readonly string[] = []) {
+  wakeOnlyIds: readonly string[] = [], rememberPruned = false) {
   // Do not wait on an in-flight bind and then use its older snapshot to
   // remove the newly linked identity. Skip it, then check routes in a fresh
   // statement snapshot while holding the other identity rows stable.
@@ -167,6 +167,6 @@ export async function pruneChatSessions(tx: SqlExecutor, grant: string, particip
         (SELECT jsonb_object_agg(session_hash, $10::text) FROM deleted))
       ORDER BY value DESC, key DESC LIMIT $11
     ) bounded)
-  WHERE id=$1 AND EXISTS (SELECT 1 FROM deleted)`,
-  [grant, participant, sessionHash, new Date(now.getTime() - 60 * 60_000), MAX_IDLE_SESSIONS_PER_NAME - 1, new Date(now.getTime() - 30 * DAY_MS), now, wakeOnlyIds, locked.rows.map(row => row.id), now.toISOString(), MAX_CHAT_SESSION_TOMBSTONES]);
+  WHERE $12::boolean AND id=$1 AND EXISTS (SELECT 1 FROM deleted)`,
+  [grant, participant, sessionHash, new Date(now.getTime() - 60 * 60_000), MAX_IDLE_SESSIONS_PER_NAME - 1, new Date(now.getTime() - 30 * DAY_MS), now, wakeOnlyIds, locked.rows.map(row => row.id), now.toISOString(), MAX_CHAT_SESSION_TOMBSTONES, rememberPruned]);
 }
