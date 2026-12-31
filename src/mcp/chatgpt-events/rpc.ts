@@ -442,7 +442,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         b.grantId === oauth.access.grantId && b.wakeOnlyIdentityId ? [b.wakeOnlyIdentityId] : []);
       const named = await relayService(context).nameChat(session, name, service.clock(),
         (...args) => service.moveNamedChat(...args), wakeOnlyIds, undefined, make_default === true)
-        .catch((error: unknown) => error instanceof RelayToolError ? error : new Error("Couldn't set this chat's Relay identity. Try again."));
+        .catch((error: unknown) => error instanceof RelayToolError || error instanceof ChatEventsError ? error : new Error("Couldn't set this chat's Relay identity. Try again."));
       if (named instanceof Error) return identityError(named.message);
       if (named.own && !named.previous) {
         // Naming can succeed even if its best-effort wake cannot be queued.

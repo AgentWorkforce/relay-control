@@ -703,6 +703,31 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
 });
 
+test("refuses a named default without a remote identity and preserves the previous default without change logs", async t => {
+  const f = await fixture(t);
+  await f.name("chosen", "chosen-default", true);
+  await f.name("legacy", "legacy-name");
+  // Current storage forbids NULL; model an incomplete legacy/imported row in this disposable fixture.
+  await f.database.query("ALTER TABLE hosted_relay_participants ALTER COLUMN agent_remote_id DROP NOT NULL");
+  await f.database.query("UPDATE hosted_relay_participants SET agent_remote_id=NULL WHERE chat_grant_id=$1 AND agent_name='legacy-name'", [f.owner.grantId]);
+  const snapshot = async () => (await f.database.query("SELECT chat_identity_default FROM mcp_oauth_grants WHERE id=$1", [f.owner.grantId])).rows[0]!.chat_identity_default;
+  const before = await snapshot();
+  const changes: unknown[] = [];
+  const log = t.mock.method(console, "info", (...args: unknown[]) => {
+    if (args[0] === "[relay-events]" && String(args[1]).includes("grant_default_changed")) changes.push(args[1]);
+  });
+  try {
+    for (const session of ["legacy", "reusing-legacy"]) {
+      const result = await f.rpc("tools/call", { name: "use_relay_identity", arguments: { name: "legacy-name", make_default: true } }, session);
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /The existing default was not changed/);
+      assert.deepEqual(await snapshot(), before);
+    }
+    assert.deepEqual(changes, []);
+    assert.equal((await f.tool("list_relay_channels", {}, "fresh")).you, "chosen-default");
+  } finally { log.mock.restore(); }
+});
+
 test("logs default selection release rename and stale clears using only a grant fingerprint", async t => {
   const f = await fixture(t);
   const events: Array<{ step: string; grant: string; reason: string }> = [];

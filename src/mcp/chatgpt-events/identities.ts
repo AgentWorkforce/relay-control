@@ -53,6 +53,9 @@ function defaultKeyHash(keyring: EncryptionKeyring, grant: string, identity: Cha
 export async function setChatIdentityDefault(tx: SqlExecutor, grant: string, session: string, relay: string,
   keyring: EncryptionKeyring, now: Date, makeDefault = false) {
   const identity = makeDefault ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
+  if (identity && !identity.agent_remote_id) {
+    throw new ChatEventsError("This named identity has no verified remote identity, so it could not be selected as the messaging default. The existing default was not changed. Choose another identity or retry after this identity is repaired.");
+  }
   const value: GrantDefault | null = identity ? { identityId: identity.id, agentName: identity.agent_name,
     keyHash: defaultKeyHash(keyring, grant, identity) } : null;
   const before = makeDefault ? (await tx.query<{ value: GrantDefault | null }>(
