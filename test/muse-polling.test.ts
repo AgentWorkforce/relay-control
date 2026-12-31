@@ -5,12 +5,33 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { grokFixture } from "./support/grok-fixture.js";
 import { MusePolling } from "../src/mcp/muse-service.js";
+import { GrokRoutines } from "../src/mcp/grok-routines.js";
+import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
 
 const data = (result: any): any => {
   assert.ok(!result.isError, JSON.stringify(result));
   return result.structuredContent;
 };
 const format = { response_format: "muse-v1" };
+test("Muse pause permits manual catch-up, events-only pause, disabled ingest and continued consent", async t => {
+  const f = await grokFixture(t, false, { muse: { eventsOnly: true } });
+  assert.ok(!(await f.client.listTools()).tools.some(tool => tool.name === "check_relay_inbox"));
+  data(await f.tool("connect_muse_polling"));
+  data(await f.tool("settings.update", { deliveryPaused: true }));
+  await f.message("sender", "arrived while paused");
+  await f.routines.tick();
+  assert.equal(data(await f.tool("get_recent_events", { since: "0" })).events.length, 1);
+  assert.equal(data(await f.tool("get_recent_events", { since: "0", scheduled: true })).delivery_paused, true);
+  await f.message("sender", "events disabled");
+  f.advance();
+  const disabled = new GrokRoutines({ ...f.routines.options, museEnabled: false });
+  await disabled.tick();
+  assert.equal(f.world.pending("fake-grok").length, 1);
+  const protocol = createMcpOAuthProtocol({ publicOrigin: "https://relay.test", enabledResources: ["/api/v1/mcp/relay-events"] });
+  for (const scopes of [["relay:events"], ["relay:events", "relay:mcp"]]) {
+    assert.equal(protocol.canContinueEventsConsent({ resource: protocol.mcpResourceUrl("/api/v1/mcp/relay-events"), scopes, redirectUri: "https://muse.ai/callback" }), true);
+  }
+});
 test("Muse OAuth polling works without the Grok flag; hints, formats, consent, cursors and disconnect are independent", async t => {
   const f = await grokFixture(t, false, { muse: {} });
   const listed = (await f.client.listTools()).tools;
