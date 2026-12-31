@@ -702,7 +702,7 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
 });
 
-test("grant default routes fresh chats without a key and clears on rename, release and rotation", async t => {
+test("grant default survives chat A ending, routes a new chat without a key and clears on rename, release and rotation", async t => {
   const f = await fixture(t);
   await f.tool("relay_events_status", {}, "chat-b");
   await f.name("chat-c", "explicit-c");
@@ -718,8 +718,11 @@ test("grant default routes fresh chats without a key and clears on rename, relea
   assert.match((await refused("list_relay_channels", { channel_key: named.channel_key }, "explicit-original")).error.message, /does not match/);
   const owner = f.world.addAgent("channel-owner");
   await f.cast.createChannel(owner.token, "shared");
-  assert.equal((await f.tool("subscribe_relay_channel", { channel: "shared" }, "chat-b")).you, "default-a");
-  const posted = await f.tool("post_relay_channel", { channel: "shared", text: "fresh chat without a key" }, "chat-b");
+  // Chat A's naming request has completed. A previously unseen host session
+  // now joins/posts, without a status call, identity call, or private key.
+  const afterA = "new-chat-after-a-ended";
+  assert.equal((await f.tool("subscribe_relay_channel", { channel: "shared" }, afterA)).you, "default-a");
+  const posted = await f.tool("post_relay_channel", { channel: "shared", text: "fresh chat without a key" }, afterA);
   assert.equal(posted.from, "default-a");
   assert.equal(f.world.messages.get(posted.message_id)?.agent_name, "default-a");
   const read = await f.tool("read_relay_channel", { channel: "shared" }, "chat-b");
