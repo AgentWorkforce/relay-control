@@ -49,10 +49,8 @@ export function chatChannelKey(keyring: EncryptionKeyring, grant: string, chat: 
 
 export async function chatIdentityForChannelKey(tx: SqlExecutor, grant: string, relay: string,
   session: string | null, key: string, keyring: EncryptionKeyring, now: Date) {
-  if (session) {
-    const live = await chatIdentityForSession(tx, grant, session, relay, now);
-    return live && secureEqual(key, chatChannelKey(keyring, grant, live)) ? live : null;
-  }
+  const live = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
+  if (live) return secureEqual(key, chatChannelKey(keyring, grant, live)) ? live : null;
   const rows = (await tx.query<ChatIdentity>(`${IDENTITY_SELECT} AND p.relaycast_workspace_id = $2`, [grant, relay])).rows;
   const identity = rows.find(row => secureEqual(key, chatChannelKey(keyring, grant, row)));
   if (!identity) return null;

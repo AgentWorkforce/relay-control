@@ -663,9 +663,12 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   const keyedRead = (eventId: string, key = actor.channel_key, session?: string) =>
     f.rpc("tools/call", { name: "get_event", arguments: { eventId, channel_key: key } }, session);
   await f.getUnavailable(replyEvent.eventId);
+  const wake = "fresh-wake";
+  await f.getUnavailable(replyEvent.eventId, wake);
+  await f.name("other-session", "another-named-chat");
   assert.equal((await keyedRead(replyEvent.eventId, actor.channel_key, "other-session")).isError, true);
   assert.equal((await keyedRead(replyEvent.eventId, "rcc1_" + "0".repeat(32))).isError, true);
-  const read = await keyedRead(replyEvent.eventId);
+  const read = await keyedRead(replyEvent.eventId, actor.channel_key, wake);
   assert.deepEqual(read.structuredContent.reply, replyEvent.reply);
   assert.ok(read.content[0].text.includes(actor.channel_key));
   assert.ok(!read.content.at(-1).text.includes(actor.channel_key));
@@ -674,18 +677,19 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   await f.worker.runOnce();
   const dmEvent = f.callbacks.find(row => row.data.messageId === dm.message.id)!;
   assert.equal((await keyedRead(dmEvent.eventId)).isError, true);
-  const sent = await f.tool(read.structuredContent.reply.tool, { ...read.structuredContent.reply.arguments, text: "authorized reply" });
+  const sent = await f.tool(read.structuredContent.reply.tool, { ...read.structuredContent.reply.arguments, text: "authorized reply" }, wake);
   assert.equal(sent.from, NAMED);
   assert.equal(sent.thread_id, parent.id);
   assert.equal(f.world.messages.get(sent.message_id)?.agent_name, NAMED);
   await f.database.query("DELETE FROM mcp_chat_event_deliveries WHERE event_id = $1 AND subscription_id = $2", [replyEvent.eventId, subscription.id]);
   assert.equal((await keyedRead(replyEvent.eventId)).isError, true);
-  assert.equal((await keyedRead(channelEvents[0]!.eventId)).isError, undefined);
+  const otherChannelEvent = channelEvents.find(row => row.eventId !== replyEvent.eventId)!;
+  assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, undefined);
   await f.tool("release_relay_identity", { name: NAMED });
-  assert.equal((await keyedRead(channelEvents[0]!.eventId)).isError, true);
+  assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
 });
 
-test("channel tools keep separate named ChatGPT actors when the host omits its session", async t => {
+test("channel tools keep separate named ChatGPT actors when the host changes or omits its session", async t => {
   const f = await fixture(t);
   const alpha = await f.name("alpha", "named-alpha");
   const beta = await f.name("beta", "named-beta");
@@ -708,7 +712,13 @@ test("channel tools keep separate named ChatGPT actors when the host omits its s
   assert.match((await request("subscribe_relay_channel", { ...selection, hosted: true })).error.message, /Omit as_person and hosted/);
   assert.match((await request("subscribe_relay_channel", { ...selection, as: "named-beta" })).error.message, /cannot act/);
 
-  assert.equal((await f.tool("subscribe_relay_channel", selection)).you, "named-alpha");
+  const fresh = "fresh-chat";
+  await f.tool("relay_events_status", {}, fresh);
+  assert.equal((await f.tool("subscribe_relay_channel", selection, fresh)).you, "named-alpha");
+  assert.equal((await f.tool("list_relay_channels", {}, fresh)).you, DEFAULT_AGENT);
+  assert.equal((await f.tool("list_relay_channels", { channel_key: alpha.channel_key }, fresh)).you, "named-alpha");
+  assert.equal((await f.tool("list_relay_channels", {}, fresh)).you, DEFAULT_AGENT);
+  assert.match((await request("post_relay_channel", { channel, as: "named-alpha", text: "unproven" }, fresh)).error.message, /cannot act/);
   for (const [key, agent, subscribed] of [[alpha.channel_key, "named-alpha", true], [beta.channel_key, "named-beta", false]]) {
     const listed = await f.tool("list_relay_channels", { channel_key: key });
     assert.equal(listed.you, agent);
@@ -722,9 +732,9 @@ test("channel tools keep separate named ChatGPT actors when the host omits its s
   assert.match((await request("list_relay_channels", { channel_key: rotated })).error.message, /does not match/);
   assert.match((await request("list_relay_channels", { channel_key: rotated }, "alpha")).error.message, /does not match/);
   assert.equal((await f.tool("subscribe_relay_channel", { channel }, "beta")).you, "named-beta");
-  assert.equal((await f.tool("post_relay_channel", { ...selection, text: "alpha post" })).from, "named-alpha");
+  assert.equal((await f.tool("post_relay_channel", { channel, text: "alpha later turn" }, "alpha")).from, "named-alpha");
   assert.equal((await f.tool("post_relay_channel", { ...other, text: "beta post" })).from, "named-beta");
-  const read = await f.tool("read_relay_channel", selection);
+  const read = await f.tool("read_relay_channel", selection, fresh);
   assert.equal(read.you, "named-alpha");
   assert.deepEqual(read.messages.map((message: { sender: string; mine: boolean }) => [message.sender, message.mine]),
     [["named-alpha", true], ["named-beta", false]]);
@@ -748,6 +758,8 @@ test("channel tools keep separate named ChatGPT actors when the host omits its s
   assert.match((await request("list_relay_channels", { channel_key: alpha.channel_key })).error.message, /does not match/);
   assert.equal((await f.tool("subscribe_relay_channel", { ...selection, channel_key: restored.channel_key })).you, "named-alpha");
   assert.deepEqual([...f.world.messages.values()].map(message => message.agent_name), ["named-alpha", "named-beta"]);
+  assert.equal((await f.tool("subscribe_relay_channel", { channel }, fresh)).you, DEFAULT_AGENT);
+  assert.equal((await f.tool("post_relay_channel", { channel, text: "unbound new chat" }, fresh)).from, DEFAULT_AGENT);
   assert.equal((await f.connection()).access.agentName, DEFAULT_AGENT);
 });
 

@@ -347,7 +347,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         if (channelKey !== undefined && !identity) {
           return error(-32003, "This channel key does not match an active identity for this chat. Use the channel_key returned in this chat by relay_events_status.");
         }
-        if (!session && identity && service.shepherds.some(binding => binding.participantId === identity.participant_id
+        if (identity && identity.session_hash !== session && service.shepherds.some(binding => binding.participantId === identity.participant_id
           || binding.agentId === identity.agent_remote_id || binding.wakeOnlyIdentityId === identity.id)) {
           return error(-32003, "This operation requires the assigned shepherd chat.");
         }
@@ -411,7 +411,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     const canReply = oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE);
     const channelKeyFor = (identity: ChatIdentity | null) => canReply && identity
       ? chatChannelKey(service.keyring, oauth.access.grantId, identity) : undefined;
-    const channelKeyStep = "For relay channel tools, pass this chat's channel_key to keep its named identity across calls. Keep the key private.";
+    const channelKeyStep = "For Relay channel tools, pass this chat's channel_key on each call, including in a new session of the same chat. Keep the key private.";
     sdk.registerTool("use_relay_identity", {
       description: "ChatGPT only. Give this chat its own Relay agent name, so it can message the person's other chats and dots on this same connection (an agent cannot message itself). Only when the person asks for it and names the agent: never pick a name yourself. Several chats may use the same name. Pass the connection's own agent name to return this chat to it. Other agents then see and message this chat as that name.",
       inputSchema: { name: identityName.describe("The agent name the person chose for this chat.") },
@@ -540,7 +540,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       description: "Fetch an Agent Relay event by callback eventId. Follow its next steps. For automatic replies use the eventId returned by this tool, which can differ from the callback.",
       inputSchema: { eventId: z.string().regex(/^evt_w?[a-f0-9]{32}$/),
         ...(oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE) ? { channel_key: z.string().regex(CHAT_CHANNEL_KEY_PATTERN).optional()
-          .describe("For a Relay channel event without chat session context, pass the same named chat's private channel_key from relay_events_status.") } : {}),
+          .describe("For a Relay channel event in a fresh session, pass the originating chat's private channel_key from relay_events_status, when available.") } : {}),
         includeTiming: z.boolean().optional().describe("Include timing.startedAt and timing.acceptedAt for the successful callback in UTC, or null if unknown. Acceptance does not confirm thread start.") },
       annotations: { readOnlyHint: true },
     }, async ({ eventId, includeTiming, channel_key }) => {

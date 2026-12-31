@@ -84,7 +84,7 @@ export function modernProtocol(method: string, params: Record<string, unknown>, 
 export const KEEP_SUBSCRIPTION = "Never unsubscribe, pause or change this subscription unless the person asks.";
 
 export function automationPrompt(agentName?: string): string {
-  const identity = agentName ? `Use the Relay identity ${agentName}. ` : "";
+  const identity = agentName ? `Use the Relay identity ${agentName}. Call use_relay_identity with that name at the start of each run, before reading an event or calling a channel tool. ` : "";
   return `${identity}When an Agent Relay event arrives, call get_event with its eventId and follow its nextSteps; if it says the event is for another agent, do nothing. Never subscribe to events from this automation. ${KEEP_SUBSCRIPTION}`;
 }
 
