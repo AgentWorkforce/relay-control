@@ -519,7 +519,9 @@ test("list and release manage the whole grant, retire callbacks and retry only t
   f.world.failNext("POST", "/v1/agents/release-exact", 503);
   assert.deepEqual(await f.tool("release_relay_identity", { name: NAMED }, "manager"), { name: NAMED, status: "release_pending" });
   assert.deepEqual((await f.tool("list_relay_identities")).identities, [{ name: NAMED, status: "release_pending" }]);
-  assert.equal((await f.database.query("SELECT 1 FROM mcp_chat_identities WHERE grant_id = $1", [f.owner.grantId])).rows.length, 0);
+  assert.deepEqual((await f.database.query(`SELECT p.agent_name FROM mcp_chat_identities i
+    JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1`, [f.owner.grantId])).rows,
+    [{ agent_name: DEFAULT_AGENT }, { agent_name: DEFAULT_AGENT }]);
   const retired = (await f.database.query(`SELECT retired, destination_ciphertext, agent_name
     FROM mcp_chat_event_subscriptions WHERE id = $1`, [named.id])).rows;
   assert.deepEqual(retired, [{ retired: true, destination_ciphertext: "", agent_name: "" }]);
