@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { TaskGithub } from "../mcp/relay-task-github.js";
 import { redactShareText } from "../sessions/share-egress.js";
 import { scrubText } from "../telemetry/technical-foul-scrub.js";
-import { graphRef, githubInput, livePullBase, readWatchPage, REVIEW_FOLLOWUPS } from "./github.js";
+import { BRANCH_CHECK_LIMIT, graphRef, githubInput, livePullBase, readWatchPage, REVIEW_FOLLOWUPS } from "./github.js";
 
 type WatchScope = { workspaceId: string; repo: string; repoId: string; workflow: "pulls" | "branches" };
 export type WatchCursor = { after?: string };
@@ -38,6 +38,7 @@ export const watchRef = ref;
 const cursorValue = githubInput.shape.cursor.unwrap();
 const oid = z.object({ oid: sha });
 const page = z.object({ nodes: z.array(z.unknown()).max(50), pageInfo: z.object({ hasNextPage: z.boolean() }) });
+const branchCheckPage = page.extend({ nodes: z.array(z.unknown()).max(BRANCH_CHECK_LIMIT) });
 const expandedPage = page.extend({ nodes: z.array(z.unknown()).max(50 + REVIEW_FOLLOWUPS * 100) });
 const discovery = z.object({
   nodes: z.array(z.unknown()).max(25),
@@ -70,8 +71,8 @@ const unique = (values: string[]) => [...new Set(values)].sort();
 
 // Never infer "none" from partial or missing connections. Keep known blockers
 // even when a different part of an item's evidence is unavailable.
-function rows<T>(raw: unknown, schema: z.ZodType<T>, errors: string[], field: string): T[] {
-  const parsed = (field === "reviews" || field === "threads" ? expandedPage : page).safeParse(raw);
+function rows<T>(raw: unknown, schema: z.ZodType<T>, errors: string[], field: string, connection = page): T[] {
+  const parsed = connection.safeParse(raw);
   if (!parsed.success) {
     errors.push(field + "_unavailable");
     return [];
@@ -86,7 +87,7 @@ function rows<T>(raw: unknown, schema: z.ZodType<T>, errors: string[], field: st
   return items;
 }
 
-function checks(raw: unknown, head: string, errors: string[]): Pick<WatchItem, "ci" | "failedChecks"> {
+function checks(raw: unknown, head: string, errors: string[], connection = page): Pick<WatchItem, "ci" | "failedChecks"> {
   const parsed = commit.safeParse(raw);
   if (!parsed.success || parsed.data.oid !== head) {
     errors.push("commit_mismatch_or_missing");
@@ -95,7 +96,7 @@ function checks(raw: unknown, head: string, errors: string[]): Pick<WatchItem, "
   const rollup = parsed.data.statusCheckRollup;
   if (!rollup) return { ci: "unknown", failedChecks: [] };
   const failedChecks: string[] = [];
-  for (const check of rows(rollup.contexts, context, errors, "checks")) {
+  for (const check of rows(rollup.contexts, context, errors, "checks", connection)) {
     if ("context" in check) {
       if (["FAILURE", "ERROR"].includes(check.state)) failedChecks.push(check.context);
     } else if (check.status === "COMPLETED") {
@@ -134,11 +135,11 @@ function pullItem(raw: unknown, errors: string[]): WatchItem {
   const result = checks(last.data?.nodes[0].commit, head, errors);
   const requested = unique(rows(p.reviewRequests, reviewer, errors, "requests").map(({ requestedReviewer: r }) =>
     "login" in r ? r.login : "team:" + r.slug));
-  const reviews = rows(p.latestOpinionatedReviews, opinion, errors, "reviews");
+  const reviews = rows(p.latestOpinionatedReviews, opinion, errors, "reviews", expandedPage);
   const approved = (p.reviewDecision === "APPROVED" || p.reviewDecision === null)
     && reviews.some(r => r.state === "APPROVED" && r.commit?.oid === head)
     && !reviews.some(r => r.state === "CHANGES_REQUESTED");
-  const threads = rows(p.reviewThreads, thread, errors, "threads");
+  const threads = rows(p.reviewThreads, thread, errors, "threads", expandedPage);
   const unresolved = errors.some(e => e.startsWith("threads_")) ? null : threads.filter(t => !t.isResolved).length;
   const stale = p.mergeStateStatus === "UNKNOWN" ? null : ["BEHIND", "DIRTY"].includes(p.mergeStateStatus);
   return {
@@ -164,7 +165,7 @@ const branchSuites = z.object({
   })).max(25),
 });
 function branchChecks(target: z.infer<typeof branch>["target"], name: string, errors: string[]) {
-  const result = checks(target, target.oid, errors);
+  const result = checks(target, target.oid, errors, branchCheckPage);
   if (errors.length || target.statusCheckRollup !== null) return result;
   const suites = branchSuites.safeParse(target.checkSuites);
   if (!suites.success || suites.data.nodes.length !== suites.data.totalCount) return result;
