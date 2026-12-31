@@ -25,7 +25,7 @@ export async function draftRequest(tx: SqlExecutor, owner: { workspaceId: string
     WHERE l.workspace_id=$1 AND l.user_id=$2 AND r.id=$3
       AND r.approved_at IS NULL AND r.cancelled_at IS NULL AND r.expires_at>now()
       AND ${retainedRequest("r")}
-      AND ${assistant.participantId === undefined ? "c.provider='grok-bot' AND c.binding_id=$4"
+      AND ${assistant.participantId === undefined ? "c.provider IN ('grok-bot','muse') AND c.binding_id=$4"
         : `c.provider='dot' AND EXISTS (SELECT 1 FROM mcp_chat_identities i
           WHERE i.id::text=c.binding_id AND i.grant_id::text=$4 AND i.participant_id::text=$5)`}`,
   [owner.workspaceId, owner.userId, id, assistant.grantId, ...(assistant.participantId === undefined ? [] : [assistant.participantId])]);

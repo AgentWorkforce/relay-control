@@ -1,0 +1,4 @@
+{
+  "hint_url": "https://your-relay.example/api/v1/muse-hints/sub_REPLACE_WITH_RETURNED_FEED_ID",
+  "wait_seconds": 0
+}

@@ -229,7 +229,7 @@ components:
       required: [id, provider]
       properties:
         id: {type: string, format: uuid}
-        provider: {type: string, enum: [dot, grok-bot]}
+        provider: {type: string, enum: [dot, grok-bot, muse]}
     Request:
       type: object
       required: [id, threadId, connectionId, status]
@@ -263,7 +263,7 @@ components:
           required: [connectionId]
           properties:
             connectionId: {type: string, format: uuid}
-            provider: {type: string, enum: [dot, grok-bot]}
+            provider: {type: string, enum: [dot, grok-bot, muse]}
             sessionId: {type: string, format: uuid}
             status: {type: string, const: revoked}
             requestId: {type: string, format: uuid}

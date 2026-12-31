@@ -6,12 +6,12 @@ import { ASSISTANT_RETENTION_MS, retainedRequest } from "./retention.js";
 import { AssistantHostError } from "./errors.js";
 
 export type Actor = { organizationId: string; userId: string };
-export type Provider = "dot" | "grok-bot";
+export type Provider = "dot" | "grok-bot" | "muse";
 export type Question = { text: string; idempotencyKey: string; expiresAt: string };
 export type Binding = { provider: Provider; bindingId: string; address: string };
 // Supplied by the trusted host. Re-check grant ownership, revocation, provider,
 // exact machine address and the dedicated sending identity on every resolution.
-export type ResolveAssistant = (actor: Actor, binding: Binding) => Promise<Pick<Client, "callTool">>;
+export type ResolveAssistant = (actor: Actor, binding: Binding, purpose?: "deliver" | "review") => Promise<Pick<Client, "callTool">>;
 /** Runs in the same transaction as the state change it reports; a throw rolls that change back. */
 export type AssistantChange = { type: "connection.created" | "connection.updated"; connectionId: string; provider: Provider }
   | { type: "request.answered"; requestId: string; threadId: string; connectionId: string }
@@ -70,7 +70,7 @@ export class AssistantRelay {
       "SELECT * FROM assistant_connections WHERE scope=$1 AND id=$2 AND revoked_at IS NULL", [scope, id])).rows[0]);
     const turn = async (id: string) => required((await this.db.query<Turn>(
       `SELECT * FROM assistant_requests WHERE scope=$1 AND id=$2 AND ${retainedRequest()}`, [scope, id])).rows[0]);
-    const client = (c: Connection) => this.resolve(actor, { provider: c.provider, bindingId: c.binding_id, address: c.address });
+    const client = (c: Connection, purpose: "deliver" | "review" = "deliver") => this.resolve(actor, { provider: c.provider, bindingId: c.binding_id, address: c.address }, purpose);
     return { actor, scope, connection, turn, client };
   }
 
@@ -185,7 +185,7 @@ export class AssistantRelay {
       const row = await turn(id);
       if (status(row) !== "pending" || !row.conversation_id) return null;
       const c = await connection(row.connection_id);
-      const transport = await client(c);
+      const transport = await client(c, "review");
       const prefix = "[draft " + row.id + "]";
       let before: string | undefined;
       for (let i = 0; i < 10; i++) {
@@ -211,7 +211,7 @@ export class AssistantRelay {
     };
     return {
       connect: async (binding: Binding) => {
-        const selected = z.object({ provider: z.enum(["dot", "grok-bot"]), bindingId: nonempty,
+        const selected = z.object({ provider: z.enum(["dot", "grok-bot", "muse"]), bindingId: nonempty,
           address: nonempty.regex(/^[^@\s]+@[^@\s]+$/) }).parse(binding);
         await this.resolve(actor, selected);
         const id = randomUUID();

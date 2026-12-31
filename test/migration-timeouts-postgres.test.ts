@@ -28,6 +28,8 @@ const pending = [
   "0181_all_teams.sql",
   "0182_mcp_chat_callback_timing.sql",
   "0183_support_status_grants.sql",
+  "0184_muse_polling.sql",
+  "0185_muse_assistant_provider.sql",
 ];
 
 test("bounded migration batch: PostgreSQL 17 contention, rollback and exact staging upgrade", {skip:!url, timeout:90_000}, async t => {

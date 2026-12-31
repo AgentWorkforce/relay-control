@@ -200,7 +200,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
     inputSchema: { as }, annotations: { ...annotations, readOnlyHint: false },
   }, input => run(service => service.status(input.as)));
 
-  server.registerTool("check_relay_inbox", {
+  if (!context.muse) server.registerTool("check_relay_inbox", {
     description: "Read up to 100 unread deliveries for a hosted participant, including sender address, conversation ID, message ID, text and thread. acknowledge removes processed hosted delivery IDs; acknowledging an ID again is safe, so retry the same list after a failure. Desktop-linked calls report their original registration; relay_status reports a renamed native Codex chat's current DM sender.",
     inputSchema: { as, acknowledge: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)).max(100).default([]),
       trust_token: z.string().max(4096).optional().describe("Slashy connections only: the trust token from connect_slashy_inbox, passed exactly as given. Other connections ignore it.") },

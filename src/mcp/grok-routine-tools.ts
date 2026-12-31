@@ -1,3 +1,4 @@
+import { MUSE_EVENT_RESPONSE_FORMAT, museEventView } from "./muse-event-view.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { McpContext } from "./context.js";
@@ -147,15 +148,21 @@ export function registerGrokEventTools(server: McpServer, context: McpContext): 
   const fail = (error: unknown, fallback: string) => ({ isError: true, content: [{ type: "text" as const,
     text: error instanceof GrokRoutineError ? error.message : fallback }] });
   const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+  const format: Record<string, z.ZodOptional<z.ZodLiteral<"muse-v1">>> = context.muse
+    ? { response_format: z.literal(MUSE_EVENT_RESPONSE_FORMAT).optional() } : {};
   server.registerTool("get_event", {
     description: "Fetch the full content of one Agent Relay event by eventId, including the complete message text and sender, or the full GitHub pull request activity. Call this whenever an event wakes you, because event payloads are summaries and may arrive without data.",
-    inputSchema: { eventId: z.string().regex(/^evt_[a-f0-9]{32}$/) },
+    inputSchema: { eventId: z.string().regex(/^evt_[a-f0-9]{32}$/), ...format,
+      ...(context.muse ? { private_drafts: z.literal(true).optional().describe("The worker understands privateDraft consent and owner-only draft routing.") } : {}) },
     annotations,
-  }, async ({ eventId }) => {
-    const found = await run(() => routines.event(grantId, owner, eventId).then(event => ({ event })));
+  }, async ({ eventId, response_format, private_drafts }: { eventId: string; response_format?: "muse-v1"; private_drafts?: true }) => {
+    const supportsDrafts = context.muse && response_format === MUSE_EVENT_RESPONSE_FORMAT && private_drafts === true;
+    const found = await run(() => routines.event(grantId, owner, eventId, supportsDrafts).then(event => ({ event })));
     if (found.isError) return found;
     const event = (found.structuredContent as { event: Awaited<ReturnType<typeof routines.event>> }).event;
     if (!event) return { isError: true, content: [{ type: "text" as const, text: "No event with that id belongs to you." }] };
+    if (context.muse && response_format === MUSE_EVENT_RESPONSE_FORMAT) return respond({
+      ...museEventView(event), response_format: MUSE_EVENT_RESPONSE_FORMAT, ...(supportsDrafts ? { private_drafts: true } : {}) });
     // The app's steps and the sender's message go in separate blocks: steps
     // inside the block marked untrusted were read as an injection.
     const { nextSteps, reply, detail, earlierMessages, trustedSender, trustedSenderReason, ...view } = event as typeof event & {
@@ -178,6 +185,7 @@ export function registerGrokEventTools(server: McpServer, context: McpContext): 
   server.registerTool("get_recent_events", {
     description: "List your recent Agent Relay events with full message text, oldest first. Pass since as an event cursor or ISO timestamp to read only newer events; omit it for the latest ones. Use after a gap, a missed wake-up, or when an event arrived without data. Scheduled polling routines pass scheduled=true so Pause delivery holds their cursor while manual reads remain available; polling_active=false means that schedule was replaced and should stop. This connection reads only the Relay identity it was approved as; agent, when passed, must be that identity.",
     inputSchema: {
+      ...format,
       since: z.string().trim().min(1).max(1024).optional()
         .describe("Reuse the most recent returned cursor exactly; scheduled polling cursors may be opaque."),
       limit: z.number().int().min(1).max(50).default(20),
@@ -187,11 +195,18 @@ export function registerGrokEventTools(server: McpServer, context: McpContext): 
         .describe("Your own Relay agent identity (data.agent in your wake-ups; a Grok Bot routine's prompt names it). Any other identity is refused: each bot reads through its own connection."),
     },
     annotations,
-  }, async ({ agent, ...input }) => {
+  }, async ({ agent, response_format, ...input }: {
+    agent?: string; response_format?: "muse-v1"; since?: string; limit: number; scheduled?: boolean;
+  }) => {
     try {
       assertOwnIdentity(oauth.access.agentName, agent);
       const result = await run(() => routines.recent(grantId, owner, input));
-      return result.isError ? result : respond(result.structuredContent);
+      if (result.isError) return result;
+      if (context.muse && response_format === MUSE_EVENT_RESPONSE_FORMAT) {
+        const data = result.structuredContent as { events: Parameters<typeof museEventView>[0][] };
+        return respond({ ...data, events: data.events.map(museEventView), response_format: MUSE_EVENT_RESPONSE_FORMAT });
+      }
+      return respond(result.structuredContent);
     } catch (error) {
       return fail(error, "Could not list events.");
     }

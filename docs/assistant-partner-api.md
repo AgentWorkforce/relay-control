@@ -197,4 +197,39 @@ the connection is revoked and its pending requests become `cancelled`.
 - A reconnect that pins the same assistant. Today a partner starts a new setup.
 - Server-side retry of an uncertain send. The partner repeats the same request.
 - Live qualification of transport retention and backup policy. Use synthetic data until verified.
-- Providers other than Dot and Grok Bot.
+- Providers other than Dot, Grok Bot and Muse.
+
+## Muse
+
+Register [Muse polling](mcp/muse-polling.md) on the customer's own OAuth
+connection with both `relay:events` and `relay:mcp`. The customer selects the
+exact Muse identity on the existing connect page and consents to private drafts.
+An events-only grant, paused/disconnected polling, expired/revoked grant,
+changed address or excluded private-inbox sender is not eligible. The API's
+`assistants` flag remains off by default; this provider addition does not enable it.
+OAuth Events must also be enabled and available for discovery, pairing and new
+questions. Pausing/disconnecting polling or turning Events off leaves existing
+drafts reviewable through the same owner, live grant and exact inbox binding.
+
+Optionally enable its sequence hint after separate owner consent and install the
+credential-free hook. Partner questions enter the same durable inbox as other
+messages, advancing eligible hints without exposing question content. Workers
+read `get_recent_events` and `get_event` with `response_format:"muse-v1"`.
+Upgraded workers also send `private_drafts:true` to `get_event` and require its
+top-level acknowledgment. Older workers receive an error for partner questions
+before any reply route is returned; they retain their pre-page cursor and retry
+after updating. The event remains unanswered and available for replay.
+
+`get_event.privateDraft` is server-verified metadata for this owner's private
+inbox and this exact pending request/connection. It includes `requestId`, `live`,
+`consent:"owner-connected"` and `responsePrefix`. The reply route points only to
+the owner's private inbox. The worker writes a draft with that prefix and takes
+no other action; the owner must still approve the exact text before the partner
+can read it. Ordinary replyConsent/replyMode remain unchanged. Forged envelopes,
+wrong inboxes, other bindings, cancelled or expired requests grant no draft authority.
+
+Update existing Muse worker prompts using the cutover procedure in
+[muse-response-cleanup.md](mcp/muse-response-cleanup.md). Do not reconnect or reset
+the event cursor just to update a prompt. A missing or incompatible format
+acknowledgment stops the worker. No live Muse partner round trip is claimed by
+the local tests.

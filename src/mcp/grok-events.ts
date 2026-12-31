@@ -4,8 +4,8 @@ import { draftRequest, draftSteps, ENDED_DRAFT_STEPS } from "../assistants/draft
 import type { HostedDelivery } from "../messaging/relaycast.js";
 import { isChannelDelivery } from "./relay-participants.js";
 import {
-  RELAY_CHANNEL_MESSAGE_EVENT, RELAY_MESSAGE_EVENT, UNTRUSTED, eventSteps, grantEventsSettings, replyCall,
-  type ReplyMode, type SenderTrust,
+  RELAY_CHANNEL_MESSAGE_EVENT, RELAY_MESSAGE_EVENT, UNTRUSTED, eventSteps, grantEventsSettings, replyCall, factualReplyPolicy,
+  type ReplyMode, type SenderTrust, type EventsSettings,
 } from "./grok-events-policy.js";
 import { GrokRoutineError, perBotConnectionRequired } from "./grok-routine.js";
 
@@ -97,8 +97,8 @@ export function eventFromDelivery(input: { grantId: string; agent: string; messa
  * readable through get_recent_events but never a webhook wake.
  */
 export async function insertEvent(tx: SqlExecutor, keyring: EncryptionKeyring, grantId: string,
-  event: ReturnType<typeof eventFromDelivery>, wake: boolean, now: Date, relayWorkspaceId: string): Promise<void> {
-  if ((await tx.query("SELECT 1 FROM grok_bot_events WHERE grant_id=$1 AND event_id=$2", [grantId, event.eventId])).rows.length) return;
+  event: ReturnType<typeof eventFromDelivery>, wake: boolean, now: Date, relayWorkspaceId: string): Promise<boolean> {
+  if ((await tx.query("SELECT 1 FROM grok_bot_events WHERE grant_id=$1 AND event_id=$2", [grantId, event.eventId])).rows.length) return false;
   const seq = (await tx.query<{ event_seq: string | number }>(
     "UPDATE grok_bot_routines SET event_seq=event_seq+1 WHERE grant_id=$1 RETURNING event_seq", [grantId])).rows[0];
   if (!seq) throw new Error("routine_unavailable");
@@ -112,6 +112,7 @@ export async function insertEvent(tx: SqlExecutor, keyring: EncryptionKeyring, g
       FROM grok_bot_answered_messages a
       WHERE e.grant_id=$1 AND e.event_id=$2 AND a.grant_id=e.grant_id AND a.message_id=e.message_id`,
   [grantId, event.eventId]);
+  return true;
 }
 
 /** Until a channel-wake policy exists here, a routine wakes for direct messages and channel mentions only. */
@@ -148,7 +149,8 @@ export function assertOwnIdentity(approved: string, declared: string | undefined
 /** Cloud's getEvent for a relay.message / relay.channel_message, from this grant's retained log. */
 export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, grant: { id: string; agent_name: string },
   replyMode: ReplyMode, eventId: string, retainedSince: Date,
-  owner: { userId: string; workspaceId: string; relaycastWorkspaceId: string }) {
+  owner: { userId: string; workspaceId: string; relaycastWorkspaceId: string },
+  policy?: EventsSettings & { deliveryPaused: boolean }, privateDrafts = false) {
   // The answer ledger is durable even when a reply races event ingestion. The
   // grant-row fence normally copies it onto the event, while this join also
   // makes reads safe for an event left stale by an interrupted older writer.
@@ -161,12 +163,13 @@ export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, gran
     [grant.id, eventId, retainedSince])).rows[0];
   const event = row ? view(row, keyring, grant.agent_name) : null;
   if (!row || !event) return null;
-  const settings = grantEventsSettings(replyMode);
+  const settings = policy ?? grantEventsSettings(replyMode);
   // Trust is decided now, from current rows: a retired binding or a removed participant is no longer "your agent".
   const senderAgentId = typeof event.detail.senderAgentId === "string" ? event.detail.senderAgentId : null;
   // A question from the owner's private assistant inbox. Only an answering routine can be connected for one.
-  const draft = event.name === RELAY_MESSAGE_EVENT && replyMode === "answer"
+  const draft = event.name === RELAY_MESSAGE_EVENT && (policy !== undefined || replyMode === "answer")
     ? await draftRequest(tx, owner, { grantId: grant.id }, { senderAgentId, text: event.detail.text }) : null;
+  if (policy && draft && !privateDrafts) throw new GrokRoutineError("Update the Muse worker for private drafts and call get_event with response_format=muse-v1 and private_drafts=true. Keep the current cursor and retry this event after updating; no reply has been recorded.");
   const trust: SenderTrust = draft ? draft.live ? { trusted: true, reason: "your private assistant inbox" } : UNTRUSTED : senderAgentId && (await ownedSenders(tx, owner, [senderAgentId])).owned.has(senderAgentId)
     ? { trusted: true, reason: "your agent" } : UNTRUSTED;
   // Earlier messages of the same DM conversation (Cloud keeps five, 500 characters each).
@@ -181,18 +184,23 @@ export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, gran
   const alreadyAnswered = event.name === RELAY_MESSAGE_EVENT && row.answered_at !== null;
   return { ...event, alreadyAnswered, replyMessageId: row.reply_message_id,
     earlierMessages: earlier, noteToUser: alreadyAnswered ? false : settings.noteEveryMessage, replyMode: settings.replyMode,
+    ...(policy ? factualReplyPolicy(policy) : {}),
     trustedSender: trust.trusted, trustedSenderReason: trust.reason,
     nextSteps: alreadyAnswered
       ? "This message already has a reply from this inbox (another chat or an earlier run). Stop: do not reply or post another note for it."
       : draft ? draft.live ? draftSteps(draft.id, "to=data.from, as=data.agent and reply_to=data.messageId") : ENDED_DRAFT_STEPS
       : eventSteps(settings, { fetched: true, trust, channel: event.name === RELAY_CHANNEL_MESSAGE_EVENT }),
-    ...(alreadyAnswered || draft ? {} : replyCall(event, settings, trust)) };
+    ...(policy && draft ? { privateDraft: { requestId: draft.id, live: draft.live, consent: "owner-connected",
+      responsePrefix: `[draft ${draft.id}]` } } : {}),
+    ...(policy && draft?.live && !alreadyAnswered ? { reply: { tool: "send_relay_message",
+      arguments: { to: event.data.from, as: event.data.agent, reply_to: event.data.messageId }, instruction: draftSteps(draft.id, "the supplied reply arguments") } }
+      : alreadyAnswered || draft ? {} : replyCall(event, settings, trust)) };
 }
 
 /** Cloud's getRecentEvents contract: since is this grant's cursor or an ISO timestamp; oldest first; retained events only. */
 export async function recentEvents(tx: SqlExecutor, keyring: EncryptionKeyring, grant: { id: string; agent_name: string },
   routine: { delivery_mode: string; from_filter: string | null } | null,
-  input: { since?: string; limit: number; scheduled?: boolean }, retainedSince: Date) {
+  input: { since?: string; limit: number; scheduled?: boolean }, retainedSince: Date, muse = false) {
   if (input.scheduled === true && routine?.delivery_mode !== "polling") {
     // A schedule that was replaced (by a webhook, or disconnected) stops.
     return { events: [], cursor: input.since ?? null, polling_active: false, delivery_paused: false };
@@ -204,11 +212,11 @@ export async function recentEvents(tx: SqlExecutor, keyring: EncryptionKeyring, 
     const at = numeric ? null : new Date(input.since);
     if (at && Number.isNaN(at.getTime())) throw new GrokRoutineError("since must be a cursor or an ISO timestamp.");
     rows = (await tx.query<EventRow>(`SELECT ${COLUMNS} FROM grok_bot_events WHERE ${inCurrentWorkspace("grok_bot_events")} AND grant_id=$1 AND created_at>=$5
-      AND ${numeric ? "grant_seq>$2::bigint" : "occurred_at>$2::timestamptz"} AND ($4::text IS NULL OR sender=$4) ORDER BY grant_seq LIMIT $3`,
+      AND ${numeric ? "grant_seq>$2::bigint" : "occurred_at>$2::timestamptz"} AND ($4::text IS NULL OR ${muse ? 'lower(sender)=lower($4)' : 'sender=$4'}) ORDER BY grant_seq LIMIT $3`,
     [grant.id, numeric ? input.since : at, input.limit, from, retainedSince])).rows;
   } else {
     rows = (await tx.query<EventRow>(`SELECT ${COLUMNS} FROM grok_bot_events WHERE ${inCurrentWorkspace("grok_bot_events")} AND grant_id=$1 AND created_at>=$4
-      AND ($3::text IS NULL OR sender=$3) ORDER BY grant_seq DESC LIMIT $2`, [grant.id, input.limit, from, retainedSince])).rows.reverse();
+      AND ($3::text IS NULL OR ${muse ? 'lower(sender)=lower($3)' : 'sender=$3'}) ORDER BY grant_seq DESC LIMIT $2`, [grant.id, input.limit, from, retainedSince])).rows.reverse();
   }
   // An unreadable event still advances the cursor past it.
   const events = rows.flatMap(row => {

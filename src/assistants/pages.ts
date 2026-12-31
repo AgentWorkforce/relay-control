@@ -14,7 +14,7 @@ export function isAssistantPage(publicPath: string): boolean {
 // Shared by both pages. Everything from the server is set as text, never markup.
 const COMMON = String.raw`
 const api='/cloud/api/v1',root=document.getElementById('view'),alertBox=document.getElementById('error');
-const names={dot:'ChatGPT Dot','grok-bot':'Grok Bot'};
+const names={dot:'ChatGPT Dot','grok-bot':'Grok Bot',muse:'Muse'};
 function el(tag,props,...kids){const n=document.createElement(tag);for(const [k,v] of Object.entries(props||{})){if(k==='onclick')n.addEventListener('click',v);else if(k==='class')n.className=v;else if(k in n&&k!=='role')n[k]=v;else n.setAttribute(k,v)}n.append(...kids.filter(k=>k!==null));return n}
 function show(...kids){root.replaceChildren(...kids.filter(k=>k!==null));const h=root.querySelector('h1');if(h){h.tabIndex=-1;h.focus()}}
 function fail(message){alertBox.textContent=message}

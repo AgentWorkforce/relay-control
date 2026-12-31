@@ -36,6 +36,13 @@ export function grantEventsSettings(replyMode: ReplyMode): EventsSettings {
 }
 
 const DEFAULT_EVENTS_SETTINGS = grantEventsSettings("notes-only");
+
+/** Muse's opted-in view carries policy facts; its owner-installed worker owns
+ * the instructions. The tool boundary removes eventSteps/reply.instruction
+ * only for muse-v1, preserving the complete legacy guidance otherwise. */
+export function factualReplyPolicy(settings: EventsSettings & { deliveryPaused: boolean }) {
+  return { replyConsent: settings.replyConsent, autoReplyTo: settings.autoReplyTo, deliveryPaused: settings.deliveryPaused };
+}
 export const REPLY_QUESTION = "Should I reply to incoming messages automatically?";
 export const TRUSTED_REPLY_QUESTION = "Reply automatically to your own agents (any agent you run, including new ones) and to people in your workspace?";
 export const OWN_AGENTS_REPLY_QUESTION = "Reply automatically to your own agents (any agent you run, including new ones)?";

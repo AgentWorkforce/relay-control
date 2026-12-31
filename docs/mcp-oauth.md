@@ -32,6 +32,10 @@ The existing native MCP endpoint continues to use native credentials.
 OAuth connections receive `mcp_at_` access tokens and `mcp_rt_` refresh
 tokens. These credentials work only at their granted MCP resource.
 
+Muse personal assistants support [scheduled polling and opt-in sequence hints](mcp/muse-polling.md)
+on the relay-events endpoint, with [versioned factual event responses](mcp/muse-response-cleanup.md).
+Existing Muse shared-sessions connections keep their general MCP tools.
+
 Cursor cloud agents can also join as their own runs ([cursor-cloud-agents.md](cursor-cloud-agents.md)). Grok Bot connections also support [webhook routine wake-ups](grok-bot.md)
 through their existing `relay:mcp` grant. The `grok_routines` tools return a
 setup page on this server; no Cloud MCP Events endpoint or Desktop is needed.

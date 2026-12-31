@@ -38,10 +38,10 @@ test("invitation removal stops registration, keys, setup claims and webhooks, bu
   await call(apps, { cookie, body: { name: "Still uninvited", environment: "test" } }, 403);
 });
 
-test("requests disappear at 30 days before sweeping, and purge removes their content and webhook records", async t => {
+for (const provider of ["grok-bot", "muse"] as const) test(`${provider}: requests disappear at 30 days before sweeping, and purge removes their content and webhook records`, async t => {
   const { env, cookie, call, apps, newApp, assistant, start, draft } = await assistantSetup(t);
   const app = await newApp("Retention", { webhookUrl: WEBHOOK_ORIGIN + "/events" });
-  const bot = await assistant("grok-bot");
+  const bot = await assistant(provider);
   const setup = await start(app);
   const link = (await call(`/assistant-connect/${setup.id}/claim`, { cookie, body: { secret: setup.secret } })).linkId;
   const me = await call(`/assistant-connect/${setup.id}/v1/me`, { cookie });

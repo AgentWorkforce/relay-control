@@ -755,7 +755,16 @@ export function createMcpHandler(input: {
     }
     if (oauth && input.cursorCloud) context.cursorCloud = input.cursorCloud;
     if (input.agentRules && !staffGrant) context.agentRules = input.agentRules;
-    if (oauth && eventsPath) {
+    if (oauth && eventsPath && input.grokRoutines) {
+      const client = (await store.database.query<{ client_name: string | null; redirect_uris: string[]; used: string[] }>(
+        `SELECT c.client_name,c.redirect_uris,${usedRedirectUrisSql("$2::uuid", "c.client_id")} AS used
+         FROM mcp_oauth_clients c WHERE c.client_id=$1`, [oauth.access.clientId, oauth.access.grantId])).rows[0];
+      if (client && admissionConnectorKind({ clientName: client.client_name, redirectUris: client.redirect_uris }, client.used) === "muse") {
+        context.muse = true;
+        context.grokRoutines = input.grokRoutines;
+      }
+    }
+    if (oauth && eventsPath && !context.muse) {
       const grant = (await store.database.query<{ chatgpt_events: boolean }>(
         "SELECT chatgpt_events FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL", [oauth.access.grantId])).rows[0];
       if (!grant?.chatgpt_events || !chatEvents) {
