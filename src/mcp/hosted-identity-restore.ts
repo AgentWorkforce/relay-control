@@ -65,6 +65,9 @@ export type HostedRestoreRemote = {
 /** Existing bound relay only; never provision a connection as part of preview.
  * No automatic write retry and no upstream/driver error text enters output. */
 export function hostedRestoreRemote(baseUrl: string, workspaceKey: string): HostedRestoreRemote {
+  let origin: URL;
+  try { origin = new URL(baseUrl); } catch { stop("remote_https_required"); }
+  if (origin.protocol !== "https:" || origin.username || origin.password || origin.search || origin.hash) stop("remote_https_required");
   const request = async (path: string, body?: unknown): Promise<Record<string, unknown>> => {
     try {
       const response = await fetch(`${baseUrl.replace(/\/$/, "")}/v1/agents/hosted-restore/${path}`, {

@@ -18,12 +18,14 @@ Before any production write, obtain independent review and green checks on the e
 
 Use `hostedRestoreScopeSchema` in `src/mcp/hosted-identity-restore.ts` for the manifest fields. Supply a new UUID `operationId`, exact workspace/user/organization IDs, G3 `grantId`, G1 `previousGrantId`, OAuth client/resource, Relaycast workspace, S2 subscription ID and G3 default name/remote ID. Supply exactly three distinct targets with `agent_id`, `original_name`, `original_machine_id`, precise `released_at` and **all** retained one-to-one reservation `conversation_ids`. Do not infer channel or group membership from authored messages.
 
+Restore HTTP requests require HTTPS without embedded credentials, query strings or fragments.
+
 Keep manifests and plans outside the checkout, owned by the operator with mode 0600. Do not put customer identifiers or credentials in a PR, Relay message or terminal output. Use an authorized production environment without printing or saving connection strings. Never log driver errors.
 
-From the clean, reviewed relay-control checkout, build and use the operator CLI with the authorized service environment:
+From the clean, reviewed relay-control checkout with worktree-local dependencies, run the reviewed TypeScript source using the authorized service environment. Mutations refuse compiled or copied entrypoints because ignored build output cannot attest the approved source revision. The operator command is a source-only npm script; it is not a distributed binary:
 
 ```sh
-node dist/hosted-identity-restore-cli.js plan --manifest /private/scope.json --out /private/plan.json
+npm run hosted-identity-restore -- plan --manifest /private/scope.json --out /private/plan.json
 ```
 
 `plan` makes only reads locally and remotely. The private output shows each intended remote change and local insertion, preserves the grant before-images, hashes the entire subscription, and includes the remote before-state digest. No credentials are issued. The public output contains only the operation UUID, digest and count. Re-run preview if S2 is renewed, ownership changes, a target name/address is occupied, G3 is revoked or no longer refreshable, or any target before-state changes. A separate S2 renewal must finish before the final plan is approved.
@@ -41,7 +43,7 @@ The durable phases are:
 3. **attached:** insert only three missing `hosted_relay_participants` and three `mcp_chat_identities` reservations (`restore:<operation>:<index>`). No real historical session is asserted. The grant is checked under the existing membership/grant/identity locks.
 4. **active:** while retaining the grant lock, Relaycast atomically revives the three original actor rows, rotates their unusable credentials, restores original direct nodes/bindings and retained one-to-one memberships, removes stale recovery slots and writes audit receipts. Metadata binds the named identities to G3. Control records active only after confirmation. The customer can now explicitly reconnect each name.
 
-Run `status --operation UUID` after a timeout or crash. It reports both service phases without credentials. A lost prepare response reuses the persisted handoff secret and same issued credentials. A lost activation response leaves attached state; re-running the same approved apply reconciles remote activation and records active. No automatic transport retry or replacement registration is used. An active receipt is historical completion evidence, not a fresh claim that an identity is still live.
+Run `status --operation UUID` after a timeout or crash. It reports both service phases without credentials. A lost prepare response reuses the persisted handoff secret and same issued credentials. A lost activation response leaves attached state; re-running the same approved apply reconciles remote activation and records active. Every retry needs a **new** `--out` path because output creation is exclusive. Preserve the earlier result; do not overwrite or remove it to retry. Keep the same approved plan, operation UUID and digest. For example, repeat the approved apply with `--out /private/result-attempt-2.json`. No automatic transport retry or replacement registration is used. An active receipt is historical completion evidence, not a fresh claim that an identity is still live.
 
 ## Before-state and rollback map
 

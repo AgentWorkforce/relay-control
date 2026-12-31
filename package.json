@@ -11,8 +11,7 @@
     "agent-relay-analytics-collector": "./dist/collector-cli.js",
     "agent-relay-selfhost-relaycast-rekey": "./dist/relaycast-rekey-cli.js",
     "agent-relay-selfhost-worker-enrollment": "./dist/worker-enrollment-cli.js",
-    "agent-relay-selfhost-flows": "./dist/flows-operator-cli.js",
-    "agent-relay-selfhost-hosted-restore": "./dist/hosted-identity-restore-cli.js"
+    "agent-relay-selfhost-flows": "./dist/flows-operator-cli.js"
   },
   "files": [
     "dist",
@@ -38,7 +37,8 @@
     "mcp-apps:build": "node mcp-apps/scripts/build.mjs",
     "mcp-apps:check": "node mcp-apps/scripts/build.mjs --check",
     "mcp-apps:typecheck": "tsc -p mcp-apps/tsconfig.json",
-    "mcp-apps:test": "node --import tsx --test mcp-apps/tests/*.test.ts"
+    "mcp-apps:test": "node --import tsx --test mcp-apps/tests/*.test.ts",
+    "hosted-identity-restore": "node --import tsx src/hosted-identity-restore-cli.ts"
   },
   "dependencies": {
     "@agent-relay/events-shim": "18.15.0",

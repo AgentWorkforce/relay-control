@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /** Operator entrypoint. Default is SELECT-only preview.
  *
- * Run the installed operator CLI. Production execution requires the
+ * Run the reviewed TypeScript source, never ignored build output.
+ * Production execution requires the
  * operator to verify/redeem the owner's exact restore approval in Relay first.
  * --approval-link records that prerequisite; a URL is not authorization.
  * Never print the private manifest, tokens, connection material or raw errors.
@@ -34,6 +35,8 @@ async function writePrivateJson(path: string | undefined, value: unknown) {
   finally { await file.close(); }
 }
 function executionReference(args: Map<string, string>) {
+  // Ignored dist output cannot prove which reviewed source is executing.
+  if (fileURLToPath(import.meta.url) !== resolve(root, "src/hosted-identity-restore-cli.ts")) fail("reviewed_source_required");
   const link = new URL(args.get("--approval-link") ?? "invalid");
   if (link.protocol !== "https:" || link.username || link.password || link.search || link.hash) fail("approval_reference_required");
   const head = args.get("--approved-head");
@@ -46,9 +49,9 @@ function executionReference(args: Map<string, string>) {
 async function main(argv: string[]) {
   const mode = argv[0] ?? "help";
   if (mode === "help" || mode === "--help") {
-    process.stdout.write("restore-hosted-identities plan --manifest /private/scope.json --out /private/plan.json\n"
-      + "restore-hosted-identities status --operation UUID\n"
-      + "restore-hosted-identities apply|cancel --plan /private/plan.json --approval-link HTTPS_URL --approved-head SHA --out /private/result.json\n");
+    process.stdout.write("npm run hosted-identity-restore -- plan --manifest /private/scope.json --out /private/plan.json\n"
+      + "npm run hosted-identity-restore -- status --operation UUID\n"
+      + "npm run hosted-identity-restore -- apply|cancel --plan /private/plan.json --approval-link HTTPS_URL --approved-head SHA --out /private/result.json\n");
     return;
   }
   if (!["plan", "status", "apply", "cancel"].includes(mode)) fail("unknown_mode");
@@ -59,6 +62,7 @@ async function main(argv: string[]) {
     if (!flag || !known.has(flag) || !value || value.startsWith("--") || args.has(flag)) fail("invalid_arguments");
     args.set(flag, value);
   }
+  const approval = mode === "apply" || mode === "cancel" ? executionReference(args) : undefined;
   database = new PostgresDatabase(loadDatabaseUrl(process.env));
   const restorer = defaultHostedIdentityRestorer(database, loadEncryptionKeyring(process.env), serviceUrl(process.env, "RELAYCAST_URL"));
   if (mode === "plan") {
@@ -68,7 +72,6 @@ async function main(argv: string[]) {
   } else if (mode === "status") {
     process.stdout.write(JSON.stringify(await restorer.status(args.get("--operation") ?? "")) + "\n");
   } else {
-    const approval = executionReference(args);
     const plan = await privateJson(args.get("--plan")) as HostedRestorePlan;
     // Open exclusively before any write. Keep this descriptor so a result
     // update cannot follow a replaced path or a symlink.
