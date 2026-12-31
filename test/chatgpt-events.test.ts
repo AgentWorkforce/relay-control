@@ -703,6 +703,31 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
 });
 
+test("retains a selected shared-name default through age and idle-count pruning", async t => {
+  const f = await fixture(t);
+  await f.name("creator", "shared-default");
+  await f.name("chosen", "shared-default", true);
+  await f.name("abandoned", "shared-default");
+  const hash = (session: string) => chatSessionHash({ _meta: { "openai/session": session } }, new Headers())!;
+  await f.database.query("UPDATE mcp_chat_identities SET created_at=$3 WHERE grant_id=$1 AND session_hash=$2",
+    [f.owner.grantId, hash("creator"), new Date(f.clock().getTime()-40*86400000)]);
+  await f.database.query("UPDATE mcp_chat_identities SET last_seen_at=$4 WHERE grant_id=$1 AND session_hash IN ($2,$3)",
+    [f.owner.grantId, hash("chosen"), hash("abandoned"), new Date(f.clock().getTime()-31*86400000)]);
+  await f.name("age-pruner", "shared-default");
+  assert.equal((await f.database.query("SELECT id FROM mcp_chat_identities WHERE grant_id=$1 AND session_hash=$2", [f.owner.grantId, hash("abandoned")])).rows.length, 0);
+  assert.equal((await f.tool("list_relay_channels", {}, "fresh-after-age")).you, "shared-default");
+  await f.database.query("UPDATE mcp_chat_identities SET last_seen_at=$3 WHERE grant_id=$1 AND session_hash=$2",
+    [f.owner.grantId, hash("chosen"), new Date(f.clock().getTime()-2*86400000)]);
+  await f.database.query(`INSERT INTO mcp_chat_identities (id,grant_id,session_hash,participant_id,created_at,last_seen_at)
+    SELECT gen_random_uuid(),grant_id,'idle-'||n,participant_id,$3,$4
+    FROM mcp_chat_identities CROSS JOIN generate_series(1,30) n WHERE grant_id=$1 AND session_hash=$2`,
+    [f.owner.grantId, hash("creator"), f.clock(), new Date(f.clock().getTime()-3*3600000)]);
+  await f.name("count-pruner", "shared-default");
+  assert.ok((await f.database.query("SELECT id FROM mcp_chat_identities WHERE grant_id=$1 AND session_hash LIKE 'idle-%'", [f.owner.grantId])).rows.length < 30);
+  assert.equal((await f.tool("list_relay_channels", {}, "fresh-after-count")).you, "shared-default");
+  assert.equal((await f.tool("list_relay_channels", {}, "chosen")).you, "shared-default");
+});
+
 test("bounded tombstones refuse pruned sessions until explicit rebind while new sessions inherit the default", async t => {
   const f = await fixture(t);
   await f.name("creator", "prior-name");

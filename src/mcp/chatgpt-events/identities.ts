@@ -150,6 +150,9 @@ export async function pruneChatSessions(tx: SqlExecutor, grant: string, particip
     FROM mcp_chat_identities i
     WHERE i.grant_id = $1 AND i.participant_id = $2 AND i.session_hash <> $3 AND i.id=ANY($9::uuid[])
       AND i.last_seen_at < $4
+      -- A person's selected default can be a reused row, not the creator.
+      AND NOT EXISTS (SELECT 1 FROM mcp_oauth_grants g WHERE g.id = $1
+        AND g.chat_identity_default->>'identityId' = i.id::text)
       -- Explicit wake-only identities have no subscription of their own.
       -- Exclude them before both the age and idle-count eviction rules.
       AND NOT (i.id = ANY($8::uuid[]))
