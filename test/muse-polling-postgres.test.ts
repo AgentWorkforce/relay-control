@@ -1,0 +1,33 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { PostgresDatabase } from "../src/database.js";
+import { MusePolling } from "../src/mcp/muse-service.js";
+import { grokFixture } from "./support/grok-fixture.js";
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+test("PostgreSQL Muse shared hint admission and grant-fenced reconnect preserve counters and baseline", { skip: !databaseUrl }, async t => {
+  const f = await grokFixture(t, false, { muse: {}, database: new PostgresDatabase(databaseUrl!) });
+  const a = new MusePolling(f.routines), b = new MusePolling(f.routines);
+  const connected = (await f.tool("connect_muse_polling")).structuredContent as any;
+  assert.ok(connected.task_prompt);
+  const hint = (await a.configureHint(f.owner.grantId, f.owner, true)).hint_path!;
+  const feed = hint.split("/").at(-1)!;
+  const admissions = await Promise.all(Array.from({ length: 40 }, (_, n) => (n % 2 ? a : b).admitHint(feed)));
+  assert.equal(admissions.filter(result => result === null).length, 30);
+  assert.equal(admissions.filter(result => result === 60).length, 10);
+  f.advance(60_001);
+  assert.equal(await b.admitHint(feed), null);
+  const before = (await f.database.query<{ polling_since: Date }>("SELECT polling_since FROM grok_bot_routines WHERE grant_id=$1", [f.owner.grantId])).rows[0]!;
+  await f.message("sender", "concurrent scans ingest once");
+  await Promise.all([f.routines.tick(), f.routines.tick()]);
+  assert.equal(await a.readHint(feed), 1);
+  assert.equal((await f.database.query("SELECT 1 FROM grok_bot_events WHERE grant_id=$1", [f.owner.grantId])).rows.length, 1);
+  await Promise.all([a.connect(f.owner.grantId, f.owner, 15), b.connect(f.owner.grantId, f.owner, 15)]);
+  const after = (await f.database.query<{ polling_since: Date }>("SELECT polling_since FROM grok_bot_routines WHERE grant_id=$1", [f.owner.grantId])).rows[0]!;
+  assert.equal(after.polling_since.toISOString(), before.polling_since.toISOString());
+  assert.equal(await a.readHint(feed), 1);
+  await Promise.all([a.disconnect(f.owner.grantId, f.owner), f.routines.recent(f.owner.grantId, f.owner, { since: "0", limit: 50, scheduled: true })]);
+  assert.equal(await b.readHint(feed), null);
+  assert.equal((await f.routines.recent(f.owner.grantId, f.owner, { since: "0", limit: 50, scheduled: true })).polling_active, false);
+  assert.equal((await f.routines.recent(f.owner.grantId, f.owner, { since: "0", limit: 50 })).events.length, 1);
+});

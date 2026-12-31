@@ -1,5 +1,9 @@
 # Reviewed target schema and verification scope
 
+0184 adds Muse polling state and shared hint-rate admission (27 catalogue
+objects), generated from a fresh local PostgreSQL 15 database. All 4,452 prior
+objects and their definitions are unchanged; the manifest now has 4,479 objects.
+
 `schema-manifest.json` is a committed reference built from all 144 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session

@@ -83,6 +83,7 @@ export type McpContext = {
    */
   agentIdentity?: { id: string; name: string };
   grokRoutines?: GrokRoutines;
+  muse?: boolean;
   /**
    * The claude.ai/code session the client named (X-Agent-Relay-Web-Session,
    * set by the agent-relay-sessions plugin's .mcp.json), validated against
