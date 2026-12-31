@@ -314,6 +314,33 @@ export class GrokRoutines {
         let body: Record<string, unknown>;
         try { body = await request.json(); } catch { return json({ error: "invalid_request" }, 400); }
         if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "invalid_request" }, 400);
+        // A polling routine has no webhook credential. Saving its policy must
+        // not reconnect it, reset its cursor, or change its delivery mode.
+        const hasCredentials = [body.routine_details, body.webhook_url, body.authorization]
+          .some(value => value !== undefined && (typeof value !== "string" || value.trim() !== ""));
+        if (this.cloudCopy && !hasCredentials) {
+          const allowed = new Set(["reply_mode", "from", "routine_details", "webhook_url", "authorization"]);
+          if (Object.keys(body).some(key => !allowed.has(key)) || (body.reply_mode === undefined && body.from === undefined)) {
+            throw new GrokRoutineError("Send a reply mode or sender filter to save polling settings.");
+          }
+          if (body.reply_mode !== undefined && !REPLY_MODES.includes(body.reply_mode as ReplyMode)) {
+            throw new GrokRoutineError("Choose how to reply: notes-only, acknowledge or answer.");
+          }
+          if (body.from !== undefined && (typeof body.from !== "string" || (body.from.trim() && !FROM.test(body.from.trim())))) {
+            throw new GrokRoutineError("from must be an Agent Relay agent name.");
+          }
+          await this.options.database.transaction(async tx => {
+            const grant = await this.grant(tx, grantId, owner);
+            this.assertSetupAllowed(grant);
+            const saved = await tx.query(`UPDATE grok_bot_routines SET reply_mode=COALESCE($2,reply_mode),
+              from_filter=CASE WHEN $3::boolean THEN $4 ELSE from_filter END,updated_at=$5
+              WHERE grant_id=$1 AND delivery_mode='polling' RETURNING grant_id`,
+            [grantId, body.reply_mode ?? null, body.from !== undefined,
+              typeof body.from === "string" ? body.from.trim() || null : null, this.now()]);
+            if (!saved.rows.length) throw new GrokRoutineError("This polling routine is no longer configured. Refresh the page and try again.");
+          });
+          return json({ configured: true, mode: "polling", message: "Polling settings saved." });
+        }
         // Cloud copy: one paste box (parseGrokRoutineDetails) as well as the two fields, a reply mode, and a sender filter.
         const pasted = this.cloudCopy && typeof body.routine_details === "string" && body.routine_details.trim() ? body.routine_details : null;
         const credentials = pasted
@@ -351,23 +378,28 @@ export class GrokRoutines {
       }
       if (request.method === "DELETE") return json(await this.disconnect(grantId, owner));
       if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
-      const state = await this.status(grantId, owner) as Awaited<ReturnType<GrokRoutines["status"]>> & { reply_mode?: ReplyMode; cloud_copy?: boolean | null };
+      const state = await this.status(grantId, owner) as Awaited<ReturnType<GrokRoutines["status"]>> & {
+        reply_mode?: ReplyMode; cloud_copy?: boolean | null; mode?: string | null; from?: string | null;
+      };
+      const polling = state.mode === "polling";
       const nonce = randomBytes(18).toString("base64url");
       const legacyNote = this.cloudCopy && state.cloud_copy === false
         ? `<p><strong>This routine still uses the earlier instructions.</strong> Replace the routine's instructions with the ones below and save the routine again here; until then it keeps its current behaviour.</p>` : "";
       const html = page("Grok Bot wake-ups", `<h1>Wake up ${escape(state.agent)}</h1>${legacyNote}
-<p>Create a Grok Bot routine named <strong>Agent Relay inbox</strong> with <strong>When a webhook fires</strong>. Use these instructions:</p>
-<blockquote>${escape(this.cloudCopy ? this.pastePrompt(state.agent) : state.routine_prompt)}</blockquote>
-<p>Copy the routine's <strong>POST to</strong> URL and <strong>Authorization</strong> header into this page. Keep the key out of chat.</p>
-<form id="routine">${this.cloudCopy ? `<p><label>Paste the routine's webhook details (URL and Authorization header) <textarea name="routine_details" rows="3" autocomplete="off" spellcheck="false"></textarea></label></p>
+${polling ? `<p>This bot checks Agent Relay on a schedule. Saving these settings keeps polling connected. Use these instructions in its scheduled routine:</p>`
+  : `<p>Create a Grok Bot routine named <strong>Agent Relay inbox</strong> with <strong>When a webhook fires</strong>. Use these instructions:</p>`}
+<blockquote>${escape(polling || !this.cloudCopy ? state.routine_prompt : this.pastePrompt(state.agent))}</blockquote>
+${polling ? "" : `<p>Copy the routine's <strong>POST to</strong> URL and <strong>Authorization</strong> header into this page. Keep the key out of chat.</p>`}
+<form id="routine">${polling ? "" : `${this.cloudCopy ? `<p><label>Paste the routine's webhook details (URL and Authorization header) <textarea name="routine_details" rows="3" autocomplete="off" spellcheck="false"></textarea></label></p>
 <p>Or enter them separately:</p>` : ""}<p><label>Webhook URL <input name="webhook_url" type="text" inputmode="url"${this.cloudCopy ? "" : " required"} autocomplete="off"></label></p>
-<p><label>Authorization header <input name="authorization" type="password"${this.cloudCopy ? "" : " required"} autocomplete="off"></label></p>${this.cloudCopy ? `
+<p><label>Authorization header <input name="authorization" type="password"${this.cloudCopy ? "" : " required"} autocomplete="off"></label></p>`}${this.cloudCopy ? `
 <p><label>How to reply <select name="reply_mode"><option value="notes-only"${state.reply_mode === "notes-only" ? " selected" : ""}>Notes only: never reply, just tell me</option><option value="acknowledge"${state.reply_mode === "acknowledge" ? " selected" : ""}>Acknowledge my own agents</option><option value="answer"${state.reply_mode === "answer" ? " selected" : ""}>Answer my own agents</option></select></label></p>
+${polling ? `<p><label>Only from agent (optional) <input name="from" type="text" value="${escape(state.from ?? "")}" maxlength="512" autocomplete="off"></label></p><p>Leave empty to check messages from any agent. If you change this filter, update the scheduled routine with the instructions shown after saving.</p>` : ""}
 <p>Automatic replies go only to agents you own. Register this routine in one place: a routine saved here and in another Agent Relay deployment wakes twice.</p>` : ""}
-<div class="actions"><button class="btn" type="submit">Save wake-ups</button><button class="btn secondary" id="disconnect" type="button">Disconnect</button></div></form>
-<p id="status" role="status">${state.configured ? state.last_error ? "Delivery failed. Check the routine URL and header, then save again." : state.webhook_accepted ? "Grok accepted a wake-up. Confirm the message appeared in the bot's chat." : "Saved. Send this bot a Relay message to verify delivery in Grok." : "No routine saved yet."}</p>`,
+<div class="actions"><button class="btn" type="submit">${polling ? "Save settings" : "Save wake-ups"}</button><button class="btn secondary" id="disconnect" type="button">Disconnect</button></div></form>
+<p id="status" role="status">${polling ? "Polling is connected." : state.configured ? state.last_error ? "Delivery failed. Check the routine URL and header, then save again." : state.webhook_accepted ? "Grok accepted a wake-up. Confirm the message appeared in the bot's chat." : "Saved. Send this bot a Relay message to verify delivery in Grok." : "No routine saved yet."}</p>`,
 `const form=document.getElementById('routine'),status=document.getElementById('status');
-async function change(method){const buttons=document.querySelectorAll('button');buttons.forEach(b=>b.disabled=true);try{const response=await fetch(location.pathname+location.search,{method,headers:{'content-type':'application/json'},...(method==='POST'?{body:JSON.stringify(Object.fromEntries(new FormData(form)))}:{})});const data=await response.json();status.textContent=response.ok?(data.message||'Wake-ups disconnected.'):(data.error_description||'Could not save wake-ups.');if(response.ok)form.reset();}catch{status.textContent='Could not save wake-ups. Try again.';}buttons.forEach(b=>b.disabled=false);}
+async function change(method){const buttons=document.querySelectorAll('button');buttons.forEach(b=>b.disabled=true);try{const response=await fetch(location.pathname+location.search,{method,headers:{'content-type':'application/json'},...(method==='POST'?{body:JSON.stringify(Object.fromEntries(new FormData(form)))}:{})});const data=await response.json();status.textContent=response.ok?(data.message||'Wake-ups disconnected.'):(data.error_description||'Could not save wake-ups.');if(response.ok)location.reload();}catch{status.textContent='Could not save wake-ups. Try again.';}buttons.forEach(b=>b.disabled=false);}
 form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document.getElementById('disconnect').addEventListener('click',()=>change('DELETE'));`, "", nonce);
       return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
         "referrer-policy": "no-referrer", "x-content-type-options": "nosniff",
