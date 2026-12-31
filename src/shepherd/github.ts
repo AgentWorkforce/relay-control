@@ -479,6 +479,8 @@ async function completeReviews(pinned: NonNullable<Awaited<ReturnType<typeof pin
 
 // GitHub Actions has app ID 15368 on github.com. Filter at the source so
 // unrelated check providers do not consume the bounded suite page.
+// Review branches can accumulate more than 50 checks across CI runs.
+export const BRANCH_CHECK_LIMIT = 100;
 const branchesQuery = `query($id:ID!,$after:String) {
   node(id:$id) { ... on Repository {
     id nameWithOwner
@@ -494,7 +496,7 @@ const branchesQuery = `query($id:ID!,$after:String) {
             nodes {status conclusion branch{name} commit{oid}}
           }
           statusCheckRollup {
-            state contexts(first:50) { pageInfo {hasNextPage} nodes {
+            state contexts(first:${BRANCH_CHECK_LIMIT}) { pageInfo {hasNextPage} nodes {
               ... on CheckRun { name status conclusion }
               ... on StatusContext { context state }
             }}
