@@ -1,6 +1,6 @@
-import { IOS_NATIVE_CLIENT, IOS_NATIVE_CLIENT_NAME, IOS_NATIVE_DEVICE_CLIENT_NAME, IOS_NATIVE_INBOX_SCOPE, iosInboxOnlySession, matchesIosDeviceVerifier, validIosDeviceChallenge } from "./auth/ios-native-proof.js";
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_CLIENT_NAME, IOS_NATIVE_DEVICE_CLIENT_NAME, IOS_NATIVE_INBOX_SCOPE, IOS_NATIVE_RECEIPT_SQL, IOS_REVOCATION_TOKEN_PREFIX, iosInboxOnlySession, matchesIosDeviceVerifier, validIosDeviceChallenge } from "./auth/ios-native-proof.js";
 import { randomBytes, randomUUID } from "node:crypto";
-import { recordAudit, type AuditActor } from "./admin/audit.js";
+import { iso, recordAudit, type AuditActor } from "./admin/audit.js";
 import { ProvisionError, type RelaycastProvisioner } from "./identity/bootstrap.js";
 import { removeCompletedWorkspaceCapyInTx, retireCapyBindingsInTx } from "./capy/lifecycle.js";
 import { capturePolicyFromRow, type CapturePolicy } from "./capture-policy.js";
@@ -176,6 +176,27 @@ export type IssuedTokens = {
   refreshTokenExpiresAt: string;
   scopes: string[];
 };
+
+type SessionBinding = {
+  id: string;
+  user_id: string;
+  organization_id: string;
+  workspace_id: string;
+};
+
+type IosDeviceSession = {
+  id: string;
+  client_kind: typeof IOS_NATIVE_CLIENT;
+  client_name: string;
+  created_at: string;
+  last_refreshed_at: string | null;
+  is_current: boolean;
+};
+
+type IosSessionManagement =
+  | { kind: "listed"; sessions: IosDeviceSession[] }
+  | { kind: "revoked"; sessionId: string }
+  | { kind: "unauthorized" | "forbidden" | "not_found" };
 
 export type EncryptionRotationStatus = {
   activeKeyId: string;
@@ -1872,7 +1893,7 @@ export class ControlPlaneStore {
    * BROWSER_SESSION_SCOPES. Neither browser case carries rth:acquire.
    */
   async pollDeviceAuthorization(deviceCode: string, client: "device" | "browser" = "device", desktopCodeVerifier?: unknown, iosVerifier?: unknown): Promise<
-    | { kind: "issued"; tokens: IssuedTokens; iosWorkspaceId?: string }
+    | { kind: "issued"; tokens: IssuedTokens; ios?: { workspaceId: string; revocationToken: string } }
     | { kind: "error"; error: string; intervalSeconds: number }
   > {
     return this.database.transaction(async (tx) => {
@@ -2033,7 +2054,13 @@ export class ControlPlaneStore {
           WHERE id = $1 AND status = 'approved'`,
         [row.id, tokens.sessionId, iosNative],
       );
-      return { kind: "issued", tokens, ...(iosNative ? { iosWorkspaceId: row.workspace_id } : {}) };
+      if (!iosNative) return { kind: "issued", tokens };
+      const revocationToken = opaqueToken(IOS_REVOCATION_TOKEN_PREFIX);
+      await tx.query(
+        "INSERT INTO ios_session_revocation_credentials (session_id, token_hash) VALUES ($1, $2)",
+        [tokens.sessionId, hashSecret(revocationToken)],
+      );
+      return { kind: "issued", tokens, ios: { workspaceId: row.workspace_id, revocationToken } };
     });
   }
 
@@ -2220,28 +2247,42 @@ export class ControlPlaneStore {
     };
   }
 
-  async refresh(refreshToken: string): Promise<IssuedTokens | null> {
+  async refresh(refreshToken: string): Promise<(IssuedTokens & { revocationToken?: string }) | null> {
     const accessToken = opaqueToken("sh_at_");
     const nextRefreshToken = opaqueToken("sh_rt_");
+    const revocationToken = opaqueToken(IOS_REVOCATION_TOKEN_PREFIX);
     const accessExpires = new Date(Date.now() + ACCESS_TOKEN_TTL_MS);
     const refreshExpires = new Date(Date.now() + REFRESH_TOKEN_TTL_MS);
     const result = await this.database.query<{
       id: string;
       scopes: string[];
+      issued_revocation_token: boolean;
     }>(
-      `UPDATE token_sessions AS s
+      `WITH refreshed AS (
+        UPDATE token_sessions AS s
           SET access_token_hash = $2, refresh_token_hash = $3,
               access_token_expires_at = $4, refresh_token_expires_at = $5,
               last_refreshed_at = now(), updated_at = now()
         WHERE refresh_token_hash = $1 AND revoked_at IS NULL
           AND refresh_token_expires_at > now()
-        RETURNING id, scopes`,
+        RETURNING s.id, s.scopes, s.user_id, s.organization_id, s.workspace_id,
+                  s.desktop_exchange_challenge, s.provisioned_by_token_id
+      ), issued_revocation AS (
+        INSERT INTO ios_session_revocation_credentials (session_id, token_hash)
+        SELECT s.id, $6 FROM refreshed s
+         WHERE EXISTS (SELECT 1 FROM device_authorizations d WHERE ${IOS_NATIVE_RECEIPT_SQL})
+        ON CONFLICT (session_id) DO NOTHING
+        RETURNING session_id
+      )
+      SELECT s.id, s.scopes, r.session_id IS NOT NULL AS issued_revocation_token
+        FROM refreshed s LEFT JOIN issued_revocation r ON r.session_id = s.id`,
       [
         hashSecret(refreshToken),
         hashSecret(accessToken),
         hashSecret(nextRefreshToken),
         accessExpires,
         refreshExpires,
+        hashSecret(revocationToken),
       ],
     );
     const row = result.rows[0];
@@ -2253,6 +2294,7 @@ export class ControlPlaneStore {
       refreshToken: nextRefreshToken,
       refreshTokenExpiresAt: refreshExpires.toISOString(),
       scopes: row.scopes,
+      ...(row.issued_revocation_token ? { revocationToken } : {}),
     };
   }
 
@@ -2764,6 +2806,109 @@ export class ControlPlaneStore {
       );
       await revokeSessionDeviceCredentials(tx, result.rows.map((row) => row.id));
       return result.rows.length === 1;
+    });
+  }
+
+  /** A revoke-only credential keeps its binding even when refresh rotates the sign-in pair. */
+  async revokeIosSession(revocationToken: string): Promise<SessionBinding | null> {
+    return this.database.transaction(async (tx) => {
+      const session = (await tx.query<SessionBinding>(
+        `SELECT s.id, s.user_id, s.organization_id, s.workspace_id
+           FROM ios_session_revocation_credentials c JOIN token_sessions s ON s.id = c.session_id
+          WHERE c.token_hash = $1`,
+        [hashSecret(revocationToken)],
+      )).rows[0];
+      if (!session) return null;
+
+      await lockUser(tx, session.user_id);
+      await this.lockSessionParents(tx, [session.organization_id], [session.workspace_id]);
+      const revoked = await tx.query(
+        `UPDATE token_sessions SET revoked_at = now(), revoked_reason = 'ios_session_revoked', updated_at = now()
+          WHERE id = $1 AND revoked_at IS NULL RETURNING id`,
+        [session.id],
+      );
+      if (revoked.rows.length) await this.completeIosSessionRevocation(tx, session, "session.signed_out");
+      // A retry can pick up upstream cleanup if the session revoke already committed.
+      return session;
+    });
+  }
+
+  /** Session management is confined to the exact native caller's own workspace and account. */
+  async manageIosSessions(
+    principal: Principal,
+    accessToken: string,
+    action: { kind: "list" } | { kind: "revoke"; sessionId: string },
+  ): Promise<IosSessionManagement> {
+    const { userId, organizationId, workspaceId, sessionId } = principal;
+    return this.database.transaction(async (tx) => {
+      // Serialize management from two phones owned by the same account. Keep
+      // tenancy parents and membership ahead of either session row lock.
+      await lockUser(tx, userId);
+      await this.lockSessionParents(tx, [organizationId], [workspaceId]);
+      const member = (await tx.query<{ role: Principal["role"] }>(
+        `SELECT role FROM organization_memberships WHERE user_id = $1 AND organization_id = $2 FOR SHARE`,
+        [userId, organizationId],
+      )).rows[0];
+      if (!member) return { kind: "unauthorized" };
+      if (member.role === "guest") return { kind: "forbidden" };
+
+      const binding = [userId, organizationId, workspaceId] as const;
+      const caller = await tx.query(
+        `SELECT s.id FROM token_sessions s JOIN device_authorizations d ON ${IOS_NATIVE_RECEIPT_SQL}
+          WHERE s.user_id = $1 AND s.organization_id = $2 AND s.workspace_id = $3 AND s.id = $4
+            AND s.revoked_at IS NULL AND s.access_token_hash = $5 AND s.access_token_expires_at > clock_timestamp()
+            AND 'cli:auth' = ANY(s.scopes)
+          FOR NO KEY UPDATE OF s FOR SHARE OF d`,
+        [...binding, sessionId, hashSecret(accessToken)],
+      );
+      if (!caller.rows.length) return { kind: "unauthorized" };
+
+      if (action.kind === "list") {
+        const result = await tx.query<{
+          id: string; label: string | null; created_at: Date | string; last_refreshed_at: Date | string | null;
+        }>(
+          `SELECT s.id, s.label, s.created_at, s.last_refreshed_at
+             FROM token_sessions s JOIN device_authorizations d ON ${IOS_NATIVE_RECEIPT_SQL}
+            WHERE s.user_id = $1 AND s.organization_id = $2 AND s.workspace_id = $3
+              AND s.revoked_at IS NULL AND s.refresh_token_expires_at > clock_timestamp()
+            ORDER BY s.created_at DESC, s.id`,
+          [...binding],
+        );
+        await recordAudit(tx, { organizationId, workspaceId, actor: { kind: "user", userId },
+          action: "session.ios_listed", target: `session=${sessionId}` });
+        return { kind: "listed", sessions: result.rows.map((row) => ({
+          id: row.id,
+          client_kind: IOS_NATIVE_CLIENT,
+          client_name: row.label ?? IOS_NATIVE_DEVICE_CLIENT_NAME,
+          created_at: iso(row.created_at),
+          last_refreshed_at: row.last_refreshed_at === null ? null : iso(row.last_refreshed_at),
+          is_current: row.id === sessionId,
+        })) };
+      }
+
+      const revoked = (await tx.query<SessionBinding>(
+        `UPDATE token_sessions AS s SET revoked_at = now(), revoked_reason = 'ios_session_revoked', updated_at = now()
+          WHERE s.user_id = $1 AND s.organization_id = $2 AND s.workspace_id = $3 AND s.id = $4
+            AND s.revoked_at IS NULL AND s.refresh_token_expires_at > clock_timestamp()
+            AND EXISTS (SELECT 1 FROM device_authorizations d WHERE ${IOS_NATIVE_RECEIPT_SQL})
+          RETURNING s.id, s.user_id, s.organization_id, s.workspace_id`,
+        [...binding, action.sessionId],
+      )).rows[0];
+      if (!revoked) return { kind: "not_found" };
+      await this.completeIosSessionRevocation(tx, revoked, "session.revoked");
+      return { kind: "revoked", sessionId: revoked.id };
+    });
+  }
+
+  private async completeIosSessionRevocation(tx: SqlExecutor, session: SessionBinding,
+    action: "session.signed_out" | "session.revoked"): Promise<void> {
+    await revokeSessionDeviceCredentials(tx, [session.id]);
+    await recordAudit(tx, {
+      organizationId: session.organization_id,
+      workspaceId: session.workspace_id,
+      actor: { kind: "user", userId: session.user_id },
+      action,
+      target: `session=${session.id}`,
     });
   }
 

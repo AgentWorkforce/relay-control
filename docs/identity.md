@@ -2038,6 +2038,40 @@ There is no server-rendered `GET /logout` page. Control's own pages are the
 sign-in forms, which have no signed-in state to leave; the dashboard calls the
 route and then shows `/login`.
 
+### Native iOS sign-out and device sessions
+
+A successful `ios_native` device exchange returns `session_id` and
+`revocation_token` alongside the sign-in pair. Store the revoke-only credential
+with the sign-in and retain it across refreshes. An existing native session
+receives the equivalent `sessionId` and `revocationToken` fields on the first
+successful refresh after upgrading. Before that refresh, the existing
+`POST /api/v1/auth/token/revoke` supports an online sign-out for that session.
+
+`POST /api/v1/auth/ios/logout` accepts JSON with `revocation_token`. The
+credential authorizes sign-out for exactly one native session and remains valid
+across refresh, including when the refresh response is lost. The app can queue
+it for retry after clearing the sign-in pair. A well-formed credential gets
+`204` even after the session ends. The access and refresh tokens and the local
+per-device messaging credential are revoked together. Upstream Relaycast
+cleanup runs after the response. If Relaycast is unavailable, cleanup stays
+pending for the next retry or messaging sweep, or the device token expires.
+
+`GET /api/v1/auth/ios/sessions` and `DELETE /api/v1/auth/ios/sessions/{id}`
+require a verified iOS access bearer with workspace device consent and live
+non-guest membership. Each row represents one active native sign-in for that
+user in the bearer's organization and workspace. `is_current` identifies the
+calling sign-in. `last_refreshed_at` records token refresh, and may be null.
+A removal can include the calling session. Inactive, foreign and unknown IDs
+return `404` when the calling session is still authorized.
+
+Allowing a verified iOS bearer lets the native app offer device management
+without opening a browser. A stolen live bearer can list or remove the same
+account's native sign-ins in that workspace. Browser, Desktop, CLI and MCP
+sessions stay outside this authority, and the bearer gains no admin rights.
+Control audits list and revoke operations with the user and session IDs.
+Session revocation covers per-device Relaycast credentials. The separate
+workspace-wide Relaycast key has its own lifecycle.
+
 ### Person messaging credential
 
 `POST /api/v1/workspaces/{id}/messaging/identity/credential` (scope

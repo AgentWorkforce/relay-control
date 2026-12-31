@@ -114,6 +114,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "flow_repository_run_revocations",
   "integration_oauth_apps",
   "integration_oauth_states",
+  "ios_session_revocation_credentials",
   "login_attempts",
   "mcp_attestation_handoffs",
   "mcp_attestation_tool_uses",

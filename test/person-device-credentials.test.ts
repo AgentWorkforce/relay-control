@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
@@ -399,6 +400,30 @@ async function harness(
     };
   }
 
+  async function iosSignIn(): Promise<SignIn & { revocationToken: string }> {
+    const browser = await database.transaction((tx) => store.issueBrowserSession(tx, {
+      userId, organizationId: org.body.id, workspaceId, label: "Browser sign-in (test)",
+    }));
+    const verifier = "native-test-proof".padEnd(43, "v");
+    const started = await jsonRequest(origin, "/api/v1/auth/device/start", { method: "POST", body: {
+      client_kind: "ios_native", code_challenge_method: "S256",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+    } });
+    assert.equal(started.status, 201);
+    const approved = await jsonRequest(origin, "/cloud/api/v1/auth/device/approve", {
+      method: "POST", cookie: `agent_relay_session=${browser.accessToken}`, body: {
+        action: "approve_ios_native", consent: "workspace_and_owner_inbox", user_code: started.body.user_code,
+      },
+    });
+    assert.equal(approved.status, 200);
+    const issued = await jsonRequest(origin, "/api/v1/auth/device/token", { method: "POST", body: {
+      device_code: started.body.device_code, code_verifier: verifier,
+    } });
+    assert.equal(issued.status, 200);
+    return { accessToken: issued.body.access_token, refreshToken: issued.body.refresh_token,
+      sessionId: issued.body.session_id, revocationToken: issued.body.revocation_token };
+  }
+
   async function sessionOf(accessToken: string): Promise<string> {
     const found = await database.query<{ id: string }>(
       "SELECT id FROM token_sessions WHERE access_token_hash = $1",
@@ -443,7 +468,7 @@ async function harness(
 
   return {
     state, hooks, warnings, origin, config, database, store, workspaceId, userId,
-    orgId: org.body.id as string, signIn, sessionOf, credential, deviceRows,
+    orgId: org.body.id as string, signIn, iosSignIn, sessionOf, credential, deviceRows,
   };
 }
 
@@ -1014,6 +1039,56 @@ test("ending a sign-in revokes its device token, retried by the sweep after an u
   assert.equal(await relayAccepts(fx.config.relaycastUrl, kept.body.identity.token as string), true);
   assert.equal(fx.state.deviceDeletes.length, 2);
 });
+
+for (const mode of ["sign-out", "remote removal"] as const) {
+  test(`iOS ${mode} ends only that session and its Relaycast device`, async (t) => {
+    const fx = await harness(t, { config: { approvalsPageEnabled: true } });
+    const ended = await fx.iosSignIn();
+    const other = await fx.iosSignIn();
+    const minted = await fx.credential({ token: ended.accessToken });
+    const kept = await fx.credential({ token: other.accessToken });
+    assert.equal(minted.status, 200);
+    assert.equal(kept.status, 200);
+    const request = (path: string, options?: Parameters<typeof jsonRequest>[2]) => jsonRequest(fx.origin, path, options);
+    const inbox = `/cloud/api/v1/workspaces/${fx.workspaceId}/delegates/inbox?inbox_version=1`;
+    const logout = (revocation_token: string) => request("/cloud/api/v1/auth/ios/logout", {
+      method: "POST", body: { revocation_token },
+    });
+    const refresh = (refreshToken: string) => request("/cloud/api/v1/auth/token/refresh", { method: "POST", body: { refreshToken } });
+    const remove = () => request(`/cloud/api/v1/auth/ios/sessions/${ended.sessionId}`, { method: "DELETE", token: other.accessToken });
+
+    const rotated = await refresh(ended.refreshToken);
+    assert.equal(rotated.status, 200);
+    assert.equal(rotated.body.revocationToken, undefined);
+    assert.equal((await request(inbox, { token: rotated.body.accessToken })).status, 200);
+
+    assert.equal((await logout(ended.refreshToken)).status, 400);
+    assert.equal((await logout(`sh_ir_${"A".repeat(43)}`)).status, 204);
+    assert.equal((await refresh(ended.revocationToken)).status, 403);
+    assert.equal((await request("/api/v1/auth/whoami", { token: ended.revocationToken })).status, 401);
+
+    const revoked = await (mode === "sign-out" ? logout(ended.revocationToken) : remove());
+    assert.equal(revoked.status, 204);
+    assert.equal(revoked.headers.get("cache-control"), "no-store");
+    assert.equal((await request(inbox, { token: rotated.body.accessToken })).status, 401);
+    assert.equal((await request("/api/v1/auth/whoami", { token: rotated.body.accessToken })).status, 401);
+    assert.equal((await refresh(rotated.body.refreshToken)).status, 403);
+    assert.equal((await request(inbox, { token: other.accessToken })).status, 200);
+    assert.equal((await fx.deviceRows()).find((row) => row.session_id === ended.sessionId)?.revoked, true);
+    assert.equal((await fx.deviceRows()).find((row) => row.session_id === other.sessionId)?.revoked, false);
+
+    // The successful response precedes the bounded upstream sweep.
+    for (let attempt = 0; attempt < 50 && await relayAccepts(fx.config.relaycastUrl, minted.body.identity.token); attempt++) {
+      await delay(10);
+    }
+    assert.equal(await relayAccepts(fx.config.relaycastUrl, minted.body.identity.token), false);
+    assert.equal(await relayAccepts(fx.config.relaycastUrl, kept.body.identity.token), true);
+    assert.deepEqual(fx.state.deviceDeletes, [minted.body.identity.device.id]);
+    assert.equal((await (mode === "sign-out" ? logout(ended.revocationToken) : remove())).status, mode === "sign-out" ? 204 : 404);
+    const audits = await fx.database.query("SELECT action, actor_id FROM admin_audit_events WHERE target = $1", [`session=${ended.sessionId}`]);
+    assert.deepEqual(audits.rows, [{ action: mode === "sign-out" ? "session.signed_out" : "session.revoked", actor_id: fx.userId }]);
+  });
+}
 
 test("a sign-in that ends while its device token is minted gets 403 and the token is revoked upstream", async (t) => {
   const fx = await harness(t);

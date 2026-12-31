@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
 import { createServer } from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
@@ -724,6 +724,33 @@ test("cloud bridge fence: a workspace switch is not a sign-out", async (t) => {
   );
   assert.deepEqual(reasons.rows.map((row) => row.revoked_reason), ["workspace_switch"]);
   const again = await bridge(ctx, { sub: bob, auth_time: authTime });
+  assert.equal(again.result.status, 303, again.result.text);
+});
+
+test("revoking one native iOS session preserves the person's Cloud bridge sign-in", async t => {
+  const ctx = await setup(t);
+  const userId = await person(ctx, "ios@acme.test");
+  await openWindow(ctx);
+  const authTime = nowSeconds() - 300;
+  const browser = await bridge(ctx, { sub: userId, auth_time: authTime });
+  assert.equal(browser.result.status, 303, browser.result.text);
+  const browserSession = await ctx.store.authenticateAccessToken(browser.token!);
+  assert(browserSession);
+
+  const verifier = "ios-bridge-test".padEnd(43, "v");
+  const started = await ctx.store.startDeviceAuthorization(undefined, null, {
+    iosChallenge: createHash("sha256").update(verifier).digest("base64url"), requestedWorkspaceId: ctx.workspaceId,
+  });
+  assert.equal(await ctx.store.decideDeviceAuthorization({
+    userCode: started.userCode, approve: true, userId, workspaceId: ctx.workspaceId,
+    sessionId: browserSession.sessionId, iosBrowserAccessToken: browser.token!, iosDeviceConsent: true,
+  }), "approved");
+  const device = await ctx.store.pollDeviceAuthorization(started.deviceCode, "device", undefined, verifier);
+  assert(device.kind === "issued" && device.ios);
+  assert.equal((await ctx.store.revokeIosSession(device.ios.revocationToken))?.id, device.tokens.sessionId);
+
+  assert.equal((await call(ctx.origin, "/cloud/api/v1/auth/whoami", { cookie: browser.cookie! })).status, 200);
+  const again = await bridge(ctx, { sub: userId, auth_time: authTime });
   assert.equal(again.result.status, 303, again.result.text);
 });
 

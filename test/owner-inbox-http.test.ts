@@ -11,7 +11,7 @@ import { openQuestion } from "../src/human-inbox/questions.js";
 import { openApprovalRequest } from "../src/delegation/approval-requests.js";
 import type { McpContext } from "../src/mcp/context.js";
 import { registerOwnerInboxReview } from "../src/mcp/human-inbox.js";
-import { copilotDesktopSetup } from "./support/copilot-desktop.js";
+import { BOOTSTRAP, copilotDesktopSetup } from "./support/copilot-desktop.js";
 import { NO_FEATURES } from "../src/features.js";
 import { close, listen, request } from "./support/harness.js";
 
@@ -262,15 +262,16 @@ async function fakeWorkGroupsReader(t: TestContext) {
 
 /** Starts, browser-consents and S256-redeems an ios_native device grant; returns the issued token body. */
 async function mintIosNative(env: Awaited<ReturnType<typeof copilotDesktopSetup>>, browser: string, label: string,
-  options: { legacyPodApproval?: boolean; legacyPageSubmission?: boolean } = {}) {
+  options: { legacyPodApproval?: boolean; legacyPageSubmission?: boolean; workspaceId?: string } = {}) {
   const codeVerifier = label.padEnd(43, "v");
   const challenge = createHash("sha256").update(codeVerifier).digest("base64url");
+  const workspaceId = options.workspaceId ?? env.workspaceId;
   const started = await request(env.origin, "/api/v1/auth/device/start", { method: "POST", body: {
-    client_kind: "ios_native", code_challenge: challenge, code_challenge_method: "S256", workspace_id: env.workspaceId,
+    client_kind: "ios_native", code_challenge: challenge, code_challenge_method: "S256", workspace_id: workspaceId,
   } });
   assert.equal(started.status, 201, started.raw);
   const approved = await request(env.origin, "/cloud/api/v1/auth/device/approve", { method: "POST", cookie: browser,
-    headers: { origin: env.origin }, body: { action: "approve_ios_native", user_code: started.body.user_code,
+    headers: { origin: env.origin }, body: { action: "approve_ios_native", user_code: started.body.user_code, workspace_id: workspaceId,
       // A form loaded from the earlier Inbox-only page posts no consent version.
       ...(options.legacyPageSubmission ? {} : { consent: "workspace_and_owner_inbox" }) } });
   assert.equal(approved.status, 200, approved.raw);
@@ -290,6 +291,102 @@ async function mintIosNative(env: Awaited<ReturnType<typeof copilotDesktopSetup>
   assert.equal(redeemed.body.client_kind, "ios_native");
   return redeemed.body as Record<string, any>;
 }
+
+test("iOS device management is bound to a proven bearer, its user, organization and workspace", async t => {
+  const env = await copilotDesktopSetup(t, {}, undefined, {}, undefined, "multi");
+  const otherOrg = await request(env.origin, "/api/v1/organizations", { method: "POST", token: BOOTSTRAP,
+    body: { name: "Second org", ownerEmail: "owner@second.test", ownerName: "Second owner" } });
+  assert.equal(otherOrg.status, 201, otherOrg.raw);
+  const otherOrgWorkspace = await request(env.origin, `/api/v1/organizations/${otherOrg.body.id}/workspaces`, {
+    method: "POST", token: BOOTSTRAP,
+    body: { name: "Second org workspace", relaycastWorkspaceId: "rw_second_test", relaycastApiKey: "rk_second_test" },
+  });
+  assert.equal(otherOrgWorkspace.status, 201, otherOrgWorkspace.raw);
+  const member = await request(env.origin, `/api/v1/organizations/${otherOrg.body.id}/memberships`, {
+    method: "POST", token: BOOTSTRAP, body: { role: "member", name: "Owner", email: "owner@acme.test" },
+  });
+  assert.equal(member.status, 200, member.raw);
+  assert.equal(member.body.userId, env.ownerId);
+
+  const browser = await env.browserSession();
+  const current = await mintIosNative(env, browser, "current");
+  const target = await mintIosNative(env, browser, "target");
+  const expired = await mintIosNative(env, browser, "expired");
+  const inboxOnly = await mintIosNative(env, browser, "legacy-consent", { legacyPageSubmission: true });
+  const differentWorkspace = await mintIosNative(env, browser, "other-workspace", { workspaceId: env.otherWorkspaceId });
+  const differentOrg = await mintIosNative(env, browser, "other-org", { workspaceId: otherOrgWorkspace.body.id });
+  const otherUser = await env.addMember("other@example.test");
+  const differentUser = await mintIosNative(env, await env.browserSession(otherUser), "other-user");
+  const cli = await env.deviceLogin();
+  await env.database.query("UPDATE token_sessions SET refresh_token_expires_at = now() WHERE id = $1", [expired.session_id]);
+  const cliId = (await env.database.query<{ id: string }>("SELECT id FROM token_sessions WHERE access_token_hash = $1",
+    [createHash("sha256").update(cli).digest("hex")])).rows[0]!.id;
+
+  const path = "/cloud/api/v1/auth/ios/sessions";
+  const list = (token: string) => request(env.origin, path, { token });
+  const remove = (id: string, token = current.access_token) => request(env.origin, `${path}/${id}`, { method: "DELETE", token });
+  assert.equal((await request(env.origin, path, { cookie: browser })).status, 401);
+  assert.equal((await request(env.origin, `${path}/${target.session_id}`, {
+    method: "DELETE", cookie: browser, headers: { origin: "https://other.example.test" },
+  })).status, 401);
+  assert.equal((await list(cli)).status, 401);
+  await env.database.query("UPDATE token_sessions SET scopes = array_append(scopes, 'owner-inbox:access') WHERE id = $1", [cliId]);
+  assert.equal((await list(cli)).status, 401); // The scope marker alone does not prove a native receipt.
+  assert.equal((await list(inboxOnly.access_token)).status, 403);
+
+  const listed = await list(current.access_token);
+  assert.equal(listed.status, 200, listed.raw);
+  assert.deepEqual(listed.body.sessions.map((row: { id: string }) => row.id).sort(),
+    [current.session_id, target.session_id, inboxOnly.session_id].sort());
+  assert.deepEqual(listed.body.sessions.find((row: { id: string }) => row.id === current.session_id), {
+    id: current.session_id, client_kind: "ios_native", client_name: "Agent Relay for iOS",
+    created_at: (await env.database.query<{ created_at: Date }>("SELECT created_at FROM token_sessions WHERE id = $1", [current.session_id]))
+      .rows[0]!.created_at.toISOString(),
+    last_refreshed_at: null, is_current: true,
+  });
+  assert.equal(listed.body.sessions.find((row: { id: string }) => row.id === target.session_id).is_current, false);
+  for (const id of [cliId, differentUser.session_id, differentWorkspace.session_id, differentOrg.session_id, expired.session_id, "malformed"]) {
+    const refused = await remove(id);
+    assert.equal(refused.status, 404, refused.raw);
+    assert.equal(refused.body.error, "session_not_found");
+  }
+  await env.database.query("UPDATE organization_memberships SET role = 'guest' WHERE user_id = $1 AND organization_id = $2", [otherUser, env.orgId]);
+  assert.equal((await list(differentUser.access_token)).status, 403);
+  assert.equal((await remove(differentUser.session_id, differentUser.access_token)).status, 403);
+  assert.equal((await remove(target.session_id)).status, 204);
+  assert.equal((await remove(target.session_id)).status, 404);
+  assert.equal((await list(target.access_token)).status, 401);
+  assert.equal((await remove(current.session_id)).status, 204);
+  assert.equal((await list(current.access_token)).status, 401);
+
+  const audit = await env.database.query(
+    `SELECT action, actor_id, organization_id, workspace_id, target FROM admin_audit_events
+      WHERE action IN ('session.ios_listed', 'session.revoked') ORDER BY created_at`,
+  );
+  assert.deepEqual(audit.rows, [
+    { action: "session.ios_listed", actor_id: env.ownerId, organization_id: env.orgId, workspace_id: env.workspaceId, target: `session=${current.session_id}` },
+    { action: "session.revoked", actor_id: env.ownerId, organization_id: env.orgId, workspace_id: env.workspaceId, target: `session=${target.session_id}` },
+    { action: "session.revoked", actor_id: env.ownerId, organization_id: env.orgId, workspace_id: env.workspaceId, target: `session=${current.session_id}` },
+  ]);
+});
+
+test("a pre-upgrade native session receives its revoke-only credential once on refresh", async t => {
+  const env = await copilotDesktopSetup(t);
+  const native = await mintIosNative(env, await env.browserSession(), "pre-upgrade");
+  // A session issued before migration 0184 has the same proof but no credential row.
+  await env.database.query("DELETE FROM ios_session_revocation_credentials WHERE session_id = $1", [native.session_id]);
+  const refresh = (refreshToken: string) => request(env.origin, "/api/v1/auth/token/refresh", { method: "POST", body: { refreshToken } });
+  const first = await refresh(native.refresh_token);
+  assert.equal(first.status, 200, first.raw);
+  assert.equal(first.body.sessionId, native.session_id);
+  assert.match(first.body.revocationToken, /^sh_ir_[A-Za-z0-9_-]{43}$/);
+  const second = await refresh(first.body.refreshToken);
+  assert.equal(second.status, 200, second.raw);
+  assert.equal(second.body.revocationToken, undefined);
+  const logout = await request(env.origin, "/api/v1/auth/ios/logout", { method: "POST", body: { revocation_token: first.body.revocationToken } });
+  assert.equal(logout.status, 204);
+  assert.equal((await refresh(second.body.refreshToken)).status, 403);
+});
 
 // Contract: a consented ios_native S256 session is a full device session (the
 // Alpha iOS app's workspace, messaging and work-groups routes), while the

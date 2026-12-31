@@ -20,6 +20,20 @@ export const IOS_NATIVE_DEVICE_CLIENT_NAME = "Agent Relay for iOS";
  */
 export const IOS_NATIVE_DEVICE_CONSENT = "workspace_and_owner_inbox";
 
+/** The exact native receipt for token session `s`, using device authorization alias `d`. */
+export const IOS_NATIVE_RECEIPT_SQL = `d.api_token_session_id = s.id
+  AND d.approved_by_user_id = s.user_id AND d.workspace_id = s.workspace_id
+  AND d.organization_id = s.organization_id
+  AND s.desktop_exchange_challenge IS NULL AND s.provisioned_by_token_id IS NULL
+  AND '${IOS_NATIVE_INBOX_SCOPE}' = ANY(s.scopes) AND NOT ('mcp:desktop' = ANY(s.scopes))
+  AND d.client_kind = '${IOS_NATIVE_CLIENT}' AND d.status = 'consumed'
+  AND d.approved_by_oauth_grant_id IS NULL AND d.ios_code_challenge IS NOT NULL
+  AND d.ios_consented_at IS NOT NULL AND d.ios_verified_at IS NOT NULL
+  AND (d.requested_workspace_id IS NULL OR d.requested_workspace_id = s.workspace_id)`;
+
+export const IOS_REVOCATION_TOKEN_PREFIX = "sh_ir_";
+export const IOS_REVOCATION_TOKEN_PATTERN = /^sh_ir_[A-Za-z0-9_-]{43}$/u;
+
 /** Any ios_native session, whichever consent it was issued under. */
 export function iosNativeSession(scopes: readonly string[]): boolean {
   return scopes.includes(IOS_NATIVE_INBOX_SCOPE);
