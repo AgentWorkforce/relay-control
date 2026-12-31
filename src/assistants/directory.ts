@@ -12,13 +12,16 @@ type Target = { from_filter: string | null; agent_name: string; agent_remote_id:
  * inbox client plus the current roster address for an immutable remote ID.
  */
 export function workspaceAssistants(db: Database, publicOrigin: string, host: {
+  museEnabled?: boolean;
   owner(actor: Actor): Promise<Owner>;
   inbox(owner: Owner, remoteId: string): Promise<{ senderName: string; address: string; client: Pick<Client, "callTool"> }>;
 }): ResolveAssistant {
   const origin = new URL(publicOrigin).origin;
-  return async (actor, binding) => {
+  return async (actor, binding, purpose = "deliver") => {
     const owner = await host.owner(actor);
     const dot = binding.provider === "dot", muse = binding.provider === "muse";
+    const delivering = purpose !== "review";
+    if (muse && delivering && !host.museEnabled) throw new Error("Assistant unavailable");
     const resources = dot || muse ? [origin + "/cloud/api/v1/mcp/relay-events"]
       : [origin + "/mcp", origin + "/cloud/api/v1/mcp/shared-sessions"];
     const scopes = dot || muse ? ["relay:events", "relay:mcp"] : ["relay:mcp"];
@@ -33,7 +36,7 @@ export function workspaceAssistants(db: Database, publicOrigin: string, host: {
       ${dot ? `JOIN mcp_chat_identities i ON i.participant_id=p.id AND i.grant_id=g.id
           WHERE i.id=$1 AND p.chat_grant_id=g.id AND g.chatgpt_events`
         : `JOIN grok_bot_routines r ON r.grant_id=g.id
-          ${muse ? "JOIN muse_polling mp ON mp.grant_id=g.id AND mp.enabled AND NOT mp.delivery_paused" : ""}
+          ${muse ? `JOIN muse_polling mp ON mp.grant_id=g.id ${delivering ? "AND mp.enabled AND NOT mp.delivery_paused" : ""}` : ""}
           WHERE g.id=$1 AND ${muse ? "r.delivery_mode='polling' AND r.relay_workspace_id=w.relaycast_workspace_id AND r.relay_left_at IS NULL" : "r.reply_mode='answer'"} AND r.cloud_copy
             AND (r.delivery_mode='polling' OR r.credentials_ciphertext IS NOT NULL)
             AND p.agent_remote_id=g.agent_remote_id AND p.agent_name=g.agent_name AND p.chat_grant_id IS NULL`}
@@ -46,7 +49,7 @@ export function workspaceAssistants(db: Database, publicOrigin: string, host: {
     const kind = admissionConnectorKind({ clientName: row.client_name, redirectUris: row.redirect_uris }, row.used);
     if (dot ? kind !== "chatgpt" : muse ? kind !== "muse" : !isGrokRoutineKind(kind)) throw new Error("Assistant unavailable");
     const inbox = await host.inbox(owner, row.agent_remote_id);
-    if (row.from_filter && (muse ? row.from_filter.toLowerCase() !== inbox.senderName.toLowerCase() : row.from_filter !== inbox.senderName)) throw new Error("Assistant sender excluded");
+    if ((!muse || delivering) && row.from_filter && (muse ? row.from_filter.toLowerCase() !== inbox.senderName.toLowerCase() : row.from_filter !== inbox.senderName)) throw new Error("Assistant sender excluded");
     if (inbox.address !== binding.address || !binding.address.startsWith(row.agent_name + "@")) {
       throw new Error("Assistant address changed");
     }

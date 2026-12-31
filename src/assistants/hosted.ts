@@ -49,6 +49,7 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
 const scopeOf = (app: App, actor: Actor) => JSON.stringify([app.id, app.environment, actor.organizationId, actor.userId]);
 
 export type HostedDeps = {
+  museEnabled?: boolean;
   database: Database; keyring: EncryptionKeyring; publicOrigin: string;
   /** Where the customer signs in, so their session cookie reaches the hosted pages. */
   pageOrigin: string; inboxes: AssistantInboxes;
@@ -262,7 +263,7 @@ export class HostedAssistants {
   }
 
   private resolver(owner: (actor: Actor) => Promise<Owner>) {
-    return workspaceAssistants(this.deps.database, this.deps.publicOrigin, { owner,
+    return workspaceAssistants(this.deps.database, this.deps.publicOrigin, { owner, museEnabled: this.deps.museEnabled,
       inbox: (who, remoteId) => this.deps.inboxes.open(who, remoteId) });
   }
 

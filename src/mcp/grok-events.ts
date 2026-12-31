@@ -150,7 +150,7 @@ export function assertOwnIdentity(approved: string, declared: string | undefined
 export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, grant: { id: string; agent_name: string },
   replyMode: ReplyMode, eventId: string, retainedSince: Date,
   owner: { userId: string; workspaceId: string; relaycastWorkspaceId: string },
-  policy?: EventsSettings & { deliveryPaused: boolean }) {
+  policy?: EventsSettings & { deliveryPaused: boolean }, privateDrafts = false) {
   // The answer ledger is durable even when a reply races event ingestion. The
   // grant-row fence normally copies it onto the event, while this join also
   // makes reads safe for an event left stale by an interrupted older writer.
@@ -169,6 +169,7 @@ export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, gran
   // A question from the owner's private assistant inbox. Only an answering routine can be connected for one.
   const draft = event.name === RELAY_MESSAGE_EVENT && (policy !== undefined || replyMode === "answer")
     ? await draftRequest(tx, owner, { grantId: grant.id }, { senderAgentId, text: event.detail.text }) : null;
+  if (policy && draft && !privateDrafts) throw new GrokRoutineError("Update the Muse worker for private drafts and call get_event with response_format=muse-v1 and private_drafts=true. Keep the current cursor and retry this event after updating; no reply has been recorded.");
   const trust: SenderTrust = draft ? draft.live ? { trusted: true, reason: "your private assistant inbox" } : UNTRUSTED : senderAgentId && (await ownedSenders(tx, owner, [senderAgentId])).owned.has(senderAgentId)
     ? { trusted: true, reason: "your agent" } : UNTRUSTED;
   // Earlier messages of the same DM conversation (Cloud keeps five, 500 characters each).

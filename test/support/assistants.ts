@@ -14,7 +14,10 @@ export const deadline = (ms = 60_000) => new Date(Date.now() + ms).toISOString()
 
 /** A partner workspace with opted-in assistants on a simulated Relaycast. */
 export async function assistantSetup(t: TestContext) {
-  const env = await copilotDesktopSetup(t, { features: testFeatures("assistants"), assistantEmail: true }, undefined, { assistantWebhookOrigins: [WEBHOOK_ORIGIN] });
+  const env = await copilotDesktopSetup(t, { features: testFeatures("assistants"), assistantEmail: true }, undefined, {
+    assistantWebhookOrigins: [WEBHOOK_ORIGIN],
+    mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: false, grokCloudCopy: false, oidc: null },
+  });
   const cookie = await env.browserSession();
   const origin = env.origin;
   type Options = { method?: string; body?: unknown; token?: string; cookie?: string; origin?: string };
@@ -59,7 +62,7 @@ export async function assistantSetup(t: TestContext) {
     return { provider, bindingId, peer, grantId };
   }
   const hosted = (webhook?: typeof fetch) => createHostedAssistants(new ControlPlaneStore(env.database, KEYRING, 0), env.config,
-    { ...(webhook ? { webhook } : {}) });
+    { relaycast: env.messagingFetch, ...(webhook ? { webhook } : {}) });
   const start = async (app: Record<string, any>, user = "maya", org = "acme") => {
     const made = await call(`/assistants/organizations/${org}/users/${user}/connect-sessions`, { token: app.apiKey, body: {} }, 201);
     return { ...made, secret: new URL(made.url).hash.slice(1) } as { id: string; url: string; secret: string };

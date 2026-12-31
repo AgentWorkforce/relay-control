@@ -5,6 +5,13 @@ request with `response_format:"muse-v1"`. Each successful structured result
 acknowledges that exact format. Requests without it retain the legacy event
 response and app instructions. Non-Muse schemas remain unchanged.
 
+Partner-draft workers additionally send `private_drafts:true` to `get_event`
+and require the same top-level acknowledgment. Without this capability, a
+partner question returns an error before exposing a reply route. Stop and keep
+the pre-page cursor, update the task and hook prompts, then retry the event.
+No answer is recorded by the failed read. This prevents an older ordinary
+acknowledgment worker from consuming a question without a reviewable draft.
+
 The projection removes generated `data.observerUrl`, `data.observerExpiresAt`,
 `contains_secret`, `nextSteps`, and `reply.instruction`. It preserves event
 IDs, timestamps, message text, summaries, earlier messages and reply routing.

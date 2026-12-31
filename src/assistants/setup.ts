@@ -9,6 +9,7 @@ import { sendNotices } from "./notices.js";
 export function createHostedAssistants(store: ControlPlaneStore, config: SelfhostConfig,
   fetches: { relaycast?: typeof fetch; webhook?: typeof fetch } = {}): HostedAssistants {
   return new HostedAssistants({
+    museEnabled: config.mcpOAuth?.enabled === true && !config.mcpOAuth.unavailable && config.mcpOAuth.eventsEnabled === true,
     database: store.database, keyring: config.encryptionKeyring, publicOrigin: new URL(config.publicBaseUrl).origin,
     pageOrigin: new URL(config.dashboardUrl).origin,
     webhookOrigins: config.assistantWebhookOrigins ?? [], ...(fetches.webhook ? { fetchImpl: fetches.webhook } : {}),
