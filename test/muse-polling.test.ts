@@ -183,6 +183,17 @@ test("hint route bounds valid unknown ids and hides departed, moved and expired 
   assert.equal((await get()).status, 404);
   await f.database.query("DELETE FROM organization_memberships WHERE user_id=$1", [f.owner.userId]);
   assert.equal((await get()).status, 404);
+  // Rotating unknown IDs cannot evade the route's pre-database IP bound.
+  const before = Number((await f.database.query("SELECT count(*) AS count FROM muse_hint_limits")).rows[0]!.count);
+  let refused = 0;
+  for (let n = 0; n < 121; n++) {
+    const response = await get(`/api/v1/muse-hints/sub_${n.toString(16).padStart(32, "0")}`);
+    assert.ok(response.status === 404 || response.status === 429);
+    if (response.status === 429) refused++;
+  }
+  const after = Number((await f.database.query("SELECT count(*) AS count FROM muse_hint_limits")).rows[0]!.count);
+  assert.ok(refused > 0);
+  assert.ok(after - before < 120, "pre-database admission stops new rate buckets");
 });
 
 test("Muse hints dedupe delivery retries, honor channel eligibility, and recover events after a counter failure", async t => {
