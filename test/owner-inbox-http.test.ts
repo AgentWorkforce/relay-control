@@ -100,6 +100,7 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
   assert.match(page.raw, /Approve workspace and Owner Inbox access/);
   assert.match(page.raw, /same workspace access as a CLI sign-in/);
   assert.match(page.raw, /send and receive messages as you/);
+  assert.match(page.raw, /If you are a workspace owner or admin, the app can also change workspace settings your role permits/);
   assert.match(page.raw, /answer questions and approve or deny Owner Inbox requests/);
   assert.match(page.raw, /consent:"workspace_and_owner_inbox"/);
   const ordinaryApproval = await request(env.origin, approvePath, { method: "POST", cookie: browser,

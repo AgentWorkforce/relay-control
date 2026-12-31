@@ -3423,6 +3423,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
 <li>view and manage your sessions, work groups and tasks, and register this device for push notifications;</li>
 <li>answer questions and approve or deny Owner Inbox requests;</li>
 </ul>
+<p>If you are a workspace owner or admin, the app can also change workspace settings your role permits, including session visibility, guest messaging grants, workspace leaders, and runtime settings.</p>
 <p>It is limited to the selected workspace: it cannot use organization-wide routes such as member administration, enroll other devices, or read other workspaces.</p>
 <p>The device must present the verifier from this sign-in. Only approve if you started the sign-in and the code matches your device.</p>
 <form id="consent">
