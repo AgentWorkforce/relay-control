@@ -340,15 +340,16 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       // propagate so the request cannot silently act as the default agent.
       const messaging = method === "tools/call" && !["use_relay_identity", "list_relay_identities", "release_relay_identity", "get_event", "get_recent_events", "relay_events_status", "answer_reply_question", "open_artifact"].includes(tool);
       if (messaging) oauth.requireRelayScope = true;
-      if (messaging && (session || channelKey !== undefined)) {
-        const identity = channelKey === undefined ? await service.resolveSession(oauth, session!, relay)
-          : typeof channelKey === "string" && CHAT_CHANNEL_KEY_PATTERN.test(channelKey)
-            ? await service.resolveChannelIdentity(oauth, relay, session, channelKey) : null;
+      if (messaging && (session || channelCall)) {
+        const identity = channelKey !== undefined
+          ? typeof channelKey === "string" && CHAT_CHANNEL_KEY_PATTERN.test(channelKey)
+            ? await service.resolveChannelIdentity(oauth, relay, session, channelKey) : null
+          : channelCall ? await service.resolveChannelDefault(oauth, relay, session)
+            : await service.resolveSession(oauth, session!, relay);
         if (channelKey !== undefined && !identity) {
           return error(-32003, "This channel key does not match an active identity for this chat. Use the channel_key returned in this chat by relay_events_status.");
         }
-        if (identity && identity.session_hash !== session && service.shepherds.some(binding => binding.participantId === identity.participant_id
-          || binding.agentId === identity.agent_remote_id || binding.wakeOnlyIdentityId === identity.id)) {
+        if (identity && identity.session_hash !== session && service.isProtectedChannelIdentity(identity)) {
           return error(-32003, "This operation requires the assigned shepherd chat.");
         }
         if (writerGrant && (current?.id !== identity?.id || current?.participant_id !== identity?.participant_id ||
@@ -413,7 +414,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       ? chatChannelKey(service.keyring, oauth.access.grantId, identity) : undefined;
     const channelKeyStep = "For Relay channel tools, pass this chat's channel_key on each call, including in a new session of the same chat. Keep the key private.";
     sdk.registerTool("use_relay_identity", {
-      description: "ChatGPT only. Give this chat its own Relay agent name, so it can message the person's other chats and dots on this same connection (an agent cannot message itself). Only when the person asks for it and names the agent: never pick a name yourself. Several chats may use the same name. Pass the connection's own agent name to return this chat to it. Other agents then see and message this chat as that name.",
+      description: "ChatGPT only. Give this chat its own Relay agent name, so it can message the person's other chats and dots on this connection. Only when the person asks and names the agent. With Relay messaging access, selecting a name also sets the channel default for unbound chats on this connection. Renaming clears this chat's previous default. Select the new name again to set it as the default. Pass the OAuth-approved agent name to return this chat to it.",
       inputSchema: { name: identityName.describe("The agent name the person chose for this chat.") },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     }, async ({ name }) => {
