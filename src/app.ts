@@ -1866,6 +1866,9 @@ export function createApp(input: {
     const path = normalizeRoutePath(publicPath);
     const museHint = /^\/api\/v1\/muse-hints\/([^/]+)$/.exec(path);
     if (method === "GET" && museHint && grokRoutines) {
+      response.setHeader("cache-control", "private, no-store");
+      rateLimit(response, "muse-hint-global", { limit: 600, windowMs: 60_000 }, "rate_limited", "Too many hint requests");
+      rateLimit(response, `muse-hint-ip:${limiterKey(clientIp(request))}`, { limit: 120, windowMs: 60_000 }, "rate_limited", "Too many hint requests");
       const abort = new AbortController();
       const closed = () => abort.abort();
       response.once("close", closed);

@@ -60,4 +60,8 @@ export function registerMuseTools(server: McpServer, context: McpContext) {
       annotations: { ...read, readOnlyHint: false },
     }, input => run(() => service.update(grant, owner, input)));
   }
+  else server.registerTool("settings.update", {
+    description: "Pause or resume scheduled delivery at the person's request. This does not change reply consent.",
+    inputSchema: { deliveryPaused: z.boolean() }, annotations: { ...read, readOnlyHint: false },
+  }, input => run(() => service.update(grant, owner, input)));
 }

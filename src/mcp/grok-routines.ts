@@ -100,6 +100,7 @@ export function grokRoutinesOptions(config: SelfhostConfig,
     ...(deps.now ? { now: deps.now } : {}),
     // SELFHOST_GROK_ROUTINES_CLOUD_COPY (docs/grok-bot.md); off unless set.
     cloudCopy: config.mcpOAuth?.grokCloudCopy === true,
+    museEnabled: config.mcpOAuth?.eventsEnabled === true,
     // SELFHOST_GROK_DYNAMIC_PROMPT (docs/agent-rules.md): the bundle's bootstrap version, read once here.
     ...(config.mcpOAuth?.grokDynamicPrompt ? { dynamicPrompt: { bootstrapVersion: loadAgentRules().bootstrapVersion } } : {}),
   };
@@ -107,6 +108,7 @@ export function grokRoutinesOptions(config: SelfhostConfig,
 
 export class GrokRoutines {
   constructor(readonly options: { database: Database; keyring: EncryptionKeyring; client: RelaycastClient;
+    museEnabled?: boolean;
     /** Gate-only installs: participants enrolled through relaygate (relaygate_agent_id set) are read through it. */
     gate?: RelaycastClient;
     /**
@@ -147,7 +149,7 @@ export class GrokRoutines {
         this.options.publicOrigin + "/cloud/api/v1/mcp/relay-events"],
       this.options.tenancyMode, this.now()])).rows[0];
     const kind = row ? admissionConnectorKind({ clientName: row.client_name, redirectUris: row.redirect_uris }, row.used ?? []) : "mcp";
-    if (!row || (!isGrokRoutineKind(kind) && kind !== "muse")) {
+    if (!row || (!isGrokRoutineKind(kind) && kind !== "muse") || (kind === "muse" && this.options.museEnabled === false)) {
       throw new GrokRoutineError("This Grok Bot connection is no longer available. Reconnect it in this workspace.");
     }
     return { ...row, kind: kind as RoutineKind };
@@ -395,8 +397,8 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
       `SELECT r.grant_id,g.user_id,g.organization_id,g.workspace_id FROM grok_bot_routines r
        JOIN mcp_oauth_grants g ON g.id=r.grant_id WHERE r.next_attempt_at<=$1
          AND ($2::boolean OR NOT r.cloud_copy OR EXISTS (SELECT 1 FROM muse_polling m WHERE m.grant_id=r.grant_id))
-         AND NOT EXISTS (SELECT 1 FROM muse_polling m WHERE m.grant_id=r.grant_id AND (NOT m.enabled OR m.delivery_paused))
-       ORDER BY r.next_attempt_at,r.grant_id LIMIT $3`, [this.now(), this.cloudCopy, GROK_ROUTINE_SCAN_LIMIT]);
+         AND NOT EXISTS (SELECT 1 FROM muse_polling m WHERE m.grant_id=r.grant_id AND (NOT m.enabled OR NOT $4::boolean))
+       ORDER BY r.next_attempt_at,r.grant_id LIMIT $3`, [this.now(), this.cloudCopy, GROK_ROUTINE_SCAN_LIMIT, this.options.museEnabled !== false]);
     const acknowledgements: Acknowledgement[] = [];
     await runGrokRoutineTasks(candidates.rows, GROK_ROUTINE_SCAN_CONCURRENCY, async candidate => {
       if (signal?.aborted) return;
@@ -411,7 +413,7 @@ form.addEventListener('submit',e=>{e.preventDefault();change('POST');});document
         }
         const routine = (await tx.query<Routine>(`SELECT * FROM grok_bot_routines WHERE grant_id=$1 AND next_attempt_at<=$2
           AND ($3::boolean OR NOT cloud_copy OR EXISTS (SELECT 1 FROM muse_polling m WHERE m.grant_id=grok_bot_routines.grant_id))
-          AND NOT EXISTS (SELECT 1 FROM muse_polling m WHERE m.grant_id=grok_bot_routines.grant_id AND (NOT m.enabled OR m.delivery_paused)) FOR UPDATE`, [grant.id, this.now(), this.cloudCopy])).rows[0];
+          AND NOT EXISTS (SELECT 1 FROM muse_polling m WHERE m.grant_id=grok_bot_routines.grant_id AND NOT m.enabled) FOR UPDATE`, [grant.id, this.now(), this.cloudCopy])).rows[0];
         if (!routine) return null;
         // A live binding and the setup-time snapshot are independent of a participant that can be rebound in place.
         const connection = (await tx.query<{ realm: string | null; wake_after: Date | string | null }>("SELECT nullif(btrim(relaycast_workspace_id), '') AS realm, mcp_relay_wake_after AS wake_after FROM workspaces WHERE id=$1", [owner.workspaceId])).rows[0];

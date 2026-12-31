@@ -1,4 +1,4 @@
-import { admissionConnectorKind } from "./connector-kind.js";
+import { admissionConnectorKind, usedRedirectUrisSql } from "./connector-kind.js";
 import { revokeMcpOAuthGrantRows, revokeOrganizationMcpOAuthGrants } from "./revocations.js";
 /**
  * Cloud 1776499a mcp-oauth-store.ts: SQL/tenant-lock/token-class adaptation.
@@ -266,6 +266,11 @@ export class McpOAuthStore {
       if(!row.grant_id && continuation && matches.length) return invalidGrant("An existing connection appeared. Repeat consent and select it to retain its wake subscriptions and settings.");
       if(row.scopes.includes("openid") && !this.options.issueIdToken) throw new Error("MCP OIDC signing is not configured");
       const previous=row.grant_id?await this.grant(tx,row.grant_id):null;
+      if (previous) {
+        const used=(await tx.query<{ used: string[] }>(`SELECT ${usedRedirectUrisSql("$1::uuid", "$2::text")} AS used`, [previous.id,row.client_id])).rows[0]?.used ?? [];
+        const before=admissionConnectorKind(client,used), after=admissionConnectorKind(client,[row.redirect_uri]);
+        if ((before === "muse" || after === "muse") && before !== after) return invalidGrant("The continuation must use the original connector's callback.");
+      }
       const chatgptEvents=resourcePath==="/api/v1/mcp/relay-events"
         && admissionConnectorKind(client,[row.redirect_uri])==="chatgpt";
       if (previous && previous.chatgpt_events !== chatgptEvents) {

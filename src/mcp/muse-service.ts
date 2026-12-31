@@ -105,6 +105,7 @@ export class MusePolling {
     });
   }
   async readHint(feed: string): Promise<number | null> {
+    if (this.routines.options.museEnabled === false) return null;
     const row = (await this.routines.options.database.query<{ sequence: number | string }>(`SELECT m.sequence FROM muse_polling m
       JOIN grok_bot_routines r ON r.grant_id=m.grant_id AND r.delivery_mode='polling'
       JOIN mcp_oauth_grants g ON g.id=m.grant_id AND g.revoked_at IS NULL
