@@ -2,7 +2,7 @@ import { InboxError } from "../human-inbox/engine.js";
 import * as humanInbox from "../human-inbox/questions.js";
 import { resolveInputSchema, resolveOwnerRequest, taskLineageSchema, withTaskView, type EscalationInput, type TaskLineage } from "../human-inbox/task-ledger.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
-import { MAX_CHAT_NAMES, pruneChatSessions, setChatIdentityDefault } from "./chatgpt-events/identities.js";
+import { logChatDefaultChange, MAX_CHAT_NAMES, pruneChatSessions, setChatIdentityDefault } from "./chatgpt-events/identities.js";
 import { claudeChatIdentityBudget } from "./claude-chat-policy.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
 import { resolveSpawnedDesktopActor, verifySpawnedDesktopActorInTransaction, type SpawnedActorProof } from "../messaging/spawned-desktop-actors.js";
@@ -307,10 +307,11 @@ async function insertParticipant(executor: SqlExecutor, row: Omit<ParticipantRow
 async function updateParticipant(executor: SqlExecutor, id: string,
   fields: { sessionHash?: string; agentName?: string; tokenCiphertext?: string; relaygateAgentId?: string; admittedClients?: string[] }) {
   if (fields.agentName !== undefined) {
-    await executor.query(`UPDATE mcp_oauth_grants g SET chat_identity_default = NULL
+    const cleared = await executor.query<{ id: string }>(`UPDATE mcp_oauth_grants g SET chat_identity_default = NULL
       FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id
       WHERE p.id = $1 AND p.agent_name <> $2 AND g.id = i.grant_id
-        AND g.chat_identity_default->>'identityId' = i.id::text`, [id, fields.agentName]);
+        AND g.chat_identity_default->>'identityId' = i.id::text RETURNING g.id`, [id, fields.agentName]);
+    for (const grant of cleared.rows) logChatDefaultChange(grant.id, "renamed");
   }
   await executor.query(
     `UPDATE hosted_relay_participants

@@ -703,6 +703,34 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
 });
 
+test("logs default selection release rename and stale clears using only a grant fingerprint", async t => {
+  const f = await fixture(t);
+  const events: Array<{ step: string; grant: string; reason: string }> = [];
+  const log = t.mock.method(console, "info", (...args: unknown[]) => {
+    if (args[0] === "[relay-events]" && typeof args[1] === "string") events.push(JSON.parse(args[1]));
+  });
+  try {
+    await f.name("private-session", "private-actor", true);
+    await f.name("private-session", "private-actor", true);
+    await f.database.query("UPDATE mcp_oauth_grants SET chat_identity_default=jsonb_set(chat_identity_default,'{keyHash}','\"stale\"') WHERE id=$1", [f.owner.grantId]);
+    await f.tool("list_relay_channels", {}, "fresh");
+    await f.name("private-session", "private-actor", true);
+    await f.tool("release_relay_identity", { name: "private-actor" });
+    await f.name("rename-session", "before-rename", true);
+    const remote = f.world.agents.get("before-rename")!;
+    f.world.agents.delete("before-rename");
+    remote.name = "after-rename";
+    f.world.agents.set(remote.name, remote);
+    await f.tool("list_relay_channels", {}, "rename-session");
+    await f.name("rename-session", "after-rename", true);
+    await f.name("rename-session", DEFAULT_AGENT, true);
+    const changes = events.filter(event => event.step === "grant_default_changed");
+    assert.deepEqual(changes.map(event => event.reason), ["selected", "key_rotated", "selected", "released", "selected", "renamed", "selected", "original_selected"]);
+    assert.ok(changes.every(event => /^[a-f0-9]{16}$/.test(event.grant) && event.grant !== f.owner.grantId));
+    assert.doesNotMatch(JSON.stringify(changes), /private-actor|private-session|before-rename|after-rename|stale/);
+  } finally { log.mock.restore(); }
+});
+
 test("retains a selected shared-name default through age and idle-count pruning", async t => {
   const f = await fixture(t);
   await f.name("creator", "shared-default");

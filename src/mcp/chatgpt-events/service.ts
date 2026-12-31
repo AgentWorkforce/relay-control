@@ -19,6 +19,7 @@ import { catalogEvent, matchesEvent } from "./event-catalog.js";
 import { withinChannelLimit } from "./channel-policy.js";
 import { providerEventDeliveredToGrant } from "./provider-read.js";
 import { retireChatCallbacks } from "./retire.js";
+import { logChatDefaultChange } from "./identities.js";
 
 import { rotateDestination, unchangedDestination, type CallbackDestination } from "./destination.js";
 
@@ -193,9 +194,10 @@ export class ChatEvents {
         AND state NOT IN ('failed','released') LIMIT 1`, [oauth.access.principal.workspaceId, participant.agent_remote_id])).rows.length) {
         throw new ChatEventsError(`Relay identity ${JSON.stringify(name)} still owns active launches. Select it with use_relay_identity and use get_relay_spawn_status and release_relay_agent before removing it.`, -32003);
       }
-      await tx.query(`UPDATE mcp_oauth_grants SET chat_identity_default = NULL WHERE id = $1
-        AND chat_identity_default->>'identityId' IN (SELECT id::text FROM mcp_chat_identities WHERE grant_id = $1 AND participant_id = $2)`,
+      const cleared = await tx.query(`UPDATE mcp_oauth_grants SET chat_identity_default = NULL WHERE id = $1
+        AND chat_identity_default->>'identityId' IN (SELECT id::text FROM mcp_chat_identities WHERE grant_id = $1 AND participant_id = $2) RETURNING id`,
       [grant, participant.id]);
+      if (cleared.rows.length) logChatDefaultChange(grant, "released");
       await retireChatCallbacks(tx, grant, participant.id);
       if (original) {
         const own = await tx.query(`SELECT 1 FROM hosted_relay_participants WHERE id=$1 AND chat_grant_id IS NULL

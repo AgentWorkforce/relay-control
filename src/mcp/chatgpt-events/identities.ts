@@ -1,4 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { SqlExecutor } from "../../database.js";
 import { ChatEventsError, DAY_MS } from "./protocol.js";
@@ -6,6 +7,11 @@ import { ChatEventsError, DAY_MS } from "./protocol.js";
 export const MAX_CHAT_NAMES = 100;
 const MAX_IDLE_SESSIONS_PER_NAME = 20;
 export const MAX_CHAT_SESSION_TOMBSTONES = 256;
+
+export function logChatDefaultChange(grant: string, reason: string) {
+  console.info("[relay-events]", JSON.stringify({ step: "grant_default_changed",
+    grant: createHash("sha256").update(`grant:${grant}`).digest("hex").slice(0, 16), reason }));
+}
 
 export async function assertChatSessionNotPruned(tx: SqlExecutor, grant: string, session: string) {
   const pruned = await tx.query(`SELECT 1 FROM mcp_oauth_grants g WHERE g.id=$1
@@ -49,9 +55,12 @@ export async function setChatIdentityDefault(tx: SqlExecutor, grant: string, ses
   const identity = makeDefault ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
   const value: GrantDefault | null = identity ? { identityId: identity.id, agentName: identity.agent_name,
     keyHash: defaultKeyHash(keyring, grant, identity) } : null;
-  await tx.query(`UPDATE mcp_oauth_grants SET chat_identity_default = CASE WHEN $4 THEN $2::jsonb ELSE chat_identity_default END,
+  const before = makeDefault ? (await tx.query<{ value: GrantDefault | null }>(
+    "SELECT chat_identity_default AS value FROM mcp_oauth_grants WHERE id=$1", [grant])).rows[0]?.value : undefined;
+  const changed = await tx.query(`UPDATE mcp_oauth_grants SET chat_identity_default = CASE WHEN $4 THEN $2::jsonb ELSE chat_identity_default END,
     chat_identity_tombstones = coalesce(chat_identity_tombstones, '{}'::jsonb) - $3::text WHERE id = $1
-      AND (($4 AND chat_identity_default IS DISTINCT FROM $2::jsonb) OR chat_identity_tombstones ? $3::text)`, [grant, value, session, makeDefault]);
+      AND (($4 AND chat_identity_default IS DISTINCT FROM $2::jsonb) OR chat_identity_tombstones ? $3::text) RETURNING id`, [grant, value, session, makeDefault]);
+  if (makeDefault && changed.rows.length && !isDeepStrictEqual(before, value)) logChatDefaultChange(grant, value ? "selected" : "original_selected");
 }
 
 /** Only messaging inherits the default. Event subscriptions keep their explicit bindings. */
@@ -72,7 +81,8 @@ export async function chatIdentityForMessaging(tx: SqlExecutor, grant: string, s
     return identity;
   }
   // Compare the snapshot so a concurrent successful naming cannot be cleared.
-  await tx.query("UPDATE mcp_oauth_grants SET chat_identity_default = NULL WHERE id = $1 AND chat_identity_default = $2::jsonb", [grant, value]);
+  const cleared = await tx.query("UPDATE mcp_oauth_grants SET chat_identity_default = NULL WHERE id = $1 AND chat_identity_default = $2::jsonb RETURNING id", [grant, value]);
+  if (cleared.rows.length) logChatDefaultChange(grant, !identity ? "missing_identity" : identity.agent_name !== value.agentName ? "name_changed" : "key_rotated");
   return null;
 }
 
