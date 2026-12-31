@@ -11,7 +11,8 @@
     "agent-relay-analytics-collector": "./dist/collector-cli.js",
     "agent-relay-selfhost-relaycast-rekey": "./dist/relaycast-rekey-cli.js",
     "agent-relay-selfhost-worker-enrollment": "./dist/worker-enrollment-cli.js",
-    "agent-relay-selfhost-flows": "./dist/flows-operator-cli.js"
+    "agent-relay-selfhost-flows": "./dist/flows-operator-cli.js",
+    "agent-relay-selfhost-hosted-restore": "./dist/hosted-identity-restore-cli.js"
   },
   "files": [
     "dist",

@@ -2384,6 +2384,38 @@ function createRelayService(context: McpContext) {
           `SELECT id, agent_name, agent_remote_id, token_ciphertext, chat_ensured_at FROM hosted_relay_participants
           WHERE chat_grant_id = $1 AND relaycast_workspace_id = $2`, [grant, relayWorkspaceId])).rows;
         const holder = rows.find(row => row.agent_name === name);
+        // A restore reservation is not a historical ChatGPT session. Claim
+        // only the exact active journal and live actor, without recovery or registration.
+        const reserved = holder ? (await tx.query<{ id: string; session_hash: string }>(`SELECT id,session_hash FROM mcp_chat_identities
+          WHERE grant_id=$1 AND participant_id=$2 AND session_hash LIKE 'restore:%' FOR UPDATE`, [grant, holder.id])).rows[0] : undefined;
+        if (reserved && holder) {
+          const operationId = reserved.session_hash.split(":")[1];
+          const operation = (await tx.query(`SELECT id FROM hosted_identity_restore_operations
+            WHERE id::text=$1 AND grant_id=$2 AND workspace_id=$3 AND user_id=$4 AND relaycast_workspace_id=$5
+              AND $6::uuid=ANY(chat_identity_ids) AND $7::uuid=ANY(participant_ids) AND phase='active'`,
+          [operationId, grant, workspaceId, userId, relayWorkspaceId, reserved.id, holder.id])).rows[0];
+          if (!operation || context.claudeChat || await hostedClient(tx) !== "chatgpt") {
+            throw new RelayToolError("This identity is awaiting restore completion. Retry after support confirms it is ready.");
+          }
+          if (previous && (previous.agent_name !== name || previous.agent_remote_id !== holder.agent_remote_id)) {
+            throw new RelayToolError("This conversation already has another identity. Reconnect from a conversation without an existing identity.");
+          }
+          const remote = await client.getRosterAgent(key, name);
+          if (!remote || remote.id !== holder.agent_remote_id || remote.name !== name || remote.status === "released"
+            || !ownsRemote(remote) || remote.metadata.chat_grant_id !== grant) {
+            throw new RelayToolError("The restored identity changed. Contact support before reconnecting it.");
+          }
+          const proof = await client.authenticatedAgent(decryptSecret(holder.token_ciphertext, keyring));
+          if (proof.id !== remote.id || proof.name !== name || proof.status === "released" || !ownsRemote(proof)
+            || proof.metadata.chat_grant_id !== grant) throw new RelayToolError("The restored credential changed. Contact support.");
+          await tx.query(`INSERT INTO mcp_chat_identities (id,grant_id,session_hash,participant_id,created_at,last_seen_at)
+            VALUES ($1,$2,$3,$4,$5,$5) ON CONFLICT (grant_id,session_hash) DO UPDATE SET last_seen_at=EXCLUDED.last_seen_at`,
+          [randomUUID(), grant, sessionHash, holder.id, now]);
+          await tx.query("DELETE FROM mcp_chat_identities WHERE id=$1", [reserved.id]);
+          await tx.query("UPDATE hosted_relay_participants SET chat_ensured_at=$2 WHERE id=$1", [holder.id, now]);
+          return { name, previous: previous?.agent_name, own: true };
+        }
+
         const names = (await tx.query<{ agent_name: string }>(`SELECT DISTINCT p.agent_name
           FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id AND p.chat_grant_id = i.grant_id
           WHERE i.grant_id = $1 AND i.session_hash <> $2 AND p.relaycast_workspace_id = $3`,
