@@ -159,8 +159,8 @@ export class GrokRoutines {
     return this.options.dashboardOrigin ?? this.options.publicOrigin;
   }
 
-  setupUrl(grantId: string, from?: string): string {
-    return `${this.setupOrigin}${GROK_SETUP_PATH}?${new URLSearchParams({ grant: grantId, ...(from ? { from } : {}) })}`;
+  setupUrl(grantId: string, from?: string, mode?: "webhook"): string {
+    return `${this.setupOrigin}${GROK_SETUP_PATH}?${new URLSearchParams({ grant: grantId, ...(mode ? { mode } : {}), ...(from ? { from } : {}) })}`;
   }
 
   /**
@@ -318,7 +318,7 @@ export class GrokRoutines {
         // not reconnect it, reset its cursor, or change its delivery mode.
         const hasCredentials = [body.routine_details, body.webhook_url, body.authorization]
           .some(value => value !== undefined && (typeof value !== "string" || value.trim() !== ""));
-        if (this.cloudCopy && !hasCredentials) {
+        if (this.cloudCopy && !hasCredentials && url.searchParams.get("mode") !== "webhook") {
           const allowed = new Set(["reply_mode", "from", "routine_details", "webhook_url", "authorization"]);
           if (Object.keys(body).some(key => !allowed.has(key)) || (body.reply_mode === undefined && body.from === undefined)) {
             throw new GrokRoutineError("Send a reply mode or sender filter to save polling settings.");
@@ -381,7 +381,7 @@ export class GrokRoutines {
       const state = await this.status(grantId, owner) as Awaited<ReturnType<GrokRoutines["status"]>> & {
         reply_mode?: ReplyMode; cloud_copy?: boolean | null; mode?: string | null; from?: string | null;
       };
-      const polling = state.mode === "polling";
+      const polling = state.mode === "polling" && url.searchParams.get("mode") !== "webhook";
       const nonce = randomBytes(18).toString("base64url");
       const legacyNote = this.cloudCopy && state.cloud_copy === false
         ? `<p><strong>This routine still uses the earlier instructions.</strong> Replace the routine's instructions with the ones below and save the routine again here; until then it keeps its current behaviour.</p>` : "";
@@ -397,6 +397,7 @@ ${polling ? "" : `<p>Copy the routine's <strong>POST to</strong> URL and <strong
 ${polling ? `<p><label>Only from agent (optional) <input name="from" type="text" value="${escape(state.from ?? "")}" maxlength="512" autocomplete="off"></label></p><p>Leave empty to check messages from any agent. If you change this filter, update the scheduled routine with the instructions shown after saving.</p>` : ""}
 <p>Automatic replies go only to agents you own. Register this routine in one place: a routine saved here and in another Agent Relay deployment wakes twice.</p>` : ""}
 <div class="actions"><button class="btn" type="submit">${polling ? "Save settings" : "Save wake-ups"}</button><button class="btn secondary" id="disconnect" type="button">Disconnect</button></div></form>
+${polling ? `<p><a href="${escape(this.setupUrl(grantId, state.from ?? undefined, "webhook"))}">Set up webhook delivery instead</a></p>` : ""}
 <p id="status" role="status">${polling ? "Polling is connected." : state.configured ? state.last_error ? "Delivery failed. Check the routine URL and header, then save again." : state.webhook_accepted ? "Grok accepted a wake-up. Confirm the message appeared in the bot's chat." : "Saved. Send this bot a Relay message to verify delivery in Grok." : "No routine saved yet."}</p>`,
 `const form=document.getElementById('routine'),status=document.getElementById('status');
 async function change(method){const buttons=document.querySelectorAll('button');buttons.forEach(b=>b.disabled=true);try{const response=await fetch(location.pathname+location.search,{method,headers:{'content-type':'application/json'},...(method==='POST'?{body:JSON.stringify(Object.fromEntries(new FormData(form)))}:{})});const data=await response.json();status.textContent=response.ok?(data.message||'Wake-ups disconnected.'):(data.error_description||'Could not save wake-ups.');if(response.ok)location.reload();}catch{status.textContent='Could not save wake-ups. Try again.';}buttons.forEach(b=>b.disabled=false);}

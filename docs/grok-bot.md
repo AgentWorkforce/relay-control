@@ -166,7 +166,9 @@ migrations `0093_grok_routines_cloud_copy.sql` and
   cursor, queued events, cloud-copy state and delivery history. If you change
   the sender filter, copy the updated instructions into the scheduled routine.
   Supplying webhook credentials still explicitly replaces polling with webhook
-  delivery through the existing credential setup path.
+  delivery through the existing credential setup path. The webhook tool's link
+  includes `mode=webhook`; the polling settings page also links to that form.
+  Opening it does not disconnect polling or discard queued events.
 - Each ingested event stores its Relay message ID. A reply sent through this
   connection records `alreadyAnswered: true` on `get_event`; the webhook prompt
   also skips event IDs and message IDs already handled in its routine chat. A

@@ -109,3 +109,26 @@ test("polling policy saves retain origin, owner, active-grant and feature checks
   assert.equal((await legacy.setup("POST", { reply_mode: "answer" })).status, 400);
   assert.equal((await legacy.database.query("SELECT * FROM grok_bot_routines")).rows.length, 0);
 });
+
+test("explicit webhook setup from a polling bot exposes credentials without disconnecting or discarding events", async t => {
+  const f = await grokFixture(t);
+  await f.tool("connect_grok_bot_routine", { mode: "polling" });
+  await f.message();
+  await f.routines.tick();
+  const before = (await f.database.query("SELECT * FROM grok_bot_routines")).rows;
+  const events = (await f.database.query("SELECT * FROM grok_bot_events ORDER BY event_id")).rows;
+  const webhook = (await f.tool("connect_grok_bot_routine", { mode: "webhook", from: "sender" })).structuredContent as any;
+  assert.equal(new globalThis.URL(webhook.setup_url).searchParams.get("mode"), "webhook");
+  const page = await (await f.routines.handle(new Request(webhook.setup_url), f.owner)).text();
+  assert.match(page, /name="webhook_url"/);
+  assert.match(page, /name="authorization"/);
+  assert.match(page, />Save wake-ups<\/button>/);
+  const post = (body: unknown) => f.routines.handle(new Request(webhook.setup_url, {
+    method: "POST", headers: { origin: "https://relay.example.test", "content-type": "application/json" }, body: JSON.stringify(body),
+  }), f.owner);
+  assert.equal((await post({ reply_mode: "answer" })).status, 400, "webhook intent still requires credentials");
+  assert.deepEqual((await f.database.query("SELECT * FROM grok_bot_routines")).rows, before);
+  assert.equal((await post({ webhook_url: URL, authorization: KEY, reply_mode: "answer" })).status, 200);
+  assert.equal((await f.database.query("SELECT delivery_mode FROM grok_bot_routines")).rows[0]!.delivery_mode, "webhook");
+  assert.deepEqual((await f.database.query("SELECT * FROM grok_bot_events ORDER BY event_id")).rows, events);
+});
