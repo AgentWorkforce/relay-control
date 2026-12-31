@@ -32,12 +32,18 @@ approvals and follow-ups on that request return `not_found`, even if cleanup is
 temporarily behind. Idempotency records share this window; save the original
 deadline when retrying. An expired original request cannot become a new send.
 
-Control automatically deletes old request rows (including question and approved
-answer text) and their request webhook records at startup and every minute, in
+Control automatically purges old question and approved answer text and their
+request webhook records at startup and every minute, in
 batches of up to 500. Cleanup continues when `assistants` is switched off. Monitor
 `[assistants] retention sweep failed` and backlog; an outage delays physical
 deletion, but does not reopen expired API access. Connections and application
 configuration remain until separately revoked or disabled.
+
+Legacy requests could have deadlines longer than 30 days. For those only, cleanup
+keeps an opaque idempotency rejection marker until the original deadline, with
+question, answer, fingerprint and transport identifiers cleared. It prevents an
+identical retry from sending again. The marker is deleted after that deadline.
+Request keys must be opaque identifiers, never question or response text.
 
 Before real data is allowed, the operator must also verify a maximum 30-day
 message TTL and working pruning on the Relaycast workspaces carrying the private

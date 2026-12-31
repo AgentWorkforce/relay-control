@@ -128,6 +128,7 @@ export class HostedAssistants {
 
   /** What this application can already read with its key, plus webhook delivery. Never a draft or a private decision. */
   async activity(actor: Owner, id: string) {
+    if (!this.invited(actor.workspaceId)) throw new AssistantHostError(403, "partner_invitation_required");
     return this.deps.database.transaction(async tx => {
       await this.admin(tx, actor);
       const app = (await tx.query<App>("SELECT * FROM assistant_apps WHERE id=$1 AND workspace_id=$2", [id, actor.workspaceId])).rows[0];
