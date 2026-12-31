@@ -39,6 +39,27 @@ export function chatListenKey(keyring: EncryptionKeyring, sessionHash: string): 
   return `rck1_${createHmac("sha256", key).update(sessionHash).digest("hex").slice(0, 32)}`;
 }
 
+export const CHAT_CHANNEL_KEY_PATTERN = /^rcc1_[0-9a-f]{32}$/;
+
+/** A separate proof for channel tools when the host omits its chat session. */
+export function chatChannelKey(keyring: EncryptionKeyring, grant: string, sessionHash: string, agentName: string): string {
+  const key = createHmac("sha256", keyring.active.key).update("mcp-chat-channel-key:v1").digest();
+  return `rcc1_${createHmac("sha256", key).update(JSON.stringify([grant, sessionHash, agentName])).digest("hex").slice(0, 32)}`;
+}
+
+export async function chatIdentityForChannelKey(tx: SqlExecutor, grant: string, relay: string,
+  session: string | null, key: string, keyring: EncryptionKeyring, now: Date) {
+  if (session) {
+    const live = await chatIdentityForSession(tx, grant, session, relay, now);
+    return live && secureEqual(key, chatChannelKey(keyring, grant, session, live.agent_name)) ? live : null;
+  }
+  const rows = (await tx.query<ChatIdentity>(`${IDENTITY_SELECT} AND p.relaycast_workspace_id = $2`, [grant, relay])).rows;
+  const identity = rows.find(row => secureEqual(key, chatChannelKey(keyring, grant, row.session_hash, row.agent_name)));
+  if (!identity) return null;
+  await tx.query("UPDATE mcp_chat_identities SET last_seen_at = GREATEST(last_seen_at, $2) WHERE id = $1", [identity.id, now]);
+  return identity;
+}
+
 export async function resolveStickyChatIdentity(tx: SqlExecutor, grant: string, relay: string,
   binding: { chat_identity_id: string | null; agent_name: string } | undefined,
   session: ChatIdentity | null, sessionHash: string | null, key: string | undefined, keyring: EncryptionKeyring) {

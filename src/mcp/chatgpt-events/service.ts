@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { ciphertextKeyReference, decryptSecret, encryptSecret, EncryptedSecretError, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
-import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, providerChatIdentity, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
+import { chatIdentityForChannelKey, chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, providerChatIdentity, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
 import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, deliveryAttemptLimit, isShepherdWake, RELAY_CHANNEL_MESSAGE_EVENT, RELAY_MESSAGE_EVENT, parseSubscription, hasOtherSenderFilter, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
 import { additionalGitHubEvent } from "./github-events.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
@@ -144,6 +144,10 @@ export class ChatEvents {
 
   async resolveSession(oauth: McpOAuthConnection, session: string, relay: string) {
     return this.withGrant(oauth, (tx, grant, now) => chatIdentityForSession(tx, grant, session, relay, now));
+  }
+
+  async resolveChannelIdentity(oauth: McpOAuthConnection, relay: string, session: string | null, key: string) {
+    return this.withGrant(oauth, (tx, grant, now) => chatIdentityForChannelKey(tx, grant, relay, session, key, this.keyring, now));
   }
 
   /** A Claude chat's explicit return to the grant actor is not a named identity. */
