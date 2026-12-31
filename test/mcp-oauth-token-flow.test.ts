@@ -210,6 +210,35 @@ test("refresh client/resource bindings precede rotation; old-token grace refuses
   assert.deepEqual(f.refreshLogs.at(-1),{ outcome:"revoked",grantId:await f.grantId(code),reason:"refresh_token_reused",retiredForSeconds:31 });
 });
 
+for (const phase of ["rotation", "reissue"]) for (const arrivalAge of [29_999, 30_000]) test(`${phase} grace is classified at refresh-store entry (${arrivalAge} ms), before database waits`, async t => {
+  const f = await fixture(t);
+  const first = issued(await f.exchange(await f.create()));
+  let next = issued(await f.store.refreshMcpOAuthToken({ refreshToken: first.refresh_token, clientId: f.client.clientId, resource: undefined }));
+  if (phase === "reissue") {
+    f.advance(60_000);
+    next = issued(await f.store.refreshMcpOAuthToken({ refreshToken: first.refresh_token, clientId: f.client.clientId, resource: undefined }));
+  }
+  assert.ok(await f.store.sessions.resolveAccessToken(next.access_token, `${ORIGIN}/cloud${SHARED}`));
+  f.advance(arrivalAge);
+  let delayed = false;
+  const database: Database = Object.create(f.database);
+  database.transaction = async run => {
+    if (!delayed) { delayed = true; f.advance(2_000); }
+    return f.database.transaction(run);
+  };
+  const store = new McpOAuthStore(database, f.store.options);
+  assert.equal((await store.refreshMcpOAuthToken({ refreshToken: first.refresh_token, clientId: f.client.clientId, resource: undefined })).ok, false);
+  assert.equal(delayed, true);
+  const auth = await f.store.sessions.resolveAccessToken(next.access_token, `${ORIGIN}/cloud${SHARED}`);
+  if (arrivalAge < 30_000) {
+    assert.ok(auth);
+    assert.equal(await f.count("revocations"), 0);
+  } else {
+    assert.equal(auth, null);
+    assert.equal(await f.count("revocations"), 1);
+  }
+});
+
 /** One delivered pair, then a rotation whose response the client never received. */
 async function lostRefresh(t:test.TestContext) {
   const f=await fixture(t),code=await f.create(),first=issued(await f.exchange(code)),id=await f.grantId(code);
@@ -396,10 +425,11 @@ test("of two concurrent recoveries of one token only the first wins, without rev
   assert.deepEqual(f.refreshLogs.at(-1),{ outcome:"refused",grantId:f.id,reason:"reissue_lost_race",retiredForSeconds:31 });
 });
 
-test("a re-issue recorded between the unlocked read and the lock is refused without revoking",async t=>{
+for (const waitMs of [0, 31_000]) test(`a re-issue recorded before the lock survives a ${waitMs}ms database wait`,async t=>{
   // Simulated: only reissued_at moves after the unlocked read. A real competing re-issue also moves the successor;
   // this pins the locked reissued_at check on its own.
   const f=await lostRefresh(t);
+  assert.ok(await f.resolve(f.lost.access_token));
   let first=true;
   const racing:Database={ query:<T extends Record<string,unknown>>(sql:string,params?:unknown[])=>f.database.query<T>(sql,params),
     exec:sql=>f.database.exec(sql),close:async()=>{},
@@ -407,6 +437,7 @@ test("a re-issue recorded between the unlocked read and the lock is refused with
       const result=await tx.query<T>(sql,params);
       if(first && sql.includes("FROM mcp_oauth_retired_refresh_tokens WHERE token_hash=$1") && !sql.includes("FOR UPDATE")) {
         first=false; await tx.query("UPDATE mcp_oauth_retired_refresh_tokens SET reissued_at=$1 WHERE token_hash=$2",[f.store.options.now!(),hashSecret(f.first.refresh_token)]);
+        f.advance(waitMs);
       }
       return result;
     } })) };
@@ -416,7 +447,7 @@ test("a re-issue recorded between the unlocked read and the lock is refused with
   assert.ok(!lostRace.ok); assert.equal(lostRace.error.error,"invalid_grant");
   assert.deepEqual(await f.reused(),[]);
   assert.equal((await f.stored()).refresh_token_hash,hashSecret(f.lost.refresh_token));
-  assert.deepEqual(f.refreshLogs.at(-1),{ outcome:"refused",grantId:f.id,reason:"reissue_lost_race",retiredForSeconds:31 });
+  assert.deepEqual(f.refreshLogs.at(-1),{ outcome:"refused",grantId:f.id,reason:"reissue_lost_race",retiredForSeconds:31+waitMs/1000 });
 });
 
 test("on a grant with more than one session only the exact successor session is re-issued",async t=>{
