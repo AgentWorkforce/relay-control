@@ -685,6 +685,11 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   assert.equal((await keyedRead(replyEvent.eventId)).isError, true);
   const otherChannelEvent = channelEvents.find(row => row.eventId !== replyEvent.eventId)!;
   assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, undefined);
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET status = 'pending', attempts = 0 WHERE event_id = $1 AND subscription_id = $2",
+    [otherChannelEvent.eventId, subscription.id]);
+  assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET status = 'delivered' WHERE event_id = $1 AND subscription_id = $2",
+    [otherChannelEvent.eventId, subscription.id]);
   await f.tool("release_relay_identity", { name: NAMED });
   assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
 });
