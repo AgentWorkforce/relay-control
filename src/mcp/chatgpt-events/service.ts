@@ -804,7 +804,7 @@ export class ChatEvents {
           WHERE d.event_id = $1 AND s.grant_id = $2 AND s.chat_identity_id = $3 AND s.participant_id = $4
             AND s.relay_workspace_id = $5 AND s.relay_left_at IS NULL AND s.status = 'active' AND NOT s.retired
             AND s.event_name = $6 AND s.refresh_before > $7
-            AND (d.status = 'delivered' OR (d.status = 'sending' AND d.attempts = 1 AND d.next_attempt_at > $7))
+            AND (d.status = 'delivered' OR (d.status = 'sending' AND d.send_started_at IS NOT NULL AND d.attempts = 1 AND d.next_attempt_at > $7))
           LIMIT 1`, [eventId, grant, identity.id, identity.participant_id, relay, RELAY_MESSAGE_EVENT, now])).rows.length > 0;
         if (!delivered) return null;
       }
