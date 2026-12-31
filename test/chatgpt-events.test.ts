@@ -343,7 +343,6 @@ test("the ChatGPT Events group works with Events consent while messaging still r
 
 test("reply consent stays with the inbox and enforces the selected verified audience", async t => {
   const f = await fixture(t);
-  await f.name("work", DEFAULT_AGENT); // Keep this event inbox explicit when another chat sets the messaging default.
   const status = (session: string) => f.tool("relay_events_status", {}, session);
   const { inboxId } = await status("work");
   const save = (reply: boolean) => f.tool("answer_reply_question", { inboxId, reply, delivery: "events" }, "work");
@@ -718,6 +717,17 @@ test("grant default routes fresh chats without a key and clears on rename, relea
   const read = await f.tool("read_relay_channel", { channel: "shared" }, "chat-b");
   assert.equal(read.you, "default-a");
   assert.deepEqual(read.messages.map((row: { sender: string; mine: boolean }) => [row.sender, row.mine]), [["default-a", true]]);
+  await f.subscribe("consent-channel");
+  await f.tool("subscribe_relay_channel", { channel: "shared" }, "explicit-original");
+  const mention = await f.tool("post_relay_channel", { channel: "shared", text: "consent inbox mention" }, "chat-b");
+  f.world.deliveries.at(-1)!.reason = "mention";
+  await f.worker.runOnce();
+  const callback = f.callbacks.find(row => row.name === "relay.channel_message" && row.data.messageId === mention.message_id)!;
+  assert.ok(callback);
+  const wake = await f.get(callback.eventId, "consent-fresh-wake");
+  assert.equal(wake.reply.arguments.as, DEFAULT_AGENT);
+  const channelReply = await f.tool(wake.reply.tool, { ...wake.reply.arguments, text: "consent actor reply" }, "consent-fresh-wake");
+  assert.equal(channelReply.from, DEFAULT_AGENT);
   const dm = await f.tool("send_relay_message", { to: DEFAULT_AGENT, text: "fresh chat DM" }, "chat-b");
   assert.equal(f.world.messages.get(dm.message_id)?.agent_name, "default-a");
   const conversation = await f.tool("read_relay_conversation", { agent: DEFAULT_AGENT }, "chat-b");
@@ -725,6 +735,9 @@ test("grant default routes fresh chats without a key and clears on rename, relea
   assert.equal((await refused("send_relay_message", { to: DEFAULT_AGENT, text: "wrong actor", as: "default-a" }, "chat-c")).result.isError, true);
   const explicit = await f.tool("send_relay_message", { to: DEFAULT_AGENT, text: "explicit DM" }, "chat-c");
   assert.equal(f.world.messages.get(explicit.message_id)?.agent_name, "explicit-c");
+  await f.tool("release_relay_identity", { name: "explicit-c" });
+  assert.equal(await list("chat-c"), DEFAULT_AGENT);
+  assert.equal(await list(), "default-a");
   const other = await f.anotherConnection();
   const response = await fetch(f.base + "/cloud" + PATH, {
     method: "POST", headers: { authorization: `Bearer ${other.token}`, "content-type": "application/json" },

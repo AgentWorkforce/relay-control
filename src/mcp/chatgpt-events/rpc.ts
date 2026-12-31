@@ -341,7 +341,11 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       const messaging = method === "tools/call" && !["use_relay_identity", "list_relay_identities", "release_relay_identity", "get_event", "get_recent_events", "relay_events_status", "answer_reply_question", "open_artifact"].includes(tool);
       if (messaging) oauth.requireRelayScope = true;
       if (messaging && (session || channelKey !== undefined)) {
-        const inheritDefault = channelCall || ["send_relay_message", "read_relay_conversation", "check_relay_inbox", "get_relay_message_status"].includes(tool);
+        const replyActor = tool === "send_relay_message" && (typeof args.automatic_event_id === "string"
+          || (args.as === oauth.access.agentName && typeof (args.reply_to ?? args.thread_id) === "string"));
+        const consentChannelActor = channelCall && args.as === oauth.access.agentName;
+        const inheritDefault = (channelCall && !consentChannelActor) || (!replyActor
+          && ["send_relay_message", "read_relay_conversation", "check_relay_inbox", "get_relay_message_status"].includes(tool));
         const identity = channelKey === undefined ? await (inheritDefault ? service.resolveMessagingSession(oauth, session!, relay) : service.resolveSession(oauth, session!, relay))
           : typeof channelKey === "string" && CHAT_CHANNEL_KEY_PATTERN.test(channelKey)
             ? await service.resolveChannelIdentity(oauth, relay, session, channelKey) : null;
@@ -467,7 +471,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       try {
         return toolResult(await service.releaseIdentity(oauth, relay, name, participantId => worker.releaseUnused({
           grantId: oauth.access.grantId, participantId,
-        })));
+        }), await openDefault(), true));
       } catch (error) {
         return identityError(error instanceof ChatEventsError ? error.message : "Couldn't remove the Relay chat identity. Try again.");
       }
@@ -559,7 +563,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       if (!event) return { isError: true, ...toolResult({ message: "This event is unavailable." }) };
       if (!("data" in event)) return toolResult(event);
       const reply = "reply" in event && event.reply?.tool === "post_relay_channel" ? event.reply : undefined;
-      const call = reply ? ` If authorized to reply, call post_relay_channel with channel = data.channel, thread_id = data.replyThreadId, as = ${JSON.stringify(reply.arguments.as)} and channel_key = ${JSON.stringify(reply.arguments.channel_key)}. Keep the key private and out of the reply text.` : "";
+      const call = reply ? ` If authorized to reply, call post_relay_channel with channel = data.channel, thread_id = data.replyThreadId, as = ${JSON.stringify(reply.arguments.as)}${reply.arguments.channel_key ? ` and channel_key = ${JSON.stringify(reply.arguments.channel_key)}. Keep the key private and out of the reply text.` : "."}` : "";
       return { structuredContent: event, content: [
         { type: "text" as const, text: event.nextSteps + call },
         ...("timing" in event ? [{ type: "text" as const, text: JSON.stringify({ timing: event.timing }) }] : []),
