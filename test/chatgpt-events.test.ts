@@ -657,6 +657,56 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   assert.deepEqual(summaries.map(result => result.data.addressed).sort(), ["bot-thread", "mention"]);
 });
 
+test("channel tools keep separate named ChatGPT actors when the host omits its session", async t => {
+  const f = await fixture(t);
+  const alpha = await f.name("alpha", "named-alpha");
+  const beta = await f.name("beta", "named-beta");
+  assert.match(alpha.channel_key, /^rcc1_/);
+  assert.match(beta.channel_key, /^rcc1_/);
+  assert.equal((await f.tool("relay_events_status", {}, "alpha")).channel_key, alpha.channel_key);
+  const channel = "shared";
+  const owner = f.world.addAgent("channel-owner");
+  await f.cast.createChannel(owner.token, channel);
+
+  const selection = { channel, as: "named-alpha", channel_key: alpha.channel_key };
+  const other = { channel, channel_key: beta.channel_key };
+  const request = (name: string, args: Record<string, unknown>, session?: string) =>
+    f.requestRpc("tools/call", { name, arguments: args }, session);
+  assert.equal((await request("read_relay_channel", selection)).result.isError, true);
+  assert.match((await request("subscribe_relay_channel", selection, "beta")).error.message, /does not match/);
+  assert.match((await request("subscribe_relay_channel", { ...selection, channel_key: alpha.listen_key })).error.message, /does not match/);
+  assert.equal((await request("subscribe_relay_channel", { channel, as: "named-alpha" })).result.isError, true);
+
+  assert.equal((await f.tool("subscribe_relay_channel", selection)).you, "named-alpha");
+  assert.equal((await f.tool("subscribe_relay_channel", { channel }, "beta")).you, "named-beta");
+  assert.equal((await f.tool("post_relay_channel", { ...selection, text: "alpha post" })).from, "named-alpha");
+  assert.equal((await f.tool("post_relay_channel", { ...other, text: "beta post" })).from, "named-beta");
+  const read = await f.tool("read_relay_channel", selection);
+  assert.equal(read.you, "named-alpha");
+  assert.deepEqual(read.messages.map((message: { sender: string; mine: boolean }) => [message.sender, message.mine]),
+    [["named-alpha", true], ["named-beta", false]]);
+  assert.equal((await f.tool("unsubscribe_relay_channel", other)).you, "named-beta");
+  assert.equal((await request("read_relay_channel", other)).result.isError, true);
+
+  const unrelated = await f.anotherConnection();
+  const result = await fetch(f.base + "/cloud" + PATH, {
+    method: "POST", headers: { authorization: `Bearer ${unrelated.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+      name: "post_relay_channel", arguments: { ...selection, text: "wrong grant" },
+    } }),
+  });
+  assert.match((await result.json()).error.message, /does not match/);
+  await f.name("alpha", DEFAULT_AGENT);
+  assert.match((await request("post_relay_channel", { ...selection, text: "released chat" })).error.message, /does not match/);
+  const restored = await f.name("alpha", "named-alpha");
+  assert.match(restored.channel_key, /^rcc1_/);
+  assert.notEqual(restored.channel_key, alpha.channel_key);
+  assert.match((await request("subscribe_relay_channel", selection)).error.message, /does not match/);
+  assert.equal((await f.tool("subscribe_relay_channel", { ...selection, channel_key: restored.channel_key })).you, "named-alpha");
+  assert.deepEqual([...f.world.messages.values()].map(message => message.agent_name), ["named-alpha", "named-beta"]);
+  assert.equal((await f.connection()).access.agentName, DEFAULT_AGENT);
+});
+
 test("enrollment and source narrowing fence stored subscriptions at ingest and before callback delivery", async t => {
   const f = await fixture(t);
   await f.name("work");
