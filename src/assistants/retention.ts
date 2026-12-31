@@ -4,7 +4,8 @@ import type { Database } from "../database.js";
 export const ASSISTANT_RETENTION_DAYS = 30;
 export const ASSISTANT_RETENTION_MS = ASSISTANT_RETENTION_DAYS * 86_400_000;
 /** Internal SQL only. Callers supply a literal table alias, never user input. */
-export const retainedRequest = (alias = "") => `${alias ? alias + "." : ""}created_at > now() - interval '30 days'`;
+// Hours are elapsed time in PostgreSQL; calendar days can cross a DST change.
+export const retainedRequest = (alias = "") => `${alias ? alias + "." : ""}created_at > now() - interval '${ASSISTANT_RETENTION_MS / 3_600_000} hours'`;
 
 /** Bounded, replica-safe purge. Runs even when serving the feature is disabled. */
 export async function purgeAssistantRequests(database: Database): Promise<number> {

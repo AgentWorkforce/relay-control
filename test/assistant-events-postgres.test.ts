@@ -8,9 +8,35 @@ import { encryptSecret } from "../src/crypto.js";
 import { PostgresDatabase } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { isolatedPostgresPool } from "./support/postgres.js";
-import { purgeAssistantRequests, retainedRequest } from "../src/assistants/retention.js";
+import { ASSISTANT_RETENTION_MS, purgeAssistantRequests, retainedRequest } from "../src/assistants/retention.js";
 
 const postgresUrl = process.env.TEST_DATABASE_URL;
+
+test("real Postgres: retention is exactly 720 elapsed hours across daylight-saving changes",
+  { skip: postgresUrl ? false : "TEST_DATABASE_URL is not set" }, async t => {
+    const pool = new pg.Pool({ connectionString: postgresUrl, max: 1 });
+    t.after(() => pool.end());
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      for (const zone of ["UTC", "America/New_York"]) {
+        await client.query("SELECT set_config('TimeZone',$1,true)", [zone]);
+        for (const clock of ["2026-11-20T17:00:00Z", "2026-03-20T16:00:00Z"]) {
+          const cutoff = Date.parse(clock) - ASSISTANT_RETENTION_MS;
+          // Substitute only the transaction clock, leaving the production cutoff
+          // expression intact so this exercises historical DST transitions.
+          const predicate = retainedRequest("r").replace("now()", "$1::timestamptz");
+          const result = await client.query(`SELECT ${predicate} AS retained FROM
+            (VALUES ($2::timestamptz),($3::timestamptz),($4::timestamptz)) r(created_at)`,
+          [clock, new Date(cutoff - 1_800_000), new Date(cutoff), new Date(cutoff + 1)]);
+          assert.deepEqual(result.rows.map(row => row.retained), [false, false, true], `${zone}, ${clock}`);
+        }
+      }
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
 
 test("real Postgres: retention workers partition bounded batches and retain recent content",
   { skip: postgresUrl ? false : "TEST_DATABASE_URL is not set", timeout: 90_000 }, async t => {
