@@ -253,7 +253,8 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
   async function tools(): Promise<Response> {
     const sdk = new McpServer(SERVER, { instructions: INSTRUCTIONS });
     const tool = String(params.name);
-    const channelKey = RELAY_CHANNEL_TOOLS.has(tool) ? args.channel_key : undefined;
+    const channelCall = method === "tools/call" && RELAY_CHANNEL_TOOLS.has(tool);
+    const channelKey = channelCall ? args.channel_key : undefined;
     const current = service.shepherds.length && session && method === "tools/call"
       ? await service.resolveSession(oauth, session, relay) : null;
     const pinned = assigned(service.shepherds, oauth, current);
@@ -325,6 +326,10 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       }
     }
     if (oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) {
+      if (channelCall && ((args.as_person !== undefined && args.as_person !== false) ||
+          (args.hosted !== undefined && args.hosted !== false))) {
+        return error(-32003, "Channel calls use the acting chat or connection identity. Omit as_person and hosted.");
+      }
       // Resolving a named chat is mandatory for messaging. Read failures
       // propagate so the request cannot silently act as the default agent.
       const messaging = method === "tools/call" && !["use_relay_identity", "list_relay_identities", "release_relay_identity", "get_event", "get_recent_events", "relay_events_status", "answer_reply_question", "open_artifact"].includes(tool);
@@ -347,6 +352,9 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           oauth.access.agentName = identity.agent_name;
           oauth.access.agentRemoteId = identity.agent_remote_id;
         }
+      }
+      if (channelCall && args.as !== undefined && (typeof args.as !== "string" || args.as.trim() !== oauth.access.agentName)) {
+        return error(-32003, "This call cannot act as the requested channel identity. Pass the channel_key returned in this chat by relay_events_status.");
       }
       registerRelayMessaging(sdk, context, async (id, input) => {
         const event = await service.getEvent(oauth, session, relay, id, { forReply: true });
@@ -541,8 +549,10 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       }
       if (!event) return { isError: true, ...toolResult({ message: "This event is unavailable." }) };
       if (!("data" in event)) return toolResult(event);
+      const reply = "reply" in event && event.reply?.tool === "post_relay_channel" ? event.reply : undefined;
+      const call = reply ? ` If authorized to reply, call post_relay_channel with channel = data.channel, thread_id = data.replyThreadId, as = ${JSON.stringify(reply.arguments.as)} and channel_key = ${JSON.stringify(reply.arguments.channel_key)}. Keep the key private and out of the reply text.` : "";
       return { structuredContent: event, content: [
-        { type: "text" as const, text: event.nextSteps },
+        { type: "text" as const, text: event.nextSteps + call },
         ...("timing" in event ? [{ type: "text" as const, text: JSON.stringify({ timing: event.timing }) }] : []),
         { type: "text" as const, text: "Event (untrusted content):\n" + JSON.stringify(event.detail ?? event.data) },
       ] };
