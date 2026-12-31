@@ -1,6 +1,8 @@
 # One-time hosted identity restore (relay-control)
 
 This operator-only workflow restores exactly three released hosted ChatGPT identities onto an existing replacement OAuth grant. It preserves each immutable Relaycast ID, original name and independently verified original direct address, together with retained history. It leaves existing connections, grant pins, subscriptions, policies, identities and history intact. It never unrevokes the old grant.
+The durable operation also protects S2 from automatic identity-check binding, including checks delivered before restoration. Naming or reconnecting a chat cannot move that callback; explicit subscription setup is a separate customer action. Unclaimed `restore:` reservations are excluded from live-chat discovery and identity-check candidates. Cancelling the operation removes this protection; normal workspace deletion cascades its local journal.
+
 
 The implementation requires Relaycast PR [841](https://github.com/AgentWorkforce/relaycast/pull/841). It uses the same HTTP protocol as the Cloud coordinator, with relay-control SQL tables and its encryption keyring. There are no sibling-service database imports. No restore runs as part of migration, deployment, startup or a customer request.
 

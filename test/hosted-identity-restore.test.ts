@@ -114,6 +114,7 @@ test('explicit reconnect claims exact restored actor using reads only and preser
   assert.equal((await f.tool('list_relay_identities')).identities[0].status,'reconnect_required');
   const before=f.world.bodies.length;
   await f.name('customer-reconnected-chat',f.scope.targets[0]!.original_name);
+  assert.deepEqual(await f.checks(),[], 'reconnect must not probe or transplant S2');
   assert.ok(f.world.bodies.slice(before).every(call=>call.method==='GET'), 'reconnect must not recover/register/release remotely');
   assert.equal((await f.database.query("SELECT id FROM mcp_chat_identities WHERE session_hash LIKE 'restore:%'")).rows.length,2);
   assert.deepEqual((await f.database.query('SELECT * FROM mcp_chat_event_subscriptions')).rows,[f.subscription]);
@@ -137,4 +138,35 @@ test('completed activation reconciles even after S2 expires or is cancelled',asy
   assert.equal((await f.restorer.status(f.scope.operationId)).phase,'active');
   const row=(await f.database.query('SELECT status,refresh_before FROM mcp_chat_event_subscriptions')).rows[0]!;
   assert.equal(row.status,'cancelled'); assert.equal(new Date(row.refresh_before as string).getTime(),0);
+});
+
+test('restore reservations do not displace the sole real keyless callback candidate',async t=>{
+  const f=await setup(t),plan=await f.restorer.plan(f.scope); await f.restorer.apply(plan);
+  await f.name('actual-work-chat','ordinary-name');
+  f.advance(); // The new callback must be newer than S2, not a UUID tie at the same instant.
+  const sub=await f.subscribe('separate-keyless-callback');
+  const row=(await f.database.query(`SELECT e.check_identity_id,i.session_hash FROM mcp_chat_events e
+    JOIN mcp_chat_identities i ON i.id=e.check_identity_id WHERE e.check_subscription_id=$1`,[sub.id])).rows[0];
+  assert.ok(row, 'one actual chat remains a unique candidate alongside three restore reservations');
+  assert.ok(!String(row.session_hash).startsWith('restore:'));
+});
+
+test('an identity check delivered before reconnect cannot move the preserved S2',async t=>{
+  const f=await setup(t); await f.name('ordinary-work-chat','ordinary-name');
+  const [check]=await f.checks(); assert.ok(check);
+  const plan=await f.restorer.plan(f.scope); await f.restorer.apply(plan);
+  await f.name('restored-chat',f.scope.targets[0]!.original_name);
+  await f.worker.deliver();
+  await f.get(check.id,'restored-chat');
+  const after=await f.status(f.scope.subscriptionId);
+  assert.equal(after.agent_name,f.subscription.agent_name);
+  assert.equal(after.chat_identity_id,f.subscription.chat_identity_id);
+});
+
+test('workspace removal cascades its operator journal without a foreign-key blocker',async t=>{
+  const f=await setup(t),plan=await f.restorer.plan(f.scope); f.remoteState.failPrepare=true;
+  await assert.rejects(f.restorer.apply(plan));
+  await f.restorer.cancel(f.scope.operationId,plan.manifestDigest);
+  await f.database.query('DELETE FROM workspaces WHERE id=$1',[f.scope.workspaceId]);
+  assert.equal((await f.database.query('SELECT id FROM hosted_identity_restore_operations')).rows.length,0);
 });

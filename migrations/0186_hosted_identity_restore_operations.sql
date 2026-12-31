@@ -1,9 +1,9 @@
 -- Additive operator journal. No existing identity, subscription or history is rewritten.
 CREATE TABLE hosted_identity_restore_operations (
   id uuid PRIMARY KEY,
-  workspace_id uuid NOT NULL REFERENCES workspaces(id),
-  user_id uuid NOT NULL REFERENCES users(id),
-  grant_id uuid NOT NULL REFERENCES mcp_oauth_grants(id),
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  grant_id uuid NOT NULL REFERENCES mcp_oauth_grants(id) ON DELETE CASCADE,
   relaycast_workspace_id text NOT NULL,
   manifest jsonb NOT NULL,
   manifest_digest text NOT NULL,
