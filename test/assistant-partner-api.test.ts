@@ -11,6 +11,24 @@ import { eventFromDelivery, insertEvent, getEvent } from "../src/mcp/grok-events
 import { museEventView } from "../src/mcp/muse-event-view.js";
 import { museSettings } from "../src/mcp/muse-service.js";
 
+test("Muse partner discovery requires both scopes, active delivery and the private-inbox sender", async t => {
+  const { env, cookie, call, newApp, assistant, start } = await assistantSetup(t);
+  const bot = await assistant("muse"), app = await newApp("Muse restrictions"), setup = await start(app);
+  const claimed = await call(`/assistant-connect/${setup.id}/claim`, { cookie, body: { secret: setup.secret } });
+  const path = `/assistant-connect/${setup.id}/v1/me`;
+  const choices = async () => (await call(path, { cookie })).choices;
+  assert.equal((await choices()).length, 1);
+  await env.database.query("UPDATE muse_polling SET delivery_paused=true WHERE grant_id=$1", [bot.grantId]);
+  assert.equal((await choices()).length, 0);
+  await env.database.query("UPDATE muse_polling SET delivery_paused=false WHERE grant_id=$1", [bot.grantId]);
+  await env.database.query("UPDATE grok_bot_routines SET from_filter='excluded' WHERE grant_id=$1", [bot.grantId]);
+  assert.equal((await choices()).length, 0);
+  await env.database.query("UPDATE grok_bot_routines SET from_filter=$2 WHERE grant_id=$1", [bot.grantId, claimed.inboxName.toUpperCase()]);
+  assert.equal((await choices()).length, 1);
+  await env.database.query("UPDATE mcp_oauth_grants SET scopes=ARRAY['relay:events'] WHERE id=$1", [bot.grantId]);
+  assert.equal((await choices()).length, 0);
+});
+
 test("hosted connect, private review, approval, webhook and follow-up for Dot, Grok Bot and Muse", { timeout: 120_000 }, async t => {
   const { env, cookie, call, newApp, assistant, hosted, start, draft } = await assistantSetup(t);
   const app = await newApp("CRM", { webhookUrl: `${WEBHOOK_ORIGIN}/relay` });
