@@ -774,11 +774,26 @@ export class ChatEvents {
   }
 
   async getEvent(oauth: McpOAuthConnection, session: string | null, relay: string, eventId: string,
-    { forReply = false, includeTiming = false }: { forReply?: boolean; includeTiming?: boolean } = {}) {
+    { forReply = false, includeTiming = false, channelKey }: { forReply?: boolean; includeTiming?: boolean; channelKey?: string } = {}) {
     return this.withGrant(oauth, async (tx, grant, now) => {
-      const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
+      const keyed = channelKey !== undefined;
+      if (keyed && (forReply || !oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE))) return null;
+      const identity = keyed ? await chatIdentityForChannelKey(tx, grant, relay, session, channelKey, this.keyring, now)
+        : session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
+      if (keyed && !identity) return null;
       const event = (await tx.query<EventRow>(`SELECT e.*, p.seq FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id WHERE e.id = $1 AND e.grant_id = $2 AND ${READABLE_EVENT_WORKSPACE}`, [eventId, grant])).rows[0];
       if (!event) return null;
+      if (keyed && identity) {
+        if (event.payload.name !== RELAY_CHANNEL_MESSAGE_EVENT || event.check_subscription_id !== null || event.participant_id !== identity.participant_id
+          || this.shepherds.some(binding => binding.participantId === identity.participant_id || binding.agentId === identity.agent_remote_id
+            || binding.wakeOnlyIdentityId === identity.id)) return null;
+        const queued = (await tx.query(`SELECT 1 FROM mcp_chat_event_deliveries d
+          JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id
+          WHERE d.event_id = $1 AND s.grant_id = $2 AND s.chat_identity_id = $3 AND s.participant_id = $4
+            AND s.relay_workspace_id = $5 AND s.relay_left_at IS NULL AND s.status = 'active' AND NOT s.retired
+            AND s.event_name = $6 LIMIT 1`, [eventId, grant, identity.id, identity.participant_id, relay, RELAY_MESSAGE_EVENT])).rows.length > 0;
+        if (!queued) return null;
+      }
       const { providerConnectionId: _connection, ...publicPayload } = event.payload;
       event.payload = { ...publicPayload, cursor: String(event.seq) };
       const protectedInbox = this.shepherds.find(b => b.participantId === event.participant_id);

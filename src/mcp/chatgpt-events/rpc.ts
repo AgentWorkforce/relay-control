@@ -94,6 +94,11 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     }
   }
   const oauth = context.oauth!;
+  const keyedEventRead = method === "tools/call" && params.name === "get_event" && args.channel_key !== undefined;
+  if (keyedEventRead && (!oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE) ||
+    (typeof args.eventId === "string" && args.eventId.startsWith("evt_w")))) {
+    return error(-32003, "This event is unavailable.");
+  }
   const canTriage = (method === "tools/list" || (method === "tools/call" && params.name === TRIAGE_TOOL)) &&
     oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE) && service.shepherds.some(b =>
       triageEnabled(b) && b.grantId === oauth.access.grantId && b.workspaceId === context.workspace.id &&
@@ -132,6 +137,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         if (row.named && service.shepherds.some(b => b.grantId === grant && b.wakeOnlyIdentityId === row.named))
           return row.named;
       });
+      if (route && keyedEventRead) return error(-32003, "This event is unavailable.");
       if (triage) {
         if (route) return ok(await wakeTool(service, context, session, TRIAGE_TOOL, args, true,
           route === "pooled" ? undefined : {kind:"secondary", id:route}));
@@ -533,13 +539,15 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     sdk.registerTool("get_event", {
       description: "Fetch an Agent Relay event by callback eventId. Follow its next steps. For automatic replies use the eventId returned by this tool, which can differ from the callback.",
       inputSchema: { eventId: z.string().regex(/^evt_w?[a-f0-9]{32}$/),
+        ...(oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE) ? { channel_key: z.string().regex(CHAT_CHANNEL_KEY_PATTERN).optional()
+          .describe("For a Relay channel event without chat session context, pass the same named chat's private channel_key from relay_events_status.") } : {}),
         includeTiming: z.boolean().optional().describe("Include timing.startedAt and timing.acceptedAt for the successful callback in UTC, or null if unknown. Acceptance does not confirm thread start.") },
       annotations: { readOnlyHint: true },
-    }, async ({ eventId, includeTiming }) => {
+    }, async ({ eventId, includeTiming, channel_key }) => {
       let event: Awaited<ReturnType<ChatEvents["getEvent"]>>;
       try {
         if (eventId.startsWith("evt_w")) return identityError("Use only the original wake session.");
-        event = await service.getEvent(oauth, session, relay, eventId, { includeTiming });
+        event = await service.getEvent(oauth, session, relay, eventId, { includeTiming, channelKey: channel_key });
       } catch (error) {
         if (error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused) {
           return identityError(error.message);

@@ -638,7 +638,7 @@ test("operator abandonment retires revoked chat callbacks and audits the actor s
 test("named chat callbacks receive addressed Relay channel events but not ordinary channel posts", async t => {
   const f = await fixture(t);
   const actor = await f.name("work");
-  await f.subscribe("channel", {}, "work");
+  const subscription = await f.subscribe("channel", {}, "work");
   const named = f.world.agents.get(NAMED)!;
   const human = f.world.addAgent("human-sender");
   human.type = "human";
@@ -660,15 +660,29 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   assert.deepEqual(replyEvent.reply, { tool: "post_relay_channel", arguments: {
     channel: "support", thread_id: parent.id, as: NAMED, channel_key: actor.channel_key,
   } });
-  const read = await f.rpc("tools/call", { name: "get_event", arguments: { eventId: replyEvent.eventId } }, "work");
+  const keyedRead = (eventId: string, key = actor.channel_key, session?: string) =>
+    f.rpc("tools/call", { name: "get_event", arguments: { eventId, channel_key: key } }, session);
+  await f.getUnavailable(replyEvent.eventId);
+  assert.equal((await keyedRead(replyEvent.eventId, actor.channel_key, "other-session")).isError, true);
+  assert.equal((await keyedRead(replyEvent.eventId, "rcc1_" + "0".repeat(32))).isError, true);
+  const read = await keyedRead(replyEvent.eventId);
+  assert.deepEqual(read.structuredContent.reply, replyEvent.reply);
   assert.ok(read.content[0].text.includes(actor.channel_key));
   assert.ok(!read.content.at(-1).text.includes(actor.channel_key));
   assert.ok(!JSON.stringify(f.callbacks).includes(actor.channel_key));
-  await f.getUnavailable(replyEvent.eventId);
-  const sent = await f.tool(replyEvent.reply.tool, { ...replyEvent.reply.arguments, text: "authorized reply" });
+  const dm = await f.dm(NAMED, "a direct message");
+  await f.worker.runOnce();
+  const dmEvent = f.callbacks.find(row => row.data.messageId === dm.message.id)!;
+  assert.equal((await keyedRead(dmEvent.eventId)).isError, true);
+  const sent = await f.tool(read.structuredContent.reply.tool, { ...read.structuredContent.reply.arguments, text: "authorized reply" });
   assert.equal(sent.from, NAMED);
   assert.equal(sent.thread_id, parent.id);
   assert.equal(f.world.messages.get(sent.message_id)?.agent_name, NAMED);
+  await f.database.query("DELETE FROM mcp_chat_event_deliveries WHERE event_id = $1 AND subscription_id = $2", [replyEvent.eventId, subscription.id]);
+  assert.equal((await keyedRead(replyEvent.eventId)).isError, true);
+  assert.equal((await keyedRead(channelEvents[0]!.eventId)).isError, undefined);
+  await f.tool("release_relay_identity", { name: NAMED });
+  assert.equal((await keyedRead(channelEvents[0]!.eventId)).isError, true);
 });
 
 test("channel tools keep separate named ChatGPT actors when the host omits its session", async t => {
