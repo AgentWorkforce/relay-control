@@ -707,6 +707,37 @@ test("channel tools keep separate named ChatGPT actors when the host omits its s
   assert.equal((await f.connection()).access.agentName, DEFAULT_AGENT);
 });
 
+test("cs#54: a channel wake can be answered as its named chat without session metadata", async t => {
+  const f = await fixture(t);
+  const receiver = await f.name("work", "cs-canary-receiver");
+  await f.subscribe("channel-canary", {}, "work");
+  const channel = "cs-canary-shared";
+  const sender = f.world.addAgent("cs-canary-sender");
+  sender.type = "human";
+  await f.cast.createChannel(sender.token, channel);
+  const selection = { channel, as: "cs-canary-receiver", channel_key: receiver.channel_key };
+  assert.equal((await f.tool("subscribe_relay_channel", selection)).you, selection.as);
+  const parent = await f.cast.postChannelMessage({ token: sender.token, channel,
+    text: "@cs-canary-receiver cs#54", idempotencyKey: randomUUID() });
+  f.world.deliveries.at(-1)!.reason = "mention";
+  await f.worker.runOnce();
+  const wake = f.callbacks.find(row => row.name === "relay.channel_message" && row.path === "/channel-canary");
+  assert.ok(wake);
+  const opened = await f.get(wake.eventId, "work");
+  assert.equal(opened.data.replyThreadId, parent.id);
+  assert.equal(opened.data.messageId, parent.id);
+
+  const reply = await f.tool("post_relay_channel", { ...selection, thread_id: opened.data.replyThreadId,
+    text: "cs#54 reply", idempotency_key: randomUUID() });
+  assert.equal(reply.from, selection.as);
+  const read = await f.tool("read_relay_channel", { ...selection, thread_id: parent.id });
+  assert.equal(read.you, selection.as);
+  assert.deepEqual(read.replies.map((row: { sender: string; message_id: string }) => [row.sender, row.message_id]),
+    [[selection.as, reply.message_id]]);
+  assert.equal(f.world.messages.get(reply.message_id)?.agent_name, selection.as);
+  assert.equal((await f.connection()).access.agentName, DEFAULT_AGENT);
+});
+
 test("enrollment and source narrowing fence stored subscriptions at ingest and before callback delivery", async t => {
   const f = await fixture(t);
   await f.name("work");
