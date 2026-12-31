@@ -19,7 +19,7 @@ import { McpOAuthAccessRefused, McpOAuthActorRefused } from "../oauth/admission.
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
 import { RELAY_CHANNEL_TOOLS, registerRelayMessaging } from "../relay-messaging.js";
 import { RelayToolError, relayService } from "../relay-participants.js";
-import { CHAT_CHANNEL_KEY_PATTERN, chatChannelKey, chatListenKey, chatIdentityForSession } from "./identities.js";
+import { CHAT_CHANNEL_KEY_PATTERN, chatChannelKey, chatListenKey, chatIdentityForSession, type ChatIdentity } from "./identities.js";
 import { automationPrompt, KEEP_SUBSCRIPTION, ChatEventsError, MCP_EVENTS_ERRORS, subscribeStageOf, chatSessionHash, modernProtocol, MODERN_PROTOCOL, record, RELAY_MESSAGE_EVENT } from "./protocol.js";
 import type { ChatEvents } from "./service.js";
 import { ChatEventsWorker } from "./worker.js";
@@ -395,7 +395,8 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     const identityName = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
     const identityError = (message: string) => ({ isError: true, content: [{ type: "text" as const, text: message }] });
     const canReply = oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE);
-    const channelKeyFor = (chat: string, agent: string) => canReply ? chatChannelKey(service.keyring, oauth.access.grantId, chat, agent) : undefined;
+    const channelKeyFor = (identity: ChatIdentity | null) => canReply && identity
+      ? chatChannelKey(service.keyring, oauth.access.grantId, identity) : undefined;
     const channelKeyStep = "For relay channel tools, pass this chat's channel_key to keep its named identity across calls. Keep the key private.";
     sdk.registerTool("use_relay_identity", {
       description: "ChatGPT only. Give this chat its own Relay agent name, so it can message the person's other chats and dots on this same connection (an agent cannot message itself). Only when the person asks for it and names the agent: never pick a name yourself. Several chats may use the same name. Pass the connection's own agent name to return this chat to it. Other agents then see and message this chat as that name.",
@@ -422,7 +423,8 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       if (named.previous && named.previous !== named.name && named.own) {
         nextSteps.push(`Update this chat's Agent Relay automation prompt so it begins "Use the Relay identity ${named.name}." If it still uses the old inbox, update its subscription with this result's listen_key, or set it up again with relay_events_status.`);
       }
-      const proof = named.own ? channelKeyFor(session, named.name) : undefined;
+      const bound = named.own && canReply ? await service.resolveSession(oauth, session, relay).catch(() => null) : null;
+      const proof = bound?.agent_name === named.name ? channelKeyFor(bound) : undefined;
       if (proof) nextSteps.push(channelKeyStep);
       return toolResult({ agent: named.name, own_identity: named.own,
         ...(named.own ? { listen_key: chatListenKey(service.keyring, session) } : {}),
@@ -468,7 +470,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
 
     async function setup(answer?: ReplyChoice, expectedInbox?: string) {
       const identity = session ? await service.resolveSession(oauth, session, relay) : null;
-      const proof = identity && session ? channelKeyFor(session, identity.agent_name) : undefined;
+      const proof = channelKeyFor(identity);
       const inbox = identity ? { id: identity.participant_id, name: identity.agent_name } : await openDefault();
       if (answer !== undefined && inbox.id !== expectedInbox) {
         return identityError("The selected inbox changed. Check relay_events_status and ask again.");

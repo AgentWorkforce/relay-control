@@ -698,6 +698,11 @@ test("channel tools keep separate named ChatGPT actors when the host omits its s
   assert.match((await result.json()).error.message, /does not match/);
   await f.name("alpha", DEFAULT_AGENT);
   assert.match((await request("post_relay_channel", { ...selection, text: "released chat" })).error.message, /does not match/);
+  const restored = await f.name("alpha", "named-alpha");
+  assert.match(restored.channel_key, /^rcc1_/);
+  assert.notEqual(restored.channel_key, alpha.channel_key);
+  assert.match((await request("subscribe_relay_channel", selection)).error.message, /does not match/);
+  assert.equal((await f.tool("subscribe_relay_channel", { ...selection, channel_key: restored.channel_key })).you, "named-alpha");
   assert.deepEqual([...f.world.messages.values()].map(message => message.agent_name), ["named-alpha", "named-beta"]);
   assert.equal((await f.connection()).access.agentName, DEFAULT_AGENT);
 });
