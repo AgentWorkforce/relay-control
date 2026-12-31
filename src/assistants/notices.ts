@@ -1,6 +1,7 @@
 import type { Database, SqlExecutor } from "../database.js";
 import { assistantQuestionEmail, type Mailer } from "../identity/mailer.js";
 import type { Owner } from "./inbox.js";
+import { retainedRequest } from "./retention.js";
 
 /** The assistant gets this long to draft first, and a question answered by then sends nothing. */
 export const NOTICE_DELAY_SECONDS = 60;
@@ -44,7 +45,8 @@ export async function sendNotices(deps: { database: Database; mailer: Mailer; pa
       WHERE u.id=$2 AND EXISTS (SELECT 1 FROM assistant_links l JOIN assistant_apps a ON a.id=l.app_id AND a.disabled_at IS NULL
         JOIN assistant_connections c ON c.scope=l.scope AND c.revoked_at IS NULL
         JOIN assistant_requests r ON r.scope=c.scope AND r.connection_id=c.id
-        WHERE l.workspace_id=$1 AND l.user_id=$2 AND r.approved_at IS NULL AND r.cancelled_at IS NULL AND r.expires_at>now())`,
+        WHERE l.workspace_id=$1 AND l.user_id=$2 AND r.approved_at IS NULL AND r.cancelled_at IS NULL AND r.expires_at>now()
+          AND ${retainedRequest("r")})`,
     [row.workspace_id, row.user_id])).rows[0]?.email;
     let ok = false;
     if (email) {

@@ -1,4 +1,5 @@
 import { loadShepherdReadApp, type ShepherdReadApp } from "./shepherd/read-app.js";
+import { assistantPartnerWorkspaces } from "./assistants/invitations.js";
 import { MemoryPolicyError, parseMemoryPolicy, type MemoryPolicy } from "@agent-relay/spawn-placement";
 import { loadMcpOAuthConfig, type McpOAuthConfig } from "./mcp/oauth/config.js";
 import { loadCursorCloudConfig, type CursorCloudConfig } from "./mcp/cursor-cloud.js";
@@ -249,6 +250,8 @@ export type SelfhostConfig = {
    * absent: webhooks cannot be configured, and partners poll.
    */
   assistantWebhookOrigins?: string[] | null;
+  /** Invite-only partner beta. Empty or absent admits no partner workspaces. */
+  assistantPartnerWorkspaces?: string[];
   /**
    * SELFHOST_RELAYGATE_PUBLIC_URL: the public https origin of relaygate, the
    * governance gateway that is the only public way into Relaycast on a
@@ -742,6 +745,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     eventsShimRelayOrigins: loadEventsShimRelayOrigins(env),
     agentWakeCallbackOrigins: loadHttpsOrigins(env, "SELFHOST_AGENT_WAKE_CALLBACK_ORIGINS"),
     assistantWebhookOrigins: loadHttpsOrigins(env, "SELFHOST_ASSISTANT_WEBHOOK_ORIGINS"),
+    assistantPartnerWorkspaces: assistantPartnerWorkspaces(env.SELFHOST_ASSISTANT_PARTNER_WORKSPACES),
     relaygatePublicUrl,
     relayNodeSelfMint: loadRelayNodeSelfMint(env),
     spawnMemoryPolicy: loadSpawnMemoryPolicy(env),

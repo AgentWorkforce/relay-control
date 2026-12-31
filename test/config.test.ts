@@ -28,6 +28,13 @@ const completeEnv = {
   SELFHOST_ENCRYPTION_KEY: "00".repeat(32),
 };
 
+test("assistant beta admits only explicitly configured partner workspaces", () => {
+  const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  assert.deepEqual(loadConfig(completeEnv).assistantPartnerWorkspaces, []);
+  assert.deepEqual(loadConfig({ ...completeEnv, SELFHOST_ASSISTANT_PARTNER_WORKSPACES: id }).assistantPartnerWorkspaces, [id]);
+  assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_ASSISTANT_PARTNER_WORKSPACES: "*" }), /workspace UUIDs/);
+});
+
 test("disabled OAuth or Events leaves dormant shepherd signing inputs untouched", () => {
   const env = {
     ...completeEnv, SELFHOST_MCP_EVENTS: "on",

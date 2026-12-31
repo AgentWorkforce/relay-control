@@ -8,8 +8,44 @@ import { encryptSecret } from "../src/crypto.js";
 import { PostgresDatabase } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { isolatedPostgresPool } from "./support/postgres.js";
+import { purgeAssistantRequests, retainedRequest } from "../src/assistants/retention.js";
 
 const postgresUrl = process.env.TEST_DATABASE_URL;
+
+test("real Postgres: retention workers partition bounded batches and retain recent content",
+  { skip: postgresUrl ? false : "TEST_DATABASE_URL is not set", timeout: 90_000 }, async t => {
+    const admin = new pg.Pool({ connectionString: postgresUrl, max: 1 });
+    const schema = `assistant_retention_${randomUUID().replaceAll("-", "")}`;
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    const database = new PostgresDatabase(await isolatedPostgresPool(postgresUrl!, schema, 8));
+    t.after(async () => {
+      try { await database.close(); } finally {
+        try { await admin.query(`DROP SCHEMA "${schema}" CASCADE`); } finally { await admin.end(); }
+      }
+    });
+    await migrate(database);
+    const connection = randomUUID();
+    await database.query(`INSERT INTO assistant_connections(scope,id,provider,binding_id,address)
+      VALUES ('synthetic',$1,'grok-bot','test','synthetic@local')`, [connection]);
+    await database.query(`INSERT INTO assistant_requests(scope,id,connection_id,thread_id,request_key,fingerprint,expires_at,question,created_at)
+      SELECT 'synthetic',gen_random_uuid(),$1,$1,n::text,'synthetic',now()-interval '1 day','old synthetic text',now()-interval '31 days'
+      FROM generate_series(1,1001) n`, [connection]);
+    const fresh = randomUUID();
+    await database.query(`INSERT INTO assistant_requests(scope,id,connection_id,thread_id,request_key,fingerprint,expires_at,question)
+      VALUES ('synthetic',$1,$2,$1,'fresh','synthetic',now()+interval '1 hour','recent synthetic text')`, [fresh, connection]);
+    const counts = await Promise.all([purgeAssistantRequests(database), purgeAssistantRequests(database), purgeAssistantRequests(database)]);
+    assert.equal(counts.reduce((a, b) => a + b, 0), 1001);
+    assert.ok(counts.every(count => count <= 500));
+    assert.deepEqual((await database.query("SELECT id,question FROM assistant_requests")).rows,
+      [{ id: fresh, question: "recent synthetic text" }]);
+    // now() is stable in this transaction: prove the exact boundary is exclusive.
+    await database.transaction(async tx => {
+      await tx.query("UPDATE assistant_requests SET created_at=now()-interval '30 days' WHERE id=$1", [fresh]);
+      assert.equal((await tx.query(`SELECT 1 FROM assistant_requests WHERE ${retainedRequest()}`)).rows.length, 0);
+    });
+    assert.equal(await purgeAssistantRequests(database), 1);
+    assert.equal(await purgeAssistantRequests(database), 0);
+  });
 
 test("real Postgres: two replicas share the webhook outbox without duplicates or early expiry",
   { skip: postgresUrl ? false : "TEST_DATABASE_URL is not set (concurrent outbox proof)", timeout: 90_000 }, async t => {
@@ -39,7 +75,7 @@ test("real Postgres: two replicas share the webhook outbox without duplicates or
     }
     const sent: string[] = [];
     const replica = () => new HostedAssistants({ database, keyring: { active }, publicOrigin: "https://control.test", pageOrigin: "https://control.test",
-      inboxes: {} as AssistantInboxes, webhookOrigins: ["https://hooks.test"],
+      inboxes: {} as AssistantInboxes, webhookOrigins: ["https://hooks.test"], partnerWorkspaces: [workspace],
       fetchImpl: (async (_url: string, init: RequestInit) => {
         sent.push(new Headers(init.headers).get("webhook-id")!);
         await new Promise(resolve => setTimeout(resolve, 5));

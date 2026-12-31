@@ -1,4 +1,5 @@
 import type { SqlExecutor } from "../database.js";
+import { retainedRequest } from "./retention.js";
 
 export type DraftRequest = { id: string; live: boolean };
 const ENVELOPE = /^Private draft request\.[^\n]*\n[^\n]*\n\[draft ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\]\n/;
@@ -23,6 +24,7 @@ export async function draftRequest(tx: SqlExecutor, owner: { workspaceId: string
     JOIN assistant_requests r ON r.scope=c.scope AND r.connection_id=c.id
     WHERE l.workspace_id=$1 AND l.user_id=$2 AND r.id=$3
       AND r.approved_at IS NULL AND r.cancelled_at IS NULL AND r.expires_at>now()
+      AND ${retainedRequest("r")}
       AND ${assistant.participantId === undefined ? "c.provider='grok-bot' AND c.binding_id=$4"
         : `c.provider='dot' AND EXISTS (SELECT 1 FROM mcp_chat_identities i
           WHERE i.id::text=c.binding_id AND i.grant_id::text=$4 AND i.participant_id::text=$5)`}`,
