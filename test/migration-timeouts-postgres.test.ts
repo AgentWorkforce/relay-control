@@ -100,7 +100,7 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
     const r = await observer.query("SELECT count(*)::int AS n FROM control_schema_migrations");
     assert.equal(r.rows[0]!.n,stagingCount);
     assert.deepEqual((await observer.query(`SELECT is_nullable, data_type FROM information_schema.columns
-      WHERE table_schema='public' AND table_name='mcp_oauth_grants' AND column_name='chat_identity_default'`)).rows,
+      WHERE table_schema='public' AND table_name='mcp_oauth_grants' AND column_name IN ('chat_identity_default','chat_identity_tombstones') ORDER BY column_name`)).rows,
       []);
     assert.deepEqual(await timingColumns(), []);
     const relations = await observer.query("SELECT to_regclass('human_inbox_dedupe_replays') AS replay, to_regclass('relay_task_loop_state') AS loop, to_regclass('linear_plugin_installs') AS linear");
@@ -194,8 +194,8 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
     const result=await observer.query("SELECT count(*)::int AS n FROM control_schema_migrations");
     assert.equal(result.rows[0]!.n,stagingCount + pending.length);
     assert.deepEqual((await observer.query(`SELECT is_nullable, data_type FROM information_schema.columns
-      WHERE table_schema='public' AND table_name='mcp_oauth_grants' AND column_name='chat_identity_default'`)).rows,
-      [{is_nullable:"YES",data_type:"jsonb"}]);
+      WHERE table_schema='public' AND table_name='mcp_oauth_grants' AND column_name IN ('chat_identity_default','chat_identity_tombstones') ORDER BY column_name`)).rows,
+      [{is_nullable:"YES",data_type:"jsonb"},{is_nullable:"YES",data_type:"jsonb"}]);
     assert.deepEqual(await timingColumns(), [
       { column_name: "callback_accepted_at", is_nullable: "YES", data_type: "timestamp with time zone" },
       { column_name: "callback_started_at", is_nullable: "YES", data_type: "timestamp with time zone" },

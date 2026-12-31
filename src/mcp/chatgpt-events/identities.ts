@@ -5,6 +5,15 @@ import { ChatEventsError, DAY_MS } from "./protocol.js";
 
 export const MAX_CHAT_NAMES = 100;
 const MAX_IDLE_SESSIONS_PER_NAME = 20;
+export const MAX_CHAT_SESSION_TOMBSTONES = 256;
+
+export async function assertChatSessionNotPruned(tx: SqlExecutor, grant: string, session: string) {
+  const pruned = await tx.query(`SELECT 1 FROM mcp_oauth_grants g WHERE g.id=$1
+    AND g.chat_identity_tombstones ? $2
+    AND NOT EXISTS (SELECT 1 FROM mcp_chat_identities i WHERE i.grant_id=$1 AND i.session_hash=$2)`, [grant, session]);
+  if (pruned.rows.length) throw new ChatEventsError(
+    "This chat's identity binding was pruned. Call use_relay_identity to choose its identity again before continuing.");
+}
 
 export type ChatIdentity = {
   id: string;
@@ -40,7 +49,8 @@ export async function setChatIdentityDefault(tx: SqlExecutor, grant: string, ses
   const identity = await chatIdentityForSession(tx, grant, session, relay, now);
   const value: GrantDefault | null = identity ? { identityId: identity.id, agentName: identity.agent_name,
     keyHash: defaultKeyHash(keyring, grant, identity) } : null;
-  await tx.query("UPDATE mcp_oauth_grants SET chat_identity_default = $2 WHERE id = $1", [grant, value]);
+  await tx.query(`UPDATE mcp_oauth_grants SET chat_identity_default = $2,
+    chat_identity_tombstones = coalesce(chat_identity_tombstones, '{}'::jsonb) - $3::text WHERE id = $1`, [grant, value, session]);
 }
 
 /** Only messaging inherits the default. Event subscriptions keep their explicit bindings. */
@@ -48,6 +58,7 @@ export async function chatIdentityForMessaging(tx: SqlExecutor, grant: string, s
   keyring: EncryptionKeyring, now: Date) {
   const explicit = await chatIdentityForSession(tx, grant, session, relay, now);
   if (explicit) return explicit;
+  await assertChatSessionNotPruned(tx, grant, session);
   // Selecting the consent actor is also an explicit choice, never an unbound chat.
   if ((await tx.query("SELECT 1 FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, session])).rows.length) return null;
   const value = (await tx.query<{ chat_identity_default: GrantDefault | null }>(
@@ -87,6 +98,7 @@ export async function chatIdentityForChannelKey(tx: SqlExecutor, grant: string, 
   session: string | null, key: string, keyring: EncryptionKeyring, now: Date) {
   const live = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
   if (live) return secureEqual(key, chatChannelKey(keyring, grant, live)) ? live : null;
+  if (session) await assertChatSessionNotPruned(tx, grant, session);
   if (session && (await tx.query("SELECT 1 FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, session])).rows.length) return null;
   const rows = (await tx.query<ChatIdentity>(`${IDENTITY_SELECT} AND p.relaycast_workspace_id = $2`, [grant, relay])).rows;
   const identity = rows.find(row => secureEqual(key, chatChannelKey(keyring, grant, row)));
@@ -147,7 +159,14 @@ export async function pruneChatSessions(tx: SqlExecutor, grant: string, particip
       AND i.id <> (SELECT first.id FROM mcp_chat_identities first WHERE first.grant_id = $1 AND first.participant_id = $2
         ORDER BY first.created_at, first.id LIMIT 1)
   )
-  DELETE FROM mcp_chat_identities WHERE id IN (
-    SELECT id FROM candidates WHERE rank > $5 OR last_seen_at < $6)`,
-  [grant, participant, sessionHash, new Date(now.getTime() - 60 * 60_000), MAX_IDLE_SESSIONS_PER_NAME - 1, new Date(now.getTime() - 30 * DAY_MS), now, wakeOnlyIds, locked.rows.map(row => row.id)]);
+  , deleted AS (DELETE FROM mcp_chat_identities WHERE id IN (
+    SELECT id FROM candidates WHERE rank > $5 OR last_seen_at < $6) RETURNING session_hash)
+  UPDATE mcp_oauth_grants SET chat_identity_tombstones = (
+    SELECT jsonb_object_agg(key, value) FROM (
+      SELECT key, value FROM jsonb_each(coalesce(chat_identity_tombstones, '{}'::jsonb) ||
+        (SELECT jsonb_object_agg(session_hash, $10::text) FROM deleted))
+      ORDER BY value DESC, key DESC LIMIT $11
+    ) bounded)
+  WHERE id=$1 AND EXISTS (SELECT 1 FROM deleted)`,
+  [grant, participant, sessionHash, new Date(now.getTime() - 60 * 60_000), MAX_IDLE_SESSIONS_PER_NAME - 1, new Date(now.getTime() - 30 * DAY_MS), now, wakeOnlyIds, locked.rows.map(row => row.id), now.toISOString(), MAX_CHAT_SESSION_TOMBSTONES]);
 }

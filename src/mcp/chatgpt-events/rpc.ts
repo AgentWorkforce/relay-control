@@ -19,7 +19,7 @@ import { McpOAuthAccessRefused, McpOAuthActorRefused } from "../oauth/admission.
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
 import { RELAY_CHANNEL_TOOLS, registerRelayMessaging } from "../relay-messaging.js";
 import { RelayToolError, relayService } from "../relay-participants.js";
-import { CHAT_CHANNEL_KEY_PATTERN, chatChannelKey, chatListenKey, chatIdentityForSession, type ChatIdentity } from "./identities.js";
+import { assertChatSessionNotPruned, CHAT_CHANNEL_KEY_PATTERN, chatChannelKey, chatListenKey, chatIdentityForSession, type ChatIdentity } from "./identities.js";
 import { automationPrompt, KEEP_SUBSCRIPTION, ChatEventsError, MCP_EVENTS_ERRORS, subscribeStageOf, chatSessionHash, modernProtocol, MODERN_PROTOCOL, record, RELAY_MESSAGE_EVENT } from "./protocol.js";
 import type { ChatEvents } from "./service.js";
 import { ChatEventsWorker } from "./worker.js";
@@ -121,6 +121,9 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     return relayService(context).chatInbox();
   };
   try {
+    if (session && ((method === "tools/call" && params.name !== "use_relay_identity") || method.startsWith("events/"))) {
+      await service.withGrant(oauth, (tx, grant) => assertChatSessionNotPruned(tx, grant, session));
+    }
     // A rotating session that has redeemed a callback must not fall back
     // to the grant default, even after a reply or when "as" is omitted.
     if (session && ["events/subscribe","events/unsubscribe","tools/call"].includes(method)) {

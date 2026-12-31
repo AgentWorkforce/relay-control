@@ -15,7 +15,8 @@ import {
 } from "./support/published-mcp-events.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
-import { chatChannelKey, chatIdentityForMessaging, type ChatIdentity } from "../src/mcp/chatgpt-events/identities.js";
+import { chatChannelKey, chatIdentityForMessaging, MAX_CHAT_SESSION_TOMBSTONES, type ChatIdentity } from "../src/mcp/chatgpt-events/identities.js";
+import { chatSessionHash } from "../src/mcp/chatgpt-events/protocol.js";
 import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { createRelaycastClient, type WakeConversations } from "../src/messaging/relaycast.js";
@@ -700,6 +701,39 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
     [otherChannelEvent.eventId, subscription.id]);
   await f.tool("release_relay_identity", { name: NAMED });
   assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
+});
+
+test("bounded tombstones refuse pruned sessions until explicit rebind while new sessions inherit the default", async t => {
+  const f = await fixture(t);
+  await f.name("creator", "prior-name");
+  await f.name("returning", "prior-name");
+  const hash = chatSessionHash({ _meta: { "openai/session": "returning" } }, new Headers())!;
+  const creator = chatSessionHash({ _meta: { "openai/session": "creator" } }, new Headers())!;
+  const old = Object.fromEntries(Array.from({ length: MAX_CHAT_SESSION_TOMBSTONES }, (_, i) =>
+    [i.toString(16).padStart(64, "0"), "2020-01-01T00:00:00.000Z"]));
+  await f.database.query("UPDATE mcp_oauth_grants SET chat_identity_tombstones=$2 WHERE id=$1", [f.owner.grantId, old]);
+  await f.database.query("UPDATE mcp_chat_identities SET created_at=$3 WHERE grant_id=$1 AND session_hash=$2", [f.owner.grantId, creator, new Date(f.clock().getTime()-40*86400000)]);
+  await f.database.query("UPDATE mcp_chat_identities SET last_seen_at=$3 WHERE grant_id=$1 AND session_hash=$2", [f.owner.grantId, hash, new Date(f.clock().getTime()-31*86400000)]);
+  await f.name("pruner", "prior-name");
+  assert.deepEqual((await f.database.query("SELECT id FROM mcp_chat_identities WHERE grant_id=$1 AND session_hash=$2", [f.owner.grantId, hash])).rows, []);
+  const tombstones = async () => (await f.database.query<{ value: Record<string,string> }>(
+    "SELECT chat_identity_tombstones AS value FROM mcp_oauth_grants WHERE id=$1", [f.owner.grantId])).rows[0]!.value;
+  assert.equal(Object.keys(await tombstones()).length, MAX_CHAT_SESSION_TOMBSTONES);
+  assert.match((await tombstones())[hash]!, /^20\d\d-/);
+  assert.ok(Object.values(await tombstones()).every(value => typeof value === "string"));
+  const named = await f.name("new-owner", "new-default");
+  assert.equal((await f.tool("list_relay_channels", {}, "never-bound")).you, "new-default");
+  for (const [name, args] of [
+    ["list_relay_channels", {}], ["post_relay_channel", { channel: "shared", text: "refuse" }],
+    ["list_relay_channels", { channel_key: named.channel_key }], ["list_relay_channels", { as: DEFAULT_AGENT }],
+    ["send_relay_message", { to: DEFAULT_AGENT, text: "refuse" }],
+    ["send_relay_message", { to: DEFAULT_AGENT, text: "refuse", as: "new-default", reply_to: "old-message" }],
+    ["get_event", { eventId: "old-event", channel_key: named.channel_key }],
+  ] as const) assert.match((await f.requestRpc("tools/call", { name, arguments: args }, "returning")).error.message, /binding was pruned/);
+  assert.match((await f.requestRpc("events/subscribe", { name: "relay.message" }, "returning")).error.message, /binding was pruned/);
+  await f.name("returning", "prior-name");
+  assert.equal((await tombstones())[hash], undefined);
+  assert.equal((await f.tool("list_relay_channels", {}, "returning")).you, "prior-name");
 });
 
 test("grant default survives chat A ending, routes a new chat without a key and clears on rename, release and rotation", async t => {

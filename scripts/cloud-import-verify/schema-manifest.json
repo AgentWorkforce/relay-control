@@ -179,7 +179,7 @@
     {"name":"0183_support_status_grants.sql","sha256":"862de27aee2e3795b280d6f072b879cf7bec43c643e7350ab31a3f76467671e4"},
     {"name":"0184_muse_polling.sql","sha256":"ce1d71236b3c7cdbf307b9cfc16c05c68648b7247566b2a66569c0e74970fa5a"},
     {"name":"0185_muse_assistant_provider.sql","sha256":"172b91681e1d50bb5322b1cc9a891d9c5560ffafca001daa97ce9c28c2e6e24c"},
-    {"name":"0186_mcp_chat_grant_default.sql","sha256":"229a1f78f39b2667a9e6505eab56b8d0547d42c11d1609b059e92a6e2a52e66a"}
+    {"name":"0186_mcp_chat_grant_default.sql","sha256":"29243307b130f2a922c0ccb51daa2ffedf6ecfe1c972ae8e15033c2f227a0df6"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1484,6 +1484,7 @@
     {"kind":"column","name":"public.mcp_oauth_grants.agent_remote_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":8,"type":"text"}},
     {"kind":"column","name":"public.mcp_oauth_grants.agent_remote_id_pinned_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":19,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.mcp_oauth_grants.chat_identity_default","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":22,"type":"jsonb"}},
+    {"kind":"column","name":"public.mcp_oauth_grants.chat_identity_tombstones","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":23,"type":"jsonb"}},
     {"kind":"column","name":"public.mcp_oauth_grants.chatgpt_events","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":18,"type":"boolean"}},
     {"kind":"column","name":"public.mcp_oauth_grants.client_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"text"}},
     {"kind":"column","name":"public.mcp_oauth_grants.client_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":3,"type":"text"}},
@@ -4666,5 +4667,5 @@
   "optional":{
 
   },
-  "sha256":"f14d258af87a92870d4dcf09260caf9fe65257fc6c3cb2df5d9fbd052f4d71a9"
+  "sha256":"0f3f73cb7f6b10109eddebef8ba090f44b8dfbe4b9a58d473854a29ac89cf066"
 }
