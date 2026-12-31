@@ -167,7 +167,7 @@ export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, gran
   // Trust is decided now, from current rows: a retired binding or a removed participant is no longer "your agent".
   const senderAgentId = typeof event.detail.senderAgentId === "string" ? event.detail.senderAgentId : null;
   // A question from the owner's private assistant inbox. Only an answering routine can be connected for one.
-  const draft = event.name === RELAY_MESSAGE_EVENT && replyMode === "answer"
+  const draft = event.name === RELAY_MESSAGE_EVENT && (policy !== undefined || replyMode === "answer")
     ? await draftRequest(tx, owner, { grantId: grant.id }, { senderAgentId, text: event.detail.text }) : null;
   const trust: SenderTrust = draft ? draft.live ? { trusted: true, reason: "your private assistant inbox" } : UNTRUSTED : senderAgentId && (await ownedSenders(tx, owner, [senderAgentId])).owned.has(senderAgentId)
     ? { trusted: true, reason: "your agent" } : UNTRUSTED;
@@ -189,7 +189,11 @@ export async function getEvent(tx: SqlExecutor, keyring: EncryptionKeyring, gran
       ? "This message already has a reply from this inbox (another chat or an earlier run). Stop: do not reply or post another note for it."
       : draft ? draft.live ? draftSteps(draft.id, "to=data.from, as=data.agent and reply_to=data.messageId") : ENDED_DRAFT_STEPS
       : eventSteps(settings, { fetched: true, trust, channel: event.name === RELAY_CHANNEL_MESSAGE_EVENT }),
-    ...(alreadyAnswered || draft ? {} : replyCall(event, settings, trust)) };
+    ...(policy && draft ? { privateDraft: { requestId: draft.id, live: draft.live, consent: "owner-connected",
+      responsePrefix: `[draft ${draft.id}]` } } : {}),
+    ...(policy && draft?.live && !alreadyAnswered ? { reply: { tool: "send_relay_message",
+      arguments: { to: event.data.from, as: event.data.agent, reply_to: event.data.messageId }, instruction: draftSteps(draft.id, "the supplied reply arguments") } }
+      : alreadyAnswered || draft ? {} : replyCall(event, settings, trust)) };
 }
 
 /** Cloud's getRecentEvents contract: since is this grant's cursor or an ISO timestamp; oldest first; retained events only. */

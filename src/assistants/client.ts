@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { Database, SqlExecutor } from "../database.js";
 
 export type Actor = { organizationId: string; userId: string };
-export type Provider = "dot" | "grok-bot";
+export type Provider = "dot" | "grok-bot" | "muse";
 export type Question = { text: string; idempotencyKey: string; expiresAt: string };
 export type Binding = { provider: Provider; bindingId: string; address: string };
 // Supplied by the trusted host. Re-check grant ownership, revocation, provider,
@@ -205,7 +205,7 @@ export class AssistantRelay {
     };
     return {
       connect: async (binding: Binding) => {
-        const selected = z.object({ provider: z.enum(["dot", "grok-bot"]), bindingId: nonempty,
+        const selected = z.object({ provider: z.enum(["dot", "grok-bot", "muse"]), bindingId: nonempty,
           address: nonempty.regex(/^[^@\s]+@[^@\s]+$/) }).parse(binding);
         await this.resolve(actor, selected);
         const id = randomUUID();

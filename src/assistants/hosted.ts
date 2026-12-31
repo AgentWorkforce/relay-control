@@ -242,7 +242,7 @@ export class HostedAssistants {
       `SELECT 'dot' AS provider,i.id::text AS binding_id,p.agent_name,p.agent_remote_id FROM mcp_chat_identities i
          JOIN hosted_relay_participants p ON p.id=i.participant_id AND p.chat_grant_id=i.grant_id JOIN mcp_oauth_grants g ON g.id=i.grant_id
         WHERE g.user_id=$1 AND g.workspace_id=$2 AND g.organization_id=$3 AND p.workspace_id=$2 AND g.revoked_at IS NULL AND g.chatgpt_events
-       UNION ALL SELECT 'grok-bot',g.id::text,g.agent_name,g.agent_remote_id FROM grok_bot_routines r JOIN mcp_oauth_grants g ON g.id=r.grant_id
+       UNION ALL SELECT CASE WHEN EXISTS (SELECT 1 FROM muse_polling mp WHERE mp.grant_id=g.id) THEN 'muse' ELSE 'grok-bot' END,g.id::text,g.agent_name,g.agent_remote_id FROM grok_bot_routines r JOIN mcp_oauth_grants g ON g.id=r.grant_id
         WHERE g.user_id=$1 AND g.workspace_id=$2 AND g.organization_id=$3 AND g.revoked_at IS NULL AND g.agent_remote_id IS NOT NULL
        ORDER BY 1,2 LIMIT 50`, [owner.userId, owner.workspaceId, owner.organizationId])).rows;
     const resolve = this.resolver(async () => owner);

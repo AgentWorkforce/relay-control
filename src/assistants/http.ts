@@ -57,7 +57,7 @@ export function assistantApi(relay: AssistantRelay, authenticate: (token: string
           userId: access.userId, choices: access.choices, unavailable: access.unavailable ?? [], connections: await app.connections.list(), requests: await app.history(),
         });
         if (post && path === "/v1/me/connections") {
-          const choice = z.object({ bindingId: z.string(), provider: z.enum(["dot","grok-bot"]), address: z.string() }).strict().parse(await body(request));
+          const choice = z.object({ bindingId: z.string(), provider: z.enum(["dot","grok-bot","muse"]), address: z.string() }).strict().parse(await body(request));
           const binding = access.choices.find(b => b.provider === choice.provider && b.bindingId === choice.bindingId && b.address === choice.address);
           if (!binding) return missing();
           return reply(await owner.connect(binding), 201);

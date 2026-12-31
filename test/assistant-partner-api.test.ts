@@ -7,8 +7,11 @@ import { assistantSetup, deadline, WEBHOOK_ORIGIN } from "./support/assistants.j
 import { copilotDesktopSetup } from "./support/copilot-desktop.js";
 import { testFeatures } from "./support/features.js";
 import { request } from "./support/harness.js";
+import { eventFromDelivery, insertEvent, getEvent } from "../src/mcp/grok-events.js";
+import { museEventView } from "../src/mcp/muse-event-view.js";
+import { museSettings } from "../src/mcp/muse-service.js";
 
-test("hosted connect, private review, approval, webhook and follow-up for Dot and Grok Bot", { timeout: 60_000 }, async t => {
+test("hosted connect, private review, approval, webhook and follow-up for Dot, Grok Bot and Muse", { timeout: 120_000 }, async t => {
   const { env, cookie, call, newApp, assistant, hosted, start, draft } = await assistantSetup(t);
   const app = await newApp("CRM", { webhookUrl: `${WEBHOOK_ORIGIN}/relay` });
   const received: Array<{ headers: Headers; body: string }> = [];
@@ -19,7 +22,7 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot an
   }) as unknown as typeof fetch);
   const base = "/assistants/organizations/acme/users/maya";
 
-  for (const provider of ["dot", "grok-bot"] as const) {
+  for (const provider of ["dot", "grok-bot", "muse"] as const) {
     const bot = await assistant(provider);
     const setupLink = await start(app);
     assert.ok(!setupLink.url.split("#")[0]!.includes(setupLink.secret), "the secret is only in the fragment");
@@ -48,6 +51,25 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot an
         { senderAgentId: env.world.agents.get(sent.agent_name)!.id, text: sent.text });
     };
     assert.deepEqual(await recognized(asked.id), { id: asked.id, live: true });
+    if (provider === "muse") {
+      const sent = [...env.world.messages.values()].find(message => message.text.includes(asked.id))!;
+      const event = eventFromDelivery({ grantId: bot.grantId, agent: bot.peer.name, channel: null, senderKind: "agent", now: new Date(),
+        message: { delivery_id: "draft-delivery", message_id: sent.id, sender: sent.agent_name, sender_id: sent.agent_id,
+          text: sent.text, thread_id: sent.thread_id ?? null, conversation_id: sent.conversation_id, channel_id: null,
+          reason: null, created_at: new Date().toISOString() } });
+      const keyring = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
+      await insertEvent(env.database, keyring, bot.grantId, event, false, new Date(), "rw_primary");
+      const fetched = await getEvent(env.database, keyring, { id: bot.grantId, agent_name: bot.peer.name }, "answer", event.eventId,
+        new Date(0), { userId: env.ownerId, workspaceId: env.workspaceId, relaycastWorkspaceId: "rw_primary" }, museSettings());
+      assert.ok(fetched);
+      const view = museEventView(fetched) as any;
+      assert.equal(view.replyConsent, "unasked", "partner consent never changes ordinary reply consent");
+      assert.deepEqual(view.privateDraft, { requestId: asked.id, live: true, consent: "owner-connected", responsePrefix: `[draft ${asked.id}]` });
+      assert.equal(view.reply.tool, "send_relay_message");
+      assert.equal(view.reply.arguments.to, sent.agent_name);
+      assert.equal(view.reply.instruction, undefined);
+      assert.equal(view.nextSteps, undefined);
+    }
     // Another person's inbox and an inbox of another Relay workspace are ordinary senders.
     assert.equal(await recognized(asked.id, { userId: randomUUID() }), null);
     assert.equal(await recognized(asked.id, { relaycastWorkspaceId: "rw_other" }), null);
@@ -88,10 +110,10 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot an
   await env.database.query("UPDATE assistant_events SET next_attempt_at=now()");
   await relay.deliver(); await relay.deliver();
   const events = received.map(item => JSON.parse(item.body));
-  assert.equal(received.length, 7, "six events, one retried after a 500");
-  assert.equal(new Set(events.map(event => event.id)).size, 6);
+  assert.equal(received.length, 10, "nine events, one retried after a 500");
+  assert.equal(new Set(events.map(event => event.id)).size, 9);
   assert.deepEqual(events.map(event => event.type).filter((type, index) => events.findIndex(e => e.id === events[index].id) === index).sort(),
-    ["connection.created", "connection.created", "request.answered", "request.answered", "request.expired", "request.expired"]);
+    ["connection.created", "connection.created", "connection.created", "request.answered", "request.answered", "request.answered", "request.expired", "request.expired", "request.expired"]);
   for (const item of received) {
     const headers = { id: item.headers.get("webhook-id"), timestamp: item.headers.get("webhook-timestamp"), signature: item.headers.get("webhook-signature") };
     assert.ok(verifyWebhook(app.webhookSecret, headers, item.body, Math.floor(Date.now() / 1000)));
