@@ -355,3 +355,18 @@ test("a suite field error cannot hide an independent rollup or mask other errors
   }
   assert.deepEqual((await observe({oid:head,statusCheckRollup:null},suite)).items[0]?.errors,["graphql_partial"]);
 });
+
+test("review branches read a full check page and refuse incomplete evidence", async () => {
+  const passing = { name: "unit", status: "COMPLETED", conclusion: "SUCCESS" };
+  const failing = { ...passing, name: "late", conclusion: "FAILURE" };
+  function item(n: number, more = false, last = passing) {
+    const contexts = page([...Array(n - 1).fill(passing), last], more);
+    return { ...branch, name: "review/checks-" + n, target: { oid: head, statusCheckRollup: { state: "SUCCESS", contexts } } };
+  }
+  const f = fixture([repo, response(page([item(61), item(62, false, failing), item(100), item(100, true), item(101)]))]);
+  const scan = await scanGithub(f.github, app);
+  assert.match(f.queries[0]!.query, /contexts\(first:100\)/);
+  assert.deepEqual(scan.items.map(i => i.ready), [true, false, true, false, false]);
+  assert.deepEqual(scan.items[1]!.failedChecks, ["late"]);
+  assert.deepEqual(scan.items.map(i => i.errors), [[], [], [], ["checks_truncated"], ["checks_unavailable"]]);
+});
