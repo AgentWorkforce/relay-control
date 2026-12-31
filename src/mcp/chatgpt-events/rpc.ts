@@ -341,7 +341,8 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       const messaging = method === "tools/call" && !["use_relay_identity", "list_relay_identities", "release_relay_identity", "get_event", "get_recent_events", "relay_events_status", "answer_reply_question", "open_artifact"].includes(tool);
       if (messaging) oauth.requireRelayScope = true;
       if (messaging && (session || channelKey !== undefined)) {
-        const identity = channelKey === undefined ? await service.resolveSession(oauth, session!, relay)
+        const inheritDefault = channelCall || ["send_relay_message", "read_relay_conversation", "check_relay_inbox", "get_relay_message_status"].includes(tool);
+        const identity = channelKey === undefined ? await (inheritDefault ? service.resolveMessagingSession(oauth, session!, relay) : service.resolveSession(oauth, session!, relay))
           : typeof channelKey === "string" && CHAT_CHANNEL_KEY_PATTERN.test(channelKey)
             ? await service.resolveChannelIdentity(oauth, relay, session, channelKey) : null;
         if (channelKey !== undefined && !identity) {
@@ -411,9 +412,9 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     const canReply = oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE);
     const channelKeyFor = (identity: ChatIdentity | null) => canReply && identity
       ? chatChannelKey(service.keyring, oauth.access.grantId, identity) : undefined;
-    const channelKeyStep = "For Relay channel tools, pass this chat's channel_key on each call, including in a new session of the same chat. Keep the key private.";
+    const channelKeyStep = "New chats on this connection use the last selected name for channels and DMs. Chats with an explicit identity keep it. An unbound chat can also pass this private channel_key to select this actor for a channel call.";
     sdk.registerTool("use_relay_identity", {
-      description: "ChatGPT only. Give this chat its own Relay agent name, so it can message the person's other chats and dots on this same connection (an agent cannot message itself). Only when the person asks for it and names the agent: never pick a name yourself. Several chats may use the same name. Pass the connection's own agent name to return this chat to it. Other agents then see and message this chat as that name.",
+      description: "ChatGPT only. Give this chat its own Relay agent name, so it can message the person's other chats and dots on this same connection (an agent cannot message itself). Only when the person asks for it and names the agent: never pick a name yourself. Several chats may use the same name. This selection also becomes the messaging default for new chats on this connection; explicitly named chats keep their own identity. Pass the connection's own agent name to return this chat to it and clear that default. Other agents then see and message this chat as that name.",
       inputSchema: { name: identityName.describe("The agent name the person chose for this chat.") },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     }, async ({ name }) => {

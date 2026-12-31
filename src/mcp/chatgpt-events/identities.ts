@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { SqlExecutor } from "../../database.js";
 import { ChatEventsError, DAY_MS } from "./protocol.js";
@@ -28,6 +28,42 @@ export async function chatIdentityForSession(tx: SqlExecutor, grant: string, ses
   return identity;
 }
 
+type GrantDefault = { identityId: string; agentName: string; keyHash: string };
+
+function defaultKeyHash(keyring: EncryptionKeyring, grant: string, identity: ChatIdentity) {
+  return createHash("sha256").update(chatChannelKey(keyring, grant, identity)).digest("hex");
+}
+
+/** Called under the same grant lock as naming, including repeated selection. */
+export async function setChatIdentityDefault(tx: SqlExecutor, grant: string, session: string, relay: string,
+  keyring: EncryptionKeyring, now: Date) {
+  const identity = await chatIdentityForSession(tx, grant, session, relay, now);
+  const value: GrantDefault | null = identity ? { identityId: identity.id, agentName: identity.agent_name,
+    keyHash: defaultKeyHash(keyring, grant, identity) } : null;
+  await tx.query("UPDATE mcp_oauth_grants SET chat_identity_default = $2 WHERE id = $1", [grant, value]);
+}
+
+/** Only messaging inherits the default. Event subscriptions keep their explicit bindings. */
+export async function chatIdentityForMessaging(tx: SqlExecutor, grant: string, session: string, relay: string,
+  keyring: EncryptionKeyring, now: Date) {
+  const explicit = await chatIdentityForSession(tx, grant, session, relay, now);
+  if (explicit) return explicit;
+  // Selecting the consent actor is also an explicit choice, never an unbound chat.
+  if ((await tx.query("SELECT 1 FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, session])).rows.length) return null;
+  const value = (await tx.query<{ chat_identity_default: GrantDefault | null }>(
+    "SELECT chat_identity_default FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL", [grant])).rows[0]?.chat_identity_default;
+  if (!value) return null;
+  const identity = (await tx.query<ChatIdentity>(`${IDENTITY_SELECT} AND i.id = $2 AND p.relaycast_workspace_id = $3`,
+    [grant, value.identityId, relay])).rows[0];
+  if (identity && identity.agent_name === value.agentName && defaultKeyHash(keyring, grant, identity) === value.keyHash) {
+    await tx.query("UPDATE mcp_chat_identities SET last_seen_at = GREATEST(last_seen_at, $2) WHERE id = $1", [identity.id, now]);
+    return identity;
+  }
+  // Compare the snapshot so a concurrent successful naming cannot be cleared.
+  await tx.query("UPDATE mcp_oauth_grants SET chat_identity_default = NULL WHERE id = $1 AND chat_identity_default = $2::jsonb", [grant, value]);
+  return null;
+}
+
 export async function chatIdentityStillBound(tx: SqlExecutor, grant: string, identity: ChatIdentity): Promise<boolean> {
   return (await tx.query(`${IDENTITY_SELECT} AND i.id = $2 AND i.participant_id = $3 AND p.agent_name = $4
     AND p.agent_remote_id = $5 AND p.relaycast_workspace_id = $6`,
@@ -51,6 +87,7 @@ export async function chatIdentityForChannelKey(tx: SqlExecutor, grant: string, 
   session: string | null, key: string, keyring: EncryptionKeyring, now: Date) {
   const live = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
   if (live) return secureEqual(key, chatChannelKey(keyring, grant, live)) ? live : null;
+  if (session && (await tx.query("SELECT 1 FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, session])).rows.length) return null;
   const rows = (await tx.query<ChatIdentity>(`${IDENTITY_SELECT} AND p.relaycast_workspace_id = $2`, [grant, relay])).rows;
   const identity = rows.find(row => secureEqual(key, chatChannelKey(keyring, grant, row)));
   if (!identity) return null;

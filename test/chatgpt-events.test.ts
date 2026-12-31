@@ -15,7 +15,7 @@ import {
 } from "./support/published-mcp-events.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
-import { chatChannelKey, type ChatIdentity } from "../src/mcp/chatgpt-events/identities.js";
+import { chatChannelKey, chatIdentityForMessaging, type ChatIdentity } from "../src/mcp/chatgpt-events/identities.js";
 import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { createRelaycastClient, type WakeConversations } from "../src/messaging/relaycast.js";
@@ -343,6 +343,7 @@ test("the ChatGPT Events group works with Events consent while messaging still r
 
 test("reply consent stays with the inbox and enforces the selected verified audience", async t => {
   const f = await fixture(t);
+  await f.name("work", DEFAULT_AGENT); // Keep this event inbox explicit when another chat sets the messaging default.
   const status = (session: string) => f.tool("relay_events_status", {}, session);
   const { inboxId } = await status("work");
   const save = (reply: boolean) => f.tool("answer_reply_question", { inboxId, reply, delivery: "events" }, "work");
@@ -694,6 +695,75 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
 });
 
+test("grant default routes fresh chats without a key and clears on rename, release and rotation", async t => {
+  const f = await fixture(t);
+  await f.tool("relay_events_status", {}, "chat-b");
+  await f.name("chat-c", "explicit-c");
+  await f.name("explicit-original", DEFAULT_AGENT);
+  const named = await f.name("chat-a", "default-a");
+  const list = async (session = "chat-b") => (await f.tool("list_relay_channels", {}, session)).you;
+  assert.equal(await list(), "default-a");
+  assert.equal(await list("chat-c"), "explicit-c");
+  assert.equal(await list("explicit-original"), DEFAULT_AGENT);
+  const refused = (name: string, args: Record<string, unknown>, session: string) => f.requestRpc("tools/call", { name, arguments: args }, session);
+  assert.match((await refused("list_relay_channels", { as: "default-a" }, "chat-c")).error.message, /cannot act/);
+  assert.match((await refused("list_relay_channels", { channel_key: named.channel_key }, "chat-c")).error.message, /does not match/);
+  assert.match((await refused("list_relay_channels", { channel_key: named.channel_key }, "explicit-original")).error.message, /does not match/);
+  const owner = f.world.addAgent("channel-owner");
+  await f.cast.createChannel(owner.token, "shared");
+  assert.equal((await f.tool("subscribe_relay_channel", { channel: "shared" }, "chat-b")).you, "default-a");
+  const posted = await f.tool("post_relay_channel", { channel: "shared", text: "fresh chat without a key" }, "chat-b");
+  assert.equal(posted.from, "default-a");
+  assert.equal(f.world.messages.get(posted.message_id)?.agent_name, "default-a");
+  const read = await f.tool("read_relay_channel", { channel: "shared" }, "chat-b");
+  assert.equal(read.you, "default-a");
+  assert.deepEqual(read.messages.map((row: { sender: string; mine: boolean }) => [row.sender, row.mine]), [["default-a", true]]);
+  const dm = await f.tool("send_relay_message", { to: DEFAULT_AGENT, text: "fresh chat DM" }, "chat-b");
+  assert.equal(f.world.messages.get(dm.message_id)?.agent_name, "default-a");
+  const conversation = await f.tool("read_relay_conversation", { agent: DEFAULT_AGENT }, "chat-b");
+  assert.ok(JSON.stringify(conversation).includes("fresh chat DM"));
+  assert.equal((await refused("send_relay_message", { to: DEFAULT_AGENT, text: "wrong actor", as: "default-a" }, "chat-c")).result.isError, true);
+  const explicit = await f.tool("send_relay_message", { to: DEFAULT_AGENT, text: "explicit DM" }, "chat-c");
+  assert.equal(f.world.messages.get(explicit.message_id)?.agent_name, "explicit-c");
+  const other = await f.anotherConnection();
+  const response = await fetch(f.base + "/cloud" + PATH, {
+    method: "POST", headers: { authorization: `Bearer ${other.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+      name: "list_relay_channels", arguments: {}, _meta: { "openai/session": "chat-b" },
+    } }),
+  });
+  assert.equal((await response.json()).result.structuredContent.you, DEFAULT_AGENT);
+  const stored = async () => (await f.database.query<{ chat_identity_default: unknown }>(
+    "SELECT chat_identity_default FROM mcp_oauth_grants WHERE id = $1", [f.owner.grantId])).rows[0]!.chat_identity_default;
+  const remote = f.world.agents.get("default-a")!;
+  f.world.agents.delete("default-a");
+  remote.name = "renamed-a";
+  f.world.agents.set(remote.name, remote);
+  assert.equal(await list("chat-a"), "renamed-a");
+  assert.equal(await stored(), null);
+  assert.equal(await list(), DEFAULT_AGENT);
+  await f.name("chat-a", "renamed-a");
+  assert.equal(await list(), "renamed-a");
+  await f.tool("release_relay_identity", { name: "renamed-a" });
+  assert.equal(await stored(), null);
+  assert.equal(await list(), DEFAULT_AGENT);
+  await f.name("chat-a", "default-after-release");
+  assert.equal(await list(), "default-after-release");
+  const rotated = { active: { id: "rotated-default-key", key: Buffer.alloc(32, 7) }, previous: KEYRING.active };
+  const connection = await f.connection();
+  const invalidated = await f.database.transaction(async tx => {
+    await connection.lock(tx);
+    return chatIdentityForMessaging(tx, f.owner.grantId, "new-unbound-session", "fake-workspace", rotated, f.clock());
+  });
+  assert.equal(invalidated, null);
+  assert.equal(await stored(), null);
+  assert.equal(await list(), DEFAULT_AGENT);
+  assert.equal(await list("chat-a"), "default-after-release");
+  await f.name("chat-a", "default-after-release");
+  assert.equal(await list(), "default-after-release");
+  assert.equal((await f.connection()).access.agentName, DEFAULT_AGENT);
+});
+
 test("channel tools keep separate named ChatGPT actors when the host changes or omits its session", async t => {
   const f = await fixture(t);
   const alpha = await f.name("alpha", "named-alpha");
@@ -720,9 +790,9 @@ test("channel tools keep separate named ChatGPT actors when the host changes or 
   const fresh = "fresh-chat";
   await f.tool("relay_events_status", {}, fresh);
   assert.equal((await f.tool("subscribe_relay_channel", selection, fresh)).you, "named-alpha");
-  assert.equal((await f.tool("list_relay_channels", {}, fresh)).you, DEFAULT_AGENT);
+  assert.equal((await f.tool("list_relay_channels", {}, fresh)).you, "named-beta");
   assert.equal((await f.tool("list_relay_channels", { channel_key: alpha.channel_key }, fresh)).you, "named-alpha");
-  assert.equal((await f.tool("list_relay_channels", {}, fresh)).you, DEFAULT_AGENT);
+  assert.equal((await f.tool("list_relay_channels", {}, fresh)).you, "named-beta");
   assert.match((await request("post_relay_channel", { channel, as: "named-alpha", text: "unproven" }, fresh)).error.message, /cannot act/);
   for (const [key, agent, subscribed] of [[alpha.channel_key, "named-alpha", true], [beta.channel_key, "named-beta", false]]) {
     const listed = await f.tool("list_relay_channels", { channel_key: key });
@@ -763,8 +833,8 @@ test("channel tools keep separate named ChatGPT actors when the host changes or 
   assert.match((await request("list_relay_channels", { channel_key: alpha.channel_key })).error.message, /does not match/);
   assert.equal((await f.tool("subscribe_relay_channel", { ...selection, channel_key: restored.channel_key })).you, "named-alpha");
   assert.deepEqual([...f.world.messages.values()].map(message => message.agent_name), ["named-alpha", "named-beta"]);
-  assert.equal((await f.tool("subscribe_relay_channel", { channel }, fresh)).you, DEFAULT_AGENT);
-  assert.equal((await f.tool("post_relay_channel", { channel, text: "unbound new chat" }, fresh)).from, DEFAULT_AGENT);
+  assert.equal((await f.tool("subscribe_relay_channel", { channel }, fresh)).you, "named-alpha");
+  assert.equal((await f.tool("post_relay_channel", { channel, text: "unbound new chat" }, fresh)).from, "named-alpha");
   assert.equal((await f.connection()).access.agentName, DEFAULT_AGENT);
 });
 

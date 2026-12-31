@@ -2,7 +2,7 @@ import { InboxError } from "../human-inbox/engine.js";
 import * as humanInbox from "../human-inbox/questions.js";
 import { resolveInputSchema, resolveOwnerRequest, taskLineageSchema, withTaskView, type EscalationInput, type TaskLineage } from "../human-inbox/task-ledger.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
-import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
+import { MAX_CHAT_NAMES, pruneChatSessions, setChatIdentityDefault } from "./chatgpt-events/identities.js";
 import { claudeChatIdentityBudget } from "./claude-chat-policy.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
 import { resolveSpawnedDesktopActor, verifySpawnedDesktopActorInTransaction, type SpawnedActorProof } from "../messaging/spawned-desktop-actors.js";
@@ -306,6 +306,12 @@ async function insertParticipant(executor: SqlExecutor, row: Omit<ParticipantRow
 
 async function updateParticipant(executor: SqlExecutor, id: string,
   fields: { sessionHash?: string; agentName?: string; tokenCiphertext?: string; relaygateAgentId?: string; admittedClients?: string[] }) {
+  if (fields.agentName !== undefined) {
+    await executor.query(`UPDATE mcp_oauth_grants g SET chat_identity_default = NULL
+      FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id
+      WHERE p.id = $1 AND p.agent_name <> $2 AND g.id = i.grant_id
+        AND g.chat_identity_default->>'identityId' = i.id::text`, [id, fields.agentName]);
+  }
   await executor.query(
     `UPDATE hosted_relay_participants
         SET session_hash = COALESCE($2, session_hash), agent_name = COALESCE($3, agent_name),
@@ -2348,7 +2354,7 @@ function createRelayService(context: McpContext) {
           throw new RelayToolError(`Relay identity ${JSON.stringify(priorName)} still owns active launches. Keep or select that identity and use get_relay_spawn_status and release_relay_agent before changing it.`);
         }
         if (name === oauth.access.agentName) {
-          if (context.claudeChat && !defaultInbox) return needsDefaultInbox;
+          if (!defaultInbox) return needsDefaultInbox;
           if (previous) {
             if (!defaultInbox) return needsDefaultInbox;
             const current = await tx.query(`SELECT 1 FROM hosted_relay_participants
@@ -2358,14 +2364,19 @@ function createRelayService(context: McpContext) {
             if (!current.rows.length) throw new RelayToolError("The connection inbox changed. Retry the request.");
             await moveSubscriptions(tx, grant, previous.id, defaultInbox, now, true);
           }
-          if (context.claudeChat) {
+          if (!context.claudeChat) {
+            // Retire the old binding id, including its channel key, before recording the original choice.
+            await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, sessionHash]);
+          }
+          {
             // This default-actor row is excluded from named identity resolution
             // and authority checks by chat_grant_id. It only persists the choice.
             await tx.query(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
               VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (grant_id, session_hash) DO UPDATE SET
               participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at`,
             [randomUUID(), grant, sessionHash, defaultInbox!.id, now]);
-          } else await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, sessionHash]);
+          }
+          if (!context.claudeChat) await setChatIdentityDefault(tx, grant, sessionHash, relayWorkspaceId, keyring, now);
           return { name, previous: previous?.agent_name, own: false };
         }
         const rows = (await tx.query<{ id: string; agent_name: string; agent_remote_id: string; token_ciphertext: string; chat_ensured_at: Date | string | null }>(
@@ -2409,6 +2420,7 @@ function createRelayService(context: McpContext) {
           [randomUUID(), grant, sessionHash, participantId, now])).rows[0]!;
         if (previous && previous.agent_name !== name) await moveSubscriptions(tx, grant, identity.id, { id: participantId, name }, now);
         await pruneChatSessions(tx, grant, participantId, sessionHash, now, wakeOnlyIds);
+        if (!context.claudeChat) await setChatIdentityDefault(tx, grant, sessionHash, relayWorkspaceId, keyring, now);
         return { name, previous: previous?.agent_name, own: true };
       });
       if (named === needsDefaultInbox) {

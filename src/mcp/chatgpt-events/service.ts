@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { ciphertextKeyReference, decryptSecret, encryptSecret, EncryptedSecretError, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
-import { chatChannelKey, chatIdentityForChannelKey, chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, providerChatIdentity, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
+import { chatChannelKey, chatIdentityForChannelKey, chatIdentityForSession, chatIdentityForMessaging, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, providerChatIdentity, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
 import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, deliveryAttemptLimit, isShepherdWake, RELAY_CHANNEL_MESSAGE_EVENT, RELAY_MESSAGE_EVENT, parseSubscription, hasOtherSenderFilter, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
 import { additionalGitHubEvent } from "./github-events.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
@@ -146,6 +146,10 @@ export class ChatEvents {
     return this.withGrant(oauth, (tx, grant, now) => chatIdentityForSession(tx, grant, session, relay, now));
   }
 
+  async resolveMessagingSession(oauth: McpOAuthConnection, session: string, relay: string) {
+    return this.withGrant(oauth, (tx, grant, now) => chatIdentityForMessaging(tx, grant, session, relay, this.keyring, now));
+  }
+
   async resolveChannelIdentity(oauth: McpOAuthConnection, relay: string, session: string | null, key: string) {
     return this.withGrant(oauth, (tx, grant, now) => chatIdentityForChannelKey(tx, grant, relay, session, key, this.keyring, now));
   }
@@ -189,6 +193,9 @@ export class ChatEvents {
         AND state NOT IN ('failed','released') LIMIT 1`, [oauth.access.principal.workspaceId, participant.agent_remote_id])).rows.length) {
         throw new ChatEventsError(`Relay identity ${JSON.stringify(name)} still owns active launches. Select it with use_relay_identity and use get_relay_spawn_status and release_relay_agent before removing it.`, -32003);
       }
+      await tx.query(`UPDATE mcp_oauth_grants SET chat_identity_default = NULL WHERE id = $1
+        AND chat_identity_default->>'identityId' IN (SELECT id::text FROM mcp_chat_identities WHERE grant_id = $1 AND participant_id = $2)`,
+      [grant, participant.id]);
       await retireChatCallbacks(tx, grant, participant.id);
       if (original) {
         const own = await tx.query(`SELECT 1 FROM hosted_relay_participants WHERE id=$1 AND chat_grant_id IS NULL
