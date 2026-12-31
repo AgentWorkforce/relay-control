@@ -732,10 +732,47 @@ test("bounded tombstones refuse pruned sessions until explicit rebind while new 
   assert.match((await f.requestRpc("events/subscribe", { name: "relay.message" }, "returning")).error.message, /binding was pruned/);
   assert.equal((await f.tool("relay_events_status", {}, "returning")).identity_state, "pruned");
   await f.tool("list_relay_identities", {}, "returning");
+  await f.tool("get_recent_events", {}, "returning");
   assert.doesNotMatch(JSON.stringify(await f.requestRpc("tools/call", { name: "get_event", arguments: { eventId: "old-event" } }, "returning")), /binding was pruned/);
   await f.name("returning", "prior-name");
   assert.equal((await tombstones())[hash], undefined);
   assert.equal((await f.tool("list_relay_channels", {}, "returning")).you, "prior-name");
+});
+
+test("describes ChatGPT messaging identity precedence and receipt attribution", async t => {
+  const f = await fixture(t);
+  const { tools } = await f.rpc("tools/list");
+  for (const name of ["list_relay_channels", "subscribe_relay_channel", "unsubscribe_relay_channel", "post_relay_channel", "read_relay_channel", "send_relay_message", "read_relay_conversation", "check_relay_inbox", "get_relay_message_status"]) {
+    const description = tools.find((tool: { name: string }) => tool.name === name)?.description;
+    assert.ok(description?.includes("this session's explicit binding, then the connection's explicitly selected messaging default, then its approved agent"), name);
+    assert.ok(description?.includes("Report the acting name from the result or receipt"), name);
+    assert.ok(!description?.includes("otherwise as the connection's approved agent"), name);
+  }
+});
+
+test("skips grant row writes for repeated and reused automation names unless a default changes or a tombstone is cleared", async t => {
+  const f = await fixture(t);
+  await f.name("chosen", "chosen-a", true);
+  await f.name("bot", "automation-b");
+  await f.database.query("CREATE TABLE cs54_grant_write_audit (n int)");
+  await f.database.query(`CREATE FUNCTION cs54_count_grant_write() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO cs54_grant_write_audit VALUES (1); RETURN NEW; END $$`);
+  await f.database.query("CREATE TRIGGER cs54_grant_write AFTER UPDATE ON mcp_oauth_grants FOR EACH ROW EXECUTE FUNCTION cs54_count_grant_write()");
+  const writes = async () => Number((await f.database.query<{ n: number }>("SELECT count(*) AS n FROM cs54_grant_write_audit")).rows[0]!.n);
+  await f.name("bot", "automation-b");
+  await f.name("reused-bot", "automation-b");
+  await f.name("chosen", "chosen-a", true);
+  assert.equal(await writes(), 0);
+  const hash = chatSessionHash({ _meta: { "openai/session": "pruned-bot" } }, new Headers())!;
+  await f.database.query("UPDATE mcp_oauth_grants SET chat_identity_tombstones=$2 WHERE id=$1", [f.owner.grantId, { [hash]: f.clock().toISOString() }]);
+  await f.database.query("TRUNCATE cs54_grant_write_audit");
+  await f.name("pruned-bot", "automation-b");
+  assert.equal(await writes(), 1);
+  assert.equal((await f.tool("list_relay_channels", {}, "fresh")).you, "chosen-a");
+  await f.database.query("TRUNCATE cs54_grant_write_audit");
+  await f.name("bot", "automation-b", true);
+  assert.equal(await writes(), 1);
+  assert.equal((await f.tool("list_relay_channels", {}, "fresh")).you, "automation-b");
 });
 
 test("automations alternating fast and reused names never move the explicitly selected grant default", async t => {

@@ -46,11 +46,12 @@ function defaultKeyHash(keyring: EncryptionKeyring, grant: string, identity: Cha
 /** Called under the same grant lock as naming, including repeated selection. */
 export async function setChatIdentityDefault(tx: SqlExecutor, grant: string, session: string, relay: string,
   keyring: EncryptionKeyring, now: Date, makeDefault = false) {
-  const identity = await chatIdentityForSession(tx, grant, session, relay, now);
+  const identity = makeDefault ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
   const value: GrantDefault | null = identity ? { identityId: identity.id, agentName: identity.agent_name,
     keyHash: defaultKeyHash(keyring, grant, identity) } : null;
   await tx.query(`UPDATE mcp_oauth_grants SET chat_identity_default = CASE WHEN $4 THEN $2::jsonb ELSE chat_identity_default END,
-    chat_identity_tombstones = coalesce(chat_identity_tombstones, '{}'::jsonb) - $3::text WHERE id = $1`, [grant, value, session, makeDefault]);
+    chat_identity_tombstones = coalesce(chat_identity_tombstones, '{}'::jsonb) - $3::text WHERE id = $1
+      AND (($4 AND chat_identity_default IS DISTINCT FROM $2::jsonb) OR chat_identity_tombstones ? $3::text)`, [grant, value, session, makeDefault]);
 }
 
 /** Only messaging inherits the default. Event subscriptions keep their explicit bindings. */
