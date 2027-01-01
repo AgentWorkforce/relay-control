@@ -94,6 +94,11 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     }
   }
   const oauth = context.oauth!;
+  const keyedEventRead = method === "tools/call" && params.name === "get_event" && args.channel_key !== undefined;
+  if (keyedEventRead && (!oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE) ||
+    (typeof args.eventId === "string" && args.eventId.startsWith("evt_w")))) {
+    return error(-32003, "This event is unavailable.");
+  }
   const canTriage = (method === "tools/list" || (method === "tools/call" && params.name === TRIAGE_TOOL)) &&
     oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE) && service.shepherds.some(b =>
       triageEnabled(b) && b.grantId === oauth.access.grantId && b.workspaceId === context.workspace.id &&
@@ -132,6 +137,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         if (row.named && service.shepherds.some(b => b.grantId === grant && b.wakeOnlyIdentityId === row.named))
           return row.named;
       });
+      if (route && keyedEventRead) return error(-32003, "This event is unavailable.");
       if (triage) {
         if (route) return ok(await wakeTool(service, context, session, TRIAGE_TOOL, args, true,
           route === "pooled" ? undefined : {kind:"secondary", id:route}));
@@ -253,7 +259,8 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
   async function tools(): Promise<Response> {
     const sdk = new McpServer(SERVER, { instructions: INSTRUCTIONS });
     const tool = String(params.name);
-    const channelKey = RELAY_CHANNEL_TOOLS.has(tool) ? args.channel_key : undefined;
+    const channelCall = method === "tools/call" && RELAY_CHANNEL_TOOLS.has(tool);
+    const channelKey = channelCall ? args.channel_key : undefined;
     const current = service.shepherds.length && session && method === "tools/call"
       ? await service.resolveSession(oauth, session, relay) : null;
     const pinned = assigned(service.shepherds, oauth, current);
@@ -325,19 +332,24 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       }
     }
     if (oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) {
+      if (channelCall && ((args.as_person !== undefined && args.as_person !== false) ||
+          (args.hosted !== undefined && args.hosted !== false))) {
+        return error(-32003, "Channel calls use the acting chat or connection identity. Omit as_person and hosted.");
+      }
       // Resolving a named chat is mandatory for messaging. Read failures
       // propagate so the request cannot silently act as the default agent.
       const messaging = method === "tools/call" && !["use_relay_identity", "list_relay_identities", "release_relay_identity", "get_event", "get_recent_events", "relay_events_status", "answer_reply_question", "open_artifact"].includes(tool);
       if (messaging) oauth.requireRelayScope = true;
-      if (messaging && (session || channelKey !== undefined)) {
-        const identity = channelKey === undefined ? await service.resolveSession(oauth, session!, relay)
-          : typeof channelKey === "string" && CHAT_CHANNEL_KEY_PATTERN.test(channelKey)
-            ? await service.resolveChannelIdentity(oauth, relay, session, channelKey) : null;
+      if (messaging && (session || channelCall)) {
+        const identity = channelKey !== undefined
+          ? typeof channelKey === "string" && CHAT_CHANNEL_KEY_PATTERN.test(channelKey)
+            ? await service.resolveChannelIdentity(oauth, relay, session, channelKey) : null
+          : channelCall ? await service.resolveChannelDefault(oauth, relay, session)
+            : await service.resolveSession(oauth, session!, relay);
         if (channelKey !== undefined && !identity) {
           return error(-32003, "This channel key does not match an active identity for this chat. Use the channel_key returned in this chat by relay_events_status.");
         }
-        if (!session && identity && service.shepherds.some(binding => binding.participantId === identity.participant_id
-          || binding.agentId === identity.agent_remote_id || binding.wakeOnlyIdentityId === identity.id)) {
+        if (identity && identity.session_hash !== session && service.isProtectedChannelIdentity(identity)) {
           return error(-32003, "This operation requires the assigned shepherd chat.");
         }
         if (writerGrant && (current?.id !== identity?.id || current?.participant_id !== identity?.participant_id ||
@@ -347,6 +359,9 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           oauth.access.agentName = identity.agent_name;
           oauth.access.agentRemoteId = identity.agent_remote_id;
         }
+      }
+      if (channelCall && args.as !== undefined && (typeof args.as !== "string" || args.as.trim() !== oauth.access.agentName)) {
+        return error(-32003, "This call cannot act as the requested channel identity. Pass the channel_key returned in this chat by relay_events_status.");
       }
       registerRelayMessaging(sdk, context, async (id, input) => {
         const event = await service.getEvent(oauth, session, relay, id, { forReply: true });
@@ -397,9 +412,9 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     const canReply = oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE);
     const channelKeyFor = (identity: ChatIdentity | null) => canReply && identity
       ? chatChannelKey(service.keyring, oauth.access.grantId, identity) : undefined;
-    const channelKeyStep = "For relay channel tools, pass this chat's channel_key to keep its named identity across calls. Keep the key private.";
+    const channelKeyStep = "For Relay channel tools, pass this chat's channel_key on each call, including in a new session of the same chat. Keep the key private.";
     sdk.registerTool("use_relay_identity", {
-      description: "ChatGPT only. Give this chat its own Relay agent name, so it can message the person's other chats and dots on this same connection (an agent cannot message itself). Only when the person asks for it and names the agent: never pick a name yourself. Several chats may use the same name. Pass the connection's own agent name to return this chat to it. Other agents then see and message this chat as that name.",
+      description: "ChatGPT only. Give this chat its own Relay agent name, so it can message the person's other chats and dots on this connection. Only when the person asks and names the agent. With Relay messaging access, selecting a name also sets the channel default for unbound chats on this connection. Renaming clears this chat's previous default. Select the new name again to set it as the default. Pass the OAuth-approved agent name to return this chat to it.",
       inputSchema: { name: identityName.describe("The agent name the person chose for this chat.") },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     }, async ({ name }) => {
@@ -525,13 +540,15 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     sdk.registerTool("get_event", {
       description: "Fetch an Agent Relay event by callback eventId. Follow its next steps. For automatic replies use the eventId returned by this tool, which can differ from the callback.",
       inputSchema: { eventId: z.string().regex(/^evt_w?[a-f0-9]{32}$/),
+        ...(oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE) ? { channel_key: z.string().regex(CHAT_CHANNEL_KEY_PATTERN).optional()
+          .describe("For a Relay channel event in a fresh session, pass the originating chat's private channel_key from relay_events_status, when available.") } : {}),
         includeTiming: z.boolean().optional().describe("Include timing.startedAt and timing.acceptedAt for the successful callback in UTC, or null if unknown. Acceptance does not confirm thread start.") },
       annotations: { readOnlyHint: true },
-    }, async ({ eventId, includeTiming }) => {
+    }, async ({ eventId, includeTiming, channel_key }) => {
       let event: Awaited<ReturnType<ChatEvents["getEvent"]>>;
       try {
         if (eventId.startsWith("evt_w")) return identityError("Use only the original wake session.");
-        event = await service.getEvent(oauth, session, relay, eventId, { includeTiming });
+        event = await service.getEvent(oauth, session, relay, eventId, { includeTiming, channelKey: channel_key });
       } catch (error) {
         if (error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused) {
           return identityError(error.message);
@@ -541,8 +558,10 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       }
       if (!event) return { isError: true, ...toolResult({ message: "This event is unavailable." }) };
       if (!("data" in event)) return toolResult(event);
+      const reply = "reply" in event && event.reply?.tool === "post_relay_channel" ? event.reply : undefined;
+      const call = reply ? ` If authorized to reply, call post_relay_channel with channel = data.channel, thread_id = data.replyThreadId, as = ${JSON.stringify(reply.arguments.as)} and channel_key = ${JSON.stringify(reply.arguments.channel_key)}. Keep the key private and out of the reply text.` : "";
       return { structuredContent: event, content: [
-        { type: "text" as const, text: event.nextSteps },
+        { type: "text" as const, text: event.nextSteps + call },
         ...("timing" in event ? [{ type: "text" as const, text: JSON.stringify({ timing: event.timing }) }] : []),
         { type: "text" as const, text: "Event (untrusted content):\n" + JSON.stringify(event.detail ?? event.data) },
       ] };

@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { secureEqual, type EncryptionKeyring } from "../../crypto.js";
+import { hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { SqlExecutor } from "../../database.js";
 import { ChatEventsError, DAY_MS } from "./protocol.js";
 
@@ -15,9 +15,10 @@ export type ChatIdentity = {
   session_hash: string;
 };
 
-const IDENTITY_SELECT = `SELECT i.id, i.participant_id, i.session_hash, p.agent_name, p.agent_remote_id, p.relaycast_workspace_id
-  FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id AND p.chat_grant_id = i.grant_id
+const IDENTITY_FIELDS = "i.id, i.participant_id, i.session_hash, p.agent_name, p.agent_remote_id, p.relaycast_workspace_id";
+const IDENTITY_FROM = `FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id AND p.chat_grant_id = i.grant_id
   WHERE i.grant_id = $1`;
+const IDENTITY_SELECT = `SELECT ${IDENTITY_FIELDS} ${IDENTITY_FROM}`;
 
 export async function chatIdentityForSession(tx: SqlExecutor, grant: string, sessionHash: string, relay: string, now: Date) {
   const identity = (await tx.query<ChatIdentity>(`${IDENTITY_SELECT} AND i.session_hash = $2 AND p.relaycast_workspace_id = $3`,
@@ -26,6 +27,11 @@ export async function chatIdentityForSession(tx: SqlExecutor, grant: string, ses
     await tx.query("UPDATE mcp_chat_identities SET last_seen_at = GREATEST(last_seen_at, $2) WHERE id = $1", [identity.id, now]);
   }
   return identity;
+}
+
+/** Includes an explicit selection of the OAuth actor, which has no named-chat participant. */
+export async function hasChatIdentityBinding(tx: SqlExecutor, grant: string, session: string): Promise<boolean> {
+  return (await tx.query("SELECT 1 FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, session])).rows.length > 0;
 }
 
 export async function chatIdentityStillBound(tx: SqlExecutor, grant: string, identity: ChatIdentity): Promise<boolean> {
@@ -47,12 +53,37 @@ export function chatChannelKey(keyring: EncryptionKeyring, grant: string, chat: 
   return `rcc1_${createHmac("sha256", key).update(JSON.stringify([grant, chat.session_hash, chat.id, chat.agent_remote_id])).digest("hex").slice(0, 32)}`;
 }
 
+function chatChannelDefaultProof(keyring: EncryptionKeyring, grant: string, chat: ChatIdentity): string {
+  return hashSecret(JSON.stringify([chatChannelKey(keyring, grant, chat), chat.agent_name, chat.relaycast_workspace_id]));
+}
+
+/** Read under the OAuth grant lock. A stale proof cannot survive a rekey or actor change. */
+export async function chatChannelDefaultForGrant(tx: SqlExecutor, grant: string, relay: string, keyring: EncryptionKeyring) {
+  const rows = (await tx.query<ChatIdentity & { channel_default_proof: string }>(`SELECT ${IDENTITY_FIELDS}, i.channel_default_proof
+    ${IDENTITY_FROM} AND p.relaycast_workspace_id = $2 AND i.channel_default_proof IS NOT NULL LIMIT 2`, [grant, relay])).rows;
+  const identity = rows.length === 1 ? rows[0] : undefined;
+  if (!identity) return null;
+  if (identity.channel_default_proof === chatChannelDefaultProof(keyring, grant, identity)) {
+    const { channel_default_proof: _proof, ...chat } = identity;
+    return chat;
+  }
+  await tx.query("UPDATE mcp_chat_identities SET channel_default_proof = NULL WHERE id = $1", [identity.id]);
+  return null;
+}
+
+export async function selectChatChannelDefault(tx: SqlExecutor, grant: string, relay: string, session: string, keyring: EncryptionKeyring, now: Date) {
+  const selected = await chatChannelDefaultForGrant(tx, grant, relay, keyring);
+  const identity = await chatIdentityForSession(tx, grant, session, relay, now);
+  if (!identity || (selected?.participant_id === identity.participant_id && selected.agent_name === identity.agent_name)) return;
+  await tx.query("UPDATE mcp_chat_identities SET channel_default_proof = NULL WHERE grant_id = $1 AND channel_default_proof IS NOT NULL", [grant]);
+  await tx.query("UPDATE mcp_chat_identities SET channel_default_proof = $2 WHERE id = $1", [identity.id, chatChannelDefaultProof(keyring, grant, identity)]);
+}
+
 export async function chatIdentityForChannelKey(tx: SqlExecutor, grant: string, relay: string,
   session: string | null, key: string, keyring: EncryptionKeyring, now: Date) {
-  if (session) {
-    const live = await chatIdentityForSession(tx, grant, session, relay, now);
-    return live && secureEqual(key, chatChannelKey(keyring, grant, live)) ? live : null;
-  }
+  const live = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
+  if (live) return secureEqual(key, chatChannelKey(keyring, grant, live)) ? live : null;
+  if (session && await hasChatIdentityBinding(tx, grant, session)) return null;
   const rows = (await tx.query<ChatIdentity>(`${IDENTITY_SELECT} AND p.relaycast_workspace_id = $2`, [grant, relay])).rows;
   const identity = rows.find(row => secureEqual(key, chatChannelKey(keyring, grant, row)));
   if (!identity) return null;

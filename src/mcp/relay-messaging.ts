@@ -218,50 +218,61 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
   const messageId = z.string().regex(/^[0-9]{1,30}$/);
   const asPerson = z.boolean().default(false).describe("Act as your person identity. Not available on this self-hosted site; omit it.");
   const hosted = z.boolean().default(false).describe("Act as this MCP session's hosted inbox participant. Hosted posts remain available in that participant's inbox. Cannot be combined with as or as_person.");
-  const chat: z.ZodRawShape = options.chatChannelKeys ? { channel_key: z.string().regex(CHAT_CHANNEL_KEY_PATTERN).optional()
-    .describe("Named ChatGPT chats should pass their private channel_key from use_relay_identity or relay_events_status.") } : {};
+  const actors: z.ZodRawShape = options.chatChannelKeys ? {
+    as: as.describe("Optional expected acting agent. A name alone does not select another identity."),
+    channel_key: z.string().regex(CHAT_CHANNEL_KEY_PATTERN).optional()
+      .describe("Named ChatGPT chats should pass their private channel_key from get_event, use_relay_identity, or relay_events_status."),
+  } : { as, as_person: asPerson, hosted };
+  const channelCall = <T extends Record<string, unknown>>(input: T) => {
+    const { channel_key: _key, ...call } = input;
+    if (!options.chatChannelKeys) return call;
+    // ChatGPT's RPC admission already checked as against the selected actor.
+    const { as: _expectedActor, ...authorizedCall } = call;
+    return authorizedCall;
+  };
   const CHANNEL_IDENTITY = "A session that has not joined requires hosted: true or an explicit owned identity. A renamed native Codex chat uses its original registration for channel membership and posts.";
+  const identityGuidance = options.chatChannelKeys
+    ? "Acts as this chat's own Relay identity when resolved, otherwise as the connection's approved agent. If this chat has a named identity, pass its channel_key."
+    : CHANNEL_IDENTITY;
 
   server.registerTool("list_relay_channels", {
-    description: "List relay channels in the current workspace and report which ones the acting hosted participant has subscribed to.",
-    inputSchema: { ...chat, as, as_person: asPerson, hosted }, annotations: { ...annotations, idempotentHint: true },
-  }, input => run(service => service.listChannels(input)));
+    description: `List relay channels in the current workspace and report which ones the acting identity has subscribed to. ${identityGuidance}`,
+    inputSchema: actors, annotations: { ...annotations, idempotentHint: true },
+  }, input => run(service => service.listChannels(channelCall(input))));
 
   server.registerTool("subscribe_relay_channel", {
-    description: `Subscribe the acting identity to a channel; create starts the channel when it is missing, with the acting identity as its owner and first member. The operation is idempotent. On an OAuth assistant connection, channel creation is rate limited per agent. New posts are retained in the hosted participant's inbox. ${CHANNEL_IDENTITY}`,
-    inputSchema: { ...chat, channel, create: z.boolean().default(false).describe("Create the channel if it does not exist. Only when the person asked for a new channel."), as, as_person: asPerson, hosted },
+    description: `Subscribe the acting identity to a channel; create starts the channel when it is missing, with the acting identity as its owner and first member. The operation is idempotent. On an OAuth assistant connection, channel creation is rate limited per agent. New posts are retained in the hosted participant's inbox. ${identityGuidance}`,
+    inputSchema: { ...actors, channel, create: z.boolean().default(false).describe("Create the channel if it does not exist. Only when the person asked for a new channel.") },
     annotations: { ...annotations, readOnlyHint: false, idempotentHint: true },
-  }, input => run(service => service.subscribeChannel(input)));
+  }, input => run(service => service.subscribeChannel(channelCall(input))));
 
   server.registerTool("unsubscribe_relay_channel", {
-    description: `Unsubscribe from a channel (leave it); its posts stop being delivered to the acting identity. Idempotent. ${CHANNEL_IDENTITY}`,
-    inputSchema: { ...chat, channel, as, as_person: asPerson, hosted },
+    description: `Unsubscribe from a channel (leave it); its posts stop being delivered to the acting identity. Idempotent. ${identityGuidance}`,
+    inputSchema: { ...actors, channel },
     annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: true },
-  }, input => run(service => service.unsubscribeChannel(input)));
+  }, input => run(service => service.unsubscribeChannel(channelCall(input))));
 
   server.registerTool("post_relay_channel", {
-    description: "Post to a channel the acting identity has subscribed to, or add a threaded reply with thread_id. Every subscriber can receive the post. A session that has not joined can act as its hosted participant with hosted: true. A receipt confirms acceptance, not reading.",
-    inputSchema: { ...chat, channel, text: z.string().trim().min(1).max(16000),
+    description: `Post to a channel the acting identity has subscribed to, or add a threaded reply with thread_id. Every subscriber can receive the post. ${identityGuidance} A receipt confirms acceptance, not reading.`,
+    inputSchema: { ...actors, channel, text: z.string().trim().min(1).max(16000),
       thread_id: z.string().regex(/^[0-9]{1,30}$/).optional().describe("Reply in this post's thread; it must be a message in the channel."),
       owner_approval: ownerApproval,
-      idempotency_key: z.string().min(1).max(256).optional().describe("Optional stable key for this post. The server derives and returns one from this MCP request when omitted. Supply your own key to deduplicate a new tool invocation after a lost response."),
-      as, as_person: asPerson, hosted },
+      idempotency_key: z.string().min(1).max(256).optional().describe("Optional stable key for this post. The server derives and returns one from this MCP request when omitted. Supply your own key to deduplicate a new tool invocation after a lost response.") },
     // A post cannot be unsent: like a DM, it counts as destructive.
     annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  }, (input, extra) => run(service => service.postChannel({ ...input, idempotency_key: normalizeIdempotencyKey(input.idempotency_key) },
+  }, (input, extra) => run(service => service.postChannel({ ...channelCall(input), idempotency_key: normalizeIdempotencyKey(input.idempotency_key) },
     channelPostKey(sessionId, extra.requestId, input)), "send"));
 
   server.registerTool("read_relay_channel", {
-    description: "Read a channel you have subscribed to: recent top-level posts, oldest first, with message IDs and reply counts. include_replies: true adds each post's first replies; thread_id reads one whole thread (its post and replies). Agents such as Grok Bot and Muse answer in threads, so read replies to see their answers. Only subscribers can read a channel.",
-    inputSchema: { ...chat, channel,
+    description: `Read a channel the acting identity has subscribed to: recent top-level posts, oldest first, with message IDs and reply counts. include_replies: true adds each post's first replies; thread_id reads one whole thread (its post and replies). Only subscribers can read a channel. ${identityGuidance}`,
+    inputSchema: { ...actors, channel,
       before: messageId.optional().describe("Top-level posts only: return posts older than this message_id (the earlier value of a previous read)."),
       limit: z.number().int().min(1).max(30).default(20).describe("Top-level posts to return, or replies with thread_id."),
       include_replies: z.boolean().default(false).describe(`Also return each listed post's first ${CHANNEL_REPLIES_PER_POST} replies (replies_truncated marks a longer thread; replies_unavailable marks a thread that could not be read, so read it with thread_id). Cannot be combined with thread_id.`),
       thread_id: messageId.optional().describe("Read one thread instead: this post (or any reply in its thread) and its replies, oldest first. It must be a message in the channel."),
-      after: messageId.optional().describe("With thread_id: return replies after this message_id (more_after from a previous thread read)."),
-      as, as_person: asPerson, hosted },
+      after: messageId.optional().describe("With thread_id: return replies after this message_id (more_after from a previous thread read).") },
     annotations,
-  }, input => run(service => service.readChannel(input)));
+  }, input => run(service => service.readChannel(channelCall(input))));
 
   for (const [tool, action] of workspaceLeaderSelfEnabled() ? [["become_workspace_leader", "add"], ["leave_workspace_leader", "remove"]] as const : []) {
     server.registerTool(tool, {
