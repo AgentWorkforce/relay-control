@@ -1262,7 +1262,14 @@ export type AttestationClaims = {
   /** §16.4: the stored quote, or null once redacted (or never given). */
   quote: string | null;
   iat: number;
+  /** This attestation's own expiry: at most ATTESTATION_TTL_SECONDS after iat. */
   exp: number;
+  /**
+   * When the approval itself stops being redeemable (the approval's, grant's
+   * and window's earliest expiry, as redeem checks them). The delegate line
+   * states it; `exp` only bounds this token's freshness.
+   */
+  approval_exp: number;
   jti: string;
 };
 
@@ -1315,6 +1322,13 @@ async function standingFor(executor: SqlExecutor, workspaceId: string, input: Om
 
 /** Clock skew tolerated between Relaycast's message times and Control's grant timestamps (as Cloud). */
 export const SEND_TIME_SKEW_MS = 2_000;
+
+/**
+ * The most an attestation's `approval_exp` may lie after its `iat`: an
+ * approval's longest life (APPROVAL_MAX_MS). Signers clamp to it; the Desktop
+ * core accepts up to this plus 60 s of skew (relay-node MAX_APPROVAL_SECS).
+ */
+export const APPROVAL_MAX_SECONDS = APPROVAL_MAX_MS / 1000;
 
 /** A repeated identical refusal within this window is logged but not written again (as Cloud). */
 export const REFUSAL_DEDUP_MS = 10 * 60 * 1000;
@@ -2153,6 +2167,12 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
         quote: quoteRedacted ? null : approval.quote ?? null,
         iat,
         exp: Math.min(iat + ATTESTATION_TTL_SECONDS, Math.floor(until / 1000)),
+        // Never more than an approval's longest life (24 hours) after iat: the
+        // window starts at the message's Relaycast send time, which may run ahead
+        // of this clock, and the Desktop core refuses an approval_exp beyond
+        // iat + 24 hours + 60 s of skew (relay-node MAX_APPROVAL_SECS). Stating
+        // an end a little early is safe; redeem still enforces the stored expiry.
+        approval_exp: Math.min(Math.floor(until / 1000), iat + APPROVAL_MAX_SECONDS),
         jti: randomUUID(),
       };
       if (claims.exp <= iat) refuse("expired");
