@@ -936,12 +936,23 @@ export async function settleLaunchForWorker(input: {
       !invocation.spawned || !invocation.ready || invocation.name !== row.agentName) return false;
   const agent = await client.getSpawnedAgent(workspaceKey, row.agentName);
   if (!agent || !correlated(row, agent) || agent.id !== worker.id || agent.address !== worker.address) return false;
-  // The write, after every network call: under the agent's binding lock (as
-  // claim completion takes it), nothing may have bound this agent meanwhile,
-  // and the revision compare-and-swap leaves a concurrent transition in charge.
-  return input.database.transaction(async (tx) => {
-    await lockAgentBinding(tx, input.scope.relaycastWorkspaceId, worker.id);
-    if (await anyAgentBinding(tx, input.scope.relaycastWorkspaceId, worker.id)) return false;
+  return recordReady(input.database, input.scope, row, invocation, agent);
+}
+
+type SpawnDatabase = { query: SqlExecutor["query"]; transaction<T>(run: (tx: SqlExecutor) => Promise<T>): Promise<T> };
+type SpawnScope = { workspaceId: string; userId: string; relaycastWorkspaceId: string };
+
+/**
+ * The write, after every network call: under the agent's binding lock (as
+ * claim completion takes it), nothing may have bound this agent meanwhile,
+ * and the revision compare-and-swap leaves a concurrent transition in charge.
+ * True only when the launch is now ready and bound to `agent`.
+ */
+function recordReady(database: SpawnDatabase, scope: SpawnScope, row: SpawnRow, invocation: RelaySpawnInvocation,
+  agent: { id: string; address: string | null }): Promise<boolean> {
+  return database.transaction(async (tx) => {
+    await lockAgentBinding(tx, scope.relaycastWorkspaceId, agent.id);
+    if (await anyAgentBinding(tx, scope.relaycastWorkspaceId, agent.id)) return false;
     // The retirement fence: queueing a retirement inserts a row referencing
     // this launch (a key-share lock on it), in the transaction that ends the
     // launcher's membership. Locking the launch and the membership here
@@ -951,17 +962,71 @@ export async function settleLaunchForWorker(input: {
       `SELECT 1 FROM relay_spawns s WHERE s.id = $1 AND s.revision = $2
           AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id = s.id) FOR UPDATE OF s`,
       [row.id, row.revision])).rows.length > 0;
-    if (!fenced || !await memberRole(tx, input.scope.workspaceId, input.scope.userId, true)) return false;
+    if (!fenced || !await memberRole(tx, scope.workspaceId, scope.userId, true)) return false;
     const locked = spawnStore({ query: tx.query.bind(tx), transaction: run => run(tx) });
     try {
       const updated = await locked.update(row, readyPatch(invocation, agent));
-      return updated.state === "ready" && updated.workerId === worker.id;
+      return updated.state === "ready" && updated.workerId === agent.id;
     } catch (error) {
       // The launch moved on (ownership changed, or a concurrent transition made readiness invalid).
       if (error instanceof RelayToolError) return false;
       throw error;
     }
   });
+}
+
+/** At most this many pending launches are settled by one receipt read. */
+export const RECEIPT_SETTLE_LIMIT = 20;
+
+/**
+ * Records readiness for the person's own launches on `nodeId` that Desktop
+ * asks launch receipts for, when their launcher never asked their status.
+ * Without this such a worker never gets a receipt: Desktop then leaves it
+ * out of its identity sync, and every native MCP call it makes (join_relay,
+ * relay_status, request_owner_approval) is refused as not synced.
+ *
+ * The evidence is refresh()'s, read with the workspace key as
+ * settleLaunchForWorker reads it: a pending launch of this person's on this
+ * node whose Relaycast spawn invocation the launch's own actor made on the
+ * launch's node, completed, spawned and ready under the launch's name, and a
+ * roster agent correlated to the launch (fleet invocation and node). Desktop
+ * supplies only invocation ids, never a worker or credential; nothing here
+ * binds a worker to anyone but the person who launched it. Best effort: a
+ * launch that cannot be settled now stays pending, and the read goes on.
+ * Returns how many launches were recorded ready.
+ */
+export async function settleLaunchesForNode(input: {
+  database: SpawnDatabase;
+  client: Pick<RelaycastClient, "getRelayInvocation" | "getSpawnedAgent">;
+  workspaceKey: string;
+  scope: SpawnScope;
+  nodeId: string;
+  invocations: readonly string[];
+}): Promise<number> {
+  const { client, workspaceKey, scope } = input;
+  if (!input.invocations.length) return 0;
+  const rows = (await input.database.query(
+    `SELECT ${COLUMNS} FROM relay_spawns s
+      WHERE s.workspace_id = $1 AND s.user_id = $2 AND s.relaycast_workspace_id = $3 AND s.node_id = $4
+        AND s.invocation_id = ANY($5::text[]) AND s.state IN ('accepted', 'unknown') AND s.worker_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id = s.id)
+      ORDER BY s.created_at DESC, s.id LIMIT $6`,
+    [scope.workspaceId, scope.userId, scope.relaycastWorkspaceId, input.nodeId, [...input.invocations], RECEIPT_SETTLE_LIMIT],
+  )).rows.map(rowFrom);
+  let settled = 0;
+  for (const row of rows) {
+    try {
+      const invocation = await client.getRelayInvocation(workspaceKey, "spawn", row.invocationId!);
+      if (invocation.callerId !== row.actorId || invocation.nodeId !== row.nodeId || invocation.status !== "completed" ||
+          !invocation.spawned || !invocation.ready || invocation.name !== row.agentName) continue;
+      const agent = await client.getSpawnedAgent(workspaceKey, row.agentName);
+      if (!agent || !correlated(row, agent)) continue;
+      if (await recordReady(input.database, scope, row, invocation, agent)) settled++;
+    } catch {
+      // Unavailable or refused: this launch stays pending for a later read.
+    }
+  }
+  return settled;
 }
 
 /** Whether any Control record already binds this Relaycast agent id, in any workspace of this installation. */

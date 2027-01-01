@@ -670,9 +670,23 @@ export async function handleDesktopIdentityRoutes(
       const node = params.get("spawn_node_id");
       const requested = params.getAll("spawn_invocation_id");
       const valid = requested.length <= 200 && requested.every(id => id.length > 0 && id.length <= 256);
-      const receipts = valid && !deps.relaygatePublicUrl && node && /^[A-Za-z0-9._:-]{1,200}$/.test(node)
+      const receiptNode = valid && !deps.relaygatePublicUrl && node && /^[A-Za-z0-9._:-]{1,200}$/.test(node) ? node : null;
+      if (receiptNode && requested.length) {
+        // A launch whose launcher never asked its status is not ready yet,
+        // so it would have no receipt, and Desktop would never sync its
+        // worker. Settle the requested launches from Relaycast's own record
+        // first; one that cannot be settled now stays pending.
+        const { settleLaunchesForNode } = await import("../mcp/relay-spawn.js");
+        await settleLaunchesForNode({ database: deps.database,
+          client: createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl }),
+          workspaceKey: access.workspace.relaycastApiKey,
+          scope: { workspaceId: access.workspace.id, userId: access.principal.userId,
+            relaycastWorkspaceId: access.workspace.relaycastWorkspaceId },
+          nodeId: receiptNode, invocations: requested }).catch(() => 0);
+      }
+      const receipts = receiptNode
         ? await launchReceipts(deps.database, { workspaceId: access.workspace.id, userId: access.principal.userId,
-          relayWorkspaceId: access.workspace.relaycastWorkspaceId }, node, requested.length ? requested : undefined) : undefined;
+          relayWorkspaceId: access.workspace.relaycastWorkspaceId }, receiptNode, requested.length ? requested : undefined) : undefined;
       deps.json(response, 200, {
         ...(receipts && { spawn_receipts: receipts.map(({ spawn_id: _id, ...row }) => row) }),
         identities: reportLinks(rows.rows.map(row => row.agent_remote_id), links),
