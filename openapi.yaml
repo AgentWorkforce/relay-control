@@ -15160,7 +15160,7 @@ components:
     DelegationAttestationClaims:
       type: object
       required: [v, ws, owner_id, owner_display, delegate_agent_id, grant_id, message_id, recipient_agent_id, approval_id,
-        tier, actions, standing, single_use, quote, iat, exp, jti]
+        tier, actions, standing, single_use, quote, iat, exp, approval_exp, jti]
       properties:
         v: { const: 1 }
         ws: { type: string }
@@ -15177,7 +15177,8 @@ components:
         quote: { type: [string, "null"], description: "§16.4: the stored quote, or null once redacted or never given" }
         single_use: { type: boolean }
         iat: { type: integer }
-        exp: { type: integer }
+        exp: { type: integer, description: "This attestation's expiry: at most 300 seconds after iat" }
+        approval_exp: { type: integer, description: "When the approval stops being redeemable (approval, grant and window expiry); the delegate line states it" }
         jti: { type: string }
     DelegationVerdict:
       oneOf:

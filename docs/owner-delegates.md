@@ -376,8 +376,11 @@ token, and `400` for a malformed body. Positive verdicts are never cached.
 The JWS header is `{"alg":"EdDSA","typ":"relay-delegation+jws","kid":…}`. The
 claims are exactly `v, ws, owner_id, owner_display, delegate_agent_id,
 grant_id, message_id, recipient_agent_id, approval_id, tier, actions (with
-conditions), standing, single_use, iat, exp, jti`. `exp` is `iat + 300`, or
-the approval's expiry when that comes sooner. `jti` is a UUID. `ws` is the
+conditions), standing, single_use, iat, exp, approval_exp, jti`. `exp` is `iat + 300`, or
+the approval's expiry when that comes sooner: it bounds this attestation only.
+`approval_exp` is when the approval itself stops being redeemable (the earliest of
+the approval's, the grant's and its window's expiry, as redeem checks them), and
+the Desktop delegate line states it as "valid until". `jti` is a UUID. `ws` is the
 Control workspace id. A tier D `approval_id` is `apv_` followed by base62 (alphabet
 `0-9A-Za-z`, big-endian, no padding) of `SHA-256(ws|message_id)[0..16]`.
 `owner_display` is the person's name on one line, at most 80 characters, or

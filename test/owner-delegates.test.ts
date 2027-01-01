@@ -671,8 +671,8 @@ test("attestation: a live delegate's in-scope approval is signed and verifies ag
   assert.equal(attested.headers.get("cache-control"), "no-store");
   assert.equal(attested.body.verdict, "delegate", attested.raw);
   const claims = attested.body.claims;
-  assert.deepEqual(Object.keys(claims).sort(), ["actions", "approval_id", "delegate_agent_id", "exp", "grant_id", "iat", "jti",
-    "message_id", "owner_display", "owner_id", "quote", "recipient_agent_id", "single_use", "standing", "tier", "v", "ws"]);
+  assert.deepEqual(Object.keys(claims).sort(), ["actions", "approval_exp", "approval_id", "delegate_agent_id", "exp", "grant_id",
+    "iat", "jti", "message_id", "owner_display", "owner_id", "quote", "recipient_agent_id", "single_use", "standing", "tier", "v", "ws"]);
   assert.equal(claims.standing, "own_owner");
   assert.equal(claims.v, 1);
   assert.equal(claims.ws, env.workspaceId);
@@ -687,6 +687,12 @@ test("attestation: a live delegate's in-scope approval is signed and verifies ag
   assert.deepEqual(claims.actions, [{ class: "merge", target: "AgentWorkforce/relay#2250" }]);
   assert.equal(claims.single_use, false);
   assert.equal(claims.exp - claims.iat, 300);
+  // The approval's own window (an hour from the send), not the attestation's
+  // five minutes, is what the delegate line states and redeem honors.
+  const stored = (await env.database.query<{ expires_at: Date }>(
+    "SELECT expires_at FROM delegation_approvals WHERE id = $1", [claims.approval_id])).rows[0]!;
+  assert.equal(claims.approval_exp, Math.floor(new Date(stored.expires_at).getTime() / 1000));
+  assert.ok(claims.approval_exp - claims.iat > 3000, `approval_exp ${claims.approval_exp} iat ${claims.iat}`);
 
   // The compact JWS: header exactly as §16.4, signature verifies against the served JWKS.
   const [header] = (attested.body.attestation as string).split(".");
@@ -1328,6 +1334,12 @@ test("tier O: owner-minted approvals carry the delegate's message and are single
   assert.equal(attested.body.verdict, "delegate", attested.raw);
   assert.equal(attested.body.claims.tier, "O");
   assert.equal(attested.body.claims.approval_id, ref);
+  // The line's "valid until" is the minted approval's hour, not the token's five minutes.
+  const mintedRow = (await env.database.query<{ expires_at: Date }>(
+    "SELECT expires_at FROM delegation_approvals WHERE id = $1", [ref])).rows[0]!;
+  assert.equal(attested.body.claims.approval_exp, Math.floor(new Date(mintedRow.expires_at).getTime() / 1000));
+  assert.equal(attested.body.claims.exp - attested.body.claims.iat, 300);
+  assert.ok(attested.body.claims.approval_exp - attested.body.claims.iat > 3000);
   // Minted without an explicit single_use: the secret_change is still single use per action.
   assert.equal(attested.body.claims.single_use, false);
   assert.deepEqual((await env.redeem(recipient, ref, secret)).body, { ok: true, consumed: true, standing: "own_owner", environment: "production" });
@@ -2354,6 +2366,8 @@ test("review: decided under locks: code_owner_match changed is unavailable; exp 
   const bounded = await env.attest(recipient, send(env, bot, recipient, env.approval([{ class: "merge", target: "AgentWorkforce/relay#231" }])));
   assert.equal(bounded.body.verdict, "delegate", bounded.raw);
   assert.ok(bounded.body.claims.exp <= Math.floor(shortened.getTime() / 1000));
+  assert.ok(bounded.body.claims.approval_exp <= Math.floor(shortened.getTime() / 1000));
+  assert.ok(bounded.body.claims.approval_exp >= bounded.body.claims.exp);
   // The owner redacts a message's quote: attesting it again signs and stores no quote.
   const messageId = send(env, bot, recipient, env.approval([{ class: "merge", target: "AgentWorkforce/relay#232" }]));
   assert.equal((await env.attest(recipient, messageId)).body.claims.quote, "yes merge 2250 when green");

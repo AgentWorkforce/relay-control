@@ -1262,7 +1262,14 @@ export type AttestationClaims = {
   /** §16.4: the stored quote, or null once redacted (or never given). */
   quote: string | null;
   iat: number;
+  /** This attestation's own expiry: at most ATTESTATION_TTL_SECONDS after iat. */
   exp: number;
+  /**
+   * When the approval itself stops being redeemable (the approval's, grant's
+   * and window's earliest expiry, as redeem checks them). The delegate line
+   * states it; `exp` only bounds this token's freshness.
+   */
+  approval_exp: number;
   jti: string;
 };
 
@@ -2153,6 +2160,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
         quote: quoteRedacted ? null : approval.quote ?? null,
         iat,
         exp: Math.min(iat + ATTESTATION_TTL_SECONDS, Math.floor(until / 1000)),
+        approval_exp: Math.floor(until / 1000),
         jti: randomUUID(),
       };
       if (claims.exp <= iat) refuse("expired");
