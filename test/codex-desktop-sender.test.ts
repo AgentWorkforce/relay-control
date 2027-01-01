@@ -1127,13 +1127,18 @@ test("a Desktop receipt read settles a launch its launcher never polled, so its 
     }
     return handle(...params);
   };
+  // The same read also names a launch that already has its receipt.
   const slowRead = () => request(env.origin,
-    url + `?source_id=${sourceId}&spawn_node_id=${node}&spawn_invocation_id=${delayed.invocation}`,
+    url + `?source_id=${sourceId}&spawn_node_id=${node}&spawn_invocation_id=${delayed.invocation}` +
+      `&spawn_invocation_id=${ready.invocation}`,
     { method: "GET", token: parent.accessToken });
   const started = Date.now();
   const quick = await slowRead();
   assert.equal(quick.status, 200, quick.raw);
   assert.ok(Date.now() - started < 4_500, `the read waited ${Date.now() - started} ms`);
+  assert.deepEqual(quick.body.spawn_receipts.map((r: { invocation_id: string }) => r.invocation_id), [ready.invocation],
+    "existing receipts still come back while a lookup hangs");
+  assert.ok(Array.isArray(quick.body.identities));
   // A read while that settlement still runs waits on it: no second lookup piles up.
   assert.equal((await slowRead()).status, 200);
   assert.equal(lookups, 1, "a hung lookup was started again");
