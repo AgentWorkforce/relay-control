@@ -591,6 +591,9 @@ function reportLinks(agentIds: string[], links: Map<string, Date>): DesktopIdent
   });
 }
 
+/** How long a Desktop receipt read waits for pending launches to settle before it answers. */
+export const RECEIPT_SETTLE_BUDGET_MS = 3_000;
+
 type JsonWriter = (response: ServerResponse, status: number, body: unknown, noStore?: boolean) => void;
 
 export async function handleDesktopIdentityRoutes(
@@ -612,6 +615,8 @@ export async function handleDesktopIdentityRoutes(
     csrfAllowed: (request: IncomingMessage) => boolean;
     /** Logs each skipped identity; defaults to console.warn with the [selfhost-api] prefix. */
     log?: DesktopIdentityLog;
+    /** How long a receipt read waits for pending launches to settle; defaults to RECEIPT_SETTLE_BUDGET_MS. */
+    receiptSettleBudgetMs?: number;
   },
 ): Promise<boolean> {
   const match = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/desktop-identities(\/attestations)?$/.exec(path);
@@ -676,13 +681,19 @@ export async function handleDesktopIdentityRoutes(
         // so it would have no receipt, and Desktop would never sync its
         // worker. Settle the requested launches from Relaycast's own record
         // first; one that cannot be settled now stays pending.
+        // Bounded: a slow Relaycast cannot hold the read. Settlement that
+        // finishes later still commits, and the next read returns it.
         const { settleLaunchesForNode } = await import("../mcp/relay-spawn.js");
-        await settleLaunchesForNode({ database: deps.database,
-          client: createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl }),
-          workspaceKey: access.workspace.relaycastApiKey,
-          scope: { workspaceId: access.workspace.id, userId: access.principal.userId,
-            relaycastWorkspaceId: access.workspace.relaycastWorkspaceId },
-          nodeId: receiptNode, invocations: requested }).catch(() => 0);
+        let budget: NodeJS.Timeout | undefined;
+        await Promise.race([
+          settleLaunchesForNode({ database: deps.database,
+            client: createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl }),
+            workspaceKey: access.workspace.relaycastApiKey,
+            scope: { workspaceId: access.workspace.id, userId: access.principal.userId,
+              relaycastWorkspaceId: access.workspace.relaycastWorkspaceId },
+            nodeId: receiptNode, invocations: requested }).catch(() => 0),
+          new Promise(resolve => { budget = setTimeout(resolve, deps.receiptSettleBudgetMs ?? RECEIPT_SETTLE_BUDGET_MS); }),
+        ]).finally(() => clearTimeout(budget));
       }
       const receipts = receiptNode
         ? await launchReceipts(deps.database, { workspaceId: access.workspace.id, userId: access.principal.userId,

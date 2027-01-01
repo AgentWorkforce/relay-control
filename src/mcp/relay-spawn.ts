@@ -955,14 +955,18 @@ function recordReady(database: SpawnDatabase, scope: SpawnScope, row: SpawnRow, 
     if (await anyAgentBinding(tx, scope.relaycastWorkspaceId, agent.id)) return false;
     // The retirement fence: queueing a retirement inserts a row referencing
     // this launch (a key-share lock on it), in the transaction that ends the
-    // launcher's membership. Locking the launch and the membership here
+    // launcher's membership. Locking the membership and then the launch here
     // serializes with both, so a launch queued for retirement, or a launcher
-    // no longer a member, is never recorded ready.
+    // no longer a member, is never recorded ready. Membership first, as
+    // removal takes them: it deletes the membership row and then queues the
+    // retirement, so locking the launch first could deadlock and roll the
+    // removal back.
+    if (!await memberRole(tx, scope.workspaceId, scope.userId, true)) return false;
     const fenced = (await tx.query(
       `SELECT 1 FROM relay_spawns s WHERE s.id = $1 AND s.revision = $2
           AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id = s.id) FOR UPDATE OF s`,
       [row.id, row.revision])).rows.length > 0;
-    if (!fenced || !await memberRole(tx, scope.workspaceId, scope.userId, true)) return false;
+    if (!fenced) return false;
     const locked = spawnStore({ query: tx.query.bind(tx), transaction: run => run(tx) });
     try {
       const updated = await locked.update(row, readyPatch(invocation, agent));
@@ -977,6 +981,8 @@ function recordReady(database: SpawnDatabase, scope: SpawnScope, row: SpawnRow, 
 
 /** At most this many pending launches are settled by one receipt read. */
 export const RECEIPT_SETTLE_LIMIT = 20;
+/** Pending launches checked at Relaycast at once by one receipt read. */
+const RECEIPT_SETTLE_CONCURRENCY = 4;
 
 /**
  * Records readiness for the person's own launches on `nodeId` that Desktop
@@ -1010,21 +1016,28 @@ export async function settleLaunchesForNode(input: {
       WHERE s.workspace_id = $1 AND s.user_id = $2 AND s.relaycast_workspace_id = $3 AND s.node_id = $4
         AND s.invocation_id = ANY($5::text[]) AND s.state IN ('accepted', 'unknown') AND s.worker_id IS NULL
         AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id = s.id)
-      ORDER BY s.created_at DESC, s.id LIMIT $6`,
+      ORDER BY random() LIMIT $6`,
     [scope.workspaceId, scope.userId, scope.relaycastWorkspaceId, input.nodeId, [...input.invocations], RECEIPT_SETTLE_LIMIT],
   )).rows.map(rowFrom);
-  let settled = 0;
-  for (const row of rows) {
+  // Past the cap, reads take a different random sample: launches that never
+  // settle (a failed or unfinished invocation) cannot hide the rest for good.
+  const settle = async (row: SpawnRow): Promise<boolean> => {
     try {
       const invocation = await client.getRelayInvocation(workspaceKey, "spawn", row.invocationId!);
       if (invocation.callerId !== row.actorId || invocation.nodeId !== row.nodeId || invocation.status !== "completed" ||
-          !invocation.spawned || !invocation.ready || invocation.name !== row.agentName) continue;
+          !invocation.spawned || !invocation.ready || invocation.name !== row.agentName) return false;
       const agent = await client.getSpawnedAgent(workspaceKey, row.agentName);
-      if (!agent || !correlated(row, agent)) continue;
-      if (await recordReady(input.database, scope, row, invocation, agent)) settled++;
+      if (!agent || !correlated(row, agent)) return false;
+      return await recordReady(input.database, scope, row, invocation, agent);
     } catch {
       // Unavailable or refused: this launch stays pending for a later read.
+      return false;
     }
+  };
+  let settled = 0;
+  for (let index = 0; index < rows.length; index += RECEIPT_SETTLE_CONCURRENCY) {
+    const outcomes = await Promise.all(rows.slice(index, index + RECEIPT_SETTLE_CONCURRENCY).map(settle));
+    settled += outcomes.filter(Boolean).length;
   }
   return settled;
 }

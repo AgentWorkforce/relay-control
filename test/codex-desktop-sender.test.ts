@@ -1099,6 +1099,41 @@ test("a Desktop receipt read settles a launch its launcher never polled, so its 
   assert.deepEqual(answered.body.spawn_receipts, []);
   assert.deepEqual(await outage.row(), { state: "accepted", worker_id: null });
   assert.equal((await read([outage.invocation])).length, 1);
+
+  // More pending launches than one read settles: launches that never settle
+  // cannot keep a ready one out of every sample.
+  // The ready launch is the oldest, so a newest-first cap would never reach it.
+  const early = env.world.addAgent("early-worker");
+  const ready = await launch(early);
+  const stuck = [];
+  for (let i = 0; i < 24; i++) stuck.push(await launch(env.world.addAgent(`stuck-${i}`), { status: "running" }));
+  const all = [...stuck.map(entry => entry.invocation), ready.invocation];
+  let reads = 0;
+  while ((await ready.row()).state !== "ready") {
+    assert.ok(++reads <= 40, "a ready launch past the cap was never settled");
+    await read(all);
+  }
+
+  // A slow Relaycast cannot hold the read: it answers within the budget, and
+  // the settlement still finishes for the next read.
+  const slow = env.world.addAgent("slow-worker");
+  const delayed = await launch(slow);
+  const handle = env.world.handle;
+  env.world.handle = async (...params) => {
+    if (params[1] === `/v1/actions/spawn/invocations/${delayed.invocation}`) await new Promise(resolve => setTimeout(resolve, 5_000));
+    return handle(...params);
+  };
+  const started = Date.now();
+  const quick = await request(env.origin, url + `?source_id=${sourceId}&spawn_node_id=${node}&spawn_invocation_id=${delayed.invocation}`,
+    { method: "GET", token: parent.accessToken });
+  assert.equal(quick.status, 200, quick.raw);
+  assert.ok(Date.now() - started < 4_500, `the read waited ${Date.now() - started} ms`);
+  env.world.handle = handle;
+  let waited = 0;
+  while ((await delayed.row()).state !== "ready") {
+    assert.ok((waited += 100) <= 10_000, "the bounded settlement never finished");
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
 });
 
 test("only the verified launch and attested Claude session can use a scoped worker", async t => {
