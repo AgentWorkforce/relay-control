@@ -14,6 +14,16 @@ const child = "child-session-secret";
 // These CPU limits leave room for slow runners; linear growth is tested separately, while quadratic work would take minutes.
 const SLOW_RUNNER_CPU_MS = 6_000;
 
+test("channel reply keys are redacted from hints and follow-up tool arguments before sharing", () => {
+  const secret = `rcc1_${"ab".repeat(16)}`;
+  const reply = { tool: "post_relay_channel", arguments: { channel: "team", thread_id: "42", channel_key: secret } };
+  for (const input of [`Keep this proof private: ${secret}`, JSON.stringify({ reply }), JSON.stringify({ arguments: reply.arguments })]) {
+    const out = redactShareText(input);
+    assert.equal(out.includes(secret), false);
+    assert.match(out, /credential|redacted/);
+  }
+});
+
 test("event projection preserves the credential floor across JSON escapes", () => {
   const secret = "q7Zk2Lm9Xw4Rt8Vb";
   const foreign = "foreign-session-secret-123";

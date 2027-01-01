@@ -15,6 +15,8 @@ import {
 } from "./support/published-mcp-events.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
+import { chatChannelKey, chatIdentityForMessaging, MAX_CHAT_SESSION_TOMBSTONES, type ChatIdentity } from "../src/mcp/chatgpt-events/identities.js";
+import { chatSessionHash } from "../src/mcp/chatgpt-events/protocol.js";
 import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { createRelaycastClient, type WakeConversations } from "../src/messaging/relaycast.js";
@@ -518,7 +520,9 @@ test("list and release manage the whole grant, retire callbacks and retry only t
   f.world.failNext("POST", "/v1/agents/release-exact", 503);
   assert.deepEqual(await f.tool("release_relay_identity", { name: NAMED }, "manager"), { name: NAMED, status: "release_pending" });
   assert.deepEqual((await f.tool("list_relay_identities")).identities, [{ name: NAMED, status: "release_pending" }]);
-  assert.equal((await f.database.query("SELECT 1 FROM mcp_chat_identities WHERE grant_id = $1", [f.owner.grantId])).rows.length, 0);
+  assert.deepEqual((await f.database.query(`SELECT p.agent_name FROM mcp_chat_identities i
+    JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1`, [f.owner.grantId])).rows,
+    [{ agent_name: DEFAULT_AGENT }, { agent_name: DEFAULT_AGENT }]);
   const retired = (await f.database.query(`SELECT retired, destination_ciphertext, agent_name
     FROM mcp_chat_event_subscriptions WHERE id = $1`, [named.id])).rows;
   assert.deepEqual(retired, [{ retired: true, destination_ciphertext: "", agent_name: "" }]);
@@ -636,8 +640,8 @@ test("operator abandonment retires revoked chat callbacks and audits the actor s
 
 test("named chat callbacks receive addressed Relay channel events but not ordinary channel posts", async t => {
   const f = await fixture(t);
-  await f.name("work");
-  await f.subscribe("channel", {}, "work");
+  const actor = await f.name("work");
+  const subscription = await f.subscribe("channel", {}, "work");
   const named = f.world.agents.get(NAMED)!;
   const human = f.world.addAgent("human-sender");
   human.type = "human";
@@ -655,12 +659,301 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   assert.deepEqual(channelEvents.map(row => row.path), ["/channel", "/channel"]);
   const summaries = await Promise.all(channelEvents.map(item => f.get(item.eventId, "work")));
   assert.deepEqual(summaries.map(result => result.data.addressed).sort(), ["bot-thread", "mention"]);
+  const replyEvent = summaries.find(result => result.data.addressed === "bot-thread");
+  assert.deepEqual(replyEvent.reply, { tool: "post_relay_channel", arguments: {
+    channel: "support", thread_id: parent.id, as: NAMED, channel_key: actor.channel_key,
+  } });
+  const keyedRead = (eventId: string, key = actor.channel_key, session?: string) =>
+    f.rpc("tools/call", { name: "get_event", arguments: { eventId, channel_key: key } }, session);
+  await f.getUnavailable(replyEvent.eventId);
+  const wake = "fresh-wake";
+  await f.getUnavailable(replyEvent.eventId, wake);
+  await f.name("other-session", "another-named-chat");
+  assert.equal((await keyedRead(replyEvent.eventId, actor.channel_key, "other-session")).isError, true);
+  assert.equal((await keyedRead(replyEvent.eventId, "rcc1_" + "0".repeat(32))).isError, true);
+  const read = await keyedRead(replyEvent.eventId, actor.channel_key, wake);
+  assert.deepEqual(read.structuredContent.reply, replyEvent.reply);
+  assert.ok(read.content[0].text.includes(actor.channel_key));
+  assert.ok(!read.content.at(-1).text.includes(actor.channel_key));
+  assert.ok(!JSON.stringify(f.callbacks).includes(actor.channel_key));
+  const dm = await f.dm(NAMED, "a direct message");
+  await f.worker.runOnce();
+  const dmEvent = f.callbacks.find(row => row.data.messageId === dm.message.id)!;
+  assert.equal((await keyedRead(dmEvent.eventId)).isError, true);
+  const sent = await f.tool(read.structuredContent.reply.tool, { ...read.structuredContent.reply.arguments, text: "authorized reply" }, wake);
+  assert.equal(sent.from, NAMED);
+  assert.equal(sent.thread_id, parent.id);
+  assert.equal(f.world.messages.get(sent.message_id)?.agent_name, NAMED);
+  await f.database.query("DELETE FROM mcp_chat_event_deliveries WHERE event_id = $1 AND subscription_id = $2", [replyEvent.eventId, subscription.id]);
+  assert.equal((await keyedRead(replyEvent.eventId)).isError, true);
+  const otherChannelEvent = channelEvents.find(row => row.eventId !== replyEvent.eventId)!;
+  assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, undefined);
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET status = 'pending', attempts = 0 WHERE event_id = $1 AND subscription_id = $2",
+    [otherChannelEvent.eventId, subscription.id]);
+  assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET status = 'sending', attempts = 1, send_started_at = NULL, next_attempt_at = $3 WHERE event_id = $1 AND subscription_id = $2",
+    [otherChannelEvent.eventId, subscription.id, new Date(f.clock().getTime() + 60_000)]);
+  assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET send_started_at = $3 WHERE event_id = $1 AND subscription_id = $2",
+    [otherChannelEvent.eventId, subscription.id, f.clock()]);
+  assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, undefined);
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET status = 'delivered' WHERE event_id = $1 AND subscription_id = $2",
+    [otherChannelEvent.eventId, subscription.id]);
+  await f.tool("release_relay_identity", { name: NAMED });
+  assert.equal((await keyedRead(otherChannelEvent.eventId)).isError, true);
 });
 
-test("channel tools keep separate named ChatGPT actors when the host omits its session", async t => {
+test("refuses a named default without a remote identity and preserves the previous default without change logs", async t => {
+  const f = await fixture(t);
+  await f.name("chosen", "chosen-default", true);
+  await f.name("legacy", "legacy-name");
+  // Current storage forbids NULL; model an incomplete legacy/imported row in this disposable fixture.
+  await f.database.query("ALTER TABLE hosted_relay_participants ALTER COLUMN agent_remote_id DROP NOT NULL");
+  await f.database.query("UPDATE hosted_relay_participants SET agent_remote_id=NULL WHERE chat_grant_id=$1 AND agent_name='legacy-name'", [f.owner.grantId]);
+  const snapshot = async () => (await f.database.query("SELECT chat_identity_default FROM mcp_oauth_grants WHERE id=$1", [f.owner.grantId])).rows[0]!.chat_identity_default;
+  const before = await snapshot();
+  const changes: unknown[] = [];
+  const log = t.mock.method(console, "info", (...args: unknown[]) => {
+    if (args[0] === "[relay-events]" && String(args[1]).includes("grant_default_changed")) changes.push(args[1]);
+  });
+  try {
+    for (const session of ["legacy", "reusing-legacy"]) {
+      const result = await f.rpc("tools/call", { name: "use_relay_identity", arguments: { name: "legacy-name", make_default: true } }, session);
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /The existing default was not changed/);
+      assert.deepEqual(await snapshot(), before);
+    }
+    assert.deepEqual(changes, []);
+    assert.equal((await f.tool("list_relay_channels", {}, "fresh")).you, "chosen-default");
+  } finally { log.mock.restore(); }
+});
+
+test("logs default selection release rename and stale clears using only a grant fingerprint", async t => {
+  const f = await fixture(t);
+  const events: Array<{ step: string; grant: string; reason: string }> = [];
+  const log = t.mock.method(console, "info", (...args: unknown[]) => {
+    if (args[0] === "[relay-events]" && typeof args[1] === "string") events.push(JSON.parse(args[1]));
+  });
+  try {
+    await f.name("private-session", "private-actor", true);
+    await f.name("private-session", "private-actor", true);
+    await f.database.query("UPDATE mcp_oauth_grants SET chat_identity_default=jsonb_set(chat_identity_default,'{keyHash}','\"stale\"') WHERE id=$1", [f.owner.grantId]);
+    await f.tool("list_relay_channels", {}, "fresh");
+    await f.name("private-session", "private-actor", true);
+    await f.tool("release_relay_identity", { name: "private-actor" });
+    await f.name("rename-session", "before-rename", true);
+    const remote = f.world.agents.get("before-rename")!;
+    f.world.agents.delete("before-rename");
+    remote.name = "after-rename";
+    f.world.agents.set(remote.name, remote);
+    await f.tool("list_relay_channels", {}, "rename-session");
+    await f.name("rename-session", "after-rename", true);
+    await f.name("rename-session", DEFAULT_AGENT, true);
+    const changes = events.filter(event => event.step === "grant_default_changed");
+    assert.deepEqual(changes.map(event => event.reason), ["selected", "key_rotated", "selected", "released", "selected", "renamed", "selected", "original_selected"]);
+    assert.ok(changes.every(event => /^[a-f0-9]{16}$/.test(event.grant) && event.grant !== f.owner.grantId));
+    assert.doesNotMatch(JSON.stringify(changes), /private-actor|private-session|before-rename|after-rename|stale/);
+  } finally { log.mock.restore(); }
+});
+
+test("retains a selected shared-name default through age and idle-count pruning", async t => {
+  const f = await fixture(t);
+  await f.name("creator", "shared-default");
+  await f.name("chosen", "shared-default", true);
+  await f.name("abandoned", "shared-default");
+  const hash = (session: string) => chatSessionHash({ _meta: { "openai/session": session } }, new Headers())!;
+  await f.database.query("UPDATE mcp_chat_identities SET created_at=$3 WHERE grant_id=$1 AND session_hash=$2",
+    [f.owner.grantId, hash("creator"), new Date(f.clock().getTime()-40*86400000)]);
+  await f.database.query("UPDATE mcp_chat_identities SET last_seen_at=$4 WHERE grant_id=$1 AND session_hash IN ($2,$3)",
+    [f.owner.grantId, hash("chosen"), hash("abandoned"), new Date(f.clock().getTime()-31*86400000)]);
+  await f.name("age-pruner", "shared-default");
+  assert.equal((await f.database.query("SELECT id FROM mcp_chat_identities WHERE grant_id=$1 AND session_hash=$2", [f.owner.grantId, hash("abandoned")])).rows.length, 0);
+  assert.equal((await f.tool("list_relay_channels", {}, "fresh-after-age")).you, "shared-default");
+  await f.database.query("UPDATE mcp_chat_identities SET last_seen_at=$3 WHERE grant_id=$1 AND session_hash=$2",
+    [f.owner.grantId, hash("chosen"), new Date(f.clock().getTime()-2*86400000)]);
+  await f.database.query(`INSERT INTO mcp_chat_identities (id,grant_id,session_hash,participant_id,created_at,last_seen_at)
+    SELECT gen_random_uuid(),grant_id,'idle-'||n,participant_id,$3,$4
+    FROM mcp_chat_identities CROSS JOIN generate_series(1,30) n WHERE grant_id=$1 AND session_hash=$2`,
+    [f.owner.grantId, hash("creator"), f.clock(), new Date(f.clock().getTime()-3*3600000)]);
+  await f.name("count-pruner", "shared-default");
+  assert.ok((await f.database.query("SELECT id FROM mcp_chat_identities WHERE grant_id=$1 AND session_hash LIKE 'idle-%'", [f.owner.grantId])).rows.length < 30);
+  assert.equal((await f.tool("list_relay_channels", {}, "fresh-after-count")).you, "shared-default");
+  assert.equal((await f.tool("list_relay_channels", {}, "chosen")).you, "shared-default");
+});
+
+test("bounded tombstones refuse pruned sessions until explicit rebind while new sessions inherit the default", async t => {
+  const f = await fixture(t);
+  await f.name("creator", "prior-name");
+  await f.name("returning", "prior-name");
+  const hash = chatSessionHash({ _meta: { "openai/session": "returning" } }, new Headers())!;
+  const creator = chatSessionHash({ _meta: { "openai/session": "creator" } }, new Headers())!;
+  const old = Object.fromEntries(Array.from({ length: MAX_CHAT_SESSION_TOMBSTONES }, (_, i) =>
+    [i.toString(16).padStart(64, "0"), "2020-01-01T00:00:00.000Z"]));
+  await f.database.query("UPDATE mcp_oauth_grants SET chat_identity_tombstones=$2 WHERE id=$1", [f.owner.grantId, old]);
+  await f.database.query("UPDATE mcp_chat_identities SET created_at=$3 WHERE grant_id=$1 AND session_hash=$2", [f.owner.grantId, creator, new Date(f.clock().getTime()-40*86400000)]);
+  await f.database.query("UPDATE mcp_chat_identities SET last_seen_at=$3 WHERE grant_id=$1 AND session_hash=$2", [f.owner.grantId, hash, new Date(f.clock().getTime()-31*86400000)]);
+  await f.name("pruner", "prior-name");
+  assert.deepEqual((await f.database.query("SELECT id FROM mcp_chat_identities WHERE grant_id=$1 AND session_hash=$2", [f.owner.grantId, hash])).rows, []);
+  const tombstones = async () => (await f.database.query<{ value: Record<string,string> }>(
+    "SELECT chat_identity_tombstones AS value FROM mcp_oauth_grants WHERE id=$1", [f.owner.grantId])).rows[0]!.value;
+  assert.equal(Object.keys(await tombstones()).length, MAX_CHAT_SESSION_TOMBSTONES);
+  assert.match((await tombstones())[hash]!, /^20\d\d-/);
+  assert.ok(Object.values(await tombstones()).every(value => typeof value === "string"));
+  const named = await f.name("new-owner", "new-default", true);
+  assert.equal((await f.tool("list_relay_channels", {}, "never-bound")).you, "new-default");
+  for (const [name, args] of [
+    ["list_relay_channels", {}], ["post_relay_channel", { channel: "shared", text: "refuse" }],
+    ["list_relay_channels", { channel_key: named.channel_key }], ["list_relay_channels", { as: DEFAULT_AGENT }],
+    ["send_relay_message", { to: DEFAULT_AGENT, text: "refuse" }],
+    ["send_relay_message", { to: DEFAULT_AGENT, text: "refuse", as: "new-default", reply_to: "old-message" }],
+  ] as const) assert.match((await f.requestRpc("tools/call", { name, arguments: args }, "returning")).error.message, /binding was pruned/);
+  assert.match((await f.requestRpc("events/subscribe", { name: "relay.message" }, "returning")).error.message, /binding was pruned/);
+  assert.equal((await f.tool("relay_events_status", {}, "returning")).identity_state, "pruned");
+  await f.tool("list_relay_identities", {}, "returning");
+  await f.tool("get_recent_events", {}, "returning");
+  assert.doesNotMatch(JSON.stringify(await f.requestRpc("tools/call", { name: "get_event", arguments: { eventId: "old-event" } }, "returning")), /binding was pruned/);
+  await f.name("returning", "prior-name");
+  assert.equal((await tombstones())[hash], undefined);
+  assert.equal((await f.tool("list_relay_channels", {}, "returning")).you, "prior-name");
+});
+
+test("describes ChatGPT messaging identity precedence and receipt attribution", async t => {
+  const f = await fixture(t);
+  const { tools } = await f.rpc("tools/list");
+  for (const name of ["list_relay_channels", "subscribe_relay_channel", "unsubscribe_relay_channel", "post_relay_channel", "read_relay_channel", "send_relay_message", "read_relay_conversation", "check_relay_inbox", "get_relay_message_status"]) {
+    const description = tools.find((tool: { name: string }) => tool.name === name)?.description;
+    assert.ok(description?.includes("this session's explicit binding, then the connection's explicitly selected messaging default, then its approved agent"), name);
+    assert.ok(description?.includes("Report the acting name from the result or receipt"), name);
+    assert.ok(!description?.includes("otherwise as the connection's approved agent"), name);
+  }
+});
+
+test("skips grant row writes for repeated and reused automation names unless a default changes or a tombstone is cleared", async t => {
+  const f = await fixture(t);
+  await f.name("chosen", "chosen-a", true);
+  await f.name("bot", "automation-b");
+  await f.database.query("CREATE TABLE cs54_grant_write_audit (n int)");
+  await f.database.query(`CREATE FUNCTION cs54_count_grant_write() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO cs54_grant_write_audit VALUES (1); RETURN NEW; END $$`);
+  await f.database.query("CREATE TRIGGER cs54_grant_write AFTER UPDATE ON mcp_oauth_grants FOR EACH ROW EXECUTE FUNCTION cs54_count_grant_write()");
+  const writes = async () => Number((await f.database.query<{ n: number }>("SELECT count(*) AS n FROM cs54_grant_write_audit")).rows[0]!.n);
+  await f.name("bot", "automation-b");
+  await f.name("reused-bot", "automation-b");
+  await f.name("chosen", "chosen-a", true);
+  assert.equal(await writes(), 0);
+  const hash = chatSessionHash({ _meta: { "openai/session": "pruned-bot" } }, new Headers())!;
+  await f.database.query("UPDATE mcp_oauth_grants SET chat_identity_tombstones=$2 WHERE id=$1", [f.owner.grantId, { [hash]: f.clock().toISOString() }]);
+  await f.database.query("TRUNCATE cs54_grant_write_audit");
+  await f.name("pruned-bot", "automation-b");
+  assert.equal(await writes(), 1);
+  assert.equal((await f.tool("list_relay_channels", {}, "fresh")).you, "chosen-a");
+  await f.database.query("TRUNCATE cs54_grant_write_audit");
+  await f.name("bot", "automation-b", true);
+  assert.equal(await writes(), 1);
+  assert.equal((await f.tool("list_relay_channels", {}, "fresh")).you, "automation-b");
+});
+
+test("automations alternating fast and reused names never move the explicitly selected grant default", async t => {
+  const f = await fixture(t);
+  await f.name("bot-b", "automation-b");
+  assert.match((await f.requestRpc("tools/call", { name: "list_relay_channels", arguments: { as: "automation-b" } }, "no-default")).error.message, /cannot act/);
+  await f.name("chat-a", "chosen-a", true);
+  for (const [session, name] of [["bot-b", "automation-b"], ["bot-c", "automation-c"], ["bot-b", "automation-b"], ["bot-reuse", "automation-c"], ["bot-c", DEFAULT_AGENT]]) {
+    await f.name(session!, name!);
+    assert.equal((await f.tool("list_relay_channels", {}, "fresh")).you, "chosen-a");
+  }
+});
+
+test("grant default survives chat A ending, routes a new chat without a key and clears on rename, release and rotation", async t => {
+  const f = await fixture(t);
+  await f.tool("relay_events_status", {}, "chat-b");
+  await f.name("chat-c", "explicit-c");
+  await f.name("explicit-original", DEFAULT_AGENT);
+  const named = await f.name("chat-a", "default-a", true);
+  const list = async (session = "chat-b") => (await f.tool("list_relay_channels", {}, session)).you;
+  assert.equal(await list(), "default-a");
+  assert.equal(await list("chat-c"), "explicit-c");
+  assert.equal(await list("explicit-original"), DEFAULT_AGENT);
+  const refused = (name: string, args: Record<string, unknown>, session: string) => f.requestRpc("tools/call", { name, arguments: args }, session);
+  assert.match((await refused("list_relay_channels", { as: "default-a" }, "chat-c")).error.message, /cannot act/);
+  assert.match((await refused("list_relay_channels", { channel_key: named.channel_key }, "chat-c")).error.message, /does not match/);
+  assert.match((await refused("list_relay_channels", { channel_key: named.channel_key }, "explicit-original")).error.message, /does not match/);
+  const owner = f.world.addAgent("channel-owner");
+  await f.cast.createChannel(owner.token, "shared");
+  // Chat A's naming request has completed. A previously unseen host session
+  // now joins/posts, without a status call, identity call, or private key.
+  const afterA = "new-chat-after-a-ended";
+  assert.equal((await f.tool("subscribe_relay_channel", { channel: "shared" }, afterA)).you, "default-a");
+  const posted = await f.tool("post_relay_channel", { channel: "shared", text: "fresh chat without a key" }, afterA);
+  assert.equal(posted.from, "default-a");
+  assert.equal(f.world.messages.get(posted.message_id)?.agent_name, "default-a");
+  const read = await f.tool("read_relay_channel", { channel: "shared" }, "chat-b");
+  assert.equal(read.you, "default-a");
+  assert.deepEqual(read.messages.map((row: { sender: string; mine: boolean }) => [row.sender, row.mine]), [["default-a", true]]);
+  await f.subscribe("consent-channel");
+  await f.tool("subscribe_relay_channel", { channel: "shared" }, "explicit-original");
+  const mention = await f.tool("post_relay_channel", { channel: "shared", text: "consent inbox mention" }, "chat-b");
+  f.world.deliveries.at(-1)!.reason = "mention";
+  await f.worker.runOnce();
+  const callback = f.callbacks.find(row => row.name === "relay.channel_message" && row.data.messageId === mention.message_id)!;
+  assert.ok(callback);
+  const wake = await f.get(callback.eventId, "consent-fresh-wake");
+  assert.equal(wake.reply.arguments.as, DEFAULT_AGENT);
+  const channelReply = await f.tool(wake.reply.tool, { ...wake.reply.arguments, text: "consent actor reply" }, "consent-fresh-wake");
+  assert.equal(channelReply.from, DEFAULT_AGENT);
+  const dm = await f.tool("send_relay_message", { to: DEFAULT_AGENT, text: "fresh chat DM" }, "chat-b");
+  assert.equal(f.world.messages.get(dm.message_id)?.agent_name, "default-a");
+  const conversation = await f.tool("read_relay_conversation", { agent: DEFAULT_AGENT }, "chat-b");
+  assert.ok(JSON.stringify(conversation).includes("fresh chat DM"));
+  assert.equal((await refused("send_relay_message", { to: DEFAULT_AGENT, text: "wrong actor", as: "default-a" }, "chat-c")).result.isError, true);
+  const explicit = await f.tool("send_relay_message", { to: DEFAULT_AGENT, text: "explicit DM" }, "chat-c");
+  assert.equal(f.world.messages.get(explicit.message_id)?.agent_name, "explicit-c");
+  await f.tool("release_relay_identity", { name: "explicit-c" });
+  assert.equal(await list("chat-c"), DEFAULT_AGENT);
+  assert.equal(await list(), "default-a");
+  const other = await f.anotherConnection();
+  const response = await fetch(f.base + "/cloud" + PATH, {
+    method: "POST", headers: { authorization: `Bearer ${other.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+      name: "list_relay_channels", arguments: {}, _meta: { "openai/session": "chat-b" },
+    } }),
+  });
+  assert.equal((await response.json()).result.structuredContent.you, DEFAULT_AGENT);
+  const stored = async () => (await f.database.query<{ chat_identity_default: unknown }>(
+    "SELECT chat_identity_default FROM mcp_oauth_grants WHERE id = $1", [f.owner.grantId])).rows[0]!.chat_identity_default;
+  const remote = f.world.agents.get("default-a")!;
+  f.world.agents.delete("default-a");
+  remote.name = "renamed-a";
+  f.world.agents.set(remote.name, remote);
+  assert.equal(await list("chat-a"), "renamed-a");
+  assert.equal(await stored(), null);
+  assert.equal(await list(), DEFAULT_AGENT);
+  await f.name("chat-a", "renamed-a", true);
+  assert.equal(await list(), "renamed-a");
+  await f.tool("release_relay_identity", { name: "renamed-a" });
+  assert.equal(await stored(), null);
+  assert.equal(await list(), DEFAULT_AGENT);
+  await f.name("chat-a", "default-after-release", true);
+  assert.equal(await list(), "default-after-release");
+  const rotated = { active: { id: "rotated-default-key", key: Buffer.alloc(32, 7) }, previous: KEYRING.active };
+  const connection = await f.connection();
+  const invalidated = await f.database.transaction(async tx => {
+    await connection.lock(tx);
+    return chatIdentityForMessaging(tx, f.owner.grantId, "new-unbound-session", "fake-workspace", rotated, f.clock());
+  });
+  assert.equal(invalidated, null);
+  assert.equal(await stored(), null);
+  assert.equal(await list(), DEFAULT_AGENT);
+  assert.equal(await list("chat-a"), "default-after-release");
+  await f.name("chat-a", "default-after-release", true);
+  assert.equal(await list(), "default-after-release");
+  assert.equal((await f.connection()).access.agentName, DEFAULT_AGENT);
+});
+
+test("channel tools keep separate named ChatGPT actors when the host changes or omits its session", async t => {
   const f = await fixture(t);
   const alpha = await f.name("alpha", "named-alpha");
-  const beta = await f.name("beta", "named-beta");
+  const beta = await f.name("beta", "named-beta", true);
   assert.match(alpha.channel_key, /^rcc1_/);
   assert.match(beta.channel_key, /^rcc1_/);
   assert.equal((await f.tool("relay_events_status", {}, "alpha")).channel_key, alpha.channel_key);
@@ -675,13 +968,34 @@ test("channel tools keep separate named ChatGPT actors when the host omits its s
   assert.equal((await request("read_relay_channel", selection)).result.isError, true);
   assert.match((await request("subscribe_relay_channel", selection, "beta")).error.message, /does not match/);
   assert.match((await request("subscribe_relay_channel", { ...selection, channel_key: alpha.listen_key })).error.message, /does not match/);
-  assert.equal((await request("subscribe_relay_channel", { channel, as: "named-alpha" })).result.isError, true);
+  assert.match((await request("subscribe_relay_channel", { channel, as: "named-alpha" })).error.message, /cannot act/);
+  assert.match((await request("subscribe_relay_channel", { ...selection, as_person: true })).error.message, /Omit as_person and hosted/);
+  assert.match((await request("subscribe_relay_channel", { ...selection, hosted: true })).error.message, /Omit as_person and hosted/);
+  assert.match((await request("subscribe_relay_channel", { ...selection, as: "named-beta" })).error.message, /cannot act/);
 
-  assert.equal((await f.tool("subscribe_relay_channel", selection)).you, "named-alpha");
+  const fresh = "fresh-chat";
+  await f.tool("relay_events_status", {}, fresh);
+  assert.equal((await f.tool("subscribe_relay_channel", selection, fresh)).you, "named-alpha");
+  assert.equal((await f.tool("list_relay_channels", {}, fresh)).you, "named-beta");
+  assert.equal((await f.tool("list_relay_channels", { channel_key: alpha.channel_key }, fresh)).you, "named-alpha");
+  assert.equal((await f.tool("list_relay_channels", {}, fresh)).you, "named-beta");
+  assert.match((await request("post_relay_channel", { channel, as: "named-alpha", text: "unproven" }, fresh)).error.message, /cannot act/);
+  for (const [key, agent, subscribed] of [[alpha.channel_key, "named-alpha", true], [beta.channel_key, "named-beta", false]]) {
+    const listed = await f.tool("list_relay_channels", { channel_key: key });
+    assert.equal(listed.you, agent);
+    assert.equal(listed.channels.find((row: { name: string }) => row.name === channel).subscribed, subscribed);
+  }
+  const [bound] = (await f.database.query<ChatIdentity>(`SELECT i.id, i.session_hash, p.agent_remote_id
+    FROM mcp_chat_identities i JOIN hosted_relay_participants p ON i.participant_id = p.id
+    WHERE i.grant_id = $1 AND p.agent_name = 'named-alpha'`, [f.owner.grantId])).rows;
+  const oldRing = { active: { id: "previous-key", key: Buffer.alloc(32, 9) } };
+  const rotated = chatChannelKey(oldRing, f.owner.grantId, bound!);
+  assert.match((await request("list_relay_channels", { channel_key: rotated })).error.message, /does not match/);
+  assert.match((await request("list_relay_channels", { channel_key: rotated }, "alpha")).error.message, /does not match/);
   assert.equal((await f.tool("subscribe_relay_channel", { channel }, "beta")).you, "named-beta");
-  assert.equal((await f.tool("post_relay_channel", { ...selection, text: "alpha post" })).from, "named-alpha");
+  assert.equal((await f.tool("post_relay_channel", { channel, text: "alpha later turn" }, "alpha")).from, "named-alpha");
   assert.equal((await f.tool("post_relay_channel", { ...other, text: "beta post" })).from, "named-beta");
-  const read = await f.tool("read_relay_channel", selection);
+  const read = await f.tool("read_relay_channel", selection, fresh);
   assert.equal(read.you, "named-alpha");
   assert.deepEqual(read.messages.map((message: { sender: string; mine: boolean }) => [message.sender, message.mine]),
     [["named-alpha", true], ["named-beta", false]]);
@@ -698,12 +1012,15 @@ test("channel tools keep separate named ChatGPT actors when the host omits its s
   assert.match((await result.json()).error.message, /does not match/);
   await f.name("alpha", DEFAULT_AGENT);
   assert.match((await request("post_relay_channel", { ...selection, text: "released chat" })).error.message, /does not match/);
-  const restored = await f.name("alpha", "named-alpha");
+  const restored = await f.name("alpha", "named-alpha", true);
   assert.match(restored.channel_key, /^rcc1_/);
   assert.notEqual(restored.channel_key, alpha.channel_key);
   assert.match((await request("subscribe_relay_channel", selection)).error.message, /does not match/);
+  assert.match((await request("list_relay_channels", { channel_key: alpha.channel_key })).error.message, /does not match/);
   assert.equal((await f.tool("subscribe_relay_channel", { ...selection, channel_key: restored.channel_key })).you, "named-alpha");
   assert.deepEqual([...f.world.messages.values()].map(message => message.agent_name), ["named-alpha", "named-beta"]);
+  assert.equal((await f.tool("subscribe_relay_channel", { channel }, fresh)).you, "named-alpha");
+  assert.equal((await f.tool("post_relay_channel", { channel, text: "unbound new chat" }, fresh)).from, "named-alpha");
   assert.equal((await f.connection()).access.agentName, DEFAULT_AGENT);
 });
 
