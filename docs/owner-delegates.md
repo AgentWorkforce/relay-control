@@ -376,7 +376,10 @@ token, and `400` for a malformed body. Positive verdicts are never cached.
 The JWS header is `{"alg":"EdDSA","typ":"relay-delegation+jws","kid":…}`. The
 claims are exactly `v, ws, owner_id, owner_display, delegate_agent_id,
 grant_id, message_id, recipient_agent_id, approval_id, tier, actions (with
-conditions), standing, single_use, iat, exp, approval_exp, jti`. `exp` is `iat + 300`, or
+conditions), standing, single_use, quote, iat, exp, approval_exp, jti`, plus
+`approver` when the sender is a granted approver (`{grant_id, agent_id, address,
+granted_by, granted_by_standing}`; shipped desktops ignore it). `quote` is the
+stored quote, or null once redacted or when none was given. `exp` is `iat + 300`, or
 the approval's expiry when that comes sooner: it bounds this attestation only.
 `approval_exp` is when the approval itself stops being redeemable (the earliest of
 the approval's, the grant's and its window's expiry, as redeem checks them), and
