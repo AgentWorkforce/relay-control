@@ -593,8 +593,8 @@ function reportLinks(agentIds: string[], links: Map<string, Date>): DesktopIdent
 
 /** How long a Desktop receipt read waits for pending launches to settle before it answers. */
 export const RECEIPT_SETTLE_BUDGET_MS = 3_000;
-/** One settlement per person and node at a time: a read while one runs waits on it instead of starting another. */
-const receiptSettlements = new Map<string, Promise<number>>();
+/** Launches a receipt read is checking now; a later read skips them rather than checking them again. */
+const receiptSettlementsInFlight = new Set<string>();
 
 type JsonWriter = (response: ServerResponse, status: number, body: unknown, noStore?: boolean) => void;
 
@@ -684,26 +684,19 @@ export async function handleDesktopIdentityRoutes(
         // worker. Settle the requested launches from Relaycast's own record
         // first; one that cannot be settled now stays pending.
         // Bounded: a slow Relaycast cannot hold the read. No new check starts
-        // after the budget, and a read while a settlement for this person and
-        // node still runs waits on that one, so a hung upstream never piles up
-        // requests. Settlement that finishes later still commits, and the next
-        // read returns it.
+        // after the budget, and a launch another read is still checking is
+        // skipped, so a hung upstream never piles up requests while a
+        // different batch still settles. Settlement that finishes later still
+        // commits, and the next read returns it.
         const { settleLaunchesForNode } = await import("../mcp/relay-spawn.js");
         const budgetMs = deps.receiptSettleBudgetMs ?? RECEIPT_SETTLE_BUDGET_MS;
-        const key = JSON.stringify([access.workspace.id, access.principal.userId, receiptNode]);
-        let settling = receiptSettlements.get(key);
-        if (!settling) {
-          const started = settleLaunchesForNode({ database: deps.database,
-            client: createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl }),
-            workspaceKey: access.workspace.relaycastApiKey,
-            scope: { workspaceId: access.workspace.id, userId: access.principal.userId,
-              relaycastWorkspaceId: access.workspace.relaycastWorkspaceId },
-            nodeId: receiptNode, invocations: requested, deadline: Date.now() + budgetMs })
-            .catch(() => 0)
-            .finally(() => { if (receiptSettlements.get(key) === started) receiptSettlements.delete(key); });
-          receiptSettlements.set(key, started);
-          settling = started;
-        }
+        const settling = settleLaunchesForNode({ database: deps.database,
+          client: createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl }),
+          workspaceKey: access.workspace.relaycastApiKey,
+          scope: { workspaceId: access.workspace.id, userId: access.principal.userId,
+            relaycastWorkspaceId: access.workspace.relaycastWorkspaceId },
+          nodeId: receiptNode, invocations: requested, deadline: Date.now() + budgetMs,
+          inFlight: receiptSettlementsInFlight }).catch(() => 0);
         let budget: NodeJS.Timeout | undefined;
         await Promise.race([settling, new Promise(resolve => { budget = setTimeout(resolve, budgetMs); })])
           .finally(() => clearTimeout(budget));

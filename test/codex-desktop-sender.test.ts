@@ -1123,7 +1123,7 @@ test("a Desktop receipt read settles a launch its launcher never polled, so its 
   env.world.handle = async (...params) => {
     if (params[1] === `/v1/actions/spawn/invocations/${delayed.invocation}`) {
       lookups++;
-      await new Promise(resolve => setTimeout(resolve, 5_000));
+      await new Promise(resolve => setTimeout(resolve, 8_000));
     }
     return handle(...params);
   };
@@ -1139,13 +1139,21 @@ test("a Desktop receipt read settles a launch its launcher never polled, so its 
   assert.deepEqual(quick.body.spawn_receipts.map((r: { invocation_id: string }) => r.invocation_id), [ready.invocation],
     "existing receipts still come back while a lookup hangs");
   assert.ok(Array.isArray(quick.body.identities));
-  // A read while that settlement still runs waits on it: no second lookup piles up.
+  // A read naming a different batch while that lookup still hangs settles
+  // that batch at once.
+  const disjoint = await launch(env.world.addAgent("disjoint-worker"));
+  const other = await read([disjoint.invocation]);
+  assert.deepEqual(other.map((r: { invocation_id: string }) => r.invocation_id), [disjoint.invocation],
+    "a different batch was held behind the hung one");
+  assert.deepEqual(await disjoint.row(), { state: "ready", worker_id: env.world.agents.get("disjoint-worker")!.id });
+  // A read while that lookup still hangs does not start it again.
   assert.equal((await slowRead()).status, 200);
+  assert.ok(Date.now() - started < 8_000, "the hang ended before the checks ran");
   assert.equal(lookups, 1, "a hung lookup was started again");
   env.world.handle = handle;
   let waited = 0;
   while ((await delayed.row()).state !== "ready") {
-    assert.ok((waited += 100) <= 10_000, "the bounded settlement never finished");
+    assert.ok((waited += 100) <= 12_000, "the bounded settlement never finished");
     await new Promise(resolve => setTimeout(resolve, 100));
   }
 });

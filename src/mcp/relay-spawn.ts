@@ -1010,6 +1010,12 @@ export async function settleLaunchesForNode(input: {
   invocations: readonly string[];
   /** Epoch ms after which no further Relaycast checks start; the ones in flight finish. */
   deadline?: number;
+  /**
+   * Launch ids another settlement is checking now. They are skipped, and the
+   * launches this call samples are held here until their own check ends, so
+   * a hung lookup holds back only its own launch, never a different batch.
+   */
+  inFlight?: Set<string>;
 }): Promise<number> {
   const { client, workspaceKey, scope } = input;
   if (!input.invocations.length) return 0;
@@ -1018,9 +1024,12 @@ export async function settleLaunchesForNode(input: {
       WHERE s.workspace_id = $1 AND s.user_id = $2 AND s.relaycast_workspace_id = $3 AND s.node_id = $4
         AND s.invocation_id = ANY($5::text[]) AND s.state IN ('accepted', 'unknown') AND s.worker_id IS NULL
         AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id = s.id)
+        AND NOT (s.id::text = ANY($7::text[]))
       ORDER BY random() LIMIT $6`,
-    [scope.workspaceId, scope.userId, scope.relaycastWorkspaceId, input.nodeId, [...input.invocations], RECEIPT_SETTLE_LIMIT],
-  )).rows.map(rowFrom);
+    [scope.workspaceId, scope.userId, scope.relaycastWorkspaceId, input.nodeId, [...input.invocations], RECEIPT_SETTLE_LIMIT,
+      [...(input.inFlight ?? [])]],
+  )).rows.map(rowFrom).filter(row => !input.inFlight?.has(row.id));
+  for (const row of rows) input.inFlight?.add(row.id);
   // Past the cap, reads take a different random sample: launches that never
   // settle (a failed or unfinished invocation) cannot hide the rest for good.
   const settle = async (row: SpawnRow): Promise<boolean> => {
@@ -1034,13 +1043,21 @@ export async function settleLaunchesForNode(input: {
     } catch {
       // Unavailable or refused: this launch stays pending for a later read.
       return false;
+    } finally {
+      input.inFlight?.delete(row.id);
     }
   };
   let settled = 0;
-  for (let index = 0; index < rows.length; index += RECEIPT_SETTLE_CONCURRENCY) {
-    if (input.deadline !== undefined && Date.now() >= input.deadline) break;
-    const outcomes = await Promise.all(rows.slice(index, index + RECEIPT_SETTLE_CONCURRENCY).map(settle));
-    settled += outcomes.filter(Boolean).length;
+  let index = 0;
+  try {
+    for (; index < rows.length; index += RECEIPT_SETTLE_CONCURRENCY) {
+      if (input.deadline !== undefined && Date.now() >= input.deadline) break;
+      const outcomes = await Promise.all(rows.slice(index, index + RECEIPT_SETTLE_CONCURRENCY).map(settle));
+      settled += outcomes.filter(Boolean).length;
+    }
+  } finally {
+    // Launches this call sampled but never checked are free for the next read.
+    for (const row of rows.slice(index)) input.inFlight?.delete(row.id);
   }
   return settled;
 }
