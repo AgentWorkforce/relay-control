@@ -1008,6 +1008,8 @@ export async function settleLaunchesForNode(input: {
   scope: SpawnScope;
   nodeId: string;
   invocations: readonly string[];
+  /** Epoch ms after which no further Relaycast checks start; the ones in flight finish. */
+  deadline?: number;
 }): Promise<number> {
   const { client, workspaceKey, scope } = input;
   if (!input.invocations.length) return 0;
@@ -1036,6 +1038,7 @@ export async function settleLaunchesForNode(input: {
   };
   let settled = 0;
   for (let index = 0; index < rows.length; index += RECEIPT_SETTLE_CONCURRENCY) {
+    if (input.deadline !== undefined && Date.now() >= input.deadline) break;
     const outcomes = await Promise.all(rows.slice(index, index + RECEIPT_SETTLE_CONCURRENCY).map(settle));
     settled += outcomes.filter(Boolean).length;
   }

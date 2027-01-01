@@ -1119,15 +1119,24 @@ test("a Desktop receipt read settles a launch its launcher never polled, so its 
   const slow = env.world.addAgent("slow-worker");
   const delayed = await launch(slow);
   const handle = env.world.handle;
+  let lookups = 0;
   env.world.handle = async (...params) => {
-    if (params[1] === `/v1/actions/spawn/invocations/${delayed.invocation}`) await new Promise(resolve => setTimeout(resolve, 5_000));
+    if (params[1] === `/v1/actions/spawn/invocations/${delayed.invocation}`) {
+      lookups++;
+      await new Promise(resolve => setTimeout(resolve, 5_000));
+    }
     return handle(...params);
   };
-  const started = Date.now();
-  const quick = await request(env.origin, url + `?source_id=${sourceId}&spawn_node_id=${node}&spawn_invocation_id=${delayed.invocation}`,
+  const slowRead = () => request(env.origin,
+    url + `?source_id=${sourceId}&spawn_node_id=${node}&spawn_invocation_id=${delayed.invocation}`,
     { method: "GET", token: parent.accessToken });
+  const started = Date.now();
+  const quick = await slowRead();
   assert.equal(quick.status, 200, quick.raw);
   assert.ok(Date.now() - started < 4_500, `the read waited ${Date.now() - started} ms`);
+  // A read while that settlement still runs waits on it: no second lookup piles up.
+  assert.equal((await slowRead()).status, 200);
+  assert.equal(lookups, 1, "a hung lookup was started again");
   env.world.handle = handle;
   let waited = 0;
   while ((await delayed.row()).state !== "ready") {
