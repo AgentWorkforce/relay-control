@@ -591,6 +591,11 @@ function reportLinks(agentIds: string[], links: Map<string, Date>): DesktopIdent
   });
 }
 
+/** How long a Desktop receipt read waits for pending launches to settle before it answers. */
+export const RECEIPT_SETTLE_BUDGET_MS = 3_000;
+/** Launches a receipt read is checking now; a later read skips them rather than checking them again. */
+const receiptSettlementsInFlight = new Set<string>();
+
 type JsonWriter = (response: ServerResponse, status: number, body: unknown, noStore?: boolean) => void;
 
 export async function handleDesktopIdentityRoutes(
@@ -612,6 +617,8 @@ export async function handleDesktopIdentityRoutes(
     csrfAllowed: (request: IncomingMessage) => boolean;
     /** Logs each skipped identity; defaults to console.warn with the [selfhost-api] prefix. */
     log?: DesktopIdentityLog;
+    /** How long a receipt read waits for pending launches to settle; defaults to RECEIPT_SETTLE_BUDGET_MS. */
+    receiptSettleBudgetMs?: number;
   },
 ): Promise<boolean> {
   const match = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/desktop-identities(\/attestations)?$/.exec(path);
@@ -670,9 +677,33 @@ export async function handleDesktopIdentityRoutes(
       const node = params.get("spawn_node_id");
       const requested = params.getAll("spawn_invocation_id");
       const valid = requested.length <= 200 && requested.every(id => id.length > 0 && id.length <= 256);
-      const receipts = valid && !deps.relaygatePublicUrl && node && /^[A-Za-z0-9._:-]{1,200}$/.test(node)
+      const receiptNode = valid && !deps.relaygatePublicUrl && node && /^[A-Za-z0-9._:-]{1,200}$/.test(node) ? node : null;
+      if (receiptNode && requested.length) {
+        // A launch whose launcher never asked its status is not ready yet,
+        // so it would have no receipt, and Desktop would never sync its
+        // worker. Settle the requested launches from Relaycast's own record
+        // first; one that cannot be settled now stays pending.
+        // Bounded: a slow Relaycast cannot hold the read. No new check starts
+        // after the budget, and a launch another read is still checking is
+        // skipped, so a hung upstream never piles up requests while a
+        // different batch still settles. Settlement that finishes later still
+        // commits, and the next read returns it.
+        const { settleLaunchesForNode } = await import("../mcp/relay-spawn.js");
+        const budgetMs = deps.receiptSettleBudgetMs ?? RECEIPT_SETTLE_BUDGET_MS;
+        const settling = settleLaunchesForNode({ database: deps.database,
+          client: createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl }),
+          workspaceKey: access.workspace.relaycastApiKey,
+          scope: { workspaceId: access.workspace.id, userId: access.principal.userId,
+            relaycastWorkspaceId: access.workspace.relaycastWorkspaceId },
+          nodeId: receiptNode, invocations: requested, deadline: Date.now() + budgetMs,
+          inFlight: receiptSettlementsInFlight }).catch(() => 0);
+        let budget: NodeJS.Timeout | undefined;
+        await Promise.race([settling, new Promise(resolve => { budget = setTimeout(resolve, budgetMs); })])
+          .finally(() => clearTimeout(budget));
+      }
+      const receipts = receiptNode
         ? await launchReceipts(deps.database, { workspaceId: access.workspace.id, userId: access.principal.userId,
-          relayWorkspaceId: access.workspace.relaycastWorkspaceId }, node, requested.length ? requested : undefined) : undefined;
+          relayWorkspaceId: access.workspace.relaycastWorkspaceId }, receiptNode, requested.length ? requested : undefined) : undefined;
       deps.json(response, 200, {
         ...(receipts && { spawn_receipts: receipts.map(({ spawn_id: _id, ...row }) => row) }),
         identities: reportLinks(rows.rows.map(row => row.agent_remote_id), links),

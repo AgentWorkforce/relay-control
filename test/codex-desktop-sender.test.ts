@@ -1028,6 +1028,136 @@ async function recordWorkerLaunch(db: SqlExecutor, f: Awaited<ReturnType<typeof 
       invocation,worker.id,scoped.address]);
 }
 
+// A worker whose launcher never asked get_relay_spawn_status had no launch
+// receipt, so Desktop left it out of every identity sync and each native MCP
+// call it made (join_relay, relay_status, request_owner_approval) was refused
+// as not synced. Desktop's receipt read now settles the launch from
+// Relaycast's own record, and the worker syncs.
+test("a Desktop receipt read settles a launch its launcher never polled, so its worker syncs", async t => {
+  const f = await spawnedFixture(t);
+  const { env, parent, sourceId, worker, scoped, thread } = f;
+  const node = scoped.spawn_node_id;
+  const url = identitiesPath(env.workspaceId);
+  const launch = async (agent: { name: string; metadata: Record<string, unknown> },
+    options: { status?: string; callerId?: string; userId?: string } = {}) => {
+    const launcher = env.world.addAgent(`${agent.name}-launcher`);
+    const invocation = `inv_unpolled_${randomUUID()}`;
+    agent.metadata.fleet = { invocation_id: invocation, node_id: node };
+    env.world.invocations.set(invocation, { id: invocation, status: options.status ?? "completed",
+      caller_id: options.callerId ?? launcher.id, dispatched_node_id: node, input: { name: agent.name },
+      output: { name: agent.name, spawned: true, ready: true } });
+    const id = randomUUID();
+    await env.database.query(`INSERT INTO relay_spawns
+      (id,workspace_id,user_id,authority_hash,relaycast_workspace_id,actor_id,idempotency_hash,
+        request_hash,agent_name,cli,node_id,state,invocation_id,audit)
+      VALUES ($1,$2,$3,'private','rw_primary',$4,$5,'request',$6,'codex',$7,'accepted',$8,'[]')`,
+    [id, env.workspaceId, options.userId ?? env.ownerId, launcher.id, randomUUID(), agent.name, node, invocation]);
+    const row = async () => (await env.database.query<{ state: string; worker_id: string | null }>(
+      "SELECT state, worker_id FROM relay_spawns WHERE id=$1", [id])).rows[0]!;
+    return { invocation, row };
+  };
+  const read = async (ids: string[]) => (await request(env.origin,
+    url + `?source_id=${sourceId}&spawn_node_id=${node}` + ids.map(id => `&spawn_invocation_id=${id}`).join(""),
+    { method: "GET", token: parent.accessToken })).body.spawn_receipts;
+  const sync = (identities: object[]) => request(env.origin, url, { method: "PUT", token: parent.accessToken,
+    body: { source_id: sourceId, identities } });
+
+  // As Desktop before a receipt: the worker is not in the sync, so its chat is not synced.
+  assert.equal((await sync([f.ordinary])).body.synced, 1);
+  assert.match(error(await f.call("relay_status", {}, thread)), /not synced/);
+  const { invocation, row } = await launch(worker);
+  // A read that names no launch settles nothing.
+  assert.deepEqual(await read([]), []);
+  assert.deepEqual(await row(), { state: "accepted", worker_id: null });
+  assert.deepEqual(await read([invocation]), [{ relay_workspace_id: "rw_primary", invocation_id: invocation, node_id: node,
+    agent_id: worker.id, name: worker.name, address: scoped.address, kind: "codex" }]);
+  assert.deepEqual(await row(), { state: "ready", worker_id: worker.id });
+  const synced = await sync([f.ordinary, { ...scoped, spawn_invocation_id: invocation }]);
+  assert.equal(synced.body.synced, 2, synced.raw);
+  assert.equal(value(await f.call("relay_status", {}, thread)).address, scoped.address);
+  assert.equal((await env.database.query("SELECT 1 FROM spawned_desktop_actors WHERE agent_id=$1 AND spawn_id IS NOT NULL",
+    [worker.id])).rows.length, 1);
+
+  // Relaycast's record must be the launch's own and finished: nothing else settles.
+  const running = env.world.addAgent("running-worker");
+  const stillRunning = await launch(running, { status: "running" });
+  const forged = env.world.addAgent("forged-worker");
+  const otherCaller = await launch(forged, { callerId: env.world.addAgent("someone-else").id });
+  const bobs = env.world.addAgent("bobs-worker");
+  const others = await launch(bobs, { userId: await env.addMember("bob@acme.test") });
+  assert.deepEqual(await read([stillRunning.invocation, otherCaller.invocation, others.invocation]), []);
+  for (const pending of [stillRunning, otherCaller, others]) {
+    assert.deepEqual(await pending.row(), { state: "accepted", worker_id: null });
+  }
+  // A Relaycast outage leaves the launch pending and still answers the read.
+  const flaky = env.world.addAgent("flaky-worker");
+  const outage = await launch(flaky);
+  env.world.failNext("GET", `/v1/actions/spawn/invocations/${outage.invocation}`, 503);
+  const answered = await request(env.origin, url + `?source_id=${sourceId}&spawn_node_id=${node}&spawn_invocation_id=${outage.invocation}`,
+    { method: "GET", token: parent.accessToken });
+  assert.equal(answered.status, 200, answered.raw);
+  assert.deepEqual(answered.body.spawn_receipts, []);
+  assert.deepEqual(await outage.row(), { state: "accepted", worker_id: null });
+  assert.equal((await read([outage.invocation])).length, 1);
+
+  // More pending launches than one read settles: launches that never settle
+  // cannot keep a ready one out of every sample.
+  // The ready launch is the oldest, so a newest-first cap would never reach it.
+  const early = env.world.addAgent("early-worker");
+  const ready = await launch(early);
+  const stuck = [];
+  for (let i = 0; i < 24; i++) stuck.push(await launch(env.world.addAgent(`stuck-${i}`), { status: "running" }));
+  const all = [...stuck.map(entry => entry.invocation), ready.invocation];
+  let reads = 0;
+  while ((await ready.row()).state !== "ready") {
+    assert.ok(++reads <= 40, "a ready launch past the cap was never settled");
+    await read(all);
+  }
+
+  // A slow Relaycast cannot hold the read: it answers within the budget, and
+  // the settlement still finishes for the next read.
+  const slow = env.world.addAgent("slow-worker");
+  const delayed = await launch(slow);
+  const handle = env.world.handle;
+  let lookups = 0;
+  env.world.handle = async (...params) => {
+    if (params[1] === `/v1/actions/spawn/invocations/${delayed.invocation}`) {
+      lookups++;
+      await new Promise(resolve => setTimeout(resolve, 8_000));
+    }
+    return handle(...params);
+  };
+  // The same read also names a launch that already has its receipt.
+  const slowRead = () => request(env.origin,
+    url + `?source_id=${sourceId}&spawn_node_id=${node}&spawn_invocation_id=${delayed.invocation}` +
+      `&spawn_invocation_id=${ready.invocation}`,
+    { method: "GET", token: parent.accessToken });
+  const started = Date.now();
+  const quick = await slowRead();
+  assert.equal(quick.status, 200, quick.raw);
+  assert.ok(Date.now() - started < 4_500, `the read waited ${Date.now() - started} ms`);
+  assert.deepEqual(quick.body.spawn_receipts.map((r: { invocation_id: string }) => r.invocation_id), [ready.invocation],
+    "existing receipts still come back while a lookup hangs");
+  assert.ok(Array.isArray(quick.body.identities));
+  // A read naming a different batch while that lookup still hangs settles
+  // that batch at once.
+  const disjoint = await launch(env.world.addAgent("disjoint-worker"));
+  const other = await read([disjoint.invocation]);
+  assert.deepEqual(other.map((r: { invocation_id: string }) => r.invocation_id), [disjoint.invocation],
+    "a different batch was held behind the hung one");
+  assert.deepEqual(await disjoint.row(), { state: "ready", worker_id: env.world.agents.get("disjoint-worker")!.id });
+  // A read while that lookup still hangs does not start it again.
+  assert.equal((await slowRead()).status, 200);
+  assert.ok(Date.now() - started < 8_000, "the hang ended before the checks ran");
+  assert.equal(lookups, 1, "a hung lookup was started again");
+  env.world.handle = handle;
+  let waited = 0;
+  while ((await delayed.row()).state !== "ready") {
+    assert.ok((waited += 100) <= 12_000, "the bounded settlement never finished");
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+});
+
 test("only the verified launch and attested Claude session can use a scoped worker", async t => {
   const f = await spawnedFixture(t);
   const { env, parent, sourceId, worker, scoped, thread } = f;
