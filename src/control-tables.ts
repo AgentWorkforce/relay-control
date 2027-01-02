@@ -90,6 +90,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "flow_run_relayfile_credentials",
   "flows_workspace_deletions",
   "hosted_relay_participants",
+  "hosted_identity_restore_operations",
   "human_inbox_questions",
   "human_inbox_confirmations",
   "human_inbox_quota_locks",

@@ -37,7 +37,8 @@
     "mcp-apps:build": "node mcp-apps/scripts/build.mjs",
     "mcp-apps:check": "node mcp-apps/scripts/build.mjs --check",
     "mcp-apps:typecheck": "tsc -p mcp-apps/tsconfig.json",
-    "mcp-apps:test": "node --import tsx --test mcp-apps/tests/*.test.ts"
+    "mcp-apps:test": "node --import tsx --test mcp-apps/tests/*.test.ts",
+    "hosted-identity-restore": "node --import tsx src/hosted-identity-restore-cli.ts"
   },
   "dependencies": {
     "@agent-relay/events-shim": "18.15.0",

@@ -32,7 +32,7 @@ export type ChatIdentity = {
 
 const IDENTITY_SELECT = `SELECT i.id, i.participant_id, i.session_hash, p.agent_name, p.agent_remote_id, p.relaycast_workspace_id
   FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id AND p.chat_grant_id = i.grant_id
-  WHERE i.grant_id = $1`;
+  WHERE i.grant_id = $1 AND i.session_hash NOT LIKE 'restore:%'`;
 
 export async function chatIdentityForSession(tx: SqlExecutor, grant: string, sessionHash: string, relay: string, now: Date) {
   const identity = (await tx.query<ChatIdentity>(`${IDENTITY_SELECT} AND i.session_hash = $2 AND p.relaycast_workspace_id = $3`,
@@ -159,7 +159,7 @@ export async function pruneChatSessions(tx: SqlExecutor, grant: string, particip
   // remove the newly linked identity. Skip it, then check routes in a fresh
   // statement snapshot while holding the other identity rows stable.
   const locked = await tx.query<{ id: string }>(`SELECT id FROM mcp_chat_identities
-    WHERE grant_id=$1 AND participant_id=$2 FOR UPDATE SKIP LOCKED`, [grant, participant]);
+    WHERE grant_id=$1 AND participant_id=$2 AND session_hash NOT LIKE 'restore:%' FOR UPDATE SKIP LOCKED`, [grant, participant]);
   if (!locked.rows.length) return;
   await tx.query(`WITH candidates AS (
     SELECT i.id, i.last_seen_at, row_number() OVER (ORDER BY i.last_seen_at DESC, i.id DESC) AS rank

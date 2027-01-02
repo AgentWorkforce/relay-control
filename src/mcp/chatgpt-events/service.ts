@@ -168,14 +168,18 @@ export class ChatEvents {
 
   async listIdentities(oauth: McpOAuthConnection, relay: string) {
     return this.withGrant(oauth, async (tx, grant) => {
-      const rows = await tx.query<{ name: string; active: boolean }>(`SELECT p.agent_name AS name,
+      const rows = await tx.query<{ name: string; active: boolean; restore_phase: string | null }>(`SELECT p.agent_name AS name,
+        (SELECT COALESCE(o.phase, 'pending') FROM mcp_chat_identities i LEFT JOIN hosted_identity_restore_operations o
+          ON o.id::text=split_part(i.session_hash,':',2) AND o.grant_id=i.grant_id AND i.id=ANY(o.chat_identity_ids)
+          WHERE i.grant_id=$1 AND i.participant_id=p.id AND i.session_hash LIKE 'restore:%' LIMIT 1) AS restore_phase,
         EXISTS (SELECT 1 FROM mcp_chat_identities i WHERE i.grant_id = $1 AND i.participant_id = p.id) AS active
         FROM hosted_relay_participants p WHERE p.chat_grant_id = $1 AND p.workspace_id = $2 AND p.user_id = $3
         AND p.relaycast_workspace_id = $4 AND p.agent_name <> $5 AND p.agent_remote_id IS DISTINCT FROM $6
         ORDER BY p.agent_name`,
       [grant, oauth.access.principal.workspaceId, oauth.access.principal.userId, relay, oauth.access.agentName, oauth.access.agentRemoteId]);
       return { limit: MAX_CHAT_NAMES, identities: rows.rows.map(row => ({
-        name: row.name, status: row.active ? "active" : "release_pending",
+        name: row.name, status: row.restore_phase ? (row.restore_phase === "active" ? "reconnect_required" : "restore_pending")
+          : row.active ? "active" : "release_pending",
       })) };
     });
   }
@@ -190,6 +194,12 @@ export class ChatEvents {
       [grant, oauth.access.principal.workspaceId, oauth.access.principal.userId, relay, name])).rows[0];
       if (!participant) throw new ChatEventsError("This connection has no chat identity with that name.", -32004);
       if (participant.agent_remote_id === oauth.access.agentRemoteId) throw new ChatEventsError(baseAgent, -32003);
+      const pendingRestore = await tx.query(`SELECT 1 FROM mcp_chat_identities i WHERE i.grant_id=$1 AND i.participant_id=$2
+        AND i.session_hash LIKE 'restore:%' AND NOT EXISTS (SELECT 1 FROM hosted_identity_restore_operations o
+          WHERE o.id::text=split_part(i.session_hash,':',2) AND o.grant_id=i.grant_id AND i.id=ANY(o.chat_identity_ids) AND o.phase='active')`,
+      [grant, participant.id]);
+      if (pendingRestore.rows.length) throw new ChatEventsError("This identity is awaiting restore completion.", -32003);
+
       if (original && (await tx.query(`SELECT 1 FROM relay_spawns WHERE workspace_id=$1 AND actor_id=$2
         AND state NOT IN ('failed','released') LIMIT 1`, [oauth.access.principal.workspaceId, participant.agent_remote_id])).rows.length) {
         throw new ChatEventsError(`Relay identity ${JSON.stringify(name)} still owns active launches. Select it with use_relay_identity and use get_relay_spawn_status and release_relay_agent before removing it.`, -32003);
@@ -656,7 +666,7 @@ export class ChatEvents {
 
   async hasUnboundChatIdentity(tx: SqlExecutor, grant: string, relay: string, now: Date) {
     return (await tx.query(`SELECT 1 FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id
-      WHERE i.grant_id = $1 AND p.relaycast_workspace_id = $2 AND i.last_seen_at > $3 AND NOT EXISTS (
+      WHERE i.grant_id = $1 AND i.session_hash NOT LIKE 'restore:%' AND p.relaycast_workspace_id = $2 AND i.last_seen_at > $3 AND NOT EXISTS (
         SELECT 1 FROM mcp_chat_event_subscriptions s WHERE s.grant_id = i.grant_id AND s.participant_id = p.id
           AND (s.chat_identity_id = i.id OR s.chat_identity_id IS NULL)
           AND s.event_name = 'relay.message' AND s.status = 'active' AND s.refresh_before > $4) LIMIT 1`,
@@ -683,7 +693,15 @@ export class ChatEvents {
     });
   }
 
+  private async restorePreservesSubscription(tx: SqlExecutor, grant: string, id: string) {
+    return (await tx.query(`SELECT 1 FROM hosted_identity_restore_operations
+      WHERE grant_id=$1 AND manifest->>'subscriptionId'=$2 AND phase<>'cancelled' LIMIT 1`, [grant, id])).rows.length > 0;
+  }
+
   async sendIdentityCheck(tx: SqlExecutor, grant: string, id: string, trigger: "naming" | "subscribe", now: Date) {
+    // Reconnect is not permission to transplant the existing callback. This
+    // also suppresses later naming/renewal probes for the preserved subscription.
+    if (await this.restorePreservesSubscription(tx, grant, id)) return;
     const sub = (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions WHERE id = $1
       AND grant_id = $2 AND status = 'active' AND refresh_before > $3 AND chat_identity_id IS NULL
       AND event_name = 'relay.message'`, [id, grant, now])).rows[0];
@@ -695,7 +713,7 @@ export class ChatEvents {
     const candidates = (await tx.query<{ id: string }>(`SELECT i.id FROM mcp_chat_identities i
       JOIN hosted_relay_participants p ON p.id = i.participant_id
       JOIN hosted_relay_participants source ON source.id = $2 AND source.relaycast_workspace_id = p.relaycast_workspace_id
-      WHERE i.grant_id = $1 AND i.last_seen_at > $3
+      WHERE i.grant_id = $1 AND i.session_hash NOT LIKE 'restore:%' AND i.last_seen_at > $3
         AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_subscriptions bound WHERE bound.grant_id = $1
           AND bound.participant_id = i.participant_id AND bound.status = 'active' AND bound.refresh_before > $4
           AND bound.event_name = 'relay.message'
@@ -729,6 +747,8 @@ export class ChatEvents {
   }
 
   private async bindChatSubscription(tx: SqlExecutor, grant: string, subId: string, identity: ChatIdentity, now: Date) {
+    // An already-delivered check predating the restore cannot bypass the fence.
+    if (await this.restorePreservesSubscription(tx, grant, subId)) return "already_bound_elsewhere";
     if (!await chatIdentityStillBound(tx, grant, identity)) return "identity_released";
     const prior = (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions
       WHERE id = $1 AND grant_id = $2 AND status <> 'cancelled' AND refresh_before > $3`, [subId, grant, now])).rows[0];

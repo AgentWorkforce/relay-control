@@ -34,7 +34,7 @@ export function workspaceAssistants(db: Database, publicOrigin: string, host: {
       JOIN hosted_relay_participants p ON p.workspace_id=w.id AND p.user_id=g.user_id
         AND p.relaycast_workspace_id=w.relaycast_workspace_id
       ${dot ? `JOIN mcp_chat_identities i ON i.participant_id=p.id AND i.grant_id=g.id
-          WHERE i.id=$1 AND p.chat_grant_id=g.id AND g.chatgpt_events`
+          WHERE i.id=$1 AND i.session_hash NOT LIKE 'restore:%' AND p.chat_grant_id=g.id AND g.chatgpt_events`
         : `JOIN grok_bot_routines r ON r.grant_id=g.id
           ${muse ? `JOIN muse_polling mp ON mp.grant_id=g.id ${delivering ? "AND mp.enabled AND NOT mp.delivery_paused" : ""}` : ""}
           WHERE g.id=$1 AND ${muse ? "r.delivery_mode='polling' AND r.relay_workspace_id=w.relaycast_workspace_id AND r.relay_left_at IS NULL" : "r.reply_mode='answer'"} AND r.cloud_copy
