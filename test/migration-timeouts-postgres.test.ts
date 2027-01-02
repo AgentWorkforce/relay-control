@@ -31,7 +31,7 @@ const pending = [
   "0184_muse_polling.sql",
   "0185_muse_assistant_provider.sql",
   "0186_mcp_chat_grant_default.sql",
-  "0186_hosted_identity_restore_operations.sql",
+  "0188_hosted_identity_restore_operations.sql",
 ];
 
 test("bounded migration batch: PostgreSQL 17 contention, rollback and exact staging upgrade", {skip:!url, timeout:90_000}, async t => {
