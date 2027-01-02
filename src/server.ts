@@ -387,6 +387,7 @@ const app = createApp({
   messagingPolicySync,
   sessionAudienceEngine: audienceEngine,
   workloadOAuth: workloadRuntime?.workloadOAuth,
+  workloadOwnerLookup: workloadRuntime?.workloadOwnerLookup,
   workloadIntrospectionCredentials: workloadRuntime?.workloadIntrospectionCredentials,
   workloadSpawnBroker: workloadRuntime?.workloadSpawnBroker,
   revokeWorkloadSpawn: workloadRuntime?.revokeWorkloadSpawn,

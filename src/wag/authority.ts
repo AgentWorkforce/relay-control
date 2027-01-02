@@ -38,8 +38,19 @@ export type AccessPrincipal = Readonly<{
   exp: number;
 }>;
 
+export const WORKLOAD_MESSAGE_SEND_SCOPE = "relay:message:send";
+
+type WorkloadSender = Readonly<{
+  issuer: string;
+  subject: string;
+  workspaceId: string;
+  relayWorkspaceId: string;
+  relayAgentId: string;
+  resource: string;
+}>;
+
 export interface WagStore {
-  loadActive(issuer: string, subject: string): Promise<Workload | null>;
+  loadActive(issuer: string, subject: string, signal?: AbortSignal): Promise<Workload | null>;
   // Atomically consume (issuer, jti) and write the token record while the workload is active.
   consume(tokenHash: string, access: WorkloadAccess): Promise<boolean>;
   access(tokenHash: string): Promise<WorkloadAccess | null>;
@@ -74,6 +85,36 @@ export class WagAuthority {
   private async allowed(workload: Workload, resource: string): Promise<Set<string>> {
     const live = await this.options.allowedScopes(workload, resource);
     return new Set(workload.scopes.filter(scope => live.includes(scope)));
+  }
+
+  private async loadSender(sender: WorkloadSender): Promise<Workload | null> {
+    // Leave time for the response inside Cloud's two-second request budget.
+    // Abort releases a checked-out connection. Race acquisition as well, since
+    // the pool may take five seconds to return a queued client.
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(controller.signal.reason);
+      }, 1_500);
+    });
+    try {
+      return await Promise.race([
+        this.options.store.loadActive(sender.issuer, sender.subject, controller.signal), deadline,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async resolveMessageSenderOwner(sender: WorkloadSender): Promise<string | null> {
+    if (!this.options.resources.has(sender.resource)) return null;
+    const workload = await this.loadSender(sender);
+    if (!workload || workload.identity.workspace_id !== sender.workspaceId ||
+        workload.relayWorkspaceId !== sender.relayWorkspaceId || workload.relayAgentId !== sender.relayAgentId) return null;
+    const allowed = await this.allowed(workload, sender.resource);
+    return allowed.has(WORKLOAD_MESSAGE_SEND_SCOPE) ? workload.identity.owner_id : null;
   }
 
   // The supervisor authenticates its particular spawn before invoking this method.
