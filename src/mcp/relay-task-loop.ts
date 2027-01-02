@@ -50,6 +50,10 @@ export type TaskLoopConfig = {
   actionMaxAttempts: number;
   /** Sent or settled actions are pruned after this long. */
   actionRetentionMs: number;
+  /** Retention runs at most this often per process, each pass bounded by row count and timeouts. */
+  pruneIntervalMs: number;
+  /** Owner Inbox card filings per stall: one whose attempts are spent files again, up to this many times. */
+  escalationFilings: number;
 };
 
 const MINUTE = 60_000;
@@ -66,10 +70,17 @@ export const TASK_LOOP_DEFAULTS: TaskLoopConfig = {
   escalationExpiresMinutes: 1_440,
   actionMaxAttempts: 5,
   actionRetentionMs: 30 * 24 * 60 * MINUTE,
+  pruneIntervalMs: 60 * MINUTE,
+  escalationFilings: 3,
 };
 /** Inbox outcomes older than this only count as activity; they send no notice (for example a first run over old events). */
 const NOTICE_HORIZON_MS = 24 * 60 * MINUTE;
 const OUTBOX_CONSUMER = "relay-task-loop";
+/**
+ * One sweep at a time across replicas: a lease row in relay_task_outbox_cursors (its updated_at is the
+ * lease expiry), so two replicas never select, attempt and settle the same owed action together.
+ */
+const SWEEP_LEASE = "relay-task-loop:sweep-lease";
 const OUTBOX_BATCH = 200;
 export const TASK_LOOP_FILER = { agentId: "agent-relay-tasks", name: "Agent Relay Tasks" } as const;
 
@@ -331,8 +342,8 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     const at = now();
     const stale = new Date(at.getTime() - config.prSyncStaleMs);
     const candidates = (await deps.database.query<{ id: string; workspace_id: string; pr_url: string; pr_state: string | null;
-      ci_state: string | null; epoch_at: Date | string }>(`SELECT t.id::text AS id, t.workspace_id::text AS workspace_id, t.pr_url,
-        t.pr_state, t.ci_state, GREATEST(t.last_update_at, t.created_at) AS epoch_at
+      ci_state: string | null; revision: number; epoch_at: Date | string }>(`SELECT t.id::text AS id, t.workspace_id::text AS workspace_id,
+        t.pr_url, t.pr_state, t.ci_state, t.revision, GREATEST(t.last_update_at, t.created_at) AS epoch_at
       FROM relay_tasks t LEFT JOIN relay_task_loop_state st ON st.task_id=t.id
       WHERE t.pr_url IS NOT NULL AND t.archived_at IS NULL AND (t.pr_state IS NULL OR t.pr_state IN ('open','draft')) AND ${NOT_SHEPHERD}
         AND (t.pr_checked_at IS NULL OR t.pr_checked_at < $1) AND (st.pr_synced_at IS NULL OR st.pr_synced_at < $1)
@@ -354,14 +365,16 @@ export function createTaskLoop(deps: TaskLoopDeps) {
         await ensureState(tx, task.id, task.workspace_id, task.epoch_at, readAt);
         let moved = false;
         if (differs) {
-          // Only while the task still links the pull request that was read, and still shows what was read over.
+          // Only while the task is unchanged since it was read (its revision), so a concurrent update_relay_task that
+          // set pr_state or ci_state itself is never overwritten by what GitHub said before it.
           const { rows } = await tx.query(`UPDATE relay_tasks SET pr_state=$3, ci_state=$4, pr_checked_at=$5,
               revision=revision+1, updated_at=$5
-            WHERE id=$1 AND pr_url=$2 AND pr_state IS NOT DISTINCT FROM $6 AND ci_state IS NOT DISTINCT FROM $7 RETURNING id`,
-          [task.id, task.pr_url, facts.prState, facts.ciState, readAt, task.pr_state, task.ci_state]);
+            WHERE id=$1 AND pr_url=$2 AND revision=$6 RETURNING id`,
+          [task.id, task.pr_url, facts.prState, facts.ciState, readAt, task.revision]);
           moved = rows.length > 0;
         } else if (readable) {
-          await tx.query(`UPDATE relay_tasks SET pr_checked_at=$3 WHERE id=$1 AND pr_url=$2`, [task.id, task.pr_url, readAt]);
+          await tx.query(`UPDATE relay_tasks SET pr_checked_at=$3 WHERE id=$1 AND pr_url=$2 AND revision=$4`,
+            [task.id, task.pr_url, readAt, task.revision]);
         }
         await tx.query(`UPDATE relay_task_loop_state SET pr_synced_at=$2, updated_at=$2
             ${moved ? ", activity_at=GREATEST(activity_at, $2::timestamptz)" : ""} WHERE task_id=$1`, [task.id, readAt]);
@@ -437,13 +450,15 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     const task0 = { ...candidate, ...task };
     if (!stalled) {
       if (lastActivity > at.getTime() - config.quietMs) return null;
-      if (!budget.take(candidate.workspace_id)) return null;
       // Mark only over the value just read (compare-and-set), and remember it so recovery can put it back.
       const before = task.reconcile_state ?? null;
       const marked = before !== "stalled" && (await tx.query(`UPDATE relay_tasks SET reconcile_state='stalled', revision=revision+1,
           updated_at=$2 WHERE id=$1 AND reconcile_state IS NOT DISTINCT FROM $3 RETURNING id`, [task.id, at, before])).rows.length > 0;
       await tx.query(`UPDATE relay_task_loop_state SET epoch_at=$2, stalled_at=$3, marked_stalled=$4, prior_reconcile_state=$5,
           nudge_count=0, next_action_at=$3, updated_at=$3 WHERE task_id=$1`, [task.id, task.last_activity, at, marked, marked ? before : null]);
+      // The mark never waits on the storm guard, so a quiet task never reads on track. Only its first action does:
+      // next_action_at is now, so a later sweep with budget acts on it.
+      if (!budget.take(candidate.workspace_id)) return "stalled";
       const next = await act(tx, { ...task0, epoch_at: task.last_activity, nudge_count: 0, escalated_at: null }, at);
       return next === "escalations" ? "escalations" : next === "nudges" ? "nudges" : "stalled";
     }
@@ -470,6 +485,15 @@ export function createTaskLoop(deps: TaskLoopDeps) {
       await tx.query("UPDATE relay_task_loop_state SET next_action_at=NULL, updated_at=$2 WHERE task_id=$1", [task.id, at]);
       return null;
     }
+    // A card filing whose attempts were spent files again (a new action id), at most escalationFilings per stall.
+    const filings = Number((await tx.query<{ n: string }>(`SELECT count(*)::text AS n FROM relay_task_loop_actions
+      WHERE task_id=$1 AND kind='escalation' AND recipient IS NULL AND detail->>'epoch_at'=$2 AND outcome='failed'`,
+    [task.id, epoch])).rows[0]!.n);
+    if (filings >= config.escalationFilings) {
+      await tx.query("UPDATE relay_task_loop_state SET escalated_at=$2, next_action_at=NULL, updated_at=$2 WHERE task_id=$1", [task.id, at]);
+      log("escalation_abandoned", { filings });
+      return null;
+    }
     await tx.query("UPDATE relay_task_loop_state SET escalated_at=$2, next_action_at=NULL, updated_at=$2 WHERE task_id=$1", [task.id, at]);
     const reason = escalationReason(task, nudges);
     const since = iso(task.last_activity);
@@ -481,7 +505,8 @@ export function createTaskLoop(deps: TaskLoopDeps) {
       ...(task.owner_kind === "agent" && task.owner_agent_id ? { origin_agent_id: task.owner_agent_id.slice(0, 128) } : {}),
       dedupe_key: `stalled_task:${task.id}`,
     };
-    await plan(tx, { id: taskLoopActionId(task.id, epoch, "escalation", "owner_inbox"), task_id: task.id, workspace_id: task.workspace_id,
+    await plan(tx, { id: filings === 0 ? taskLoopActionId(task.id, epoch, "escalation", "owner_inbox")
+      : taskLoopActionId(task.id, epoch, "escalation", "owner_inbox", String(filings)), task_id: task.id, workspace_id: task.workspace_id,
       kind: "escalation", recipient: null, detail: { epoch_at: epoch, owner_user_id: task.created_by_user_id, question, lineage,
         ...(task.session_source ? { source: { harness: task.session_source.slice(0, 32),
           ...(task.session_id ? { session_id: task.session_id.slice(0, 128) } : {}) } } : {}) } }, at);
@@ -517,18 +542,29 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     return action.kind !== "nudge" || row.owner_agent_name === action.recipient;
   }
 
+  /** Settles an owed action once: an action already sent or settled (by an overlapping sweep) is never overwritten. */
   async function settle(id: string, outcome: string, sent: boolean, at: Date) {
     await deps.database.query(`UPDATE relay_task_loop_actions SET outcome=$2, sent_at=CASE WHEN $3 THEN $4::timestamptz ELSE sent_at END
-      WHERE id=$1`, [id, outcome, sent, at]);
+      WHERE id=$1 AND sent_at IS NULL AND outcome IS NULL`, [id, outcome, sent, at]);
   }
 
   async function retry(action: ActionRow, reason: string, consume = true) {
     // A full inbox (429) is waiting for capacity, not failing: it retries every sweep without spending attempts.
     if (!consume) { log("action_deferred", { kind: action.kind, reason, attempts: action.attempts }); return; }
     const attempts = action.attempts + 1;
-    await deps.database.query(`UPDATE relay_task_loop_actions SET attempts=$2, outcome=$3 WHERE id=$1`,
-      [action.id, attempts, attempts >= config.actionMaxAttempts ? "failed" : null]);
+    const spent = attempts >= config.actionMaxAttempts;
+    const { rows } = await deps.database.query(`UPDATE relay_task_loop_actions SET attempts=$2, outcome=$3
+      WHERE id=$1 AND sent_at IS NULL AND outcome IS NULL AND attempts=$4 RETURNING id`,
+    [action.id, attempts, spent ? "failed" : null, action.attempts]);
     log("action_deferred", { kind: action.kind, reason, attempts });
+    // A spent card filing must not leave its stall escalated with no card: reopen the stall's escalation, after
+    // a backoff, so act() files again under a new action id (bounded by escalationFilings).
+    if (rows.length && spent && action.kind === "escalation" && action.recipient === null && action.detail.epoch_at) {
+      const at = now();
+      await deps.database.query(`UPDATE relay_task_loop_state SET escalated_at=NULL, next_action_at=$3, updated_at=$4
+        WHERE task_id=$1 AND epoch_at=$2::timestamptz AND stalled_at IS NOT NULL AND escalation_request_id IS NULL`,
+      [action.task_id, action.detail.epoch_at, new Date(at.getTime() + config.nudgeBackoffMs), at]);
+    }
   }
 
   /** A nudge nobody can receive: skip the remaining nudges so the epoch escalates on the next sweep. */
@@ -574,9 +610,17 @@ export function createTaskLoop(deps: TaskLoopDeps) {
         const [holder] = (await deps.database.query<{ requester_agent_id: string }>(
           "SELECT requester_agent_id FROM human_inbox_questions WHERE id=$1", [card.request_id])).rows;
         if (holder?.requester_agent_id !== TASK_LOOP_FILER.agentId) { await settle(action.id, "held_by_other", false, at); return null; }
-        await deps.database.query(`UPDATE relay_task_loop_state SET escalation_request_id=$2, updated_at=$3 WHERE task_id=$1`,
-          [action.task_id, card.request_id, at]);
-        await settle(action.id, "filed", true, at);
+        // Recorded only while the stall it was filed for is still open. If the task recovered while the card was
+        // being filed, nothing tracks it: retire it at once instead of leaving a stale card in the owner's inbox.
+        const { rows: tracked } = await deps.database.query(`UPDATE relay_task_loop_state SET escalation_request_id=$2, updated_at=$3
+          WHERE task_id=$1 AND epoch_at=$4::timestamptz AND stalled_at IS NOT NULL RETURNING task_id`,
+        [action.task_id, card.request_id, at, action.detail.epoch_at]);
+        await settle(action.id, tracked.length ? "filed" : "filed_after_recovery", true, at);
+        if (!tracked.length) {
+          await plan(deps.database, { id: taskLoopActionId(action.task_id, "retire", card.request_id), task_id: action.task_id,
+            workspace_id: action.workspace_id, kind: "retire_card", recipient: null,
+            detail: { owner_user_id: ownerUserId, request_id: card.request_id } }, at);
+        }
         return "sent";
       } catch (error) {
         const full = error instanceof InboxError && error.status === 429;
@@ -621,12 +665,34 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     return { sent, failed };
   }
 
+  let prunedAt = Number.NEGATIVE_INFINITY;
+  /**
+   * Retention, bounded: at most once per pruneIntervalMs per process, 500 rows a pass, under short lock and
+   * statement timeouts, so the scan never grows with the table or holds up a sweep.
+   */
   async function prune(): Promise<number> {
-    const before = new Date(now().getTime() - config.actionRetentionMs);
-    const { rows } = await deps.database.query(`DELETE FROM relay_task_loop_actions WHERE id IN (
-        SELECT id FROM relay_task_loop_actions WHERE outcome IS NOT NULL AND created_at < $1 ORDER BY created_at LIMIT 500)
-      RETURNING id`, [before]);
-    return rows.length;
+    const at = now();
+    if (at.getTime() - prunedAt < config.pruneIntervalMs) return 0;
+    prunedAt = at.getTime();
+    const before = new Date(at.getTime() - config.actionRetentionMs);
+    return deps.database.transaction(async tx => {
+      await tx.query("SELECT set_config('lock_timeout', '250ms', true), set_config('statement_timeout', '2s', true)");
+      return (await tx.query(`DELETE FROM relay_task_loop_actions WHERE id IN (
+          SELECT id FROM relay_task_loop_actions WHERE outcome IS NOT NULL AND created_at < $1 ORDER BY created_at LIMIT 500)
+        RETURNING id`, [before])).rows.length;
+    });
+  }
+
+  /** Takes the sweep lease, or false while another replica holds an unexpired one. */
+  async function lease(at: Date): Promise<boolean> {
+    const until = new Date(at.getTime() + 2 * config.budgetMs + config.intervalMs);
+    const { rows } = await deps.database.query(`INSERT INTO relay_task_outbox_cursors (consumer, updated_at) VALUES ($1, $2)
+      ON CONFLICT (consumer) DO UPDATE SET updated_at=$2 WHERE relay_task_outbox_cursors.updated_at <= $3 RETURNING consumer`,
+    [SWEEP_LEASE, until, at]);
+    return rows.length > 0;
+  }
+  async function unlease(): Promise<void> {
+    await deps.database.query("UPDATE relay_task_outbox_cursors SET updated_at='-infinity' WHERE consumer=$1", [SWEEP_LEASE]);
   }
 
   /** One full pass. Each phase fails alone: an outage in one never stops the others. */
@@ -638,6 +704,11 @@ export function createTaskLoop(deps: TaskLoopDeps) {
   async function sweep(): Promise<TaskLoopSweep> {
     const result: TaskLoopSweep = { events: 0, pr_synced: 0, pr_changed: 0, resumed: 0, stalled: 0, nudges: 0, escalations: 0,
       sent: 0, failed: 0, pruned: 0 };
+    if (!(await lease(now()))) return result;
+    try { return await sweepLeased(result); } finally { await unlease().catch(() => undefined); }
+  }
+
+  async function sweepLeased(result: TaskLoopSweep): Promise<TaskLoopSweep> {
     const phase = async (name: string, run: () => Promise<void>) => {
       try { await run(); } catch (error) { log("phase_failed", { phase: name, type: error instanceof Error ? error.name : "unknown" }); }
     };

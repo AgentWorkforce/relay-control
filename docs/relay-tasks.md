@@ -173,7 +173,9 @@ phase fails alone. Defaults, with their environment overrides:
   `agent-relay-tasks` system sender (registered and owned by Control, like the
   support sender) at the stall and after each backoff, at most the cap per
   epoch. At most 10 actions are planned per workspace per sweep and 100 tasks
-  per sweep, so a backlog never becomes a storm.
+  per sweep, so a backlog never becomes a storm. The guard defers only the
+  actions: every quiet task is marked `stalled` in the sweep that finds it,
+  and its first nudge or card follows on a later sweep with budget.
 - **Escalation.** Once the nudges are spent (or at once when the task has no
   agent owner, or its agent is unknown to Relaycast), the loop files one
   `stalled_task` escalation per epoch into the task creator's Owner Inbox
@@ -208,7 +210,15 @@ phase fails alone. Defaults, with their environment overrides:
   whose id is its Relaycast or Owner Inbox idempotency key, so retries, lost
   responses and replicas send one. An action is rechecked right before it is
   sent and dropped when its task finished, moved, changed owner or its epoch
-  ended. Dispatch runs before the optional pull request sync and each has its
+  ended. A card whose task recovers while it is being filed is retired at
+  once. One sweep runs at a time across replicas (a lease row in
+  `relay_task_outbox_cursors`), and an action already sent or settled is never
+  overwritten. A card filing whose attempts are spent reopens its stall's
+  escalation after a backoff and files again under a new id, at most three
+  filings per stall; then the loop gives up on that stall and logs
+  `escalation_abandoned`. Background PR sync writes only while the task's
+  `revision` is the one it read. Retention runs at most hourly, 500 rows a
+  pass, under short lock and statement timeouts. Dispatch runs before the optional pull request sync and each has its
   own budget, so a slow GitHub never holds back nudges, cards or notices. Transient
   failures retry up to five times; settled actions are pruned after 30 days.
   A nudge, notice or card grants nothing.
