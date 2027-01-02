@@ -894,7 +894,7 @@ test("automations alternating fast and reused names never move the explicitly se
   }
 });
 
-test("grant default survives chat A ending, routes a new chat without a key and clears on rename, release and rotation", async t => {
+test("grant default survives chat A ending, routes a new chat without a key, clears on rename or release and survives a mismatched reader", async t => {
   const f = await fixture(t);
   await f.tool("relay_events_status", {}, "chat-b");
   await f.name("chat-c", "explicit-c");
