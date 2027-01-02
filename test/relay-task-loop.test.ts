@@ -12,12 +12,26 @@ const config = TASK_LOOP_DEFAULTS;
 
 type Sent = TaskLoopSendInput & { workspace: string };
 
+type Db = Awaited<ReturnType<typeof taskLedgerFixture>>["db"];
+/** Wraps a database so a hook sees (and may act on or fail) every statement, inside and outside transactions. */
+function hooked(db: Db, hook: (sql: string, run: (sql: string, params?: unknown[]) => Promise<unknown>) => Promise<void>): Db {
+  const wrap = (query: (sql: string, params?: unknown[]) => Promise<unknown>) => async (sql: string, params?: unknown[]) => {
+    await hook(sql, query);
+    return query(sql, params);
+  };
+  return Object.assign(Object.create(db) as Db, {
+    query: wrap(db.query.bind(db)),
+    transaction: <T>(run: (tx: Db) => Promise<T>, signal?: AbortSignal) => db.transaction(tx =>
+      run({ ...tx, query: wrap(tx.query.bind(tx)) } as unknown as Db), signal),
+  });
+}
+
 async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSendInput) => Promise<void>; github?: TaskLoopDeps["github"];
-  binding?: boolean } = {}) {
+  binding?: boolean; database?: (db: Db) => Db } = {}) {
   const f = await taskLedgerFixture(t);
   const sent: Sent[] = [];
   const loop = createTaskLoop({
-    database: f.db,
+    database: options.database ? options.database(f.db) : f.db,
     now: f.clock,
     binding: async () => (options.binding === false ? null : { relaycastApiKey: "rk_test" }),
     inbox: f.service,
@@ -426,4 +440,112 @@ test("another filer's open stalled_task card is never adopted, retired or read a
   await loop.sweep();
   assert.equal((await card(foreign.request_id)).cancelled_at, null, "recovery never cancels someone else's card");
   assert.equal((await f.db.query("SELECT 1 FROM relay_task_loop_actions WHERE kind='retire_card'")).rows.length, 0);
+});
+
+test("the storm guard defers actions, never the stall mark: every quiet task reads stalled at once", async t => {
+  const { loop, sent, task, read } = await setup(t);
+  const ids: string[] = [];
+  for (let i = 0; i < 15; i++) ids.push(await task({ owner_agent_name: `worker-${i}`, owner_relay_address: `worker-${i}@desk` }));
+  await loop.sweep();
+  assert.equal(sent.length, config.workspaceActionLimit);
+  for (const id of ids) assert.equal((await read(id)).reconcile_state, "stalled");
+  await loop.sweep();
+  assert.equal(sent.length, 15);
+});
+
+test("a card filed while its task recovers is retired at once, never left untracked", async t => {
+  let recover: string | null = null;
+  const { f, loop, task, cards, card, state } = await setup(t, { database: db => hooked(db, async (sql, run) => {
+    // The task recovers (a new epoch) while the card is being filed.
+    if (recover && /INSERT INTO human_inbox_questions/u.test(sql)) {
+      const id = recover; recover = null;
+      await run("UPDATE relay_task_loop_state SET stalled_at=NULL, epoch_at=epoch_at + interval '1 minute' WHERE task_id=$1", [id]);
+    }
+  }) });
+  const id = await task({ owner_kind: null, owner_agent_name: null, owner_agent_id: null, owner_relay_address: null });
+  recover = id;
+  await loop.sweep();
+  const [filed] = await cards();
+  assert.ok(filed);
+  assert.equal((await state(id))!.escalation_request_id, null);
+  assert.equal((await f.db.query<{ outcome: string }>("SELECT outcome FROM relay_task_loop_actions WHERE kind='escalation'")).rows[0]!.outcome,
+    "filed_after_recovery");
+  await loop.sweep();
+  assert.notEqual((await card(filed.id)).cancelled_at, null);
+});
+
+test("background PR sync never overwrites a task that changed while GitHub was read", async t => {
+  let during: (() => Promise<unknown>) | null = null;
+  const github = { token: async () => null, fetchImpl: (async (url: string) => {
+    if (during) { const run = during; during = null; await run(); }
+    if (url.endsWith("/pulls/5")) return Response.json({ state: "open", draft: false, merged: false, head: { sha: "abc" } });
+    if (url.includes("/check-runs")) return Response.json({ total_count: 1, check_runs: [{ status: "completed", conclusion: "success" }] });
+    if (url.includes("/status")) return Response.json({ state: "success", statuses: [] });
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch };
+  const { f, loop, task, read } = await setup(t, { github });
+  const id = await task({ pr_url: "https://github.com/acme/web/pull/5", pr_state: "open", ci_state: "pending" }, MINUTE);
+  // A concurrent update_relay_task sets ci_state itself (a new revision) during the read.
+  during = () => f.db.query("UPDATE relay_tasks SET ci_state='failing', revision=revision+1 WHERE id=$1", [id]);
+  const result = await loop.syncPullRequests(Date.now() + 10_000);
+  assert.deepEqual(result, { synced: 1, changed: 0 });
+  assert.equal((await read(id)).ci_state, "failing");
+});
+
+test("one sweep at a time: a held lease skips the sweep, and a settled action is never overwritten", async t => {
+  const { f, loop, sent, task } = await setup(t);
+  await task();
+  await f.db.query(`INSERT INTO relay_task_outbox_cursors (consumer, updated_at) VALUES ('relay-task-loop:sweep-lease', $1)`,
+    [new Date(f.clock().getTime() + 60_000)]);
+  assert.equal((await loop.sweep()).nudges, 0);
+  assert.equal(sent.length, 0);
+  await f.db.query("UPDATE relay_task_outbox_cursors SET updated_at='-infinity' WHERE consumer='relay-task-loop:sweep-lease'");
+  await loop.sweep();
+  assert.equal(sent.length, 1);
+  // Two overlapping dispatches of an already sent action change nothing.
+  await Promise.all([loop.dispatch(Date.now() + 5_000), loop.dispatch(Date.now() + 5_000)]);
+  const [row] = (await f.db.query<{ outcome: string; attempts: number }>("SELECT outcome, attempts FROM relay_task_loop_actions")).rows;
+  assert.deepEqual(row, { outcome: "sent", attempts: 0 });
+  assert.equal(sent.length, 1);
+});
+
+test("a card filing whose attempts are spent files again, and gives up after the bounded number of filings", async t => {
+  let failures = 0;
+  const { f, loop, task, cards, state } = await setup(t, { database: db => hooked(db, async sql => {
+    if (failures > 0 && /INSERT INTO human_inbox_questions/u.test(sql)) { failures -= 1; throw new Error("connection reset"); }
+  }) });
+  const id = await task({ owner_kind: null, owner_agent_name: null, owner_agent_id: null, owner_relay_address: null });
+  failures = config.actionMaxAttempts;
+  for (let i = 0; i < config.actionMaxAttempts; i++) await loop.sweep();
+  assert.deepEqual(await cards(), []);
+  assert.equal((await state(id))!.escalated_at, null, "the stall is reopened, not left escalated with no card");
+  f.advance(config.nudgeBackoffMs + MINUTE);
+  await loop.sweep();
+  assert.equal((await cards()).length, 1, "a new filing succeeds");
+  // Every filing spent: the loop gives up on this stall instead of filing forever.
+  const again = await task({ owner_kind: null, owner_agent_name: null, owner_agent_id: null, owner_relay_address: null, title: "Other" });
+  failures = config.actionMaxAttempts * config.escalationFilings;
+  for (let filing = 0; filing < config.escalationFilings; filing++) {
+    for (let i = 0; i < config.actionMaxAttempts; i++) await loop.sweep();
+    f.advance(config.nudgeBackoffMs + MINUTE);
+  }
+  await loop.sweep();
+  assert.equal((await cards()).length, 1);
+  assert.notEqual((await state(again))!.escalated_at, null);
+  assert.equal((await f.db.query<{ n: number }>(`SELECT count(*)::int AS n FROM relay_task_loop_actions
+    WHERE task_id=$1 AND kind='escalation' AND recipient IS NULL`, [again])).rows[0]!.n, config.escalationFilings);
+});
+
+test("retention is bounded: at most one pass per interval", async t => {
+  const { f, loop, task, ws } = await setup(t);
+  const id = await task({}, MINUTE);
+  const old = new Date(f.clock().getTime() - config.actionRetentionMs - MINUTE);
+  const insert = (n: number) => f.db.query(`INSERT INTO relay_task_loop_actions (id, task_id, workspace_id, kind, outcome, created_at)
+    SELECT 'rtl_old_' || $4 || '_' || g, $1, $2, 'nudge', 'sent', $3 FROM generate_series(1, $5) g`, [id, ws, old, String(n), 3]);
+  await insert(1);
+  assert.equal((await loop.sweep()).pruned, 3);
+  await insert(2);
+  assert.equal((await loop.sweep()).pruned, 0);
+  f.advance(config.pruneIntervalMs);
+  assert.equal((await loop.sweep()).pruned, 3);
 });
