@@ -16,7 +16,7 @@ test("polling settings save preserves delivery state, queued events and the poll
   const before = (await f.database.query("SELECT * FROM grok_bot_routines WHERE grant_id=$1", [f.owner.grantId])).rows[0]!;
   const events = (await f.database.query("SELECT * FROM grok_bot_events ORDER BY event_id")).rows;
   f.advance(1000);
-  const saved = await f.setup("POST", { reply_mode: "answer", routine_details: "", webhook_url: "", authorization: "" });
+  const saved = await f.setup("POST", { reply_mode: "answer" });
   assert.equal(saved.status, 200, await saved.clone().text());
   assert.deepEqual(await saved.json(), { configured: true, mode: "polling", message: "Polling settings saved." });
   const after = (await f.database.query("SELECT * FROM grok_bot_routines WHERE grant_id=$1", [f.owner.grantId])).rows[0]!;
@@ -73,8 +73,22 @@ test("invalid and partial credential payloads cannot silently become polling set
     { reply_mode: "answer", authorization: KEY },
     { reply_mode: "answer", routine_details: "invalid" },
     { reply_mode: "answer", webhook_url: 3 },
+    { reply_mode: "answer", routine_details: "", webhook_url: "", authorization: "" },
   ]) {
     assert.equal((await f.setup("POST", body)).status, 400, JSON.stringify(body));
+    assert.deepEqual((await f.database.query("SELECT * FROM grok_bot_routines")).rows, before);
+  }
+});
+
+test("blank webhook forms retain the missing-credential error for new and existing routines", async t => {
+  const f = await grokFixture(t);
+  for (const mode of ["new", "polling", "webhook"]) {
+    if (mode === "polling") await f.tool("connect_grok_bot_routine", { mode: "polling" });
+    if (mode === "webhook") assert.equal((await f.setup("POST", { webhook_url: URL, authorization: KEY })).status, 200);
+    const before = (await f.database.query("SELECT * FROM grok_bot_routines")).rows;
+    const response = await f.setup("POST", { reply_mode: "answer", routine_details: "", webhook_url: "", authorization: "" });
+    assert.equal(response.status, 400, mode);
+    assert.match((await response.json()).error_description, /Enter the routine's webhook URL/);
     assert.deepEqual((await f.database.query("SELECT * FROM grok_bot_routines")).rows, before);
   }
 });

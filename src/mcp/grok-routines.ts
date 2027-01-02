@@ -316,10 +316,10 @@ export class GrokRoutines {
         if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "invalid_request" }, 400);
         // A polling routine has no webhook credential. Saving its policy must
         // not reconnect it, reset its cursor, or change its delivery mode.
-        const hasCredentials = [body.routine_details, body.webhook_url, body.authorization]
-          .some(value => value !== undefined && (typeof value !== "string" || value.trim() !== ""));
+        const hasCredentials = ["routine_details", "webhook_url", "authorization"]
+          .some(key => Object.hasOwn(body, key));
         if (this.cloudCopy && !hasCredentials && url.searchParams.get("mode") !== "webhook") {
-          const allowed = new Set(["reply_mode", "from", "routine_details", "webhook_url", "authorization"]);
+          const allowed = new Set(["reply_mode", "from"]);
           if (Object.keys(body).some(key => !allowed.has(key)) || (body.reply_mode === undefined && body.from === undefined)) {
             throw new GrokRoutineError("Send a reply mode or sender filter to save polling settings.");
           }
