@@ -73,8 +73,22 @@ const OUTBOX_CONSUMER = "relay-task-loop";
 const OUTBOX_BATCH = 200;
 export const TASK_LOOP_FILER = { agentId: "agent-relay-tasks", name: "Agent Relay Tasks" } as const;
 
+/**
+ * Modes (RELAY_TASK_LOOP_MODE), as Cloud's loop: `off` (the default) runs nothing; `observe` consumes task
+ * events and records stall state only, never writing relay_tasks, sending a DM, filing a card or reading GitHub;
+ * `on` does everything. RELAY_TASK_LOOP_ENABLED=true, the earlier switch, means `on` when no mode is set.
+ */
+export const TASK_LOOP_MODES = ["off", "observe", "on"] as const;
+export type TaskLoopMode = typeof TASK_LOOP_MODES[number];
+
+export function taskLoopMode(env: Record<string, string | undefined>): TaskLoopMode {
+  const mode = env.RELAY_TASK_LOOP_MODE?.trim().toLowerCase();
+  if (mode) return (TASK_LOOP_MODES as readonly string[]).includes(mode) ? mode as TaskLoopMode : "off";
+  return env.RELAY_TASK_LOOP_ENABLED === "true" ? "on" : "off";
+}
+
 /** Reads RELAY_TASK_LOOP_* overrides; anything missing, non-numeric or non-positive keeps its default. */
-export function taskLoopConfig(env: Record<string, string | undefined>): { enabled: boolean; config: TaskLoopConfig } {
+export function taskLoopConfig(env: Record<string, string | undefined>): { mode: TaskLoopMode; enabled: boolean; config: TaskLoopConfig } {
   const minutes = (name: string, fallback: number) => {
     const value = Number(env[name]);
     return Number.isFinite(value) && value > 0 ? value * MINUTE : fallback;
@@ -83,8 +97,10 @@ export function taskLoopConfig(env: Record<string, string | undefined>): { enabl
     const value = Number(env[name]);
     return Number.isInteger(value) && value > 0 ? value : fallback;
   };
+  const mode = taskLoopMode(env);
   return {
-    enabled: env.RELAY_TASK_LOOP_ENABLED === "true",
+    mode,
+    enabled: mode !== "off",
     config: {
       ...TASK_LOOP_DEFAULTS,
       quietMs: minutes("RELAY_TASK_LOOP_QUIET_MINUTES", TASK_LOOP_DEFAULTS.quietMs),
@@ -112,6 +128,8 @@ export type TaskLoopDeps = {
   github?: TaskGithub;
   now?: () => Date;
   config?: Partial<TaskLoopConfig>;
+  /** `observe` records stall state only; `on` (the default) does everything. The server never builds an `off` loop. */
+  mode?: Exclude<TaskLoopMode, "off">;
   log?: (event: string, fields?: Record<string, unknown>) => void;
 };
 
@@ -230,6 +248,7 @@ class Budget {
 
 export function createTaskLoop(deps: TaskLoopDeps) {
   const config: TaskLoopConfig = { ...TASK_LOOP_DEFAULTS, ...deps.config };
+  const observing = deps.mode === "observe";
   const now = deps.now ?? (() => new Date());
   const log = deps.log ?? ((event: string, fields?: Record<string, unknown>) => console.info(`[relay-task-loop] ${event}`, fields ?? {}));
   let timer: NodeJS.Timeout | null = null;
@@ -297,7 +316,7 @@ export function createTaskLoop(deps: TaskLoopDeps) {
         await ensureState(tx, task.id, event.workspace_id, task.last_update_at ?? task.created_at, at);
         await tx.query(`UPDATE relay_task_loop_state SET activity_at=GREATEST(activity_at, $2::timestamptz), updated_at=$3
           WHERE task_id=$1`, [task.id, event.occurred_at, at]);
-        if (kind !== "escalation" || at.getTime() - new Date(event.occurred_at).getTime() > NOTICE_HORIZON_MS) continue;
+        if (observing || kind !== "escalation" || at.getTime() - new Date(event.occurred_at).getTime() > NOTICE_HORIZON_MS) continue;
         const text = await resumeText(tx, event.request_id, outcome!, task);
         const recipients = new Map<string, string | null>();
         if (task.owner_kind === "agent" && task.owner_agent_name) recipients.set(task.owner_agent_name, task.owner_address);
@@ -391,7 +410,11 @@ export function createTaskLoop(deps: TaskLoopDeps) {
       ORDER BY COALESCE(st.next_action_at, ${LAST_ACTIVITY}), t.id LIMIT $3`, [quietBefore, at, config.sweepLimit])).rows;
     const result = { resumed: 0, stalled: 0, nudges: 0, escalations: 0 };
     for (const task of candidates) {
-      const outcome = await deps.database.transaction(tx => step(tx, task, at, budget));
+      // One task's failure (a lock timeout, a bad row) never stops the others' stall pass.
+      const outcome = await deps.database.transaction(tx => step(tx, task, at, budget)).catch((error: unknown) => {
+        log("task_failed", { type: error instanceof Error ? error.name : "unknown" });
+        return null;
+      });
       if (outcome) result[outcome] += 1;
     }
     return result;
@@ -437,6 +460,13 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     const task0 = { ...candidate, ...task };
     if (!stalled) {
       if (lastActivity > at.getTime() - config.quietMs) return null;
+      if (observing) {
+        // Recorded only: the task is not marked and nothing is sent. next_action_at is now, so turning the loop on
+        // acts on it at once, marking it first (below).
+        await tx.query(`UPDATE relay_task_loop_state SET epoch_at=$2, stalled_at=$3, marked_stalled=false, prior_reconcile_state=NULL,
+            nudge_count=0, next_action_at=$3, updated_at=$3 WHERE task_id=$1`, [task.id, task.last_activity, at]);
+        return "stalled";
+      }
       if (!budget.take(candidate.workspace_id)) return null;
       // Mark only over the value just read (compare-and-set), and remember it so recovery can put it back.
       const before = task.reconcile_state ?? null;
@@ -447,8 +477,18 @@ export function createTaskLoop(deps: TaskLoopDeps) {
       const next = await act(tx, { ...task0, epoch_at: task.last_activity, nudge_count: 0, escalated_at: null }, at);
       return next === "escalations" ? "escalations" : next === "nudges" ? "nudges" : "stalled";
     }
-    if (task.next_action_at === null || ms(task.next_action_at)! > at.getTime()) return null;
+    if (observing || task.next_action_at === null || ms(task.next_action_at)! > at.getTime()) return null;
     if (!budget.take(candidate.workspace_id)) return null;
+    // A stall found while observing was never marked: mark it now (compare-and-set) before its first action,
+    // so reminders never start while the task still reads on track.
+    if (!task.marked_stalled && task.reconcile_state !== "stalled") {
+      const before = task.reconcile_state ?? null;
+      const marked = (await tx.query(`UPDATE relay_tasks SET reconcile_state='stalled', revision=revision+1, updated_at=$2
+        WHERE id=$1 AND reconcile_state IS NOT DISTINCT FROM $3 RETURNING id`, [task.id, at, before])).rows.length > 0;
+      if (marked) {
+        await tx.query("UPDATE relay_task_loop_state SET marked_stalled=true, prior_reconcile_state=$2 WHERE task_id=$1", [task.id, before]);
+      }
+    }
     return act(tx, task0, at);
   }
 
@@ -526,6 +566,7 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     // A full inbox (429) is waiting for capacity, not failing: it retries every sweep without spending attempts.
     if (!consume) { log("action_deferred", { kind: action.kind, reason, attempts: action.attempts }); return; }
     const attempts = action.attempts + 1;
+    if (attempts >= config.actionMaxAttempts) log("action_failed", { kind: action.kind, attempts });
     await deps.database.query(`UPDATE relay_task_loop_actions SET attempts=$2, outcome=$3 WHERE id=$1`,
       [action.id, attempts, attempts >= config.actionMaxAttempts ? "failed" : null]);
     log("action_deferred", { kind: action.kind, reason, attempts });
@@ -643,6 +684,8 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     };
     await phase("outbox", async () => { result.events = await consumeOutbox(); });
     await phase("stalls", async () => { Object.assign(result, await sweepStalls(new Budget(config.workspaceActionLimit))); });
+    // Observe mode sends, files and writes nothing, and reads no GitHub: it only records stall state.
+    if (observing) return result;
     await phase("dispatch", async () => { Object.assign(result, await dispatch(Date.now() + config.budgetMs)); });
     await phase("pr_sync", async () => {
       const synced = await syncPullRequests(Date.now() + config.budgetMs);

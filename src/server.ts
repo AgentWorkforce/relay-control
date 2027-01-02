@@ -292,12 +292,14 @@ const approvalDecisionNotifier = createApprovalDecisionNotifier({
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
 // Relay task loop closure (docs/relay-tasks.md): stall nudges, escalation, the task-event
-// outbox consumer and background PR/CI sync. Off unless RELAY_TASK_LOOP_ENABLED=true.
+// outbox consumer and background PR/CI sync. RELAY_TASK_LOOP_MODE=off|observe|on (default off;
+// RELAY_TASK_LOOP_ENABLED=true means on when no mode is set). See docs/relay-task-loop-runbook.md.
 const taskLoopSettings = taskLoopConfig(process.env);
 const taskLoopRelaycast = createRelaycastClient({ internalOrigin: config.relaycastUrl });
 const taskLoop = features.launch && taskLoopSettings.enabled ? createTaskLoop({
   database: store.database,
   config: taskLoopSettings.config,
+  mode: taskLoopSettings.mode === "observe" ? "observe" : "on",
   binding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
   // Called only from sweeps, after `inbox` below is constructed.
   inbox: { cancel: (owner, id, actor) => inbox.cancel(owner, id, actor) },
@@ -445,6 +447,7 @@ async function start(): Promise<void> {
   delegationRetention.start();
   approvalDecisionNotifier.start();
   taskLoop?.start();
+  if (taskLoop) console.log("[relay-task-loop] started", { mode: taskLoopSettings.mode });
   if(mcpOAuthActive(config)) {
     console.log("[selfhost-api] hosted MCP OAuth active", mcpOAuthActiveNotice());
     mcpOAuthTeardown.start();

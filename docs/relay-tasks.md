@@ -142,9 +142,13 @@ defaulting to UTC.
 ## Loop closure
 
 A background worker (`src/mcp/relay-task-loop.ts`, migration 0177; the twin of
-Cloud's relay task loop) closes the loop on quiet tasks. It runs only with the
-launch feature and `RELAY_TASK_LOOP_ENABLED=true`, once a minute, and every
-phase fails alone. Defaults, with their environment overrides:
+Cloud's relay task loop) closes the loop on quiet tasks. It runs with the
+launch feature and `RELAY_TASK_LOOP_MODE` (`off` by default; `observe`
+records stall state only, with no task writes, DMs, cards or GitHub reads;
+`on` does everything; `RELAY_TASK_LOOP_ENABLED=true` means `on` when no mode
+is set), once a minute, and every phase fails alone. Operating it, including
+the alerts it logs: [relay-task-loop-runbook.md](relay-task-loop-runbook.md).
+Defaults, with their environment overrides:
 
 | Setting | Default | Override |
 | --- | --- | --- |
