@@ -158,7 +158,7 @@ test("stalled owner membership checks are bounded and release Pipeline read slot
     port: 3000, host: "127.0.0.1" };
   const identity = { ownerUserId: owner, ownerOrganizationId: organization, ownerWorkspaceId: workspace,
     sessionId: "own-session", source: "codex" };
-  const payload = JSON.stringify({ sessionId: identity.sessionId, source: identity.source, eligible: true,
+  let payload = JSON.stringify({ sessionId: identity.sessionId, source: identity.source, eligible: true,
     generation: "one", uploadState: "unknown", title: null,
     summary: { short: { status: "not_available" }, long: { status: "not_available" } },
     analysis: { status: "not_available" }, events: [], nextCursor: null });
@@ -177,6 +177,12 @@ test("stalled owner membership checks are bounded and release Pipeline read slot
   stall = false;
   assert.deepEqual(await check.verify(identity, owner), { outcome: "owned_live_readable", attested: identity },
     "a later read succeeds after the stalled queries end and their slots are released");
+  payload = JSON.stringify({ sessionId: identity.sessionId, source: identity.source,
+    eligible: false, reason: "withdrawn" });
+  assert.deepEqual(await check.verify(identity, owner), { outcome: "refused", reason: "withdrawn" },
+    "the adapter preserves an explicit owner-scoped withdrawal verdict");
+  assert.deepEqual((await check.events(identity, null, owner)).data,
+    JSON.parse(payload), "the same verdict reaches transcript page reads");
 });
 
 test("REST and MCP share saved-page limits while concurrent readers and link holders stay independent", async t => {

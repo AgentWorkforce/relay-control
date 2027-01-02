@@ -15,7 +15,7 @@ export function validShareSessionId(value: string): boolean {
 
 export type ShareCheckVerdict =
   | { outcome: "owned_live_readable"; attested: ShareSessionIdentity }
-  | { outcome: "refused"; reason?: "not_found" | "not_owner" | "multiple_owners" | "unverifiable_origin" | "too_large" | "workspace_not_verified" }
+  | { outcome: "refused"; reason?: "not_found" | "not_owner" | "multiple_owners" | "unverifiable_origin" | "too_large" | "workspace_not_verified" | "withdrawn" }
   | { outcome: "unavailable" }
   | { outcome: "unsupported" };
 

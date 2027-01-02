@@ -66,6 +66,12 @@ export class SessionShareService {
     if (!this.matches(identity, result.attested)) throw new AttestationMismatch();
     return result.data;
   }
+  /** Only an explicit, owner-scoped withdrawal verdict may end a stored link. */
+  private async endWithdrawn(row: ShareRow, saved: boolean): Promise<never> {
+    try { await this.rows.revoke(row.id, row.owner_user_id, row.owner_workspace_id); }
+    catch { throw unavailable(); }
+    throw saved ? ended("revoked") : absent();
+  }
   private async live(row: ShareRow, saved = false, readerUserId = row.owner_user_id): Promise<void> {
     if (!validShareSessionId(row.session_id)) throw saved ? proofRefusal() : absent();
     const status = shareStatus(row, this.now());
@@ -76,6 +82,7 @@ export class SessionShareService {
     catch (error) { if (rateLimited(error)) throw error; throw unavailable(); }
     if (verdict.outcome === "unsupported") throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (verdict.outcome === "unavailable") throw unavailable();
+    if (verdict.outcome === "refused" && verdict.reason === "withdrawn") await this.endWithdrawn(row, saved);
     if (verdict.outcome === "refused") throw saved ? proofRefusal() : absent();
     if (!this.matches(this.identity(row), verdict.attested)) throw unavailable();
   }
@@ -291,6 +298,7 @@ export class SessionShareService {
           ((error.status === 409 && error.code === "share_generation_changed") || error.code === "share_unsupported")) throw error;
       throw unavailable();
     }
+    if (raw && typeof raw === "object" && "eligible" in raw && raw.eligible === false && "reason" in raw && raw.reason === "withdrawn") await this.endWithdrawn(row, saved);
     const page = this.checkedPage(row, raw, saved);
     const incomplete = page.incomplete;
     const foreign = foreignSessionIds(page.events, row.session_id);
