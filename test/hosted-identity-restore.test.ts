@@ -1,3 +1,4 @@
+import capturedPreview from "./fixtures/hosted-restore-relaycast-preview.json" with { type: "json" };
 import { decryptSecret } from '../src/crypto.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -8,18 +9,20 @@ import { chatSessionHash } from '../src/mcp/chatgpt-events/protocol.js';
 import { fixture, KEYRING, DEFAULT_AGENT } from './chatgpt-events.fixture.js';
 
 function previewTargets(scope: HostedRestoreScope) {
-  return scope.targets.map(target => ({ agent_id: target.agent_id,
-    original_address: `${target.original_name}@${target.original_machine_id}`,
-    changes: {
-      agents: { action: "update_existing", id: target.agent_id,
-        values: { name: target.original_name, canonical_name: target.original_name.toLowerCase(), status: "active" },
-        metadata: { action: "merge", chat_grant_id: scope.grantId } },
-      nodes: { action: "insert_if_absent", values: { machine_id: target.original_machine_id } },
-      agent_node_bindings: { action: "insert_if_absent", values: { agent_id: target.agent_id } },
-      dm_participants: { action: "insert_if_absent", agent_id: target.agent_id, conversation_ids: [...target.conversation_ids] },
-      agent_identity_audit: { action: "append" },
-    },
-  }));
+  return scope.targets.map(target => {
+    const wire = structuredClone(capturedPreview.target);
+    const nodeId = `node_direct_${target.agent_id}`;
+    wire.agent_id = target.agent_id;
+    wire.original_address = `${target.original_name}@${target.original_machine_id}`;
+    wire.changes.agents.id = target.agent_id;
+    Object.assign(wire.changes.agents.values, { name: target.original_name, canonical_name: target.original_name.toLowerCase(),
+      handle: `@${target.original_name}`, location_node_id: nodeId, origin_node_id: nodeId });
+    wire.changes.agents.metadata.chat_grant_id = scope.grantId;
+    Object.assign(wire.changes.nodes, { id: nodeId, name: `direct-${target.agent_id}`, machine_id: target.original_machine_id });
+    Object.assign(wire.changes.agent_node_bindings, { agent_id: target.agent_id, node_id: nodeId });
+    Object.assign(wire.changes.dm_participants, { agent_id: target.agent_id, conversation_ids: [...target.conversation_ids] });
+    return wire;
+  });
 }
 const previewMutations: Array<[string, (targets: ReturnType<typeof previewTargets>) => unknown[]]> = [
   ["opaque targets", () => [{}, {}, {}]],
@@ -31,8 +34,8 @@ const previewMutations: Array<[string, (targets: ReturnType<typeof previewTarget
   ["wrong name", targets => { targets[0]!.changes.agents.values.name = "wrong"; return targets; }],
   ["wrong canonical name", targets => { targets[0]!.changes.agents.values.canonical_name = "wrong"; return targets; }],
   ["wrong grant", targets => { targets[0]!.changes.agents.metadata.chat_grant_id = randomUUID(); return targets; }],
-  ["wrong machine", targets => { targets[0]!.changes.nodes.values.machine_id = "wrong"; return targets; }],
-  ["wrong binding actor", targets => { targets[0]!.changes.agent_node_bindings.values.agent_id = "wrong"; return targets; }],
+  ["wrong machine", targets => { targets[0]!.changes.nodes.machine_id = "wrong"; return targets; }],
+  ["wrong binding actor", targets => { targets[0]!.changes.agent_node_bindings.agent_id = "wrong"; return targets; }],
   ["wrong membership actor", targets => { targets[0]!.changes.dm_participants.agent_id = "wrong"; return targets; }],
   ["wrong reservations", targets => { targets[0]!.changes.dm_participants.conversation_ids = ["wrong"]; return targets; }],
   ["duplicate reservation", targets => { targets[0]!.changes.dm_participants.conversation_ids.push(targets[0]!.changes.dm_participants.conversation_ids[0]!); return targets; }],
@@ -271,4 +274,11 @@ test('cancelled remote restore stops apply without activation or local changes',
   assert.deepEqual((await f.database.query('SELECT * FROM hosted_relay_participants ORDER BY id')).rows,participants);
   assert.deepEqual((await f.database.query('SELECT * FROM mcp_chat_identities ORDER BY id')).rows,chats);
   assert.deepEqual((await f.database.query('SELECT * FROM mcp_chat_event_subscriptions')).rows,[f.subscription]);
+});
+
+
+test('accepts the captured Relaycast HTTP preview contract',async t=>{
+  const f=await setup(t);
+  assert.equal(capturedPreview.source_commit,'d35a34bbd0c5d3e3b6acae3298d5f167a4737810');
+  assert.deepEqual((await f.restorer.plan(f.scope)).preview.remote,previewTargets(f.scope));
 });

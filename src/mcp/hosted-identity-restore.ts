@@ -55,8 +55,8 @@ const remotePreviewSchema = z.object({
       agents: z.object({ action: z.literal("update_existing"), id,
         values: z.object({ name: id, canonical_name: id, status: z.literal("active") }),
         metadata: z.object({ action: z.literal("merge"), chat_grant_id: z.string().uuid() }) }),
-      nodes: z.object({ action: z.literal("insert_if_absent"), values: z.object({ machine_id: id }) }),
-      agent_node_bindings: z.object({ action: z.literal("insert_if_absent"), values: z.object({ agent_id: id }) }),
+      nodes: z.object({ action: z.literal("insert_if_absent"), machine_id: id }),
+      agent_node_bindings: z.object({ action: z.literal("insert_if_absent"), agent_id: id }),
       dm_participants: z.object({ action: z.literal("insert_if_absent"), agent_id: id,
         conversation_ids: z.array(id).max(100) }),
     }),
@@ -72,8 +72,8 @@ function validateRemotePreview(scope: HostedRestoreScope, preview: unknown): voi
       || remote.changes.agents.id !== target.agent_id || remote.changes.agents.values.name !== target.original_name
       || remote.changes.agents.values.canonical_name !== target.original_name.toLowerCase()
       || remote.changes.agents.metadata.chat_grant_id !== scope.grantId
-      || remote.changes.nodes.values.machine_id !== target.original_machine_id
-      || remote.changes.agent_node_bindings.values.agent_id !== target.agent_id
+      || remote.changes.nodes.machine_id !== target.original_machine_id
+      || remote.changes.agent_node_bindings.agent_id !== target.agent_id
       || remote.changes.dm_participants.agent_id !== target.agent_id
       || !isDeepStrictEqual([...remote.changes.dm_participants.conversation_ids].sort(), [...target.conversation_ids].sort())) {
       stop("remote_preview_mismatch");
