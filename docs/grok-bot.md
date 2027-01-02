@@ -157,6 +157,18 @@ migrations `0093_grok_routines_cloud_copy.sql` and
   reply** sets the reply mode. `notes-only` (the default) never replies.
   `acknowledge` and `answer` reply automatically only to trusted senders and
   ask the person about anyone else.
+- For an already connected polling routine, the setup page shows **Save
+  settings** with **How to reply** and an optional **Only from agent** filter.
+  It needs no webhook URL or key. A policy-only `POST` accepts `reply_mode`
+  and/or `from`: omitted fields retain their values, and an empty `from` clears
+  the filter. The routine must still be polling; a disconnected routine or a
+  stale form after a switch to webhook is refused. Saving preserves the polling
+  cursor, queued events, cloud-copy state and delivery history. If you change
+  the sender filter, copy the updated instructions into the scheduled routine.
+  Supplying webhook credentials still explicitly replaces polling with webhook
+  delivery through the existing credential setup path. The webhook tool's link
+  includes `mode=webhook`; the polling settings page also links to that form.
+  Opening it does not disconnect polling or discard queued events.
 - Each ingested event stores its Relay message ID. A reply sent through this
   connection records `alreadyAnswered: true` on `get_event`; the webhook prompt
   also skips event IDs and message IDs already handled in its routine chat. A
