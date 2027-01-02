@@ -14,10 +14,13 @@ export const deadline = (ms = 60_000) => new Date(Date.now() + ms).toISOString()
 
 /** A partner workspace with opted-in assistants on a simulated Relaycast. */
 export async function assistantSetup(t: TestContext) {
+  const partnerWorkspaces: string[] = [];
   const env = await copilotDesktopSetup(t, { features: testFeatures("assistants"), assistantEmail: true }, undefined, {
     assistantWebhookOrigins: [WEBHOOK_ORIGIN],
+    assistantPartnerWorkspaces: partnerWorkspaces,
     mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: false, grokCloudCopy: false, oidc: null },
   });
+  partnerWorkspaces.push(env.workspaceId);
   const cookie = await env.browserSession();
   const origin = env.origin;
   type Options = { method?: string; body?: unknown; token?: string; cookie?: string; origin?: string };

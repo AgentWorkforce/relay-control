@@ -69,6 +69,9 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot, G
         { senderAgentId: env.world.agents.get(sent.agent_name)!.id, text: sent.text });
     };
     assert.deepEqual(await recognized(asked.id), { id: asked.id, live: true });
+    await env.database.query("UPDATE assistant_requests SET created_at=now()-interval '720 hours' WHERE id=$1", [asked.id]);
+    assert.deepEqual(await recognized(asked.id), { id: asked.id, live: false }, "expired retention never grants private draft authority");
+    await env.database.query("UPDATE assistant_requests SET created_at=now() WHERE id=$1", [asked.id]);
     if (provider === "muse") {
       const sent = [...env.world.messages.values()].find(message => message.text.includes(asked.id))!;
       const event = eventFromDelivery({ grantId: bot.grantId, agent: bot.peer.name, channel: null, senderKind: "agent", now: new Date(),

@@ -8,6 +8,7 @@ import { workspaceAssistants } from "./directory.js";
 import { AssistantHostError } from "./errors.js";
 import type { AssistantInboxes, Owner } from "./inbox.js";
 import { queueNotice } from "./notices.js";
+import { retainedRequest } from "./retention.js";
 
 /** Setup links are short-lived: a partner makes a new one for every attempt. */
 export const CONNECT_MINUTES = 30;
@@ -54,11 +55,15 @@ export type HostedDeps = {
   /** Where the customer signs in, so their session cookie reaches the hosted pages. */
   pageOrigin: string; inboxes: AssistantInboxes;
   webhookOrigins: readonly string[]; fetchImpl?: typeof fetch;
+  /** Invite-only beta: omission or an empty list admits no partner workspace. */
+  partnerWorkspaces?: readonly string[];
 };
 
 /** Hosted partner applications (docs/assistant-partner-api.md). */
 export class HostedAssistants {
   constructor(private readonly deps: HostedDeps) {}
+
+  private invited(workspaceId: string) { return this.deps.partnerWorkspaces?.includes(workspaceId) === true; }
 
   // ---- Partner applications, managed by an owner or admin of the partner's workspace ----
 
@@ -76,6 +81,7 @@ export class HostedAssistants {
   }
 
   async createApp(actor: Owner, body: unknown) {
+    if (!this.invited(actor.workspaceId)) throw new AssistantHostError(403, "partner_invitation_required");
     const input = parse(createApp, body);
     const origins = [...new Set(input.returnOrigins.map(value => {
       const url = httpsUrl(value);
@@ -123,6 +129,7 @@ export class HostedAssistants {
 
   /** What this application can already read with its key, plus webhook delivery. Never a draft or a private decision. */
   async activity(actor: Owner, id: string) {
+    if (!this.invited(actor.workspaceId)) throw new AssistantHostError(403, "partner_invitation_required");
     return this.deps.database.transaction(async tx => {
       await this.admin(tx, actor);
       const app = (await tx.query<App>("SELECT * FROM assistant_apps WHERE id=$1 AND workspace_id=$2", [id, actor.workspaceId])).rows[0];
@@ -135,7 +142,7 @@ export class HostedAssistants {
         `SELECT r.id,r.thread_id,r.connection_id,l.external_organization_id AS organization_id,l.external_user_id AS user_id,r.question,r.answer,r.created_at,r.expires_at,
                 CASE WHEN r.approved_at IS NOT NULL THEN 'answered' WHEN r.cancelled_at IS NOT NULL THEN 'cancelled'
                      WHEN r.expires_at<=now() THEN 'expired' ELSE 'pending' END AS status
-           FROM assistant_links l JOIN assistant_requests r ON r.scope=l.scope WHERE l.app_id=$1 ORDER BY r.created_at DESC,r.id LIMIT 100`, [id])).rows;
+           FROM assistant_links l JOIN assistant_requests r ON r.scope=l.scope WHERE l.app_id=$1 AND ${retainedRequest("r")} ORDER BY r.created_at DESC,r.id LIMIT 100`, [id])).rows;
       // An expiry waiting for its deadline is not an event yet.
       const events = app.webhook_ciphertext ? (await tx.query<{ id: string; type: string; attempts: number; delivered_at: Date | null; failed_at: Date | null; created_at: Date }>(
         `SELECT id,type,attempts,delivered_at,failed_at,GREATEST(created_at,(payload->>'createdAt')::timestamptz) AS created_at FROM assistant_events
@@ -152,8 +159,8 @@ export class HostedAssistants {
   }
 
   async appForKey(key: string): Promise<App | null> {
-    return (await this.deps.database.query<App>("SELECT * FROM assistant_apps WHERE key_hash=$1 AND disabled_at IS NULL",
-      [hashSecret(key)])).rows[0] ?? null;
+    return (await this.deps.database.query<App>("SELECT * FROM assistant_apps WHERE key_hash=$1 AND disabled_at IS NULL AND workspace_id=ANY($2::uuid[])",
+      [hashSecret(key), this.deps.partnerWorkspaces ?? []])).rows[0] ?? null;
   }
 
   private async app(id: string): Promise<App> {
@@ -165,6 +172,7 @@ export class HostedAssistants {
   // ---- Connect sessions ----
 
   async createSession(app: App, actor: Actor, body: unknown) {
+    if (!this.invited(app.workspace_id)) throw missing();
     const input = parse(createSession, body);
     parse(externalId, actor.organizationId); parse(externalId, actor.userId);
     if (input.returnUrl !== undefined && !app.return_origins.includes(httpsUrl(input.returnUrl).origin)) {
@@ -198,6 +206,7 @@ export class HostedAssistants {
       if (!row || !secureEqual(row.secret_hash, hashSecret(given))) throw missing();
       if (row.connection_id || row.expires_at.getTime() <= Date.now()) throw new AssistantHostError(410, "setup_expired");
       const app = (await tx.query<App>("SELECT * FROM assistant_apps WHERE id=$1", [row.app_id])).rows[0]!;
+      if (!this.invited(app.workspace_id)) throw missing();
       const actor = { organizationId: row.external_organization_id, userId: row.external_user_id };
       const scope = scopeOf(app, actor);
       await tx.query(`INSERT INTO assistant_links(id,scope,app_id,external_organization_id,external_user_id,user_id,organization_id,workspace_id)
@@ -233,6 +242,8 @@ export class HostedAssistants {
     [bySession ? input.sessionId : input.linkId, owner.userId, owner.workspaceId, owner.organizationId])).rows[0];
     if (!link) throw missing();
     const app = await this.app(link.app_id);
+    // Existing owners can still review and disconnect after an invitation is removed.
+    if (bySession && !this.invited(app.workspace_id)) throw missing();
     return { relay: this.relay(app, bySession ? input.sessionId : null), canConnect: bySession,
       actor: { organizationId: link.external_organization_id, userId: link.external_user_id } };
   }
@@ -319,11 +330,11 @@ export class HostedAssistants {
       WITH claimed AS (
         SELECT e.id FROM assistant_events e JOIN assistant_apps a ON a.id=e.app_id
          WHERE e.delivered_at IS NULL AND e.failed_at IS NULL AND e.next_attempt_at<=now()
-           AND a.disabled_at IS NULL AND a.webhook_ciphertext IS NOT NULL
+           AND a.disabled_at IS NULL AND a.webhook_ciphertext IS NOT NULL AND a.workspace_id=ANY($2::uuid[])
          ORDER BY e.next_attempt_at LIMIT 20 FOR UPDATE OF e SKIP LOCKED)
       UPDATE assistant_events e SET attempts=e.attempts+1,next_attempt_at=now()+make_interval(secs => $1)
         FROM claimed c, assistant_apps a WHERE e.id=c.id AND a.id=e.app_id
-      RETURNING e.id,e.payload,e.attempts,a.webhook_ciphertext`, [LEASE_SECONDS])).rows;
+      RETURNING e.id,e.payload,e.attempts,a.webhook_ciphertext`, [LEASE_SECONDS, this.deps.partnerWorkspaces ?? []])).rows;
     await Promise.all(due.map(async event => {
       let ok = false;
       try {

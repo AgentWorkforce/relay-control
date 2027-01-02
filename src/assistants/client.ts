@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { z } from "zod";
 import type { Database, SqlExecutor } from "../database.js";
+import { ASSISTANT_RETENTION_MS, retainedRequest } from "./retention.js";
+import { AssistantHostError } from "./errors.js";
 
 export type Actor = { organizationId: string; userId: string };
 export type Provider = "dot" | "grok-bot" | "muse";
@@ -67,7 +69,7 @@ export class AssistantRelay {
     const connection = async (id: string) => required((await this.db.query<Connection>(
       "SELECT * FROM assistant_connections WHERE scope=$1 AND id=$2 AND revoked_at IS NULL", [scope, id])).rows[0]);
     const turn = async (id: string) => required((await this.db.query<Turn>(
-      "SELECT * FROM assistant_requests WHERE scope=$1 AND id=$2", [scope, id])).rows[0]);
+      `SELECT * FROM assistant_requests WHERE scope=$1 AND id=$2 AND ${retainedRequest()}`, [scope, id])).rows[0]);
     const client = (c: Connection, purpose: "deliver" | "review" = "deliver") => this.resolve(actor, { provider: c.provider, bindingId: c.binding_id, address: c.address }, purpose);
     return { actor, scope, connection, turn, client };
   }
@@ -89,6 +91,9 @@ export class AssistantRelay {
       const text = z.string().trim().min(1).max(8000).parse(question.text);
       const key = nonempty.parse(question.idempotencyKey);
       const expires = new Date(question.expiresAt).toISOString();
+      if (new Date(expires).getTime() > Date.now() + ASSISTANT_RETENTION_MS) {
+        throw new AssistantHostError(400, "deadline_exceeds_retention");
+      }
       const fingerprint = createHash("sha256").update(JSON.stringify([connectionId, root?.id, text, expires])).digest("hex");
       const id = randomUUID();
       const envelope = (requestId: string) => [
@@ -110,7 +115,7 @@ export class AssistantRelay {
         if (made) await this.changed(tx, bound, { type: "request.created", requestId: id, threadId: root?.id ?? id, connectionId, expiresAt: expires });
       });
       const row = required((await this.db.query<Turn>(
-        "SELECT * FROM assistant_requests WHERE scope=$1 AND request_key=$2", [scope,key])).rows[0]);
+        `SELECT * FROM assistant_requests WHERE scope=$1 AND request_key=$2 AND ${retainedRequest()}`, [scope,key])).rows[0]);
       if (row.fingerprint !== fingerprint) throw new Error("Idempotency key reused for a different question");
       if (row.conversation_id || status(row) !== "pending") return result(row);
       const c = await connection(connectionId);
@@ -119,6 +124,7 @@ export class AssistantRelay {
       // during network I/O. A crashed caller can retry after the lease expires.
       const claimed = await this.db.query(`UPDATE assistant_requests SET sending_until=now()+interval '30 seconds'
         WHERE scope=$1 AND id=$2 AND conversation_id IS NULL AND expires_at>now()
+          AND ${retainedRequest()}
           AND cancelled_at IS NULL AND (sending_until IS NULL OR sending_until<=now())
           AND EXISTS (SELECT 1 FROM assistant_connections WHERE scope=$1 AND id=assistant_requests.connection_id
             AND revoked_at IS NULL) RETURNING id`, [scope,row.id]);
@@ -148,7 +154,7 @@ export class AssistantRelay {
       },
       history: async () => {
         const rows = await this.db.query<Turn & { question: string; created_at: Date }>(
-          `SELECT * FROM assistant_requests WHERE scope=$1 ORDER BY created_at DESC,id DESC LIMIT 100`, [scope]);
+          `SELECT * FROM assistant_requests WHERE scope=$1 AND ${retainedRequest()} ORDER BY created_at DESC,id DESC LIMIT 100`, [scope]);
         return rows.rows.map(row => ({ ...result(row), question: row.question,
           createdAt: row.created_at.toISOString(), expiresAt: row.expires_at.toISOString() }));
       },
@@ -231,6 +237,7 @@ export class AssistantRelay {
         return this.db.transaction(async tx => {
           const row = required((await tx.query<Turn>(`UPDATE assistant_requests SET answer=$3, approved_at=now()
           WHERE scope=$1 AND id=$2 AND approved_at IS NULL AND cancelled_at IS NULL AND expires_at>now()
+          AND ${retainedRequest()}
           AND EXISTS (SELECT 1 FROM assistant_connections WHERE scope=$1 AND id=assistant_requests.connection_id AND revoked_at IS NULL)
           RETURNING *`, [scope,id,draft.text])).rows[0]);
           await this.changed(tx, actor, { type: "request.answered", requestId: row.id, threadId: row.thread_id, connectionId: row.connection_id });

@@ -8,6 +8,53 @@ Off by default. Select `assistants` in `SELFHOST_FEATURES`. While it is off ever
 route answers 404 before authentication. This is the hosted backend for the
 request contract in [assistant-client.md](assistant-client.md).
 
+## Invite-only beta
+
+The operator invites partner workspaces by listing their exact UUIDs in
+`SELFHOST_ASSISTANT_PARTNER_WORKSPACES` (comma separated). Unset or empty admits
+nobody; wildcards and malformed entries stop startup. Preserve the existing
+feature selection when adding `assistants` and restart Control after configuration
+changes. The invitation covers both test and live applications; it never replaces
+the workspace owner/admin check or the customer's consent.
+
+Removing a workspace stops its application keys, new registrations and setup
+claims, and future webhook sweeps after the new configuration reaches every
+replica. Existing customers can still review and disconnect their connections.
+Already dispatched network calls cannot be recalled. Existing apps are not deleted.
+
+## Request retention
+
+Requests and their approved responses are available for at most 30 days from
+request creation. Approval and follow-ups do not extend an earlier request's
+deadline. Deadlines more than 30 days ahead are refused with
+`deadline_exceeds_retention`. After the retention window, reads, private previews,
+approvals and follow-ups on that request return `not_found`, even if cleanup is
+temporarily behind. Idempotency records share this window; save the original
+deadline when retrying. An expired original request cannot become a new send.
+
+Control automatically purges old question and approved answer text and their
+request webhook records at startup and every minute, in
+batches of up to 500. Cleanup continues when `assistants` is switched off. Monitor
+`[assistants] retention sweep failed` and backlog; an outage delays physical
+deletion, but does not reopen expired API access. Connections and application
+configuration remain until separately revoked or disabled.
+
+Legacy requests could have deadlines longer than 30 days. For those only, cleanup
+keeps an opaque idempotency rejection marker until the original deadline, with
+question, answer, fingerprint and transport identifiers cleared. It prevents an
+identical retry from sending again. The marker is deleted after that deadline.
+Request keys must be opaque identifiers, never question or response text.
+
+Before real data is allowed, the operator must also verify a maximum 30-day
+message TTL and working pruning on the Relaycast workspaces carrying the private
+inboxes. In the self-hosted chart the installation default is
+`relaycast.retention.messageTtlDays` (`RELAYCAST_MESSAGE_TTL_DAYS`); an unset default
+keeps transport copies forever, and workspace overrides must also be checked.
+This Control sweep does not delete Relaycast messages, backups, data already
+received by a partner, or an assistant provider's own history. Those retention
+boundaries must be disclosed and qualified separately. Until then use synthetic
+data. Do not change a shared transport's retention as an incidental API enablement.
+
 ## Status
 
 Tested with simulated Relaycast peers and synthetic data. No live provider round
@@ -149,7 +196,7 @@ the connection is revoked and its pending requests become `cancelled`.
   the connections page.
 - A reconnect that pins the same assistant. Today a partner starts a new setup.
 - Server-side retry of an uncertain send. The partner repeats the same request.
-- Retention limits for questions and answers. Use synthetic data until set.
+- Live qualification of transport retention and backup policy. Use synthetic data until verified.
 - Providers other than Dot, Grok Bot and Muse.
 
 ## Muse
