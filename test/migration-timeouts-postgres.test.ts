@@ -28,6 +28,7 @@ const pending = [
   "0181_all_teams.sql",
   "0182_mcp_chat_callback_timing.sql",
   "0183_support_status_grants.sql",
+  "0184_ios_session_revocation_credentials.sql",
   "0184_muse_polling.sql",
   "0185_muse_assistant_provider.sql",
   "0186_mcp_chat_grant_default.sql",

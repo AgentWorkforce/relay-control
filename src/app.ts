@@ -2,7 +2,7 @@ import { museHintResponse } from "./mcp/muse-hint-feed.js";
 import { MusePolling } from "./mcp/muse-service.js";
 import { audienceEngineServes, configForOrganization, sessionAccessForOrganization, teamlessAudience } from "./sessions/gated-organizations.js";
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
-import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, IOS_REVOCATION_TOKEN_PATTERN, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
 import type { WagIntrospectionCredentials } from "./wag/introspection-credentials.js";
 import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
@@ -1125,6 +1125,17 @@ export function createApp(input: {
     if (result.allowed) return;
     response.setHeader("retry-after", String(result.retryAfterSeconds));
     throw new HttpError(429, code, message);
+  }
+
+  function finishIosSessionRevoke(response: ServerResponse, session: { id: string; organization_id: string } | null): void {
+    response.writeHead(204, { "cache-control": "no-store" });
+    response.end();
+    if (session) {
+      // The local revoke has committed. A failed upstream call stays pending
+      // for a retry or the next messaging sweep.
+      const signal = AbortSignal.timeout(messagingDeps.signOutRevokeTimeoutMs ?? SIGN_OUT_REVOKE_TIMEOUT_MS);
+      void sweepDeviceRevocations(messagingDeps, session.organization_id, { signal, sessionId: session.id }).catch(() => undefined);
+    }
   }
 
   async function authenticate(request: IncomingMessage, bootstrap = false): Promise<Auth> {
@@ -3443,6 +3454,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
 <li>view and manage your sessions, work groups and tasks, and register this device for push notifications;</li>
 <li>answer questions and approve or deny Owner Inbox requests;</li>
 </ul>
+<p>If you are a workspace owner or admin, the app can also change workspace settings your role permits, including session visibility, guest messaging grants, workspace leaders, and runtime settings.</p>
 <p>It is limited to the selected workspace: it cannot use organization-wide routes such as member administration, enroll other devices, or read other workspaces.</p>
 <p>The device must present the verifier from this sign-in. Only approve if you started the sign-in and the code matches your device.</p>
 <form id="consent">
@@ -3626,7 +3638,8 @@ finally {button.disabled=false}
         access_token_expires_at: result.tokens.accessTokenExpiresAt,
         refresh_token_expires_at: result.tokens.refreshTokenExpiresAt,
         scope: result.tokens.scopes.join(" "),
-        ...(result.iosWorkspaceId ? { client_kind: IOS_NATIVE_CLIENT, workspace_id: result.iosWorkspaceId } : {}),
+        ...(result.ios ? { client_kind: IOS_NATIVE_CLIENT, workspace_id: result.ios.workspaceId,
+          session_id: result.tokens.sessionId, revocation_token: result.ios.revocationToken } : {}),
         // Hosted Cloud's shape: the API base is the site's /cloud mount, and
         // Desktop refuses a sign-in whose api_url is anything else.
         api_url: `${apiSiteBaseUrl(request)}/cloud`,
@@ -3727,6 +3740,7 @@ finally {button.disabled=false}
         refreshTokenExpiresAt: issued.refreshTokenExpiresAt,
         tokenType: "Bearer",
         apiUrl: `${apiSiteBaseUrl(request)}/cloud`,
+        ...(issued.revocationToken ? { sessionId: issued.sessionId, revocationToken: issued.revocationToken } : {}),
       }, true);
       return;
     }
@@ -3744,6 +3758,48 @@ finally {button.disabled=false}
       const signal = AbortSignal.timeout(messagingDeps.signOutRevokeTimeoutMs ?? SIGN_OUT_REVOKE_TIMEOUT_MS);
       await sweepDeviceRevocations(messagingDeps, undefined, { signal }).catch(() => undefined);
       json(response, 200, { revoked: true }, true);
+      return;
+    }
+
+    if (method === "POST" && path === "/api/v1/auth/ios/logout") {
+      rateLimit(response, `ios-logout:${limiterKey(clientIp(request))}`, CAPABILITY_RATE_LIMIT,
+        "rate_limited", "Too many sign-out requests");
+      const { revocation_token: token } = await requestObject(request, 1024);
+      if (typeof token !== "string" || !IOS_REVOCATION_TOKEN_PATTERN.test(token)) {
+        throw new HttpError(400, "invalid_request", "A revocation_token is required");
+      }
+      finishIosSessionRevoke(response, await store.revokeIosSession(token));
+      return;
+    }
+
+    const iosSession = routeMatch(path, /^\/api\/v1\/auth\/ios\/sessions\/([^/]+)$/);
+    if ((method === "GET" && path === "/api/v1/auth/ios/sessions") || (method === "DELETE" && iosSession)) {
+      const token = bearer(request);
+      if (!token) throw new HttpError(401, "unauthorized", "An iOS sign-in bearer is required");
+      const principal = await store.authenticateAccessToken(token, { allowIosNative: true, allowGuest: true });
+      if (!principal || !iosNativeSession(principal.scopes)) {
+        throw new HttpError(401, "unauthorized", "An iOS sign-in bearer is required");
+      }
+      if (principal.role === "guest") throw new HttpError(403, "guest_forbidden", GUEST_REFUSAL);
+      if (iosInboxOnlySession(principal.scopes)) {
+        throw new HttpError(403, "insufficient_scope", "Workspace device consent is required");
+      }
+      rateLimit(response, `ios-sessions:${principal.userId}`, CAPABILITY_RATE_LIMIT,
+        "rate_limited", "Too many iOS session requests");
+
+      const sessionId = iosSession?.[0];
+      if (sessionId !== undefined && !UUID_PATTERN.test(sessionId)) {
+        throw new HttpError(404, "session_not_found", "Session not found");
+      }
+      const result = await store.manageIosSessions(principal, token,
+        sessionId === undefined ? { kind: "list" } : { kind: "revoke", sessionId });
+      if (result.kind === "unauthorized") throw new HttpError(401, "unauthorized", "An iOS sign-in bearer is required");
+      if (result.kind === "forbidden") throw new HttpError(403, "guest_forbidden", GUEST_REFUSAL);
+      if (result.kind === "not_found") throw new HttpError(404, "session_not_found", "Session not found");
+      if (result.kind === "listed") json(response, 200, { sessions: result.sessions }, true);
+      if (result.kind === "revoked") {
+        finishIosSessionRevoke(response, { id: result.sessionId, organization_id: principal.organizationId });
+      }
       return;
     }
 

@@ -26,9 +26,11 @@ Open the server's verification URL for the person to sign in and approve the
 code in the browser. **Approve workspace and Owner Inbox access** discloses
 that the app signs in to that workspace with ordinary device access (workspace
 resolve, messaging, sessions, work groups, tasks and push registration) and may
-answer questions and approve or deny Owner Inbox requests there, and that it
-cannot use organization-wide routes, enroll or approve other devices, or read
-other workspaces. The page posts `consent: "workspace_and_owner_inbox"`; only
+answer questions and approve or deny Owner Inbox requests there. It discloses
+the app's ability to change workspace settings when the person is a workspace
+owner or admin, within the permissions of that role. It also discloses the
+limits on organization-wide routes, other devices' enrollment and approval,
+and access to other workspaces. The page posts `consent: "workspace_and_owner_inbox"`; only
 a submission carrying it records that consent, by renaming the grant's
 server-written client from `Agent Relay for iOS (Owner Inbox)` to
 `Agent Relay for iOS`. A form loaded from the earlier Inbox-only page posts no

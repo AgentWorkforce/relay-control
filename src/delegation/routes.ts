@@ -3,7 +3,7 @@ import { getPreferenceReport } from "./preferences/report.js";
 import { PreferenceWorkspaceMismatch, runPreferenceSweep } from "./preferences/sweep.js";
 import { signalApprovalDecision } from "./approval-decision-wake.js";
 import { lockAgentBinding } from "./binding-lock.js";
-import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE } from "../auth/ios-native-proof.js";
+import { IOS_NATIVE_RECEIPT_SQL } from "../auth/ios-native-proof.js";
 import { choiceIdSchema } from "../human-inbox/choices.js";
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
 import { ownerInbox, inboxClientBinding } from "../human-inbox/requests.js";
@@ -567,19 +567,12 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     if (lockedPrincipal && !await memberRole(executor, lockedPrincipal.workspaceId, lockedPrincipal.userId, true)) return false;
     const proof = await executor.query(
       `SELECT d.id FROM token_sessions s
-        JOIN device_authorizations d ON d.api_token_session_id = s.id
-         AND d.approved_by_user_id = s.user_id AND d.workspace_id = s.workspace_id
-         AND d.organization_id = s.organization_id
+        JOIN device_authorizations d ON ${IOS_NATIVE_RECEIPT_SQL}
         WHERE s.access_token_hash = $1 AND s.revoked_at IS NULL
-          AND s.access_token_expires_at > clock_timestamp() AND s.desktop_exchange_challenge IS NULL
-          AND s.provisioned_by_token_id IS NULL AND $3 = ANY(s.scopes)
-          AND NOT ('mcp:desktop' = ANY(s.scopes)) AND d.client_kind = $2
-          AND d.status = 'consumed' AND d.approved_by_oauth_grant_id IS NULL
-          AND d.ios_code_challenge IS NOT NULL AND d.ios_consented_at IS NOT NULL AND d.ios_verified_at IS NOT NULL
-          AND (d.requested_workspace_id IS NULL OR d.requested_workspace_id = s.workspace_id)
-        ${lockedPrincipal ? "AND s.user_id = $4 AND s.organization_id = $5 AND s.workspace_id = $6 AND s.id = $7" : ""}
+          AND s.access_token_expires_at > clock_timestamp()
+        ${lockedPrincipal ? "AND s.user_id = $2 AND s.organization_id = $3 AND s.workspace_id = $4 AND s.id = $5" : ""}
         ${lockedPrincipal ? "FOR SHARE OF s, d" : ""}`,
-      [hashSecret(token), IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE,
+      [hashSecret(token),
         ...(lockedPrincipal ? [lockedPrincipal.userId, lockedPrincipal.organizationId, lockedPrincipal.workspaceId, lockedPrincipal.sessionId] : [])],
     );
     return proof.rows.length === 1;

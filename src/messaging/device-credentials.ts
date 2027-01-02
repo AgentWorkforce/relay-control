@@ -588,7 +588,7 @@ function defaultWarn(message: string, fields: Record<string, string>): void {
 export async function sweepDeviceRevocations(
   deps: MessagingDeps,
   organizationId?: string,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; sessionId?: string } = {},
 ): Promise<void> {
   const rows = await deps.database.query<{
     id: string;
@@ -601,9 +601,10 @@ export async function sweepDeviceRevocations(
       WHERE device.revoked_at IS NOT NULL AND device.upstream_revoked_at IS NULL
         AND workspace.relaycast_api_key_ciphertext IS NOT NULL
         AND ($1::uuid IS NULL OR workspace.organization_id = $1)
+        AND ($2::uuid IS NULL OR device.session_id = $2)
       ORDER BY device.updated_at
       LIMIT ${SWEEP_BATCH}`,
-    [organizationId ?? null],
+    [organizationId ?? null, options.sessionId ?? null],
   );
   if (rows.rows.length === 0) return;
   const relaycast = client(deps);

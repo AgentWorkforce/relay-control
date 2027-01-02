@@ -1565,15 +1565,14 @@ export class IdentityStore {
       }
       // Signed out since: Cloud's session is a stateless cookie it cannot end
       // server-side, so a kept copy could bridge again after the person signs
-      // out here. Any session ended after the Cloud sign-in fences it; a
-      // workspace switch ends the old session row without the person signing
-      // out, and removing one Desktop MCP provider ends only that child
-      // credential, so neither counts.
+      // out here. Workspace switches, Desktop MCP provider removal and
+      // native iOS session revocation are scoped to their own sessions.
       const signedOut = await tx.query<{ fenced: boolean }>(
         `SELECT true AS fenced FROM token_sessions
           WHERE user_id = $1 AND revoked_at IS NOT NULL
             AND revoked_reason IS DISTINCT FROM 'workspace_switch'
             AND revoked_reason IS DISTINCT FROM 'desktop_provider_removed'
+            AND revoked_reason IS DISTINCT FROM 'ios_session_revoked'
             AND revoked_at >= to_timestamp($2::double precision)
           LIMIT 1`,
         [input.userId, input.authTime],

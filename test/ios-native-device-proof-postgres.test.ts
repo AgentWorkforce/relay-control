@@ -234,6 +234,34 @@ test("password reset serialized before native collection leaves no live Inbox be
   } finally { await reset.query("ROLLBACK"); reset.release(); }
 });
 
+test("native sign-out and token rotation serialize on the same PostgreSQL session", options, async t => {
+  const e = await fixture(t);
+  const started = await e.start();
+  assert.equal(await e.decide(started.userCode), "approved");
+  const issued = await e.collect(started.deviceCode);
+  assert(issued.kind === "issued" && issued.ios);
+  const original = issued.tokens;
+  const held = await e.pool.connect();
+  try {
+    await held.query("BEGIN");
+    const pid = (await held.query("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
+    await held.query("SELECT id FROM token_sessions WHERE id = $1 FOR NO KEY UPDATE", [original.sessionId]);
+    const refreshing = e.store.refresh(original.refreshToken);
+    await e.waitForBlocker(pid);
+    const revoking = e.store.revokeIosSession(issued.ios.revocationToken);
+    await held.query("COMMIT");
+
+    const [refreshed, revoked] = await Promise.all([refreshing, revoking]);
+    assert.equal(revoked?.id, original.sessionId);
+    assert.equal(await e.store.refresh(original.refreshToken), null);
+    if (refreshed) {
+      assert.equal(await e.store.authenticateAccessToken(refreshed.accessToken, { allowIosNative: true }), null);
+      assert.equal(await e.store.refresh(refreshed.refreshToken), null);
+    }
+    assert.ok(await e.store.authenticateAccessToken(e.browser.accessToken));
+  } finally { await held.query("ROLLBACK"); held.release(); }
+});
+
 test("native Inbox authorization racing membership removal never locks the child before the member", options, async t => {
   const e = await fixture(t);
   const started = await e.start();

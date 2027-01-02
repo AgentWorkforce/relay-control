@@ -1968,7 +1968,11 @@ paths:
     post:
       security: []
       operationId: refreshToken
-      description: Atomically rotates both tokens. The old access and refresh tokens stop working.
+      description: >-
+        Atomically rotates both tokens. The old access and refresh tokens stop working.
+        A native iOS session issued before revoke-only credentials were available receives a
+        sessionId and revocationToken on its first successful refresh after upgrade.
+        A refresh never rotates an existing revoke-only credential.
       requestBody:
         required: true
         content:
@@ -2007,6 +2011,73 @@ paths:
           description: Session revoked
         "404":
           description: Token not found
+  /api/v1/auth/ios/logout:
+    post:
+      security: []
+      operationId: logoutIosSession
+      description: >-
+        Ends the one iOS sign-in bound to a revoke-only credential, regardless of token rotation.
+        The session and its per-device messaging credentials are marked revoked together.
+        The upstream Relaycast revoke runs after the response and is retried by later sweeps.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revocation_token]
+              properties:
+                revocation_token:
+                  type: string
+                  pattern: '^sh_ir_[A-Za-z0-9_-]{43}$'
+      responses:
+        "204": { description: Revoked, already revoked, or unknown well-formed credential }
+        "400": { description: Missing or malformed revoke-only credential }
+        "413": { description: Request body exceeds 1 KiB }
+        "429": { description: Too many requests }
+  /api/v1/auth/ios/sessions:
+    get:
+      security: [{ bearerAuth: [] }]
+      operationId: listIosDeviceSessions
+      description: >-
+        Lists active native iOS sign-ins for the bearer holder in the bearer's organization and workspace.
+        Requires a live native iOS access bearer with verified browser consent for workspace device access.
+        Each entry represents one sign-in, identified by its session ID.
+      responses:
+        "200":
+          description: The account's active iOS sign-ins in the current workspace
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/IosDeviceSession"
+        "401": { description: Missing, invalid, or unverified native bearer }
+        "403": { description: Guest membership or missing workspace device consent }
+        "429": { description: Too many requests }
+  /api/v1/auth/ios/sessions/{sessionId}:
+    delete:
+      security: [{ bearerAuth: [] }]
+      operationId: revokeIosDeviceSession
+      description: >-
+        Revokes one active native iOS sign-in, including its access, refresh, and per-device messaging
+        credentials. The live bearer must have native iOS workspace device consent and match the target
+        sign-in's user, organization, and workspace. The current sign-in can revoke itself.
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Session revoked }
+        "401": { description: Missing, invalid, or unverified native bearer }
+        "403": { description: Guest membership or missing workspace device consent }
+        "404": { description: Session missing, inactive, or outside the caller's scope }
+        "429": { description: Too many requests }
   /api/v1/auth/cloud-bridge/start:
     get:
       security: []
@@ -17402,6 +17473,13 @@ components:
           type: string
           format: uuid
           description: Approved workspace for the ios_native session.
+        session_id:
+          type: string
+          format: uuid
+          description: Present on a redeemed native iOS grant.
+        revocation_token:
+          type: string
+          description: Present on a redeemed native iOS grant. Retain across refresh for use at the iOS logout route.
         api_url:
           type: string
           format: uri
@@ -17445,6 +17523,16 @@ components:
                 type: string
               organization_name:
                 type: [string, "null"]
+    IosDeviceSession:
+      type: object
+      required: [id, client_kind, client_name, created_at, last_refreshed_at, is_current]
+      properties:
+        id: { type: string, format: uuid }
+        client_kind: { const: ios_native }
+        client_name: { type: string }
+        created_at: { type: string, format: date-time }
+        last_refreshed_at: { type: [string, "null"], format: date-time }
+        is_current: { type: boolean }
     TokenPair:
       type: object
       required:
@@ -17467,6 +17555,13 @@ components:
           format: date-time
         tokenType:
           const: Bearer
+        sessionId:
+          type: string
+          format: uuid
+          description: Present with revocationToken when an existing native iOS session first receives a revoke-only credential.
+        revocationToken:
+          type: string
+          description: A revoke-only credential for a native iOS session that did not previously have one.
         apiUrl:
           type: string
           format: uri

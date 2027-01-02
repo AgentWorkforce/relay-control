@@ -16,12 +16,12 @@ test("busy or aborted cleanup stays pending; retry revokes the current replaceme
       relaycast_workspace_id text, relaycast_api_key_ciphertext text);
     CREATE TABLE person_device_credentials (id uuid PRIMARY KEY, workspace_id uuid,
       user_id uuid, device_id text, agent_name text, relaycast_workspace_id text,
-      revoked_at timestamptz, upstream_revoked_at timestamptz, updated_at timestamptz);
+      revoked_at timestamptz, upstream_revoked_at timestamptz, updated_at timestamptz, session_id uuid);
   `);
   await database.query("INSERT INTO workspaces VALUES ($1, $2, 'relay-workspace', $3)",
     [workspaceId, randomUUID(), encryptSecret("workspace-key", keyring.active)]);
   await database.query(`INSERT INTO person_device_credentials
-    VALUES ($1, $2, $3, 'web', 'person', 'relay-workspace', now(), NULL, now())`,
+    VALUES ($1, $2, $3, 'web', 'person', 'relay-workspace', now(), NULL, now(), NULL)`,
   [rowId, workspaceId, userId]);
 
   let lockAvailable = false, abortOnLock: AbortController | null = null;
