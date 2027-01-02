@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
 import { createHostedIdentityRestorer, HostedRestoreError, type HostedRestoreScope, type HostedRestoreRemote } from '../src/mcp/hosted-identity-restore.js';
-import { chatIdentityForSession, chatIdentityForChannelKey, chatChannelKey, chatListenKey, resolveStickyChatIdentity, type ChatIdentity } from '../src/mcp/chatgpt-events/identities.js';
+import { chatIdentityForMessaging, chatIdentityForSession, chatIdentityForChannelKey, chatChannelKey, chatListenKey, resolveStickyChatIdentity, type ChatIdentity } from '../src/mcp/chatgpt-events/identities.js';
+import { chatSessionHash } from '../src/mcp/chatgpt-events/protocol.js';
 import { fixture, KEYRING, DEFAULT_AGENT } from './chatgpt-events.fixture.js';
 
 async function setup(t: test.TestContext) {
@@ -117,6 +118,38 @@ test('explicit reconnect claims exact restored actor using reads only and preser
   assert.deepEqual(await f.checks(),[], 'reconnect must not probe or transplant S2');
   assert.ok(f.world.bodies.slice(before).every(call=>call.method==='GET'), 'reconnect must not recover/register/release remotely');
   assert.equal((await f.database.query("SELECT id FROM mcp_chat_identities WHERE session_hash LIKE 'restore:%'")).rows.length,2);
+  assert.deepEqual((await f.database.query('SELECT * FROM mcp_chat_event_subscriptions')).rows,[f.subscription]);
+});
+
+test('restored reconnect honors an explicit messaging default selection',async t=>{
+  const f=await setup(t),plan=await f.restorer.plan(f.scope); await f.restorer.apply(plan);
+  await f.name('previous-default','previous-default',true);
+  const target=f.scope.targets[0]!;
+  const reservation=(await f.database.query("SELECT id FROM mcp_chat_identities WHERE session_hash=$1",[`restore:${f.scope.operationId}:0`])).rows[0]!;
+  await f.name('restored-chat',target.original_name,true);
+  const session=chatSessionHash({_meta:{'openai/session':'restored-chat'}},new Headers())!;
+  const bound=await chatIdentityForSession(f.database,f.scope.grantId,session,f.scope.relayWorkspaceId,new Date());
+  assert.equal(bound?.agent_remote_id,target.agent_id);
+  assert.notEqual(bound?.id,reservation.id);
+  const inherited=await chatIdentityForMessaging(f.database,f.scope.grantId,'fresh-unbound-session',f.scope.relayWorkspaceId,KEYRING,new Date());
+  assert.equal(inherited?.id,bound?.id);
+  assert.equal(inherited?.agent_remote_id,target.agent_id);
+  assert.deepEqual((await f.database.query('SELECT * FROM mcp_chat_event_subscriptions')).rows,[f.subscription]);
+});
+
+test('restored reconnect clears only its session tombstone and preserves the existing default',async t=>{
+  const f=await setup(t),plan=await f.restorer.plan(f.scope); await f.restorer.apply(plan);
+  await f.name('previous-default','previous-default',true);
+  const before=(await f.database.query('SELECT chat_identity_default FROM mcp_oauth_grants WHERE id=$1',[f.scope.grantId])).rows[0]!;
+  const session=chatSessionHash({_meta:{'openai/session':'restored-chat'}},new Headers())!;
+  const other=chatSessionHash({_meta:{'openai/session':'other-pruned-chat'}},new Headers())!;
+  const stamp=new Date().toISOString();
+  await f.database.query('UPDATE mcp_oauth_grants SET chat_identity_tombstones=$1 WHERE id=$2',[{[session]:stamp,[other]:stamp},f.scope.grantId]);
+  await f.name('restored-chat',f.scope.targets[0]!.original_name);
+  const after=(await f.database.query('SELECT chat_identity_default,chat_identity_tombstones FROM mcp_oauth_grants WHERE id=$1',[f.scope.grantId])).rows[0]!;
+  assert.deepEqual(after.chat_identity_tombstones,{[other]:stamp});
+  assert.deepEqual(after.chat_identity_default,before.chat_identity_default);
+  assert.equal((await chatIdentityForSession(f.database,f.scope.grantId,session,f.scope.relayWorkspaceId,new Date()))?.agent_remote_id,f.scope.targets[0]!.agent_id);
   assert.deepEqual((await f.database.query('SELECT * FROM mcp_chat_event_subscriptions')).rows,[f.subscription]);
 });
 

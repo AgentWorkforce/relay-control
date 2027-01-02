@@ -2413,6 +2413,7 @@ function createRelayService(context: McpContext) {
           [randomUUID(), grant, sessionHash, holder.id, now]);
           await tx.query("DELETE FROM mcp_chat_identities WHERE id=$1", [reserved.id]);
           await tx.query("UPDATE hosted_relay_participants SET chat_ensured_at=$2 WHERE id=$1", [holder.id, now]);
+          await setChatIdentityDefault(tx, grant, sessionHash, relayWorkspaceId, keyring, now, makeDefault);
           return { name, previous: previous?.agent_name, own: true };
         }
 
