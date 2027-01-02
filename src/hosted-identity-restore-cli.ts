@@ -37,7 +37,8 @@ async function writePrivateJson(path: string | undefined, value: unknown) {
 function executionReference(args: Map<string, string>) {
   // Ignored dist output cannot prove which reviewed source is executing.
   if (fileURLToPath(import.meta.url) !== resolve(root, "src/hosted-identity-restore-cli.ts")) fail("reviewed_source_required");
-  const link = new URL(args.get("--approval-link") ?? "invalid");
+  let link: URL;
+  try { link = new URL(args.get("--approval-link") ?? "invalid"); } catch { fail("approval_reference_required"); }
   if (link.protocol !== "https:" || link.username || link.password || link.search || link.hash) fail("approval_reference_required");
   const head = args.get("--approved-head");
   if (!head || !/^[a-f0-9]{40}$/.test(head)) fail("approved_head_required");

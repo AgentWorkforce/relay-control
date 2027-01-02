@@ -49,7 +49,7 @@ Run `status --operation UUID` after a timeout or crash. It reports both service 
 
 | Phase | Exact state captured | Approved undo |
 | --- | --- | --- |
-| planned | Full G1/G3 rows, S2 digest, asserted absent participant/chat rows, allocated row IDs, encrypted handoff key | Cancel operation; recheck remote status even if local phase is cancelled |
+| planned | Full G1/G3 rows, S2 digest, allocated row IDs, encrypted handoff key. Participant/chat absence is rechecked at preview, admission and attachment; it is not a persisted before-image | Cancel operation; recheck remote status even if local phase is cancelled |
 | prepared | Relaycast exact actor rows, recovery verifier rows, retained pair reservations/conversations; sealed issued credentials | Mark remote receipt cancelled, clear sealed credentials; actors were never changed |
 | attached, remote still prepared | Same before-images plus exact generated local row IDs and encrypted token generations | Compare every owned local row/credential/reservation and remote digest; cancel remote preparation, delete only these newly inserted still-unclaimed local rows, retain cancelled journals |
 | active or remote outcome active | Historical before-images and activation audit | **No automatic rollback.** Forward repair requires a new reviewed plan and owner approval |

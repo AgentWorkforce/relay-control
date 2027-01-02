@@ -47,3 +47,14 @@ test('assistant selection and binding resolution exclude temporary restore reser
   await assert.rejects(resolveBinding({organizationId:'fixture',userId:'fixture'},binding),/Assistant unavailable/);
   assert.equal(opened,false);
 });
+
+
+test('restore CLI classifies missing and malformed approval links before opening a database',()=>{
+  for(const mode of ['apply','cancel']) for(const args of [[],['--approval-link','not-a-url']]) {
+    const result=spawnSync(process.execPath,['--import','tsx','src/hosted-identity-restore-cli.ts',mode,...args],
+      {encoding:'utf8',env:{PATH:process.env.PATH,NODE_NO_WARNINGS:'1'}});
+    assert.equal(result.status,1);
+    assert.equal(JSON.parse(result.stderr.trim()).code,'approval_reference_required');
+    assert.equal(result.stdout,'');
+  }
+});

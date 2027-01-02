@@ -45,6 +45,42 @@ export class HostedRestoreError extends Error {
 }
 function stop(code: string): never { throw new HostedRestoreError(code); }
 
+// Validate the identity-bearing preview contract before an operator can approve it.
+// Preserve the original payload so additional audit/change details remain visible.
+const remotePreviewSchema = z.object({
+  manifest_digest: digestSchema,
+  targets: z.array(z.object({
+    agent_id: id, original_address: z.string().min(1).max(257),
+    changes: z.object({
+      agents: z.object({ action: z.literal("update_existing"), id,
+        values: z.object({ name: id, canonical_name: id, status: z.literal("active") }),
+        metadata: z.object({ action: z.literal("merge"), chat_grant_id: z.string().uuid() }) }),
+      nodes: z.object({ action: z.literal("insert_if_absent"), values: z.object({ machine_id: id }) }),
+      agent_node_bindings: z.object({ action: z.literal("insert_if_absent"), values: z.object({ agent_id: id }) }),
+      dm_participants: z.object({ action: z.literal("insert_if_absent"), agent_id: id,
+        conversation_ids: z.array(id).max(100) }),
+    }),
+  })).length(3),
+});
+function validateRemotePreview(scope: HostedRestoreScope, preview: unknown): void {
+  const parsed = remotePreviewSchema.safeParse(preview);
+  if (!parsed.success) stop("remote_preview_mismatch");
+  if (new Set(parsed.data.targets.map(target => target.agent_id)).size !== scope.targets.length) stop("remote_preview_mismatch");
+  for (const target of scope.targets) {
+    const remote = parsed.data.targets.find(value => value.agent_id === target.agent_id);
+    if (!remote || remote.original_address !== `${target.original_name}@${target.original_machine_id}`
+      || remote.changes.agents.id !== target.agent_id || remote.changes.agents.values.name !== target.original_name
+      || remote.changes.agents.values.canonical_name !== target.original_name.toLowerCase()
+      || remote.changes.agents.metadata.chat_grant_id !== scope.grantId
+      || remote.changes.nodes.values.machine_id !== target.original_machine_id
+      || remote.changes.agent_node_bindings.values.agent_id !== target.agent_id
+      || remote.changes.dm_participants.agent_id !== target.agent_id
+      || !isDeepStrictEqual([...remote.changes.dm_participants.conversation_ids].sort(), [...target.conversation_ids].sort())) {
+      stop("remote_preview_mismatch");
+    }
+  }
+}
+
 function canonicalScope(input: HostedRestoreScope): HostedRestoreScope {
   const scope = hostedRestoreScopeSchema.parse(input);
   return { ...scope, targets: scope.targets.map(target => ({ ...target, conversation_ids: [...target.conversation_ids].sort() }))
@@ -141,8 +177,8 @@ export function createHostedIdentityRestorer(deps: Dependencies) {
   }
   async function absentTargets(db: SqlExecutor, scope: HostedRestoreScope) {
     const existing = await db.query(`SELECT id FROM hosted_relay_participants WHERE relaycast_workspace_id=$1
-      AND (agent_name=ANY($2::text[]) OR agent_remote_id=ANY($3::text[]))`,
-    [scope.relayWorkspaceId, scope.targets.map(target => target.original_name), scope.targets.map(target => target.agent_id)]);
+      AND (lower(agent_name)=ANY($2::text[]) OR agent_remote_id=ANY($3::text[]))`,
+    [scope.relayWorkspaceId, scope.targets.map(target => target.original_name.toLowerCase()), scope.targets.map(target => target.agent_id)]);
     if (existing.rows.length) stop('original_binding_exists');
   }
   function verifyOperation(row: Operation | undefined, scope: HostedRestoreScope, digest: string): Operation {
@@ -178,6 +214,7 @@ export function createHostedIdentityRestorer(deps: Dependencies) {
       await absentTargets(deps.database, scope);
       if (await readOperation(scope.operationId)) stop('operation_exists_use_status');
       const remote = await (await deps.remote(scope)).plan(remoteManifest(scope));
+      validateRemotePreview(scope, remote);
       const manifestDigest = hash({ scope, before, remoteDigest: remote.manifest_digest });
       return { scope, before, remoteDigest: remote.manifest_digest, manifestDigest,
         preview: { operationId: scope.operationId, manifestDigest, dryRun: true, remote: remote.targets,
@@ -236,6 +273,7 @@ export function createHostedIdentityRestorer(deps: Dependencies) {
         if (current.phase === 'active') return;
         if (current.phase !== 'attached') stop('operation_phase_changed');
         const remoteState = await remote.status(scope.operationId);
+        if (remoteState.phase === "cancelled") stop("remote_operation_cancelled");
         if (remoteState.phase === 'active') {
           if (remoteState.manifest_digest !== current.remote_digest) stop('remote_operation_conflict');
           // A committed remote activation reconciles independently of later

@@ -7,6 +7,37 @@ import { chatIdentityForMessaging, chatIdentityForSession, chatIdentityForChanne
 import { chatSessionHash } from '../src/mcp/chatgpt-events/protocol.js';
 import { fixture, KEYRING, DEFAULT_AGENT } from './chatgpt-events.fixture.js';
 
+function previewTargets(scope: HostedRestoreScope) {
+  return scope.targets.map(target => ({ agent_id: target.agent_id,
+    original_address: `${target.original_name}@${target.original_machine_id}`,
+    changes: {
+      agents: { action: "update_existing", id: target.agent_id,
+        values: { name: target.original_name, canonical_name: target.original_name.toLowerCase(), status: "active" },
+        metadata: { action: "merge", chat_grant_id: scope.grantId } },
+      nodes: { action: "insert_if_absent", values: { machine_id: target.original_machine_id } },
+      agent_node_bindings: { action: "insert_if_absent", values: { agent_id: target.agent_id } },
+      dm_participants: { action: "insert_if_absent", agent_id: target.agent_id, conversation_ids: [...target.conversation_ids] },
+      agent_identity_audit: { action: "append" },
+    },
+  }));
+}
+const previewMutations: Array<[string, (targets: ReturnType<typeof previewTargets>) => unknown[]]> = [
+  ["opaque targets", () => [{}, {}, {}]],
+  ["missing target", targets => targets.slice(1)],
+  ["duplicate actor", targets => [targets[0]!, targets[0]!, targets[2]!]],
+  ["wrong actor", targets => { targets[0]!.agent_id = "wrong"; return targets; }],
+  ["wrong address", targets => { targets[0]!.original_address = "wrong@machine"; return targets; }],
+  ["wrong updated actor", targets => { targets[0]!.changes.agents.id = "wrong"; return targets; }],
+  ["wrong name", targets => { targets[0]!.changes.agents.values.name = "wrong"; return targets; }],
+  ["wrong canonical name", targets => { targets[0]!.changes.agents.values.canonical_name = "wrong"; return targets; }],
+  ["wrong grant", targets => { targets[0]!.changes.agents.metadata.chat_grant_id = randomUUID(); return targets; }],
+  ["wrong machine", targets => { targets[0]!.changes.nodes.values.machine_id = "wrong"; return targets; }],
+  ["wrong binding actor", targets => { targets[0]!.changes.agent_node_bindings.values.agent_id = "wrong"; return targets; }],
+  ["wrong membership actor", targets => { targets[0]!.changes.dm_participants.agent_id = "wrong"; return targets; }],
+  ["wrong reservations", targets => { targets[0]!.changes.dm_participants.conversation_ids = ["wrong"]; return targets; }],
+  ["duplicate reservation", targets => { targets[0]!.changes.dm_participants.conversation_ids.push(targets[0]!.changes.dm_participants.conversation_ids[0]!); return targets; }],
+];
+
 async function setup(t: test.TestContext) {
   const f = await fixture(t, undefined, undefined, undefined, true, process.env.HOSTED_RESTORE_TEST_DATABASE_URL);
   await f.tool('join_relay');
@@ -23,11 +54,11 @@ async function setup(t: test.TestContext) {
   const scope: HostedRestoreScope = { operationId, workspaceId: f.owner.workspaceId, userId: f.owner.userId, organizationId: f.owner.organizationId,
     grantId: f.owner.grantId, previousGrantId, clientId: grant.client_id as string, resource: grant.resource as string, relayWorkspaceId: 'fake-workspace',
     subscriptionId: subscription.id as string, defaultAgentName: DEFAULT_AGENT, defaultAgentRemoteId: grant.agent_remote_id as string, targets };
-  const remoteState = { phase: 'absent', prepareCalls: 0, activateCalls: 0, failPrepare: false, failActivate: false, commitThenFail: false };
+  const remoteState = { previewTargets: null as unknown[] | null, phase: 'absent', prepareCalls: 0, activateCalls: 0, failPrepare: false, failActivate: false, commitThenFail: false };
   const issued = targets.map(target => ({ agent_id: target.agent_id, token: `test-restore-${target.agent_id}` }));
   const remoteDigest = 'a'.repeat(64);
   const remote: HostedRestoreRemote = {
-    async plan() { return { manifest_digest: remoteDigest, targets: targets.map(target => ({ id: target.agent_id })) }; },
+    async plan() { return { manifest_digest: remoteDigest, targets: remoteState.previewTargets ?? previewTargets(scope) }; },
     async prepare() { remoteState.prepareCalls++; remoteState.phase='prepared'; if (remoteState.failPrepare) throw new Error('lost prepared response'); return { phase: 'prepared', credentials: issued }; },
     async activate() {
       remoteState.activateCalls++;
@@ -202,4 +233,42 @@ test('workspace removal cascades its operator journal without a foreign-key bloc
   await f.restorer.cancel(f.scope.operationId,plan.manifestDigest);
   await f.database.query('DELETE FROM workspaces WHERE id=$1',[f.scope.workspaceId]);
   assert.equal((await f.database.query('SELECT id FROM hosted_identity_restore_operations')).rows.length,0);
+});
+
+
+test('restore preview refuses a case-variant existing local participant before remote preparation',async t=>{
+  const f=await setup(t),target=f.scope.targets[0]!;
+  await f.name('case-variant-existing',target.original_name.toUpperCase());
+  await assert.rejects(f.restorer.plan(f.scope),rejectsCode('original_binding_exists'));
+  assert.equal(f.remoteState.prepareCalls,0);
+  assert.equal((await f.database.query('SELECT id FROM hosted_identity_restore_operations')).rows.length,0);
+});
+
+
+test('restore preview rejects mismatched actors addresses and reservations before any write',async t=>{
+  const f=await setup(t);
+  for(const [label,mutate] of previewMutations){
+    f.remoteState.previewTargets=mutate(previewTargets(f.scope));
+    await assert.rejects(f.restorer.plan(f.scope),rejectsCode('remote_preview_mismatch'),label);
+  }
+  assert.equal(f.remoteState.prepareCalls,0);
+  assert.equal((await f.database.query('SELECT id FROM hosted_identity_restore_operations')).rows.length,0);
+  f.remoteState.previewTargets=previewTargets(f.scope).reverse();
+  assert.deepEqual((await f.restorer.plan(f.scope)).preview.remote,f.remoteState.previewTargets,'all preview details remain visible and target order is immaterial');
+});
+
+test('cancelled remote restore stops apply without activation or local changes',async t=>{
+  const f=await setup(t),plan=await f.restorer.plan(f.scope);
+  f.remoteState.failActivate=true; await assert.rejects(f.restorer.apply(plan));
+  const before=(await f.database.query('SELECT * FROM hosted_identity_restore_operations')).rows;
+  const participants=(await f.database.query('SELECT * FROM hosted_relay_participants ORDER BY id')).rows;
+  const chats=(await f.database.query('SELECT * FROM mcp_chat_identities ORDER BY id')).rows;
+  const calls=f.remoteState.activateCalls;
+  f.remoteState.failActivate=false; f.remoteState.phase='cancelled';
+  await assert.rejects(f.restorer.apply(plan),rejectsCode('remote_operation_cancelled'));
+  assert.equal(f.remoteState.activateCalls,calls);
+  assert.deepEqual((await f.database.query('SELECT * FROM hosted_identity_restore_operations')).rows,before);
+  assert.deepEqual((await f.database.query('SELECT * FROM hosted_relay_participants ORDER BY id')).rows,participants);
+  assert.deepEqual((await f.database.query('SELECT * FROM mcp_chat_identities ORDER BY id')).rows,chats);
+  assert.deepEqual((await f.database.query('SELECT * FROM mcp_chat_event_subscriptions')).rows,[f.subscription]);
 });
