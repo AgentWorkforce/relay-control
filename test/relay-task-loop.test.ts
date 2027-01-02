@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { answerQuestion } from "../src/human-inbox/questions.js";
-import { createTaskLoop, nudgeDelayMs, TASK_LOOP_DEFAULTS, TASK_LOOP_FILER, taskLoopConfig, type TaskLoopDeps,
+import { createTaskLoop, nudgeDelayMs, TASK_LOOP_DEFAULTS, TASK_LOOP_FILER, taskLoopConfig, taskLoopMode, type TaskLoopDeps,
   type TaskLoopSendInput } from "../src/mcp/relay-task-loop.js";
 import { RelaycastCallError } from "../src/messaging/relaycast.js";
 import { taskLedgerFixture } from "./support/task-ledger-fixture.js";
@@ -13,9 +13,10 @@ const config = TASK_LOOP_DEFAULTS;
 type Sent = TaskLoopSendInput & { workspace: string };
 
 async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSendInput) => Promise<void>; github?: TaskLoopDeps["github"];
-  binding?: boolean } = {}) {
+  binding?: boolean; mode?: TaskLoopDeps["mode"] } = {}) {
   const f = await taskLedgerFixture(t);
   const sent: Sent[] = [];
+  const logged: Array<Record<string, unknown>> = [];
   const loop = createTaskLoop({
     database: f.db,
     now: f.clock,
@@ -28,7 +29,8 @@ async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSend
       return { from: "agent-relay-tasks" };
     },
     ...(options.github ? { github: options.github } : {}),
-    log: () => {},
+    log: (event, fields) => { logged.push({ event, ...fields }); },
+    ...(options.mode ? { mode: options.mode } : {}),
   });
   const ws = f.owner.workspaceId;
   /** A task whose last write was `quietFor` ago. */
@@ -52,7 +54,7 @@ async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSend
     "SELECT cancelled_at, answered_at FROM human_inbox_questions WHERE id=$1", [id])).rows[0]!;
   const cards = async () => (await f.db.query<{ id: string; question: string; requester_agent_id: string; severity: string }>(
     "SELECT id, question, requester_agent_id, severity FROM human_inbox_questions ORDER BY created_at")).rows;
-  return { f, loop, sent, task, read, state, touch, cards, card, ws };
+  return { f, loop, sent, task, read, state, touch, cards, card, ws, logged };
 }
 
 test("a quiet agent-owned task is marked stalled, nudged with backoff up to the cap, then escalated once", async t => {
@@ -426,4 +428,75 @@ test("another filer's open stalled_task card is never adopted, retired or read a
   await loop.sweep();
   assert.equal((await card(foreign.request_id)).cancelled_at, null, "recovery never cancels someone else's card");
   assert.equal((await f.db.query("SELECT 1 FROM relay_task_loop_actions WHERE kind='retire_card'")).rows.length, 0);
+});
+
+test("observe mode records stalls only: no task writes, DMs, cards or GitHub reads", async t => {
+  let reads = 0;
+  const github = { token: async () => null, fetchImpl: (async () => { reads += 1; return new Response("{}", { status: 502 }); }) as typeof fetch };
+  const { f, loop, sent, task, read, state, cards } = await setup(t, { mode: "observe", github });
+  const owned = await task({ orchestrator_agent_name: "lead" });
+  const unowned = await task({ owner_kind: null, owner_agent_name: null, owner_agent_id: null, owner_relay_address: null,
+    pr_url: "https://github.com/acme/web/pull/4", pr_state: "open", ci_state: "pending" });
+  const before = await Promise.all([read(owned), read(unowned)]);
+  for (let i = 0; i < 3; i++) { await loop.sweep(); f.advance(nudgeDelayMs(config, 3)); }
+  assert.equal(sent.length, 0);
+  assert.deepEqual(await cards(), []);
+  assert.equal(reads, 0);
+  assert.deepEqual(await Promise.all([read(owned), read(unowned)]), before, "relay_tasks is never written");
+  for (const id of [owned, unowned]) {
+    const observed = (await state(id))!;
+    assert.notEqual(observed.stalled_at, null, "the stall is recorded");
+  }
+  assert.equal((await f.db.query("SELECT 1 FROM relay_task_loop_actions")).rows.length, 0);
+});
+
+test("turning observe into on marks the observed stalls before their first action (cloud#7452 5071529153)", async t => {
+  const observe = await setup(t, { mode: "observe" });
+  const id = await observe.task({ reconcile_state: "on_track" });
+  await observe.loop.sweep();
+  assert.equal((await observe.read(id)).reconcile_state, "on_track");
+  // The same database, now with the loop on.
+  const on = createTaskLoop({ database: observe.f.db, now: observe.f.clock, inbox: observe.f.service, log: () => {},
+    binding: async () => ({ relaycastApiKey: "rk_test" }),
+    send: async (_workspace, input, authorized) => {
+      if (!(await observe.f.db.transaction(tx => authorized(tx)))) return null;
+      observe.sent.push({ ...input, workspace: observe.ws });
+      return { from: "agent-relay-tasks" };
+    } });
+  await on.sweep();
+  assert.equal((await observe.read(id)).reconcile_state, "stalled");
+  assert.equal(observe.sent.length, 1);
+  assert.match(observe.sent[0]!.text, /check-in 1\/3/);
+  // Recovery restores what the late mark replaced.
+  observe.f.advance(MINUTE);
+  await observe.touch(id);
+  await on.sweep();
+  assert.equal((await observe.read(id)).reconcile_state, "on_track");
+});
+
+test("mode: RELAY_TASK_LOOP_MODE wins, the earlier RELAY_TASK_LOOP_ENABLED=true means on, anything else is off", () => {
+  assert.equal(taskLoopMode({}), "off");
+  assert.equal(taskLoopMode({ RELAY_TASK_LOOP_MODE: "observe" }), "observe");
+  assert.equal(taskLoopMode({ RELAY_TASK_LOOP_MODE: " ON " }), "on");
+  assert.equal(taskLoopMode({ RELAY_TASK_LOOP_MODE: "bogus", RELAY_TASK_LOOP_ENABLED: "true" }), "off");
+  assert.equal(taskLoopMode({ RELAY_TASK_LOOP_ENABLED: "true" }), "on");
+  assert.equal(taskLoopMode({ RELAY_TASK_LOOP_MODE: "off", RELAY_TASK_LOOP_ENABLED: "true" }), "off");
+  assert.deepEqual([taskLoopConfig({ RELAY_TASK_LOOP_MODE: "observe" }).enabled, taskLoopConfig({}).enabled], [true, false]);
+});
+
+test("alerts: one task's failure is logged as task_failed and never stops the stall pass; a spent action logs action_failed", async t => {
+  const { f, loop, sent, task, logged } = await setup(t, { send: async () => { throw new RelaycastCallError(503, "unavailable", true); } });
+  await task({ owner_agent_name: "worker-1" });
+  await task({ owner_agent_name: "worker-2", owner_relay_address: "worker-2@desk" });
+  // A state row the loop cannot lock in time, as a stuck writer would leave it.
+  await f.db.query(`CREATE FUNCTION test_fail_step() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN IF NEW.task_id = (SELECT id FROM relay_tasks WHERE owner_agent_name='worker-1') THEN RAISE EXCEPTION 'stuck'; END IF; RETURN NEW; END $$`);
+  await f.db.query(`CREATE TRIGGER test_fail_step BEFORE INSERT ON relay_task_loop_state FOR EACH ROW EXECUTE FUNCTION test_fail_step()`);
+  await loop.sweep();
+  assert.ok(logged.some(entry => entry.event === "task_failed"));
+  assert.equal((await f.db.query("SELECT 1 FROM relay_task_loop_actions WHERE recipient='worker-2'")).rows.length, 1,
+    "the other task's stall is still planned");
+  for (let i = 0; i < config.actionMaxAttempts; i++) await loop.sweep();
+  assert.ok(logged.some(entry => entry.event === "action_failed" && entry.kind === "nudge"));
+  assert.equal(sent.length, 0);
 });
