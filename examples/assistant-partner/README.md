@@ -13,9 +13,20 @@ read -rs RELAY_ASSISTANT_KEY && export RELAY_ASSISTANT_KEY
 node quickstart.mjs scheduling
 ```
 
-Open the printed link as the customer, connect Dot or Grok Bot, then review the
+Open the printed link as the customer, connect Dot, Grok Bot or Muse, then review the
 draft on **See your connections**. The script prints the approved answer and asks
 a follow-up in the same thread. Other fictional scenarios: `crm`, `feedback`.
+
+For Muse, first connect the customer's assistant to the self-hosted relay-events
+endpoint with `relay:events` and `relay:mcp`, and register Muse polling. Keep
+delivery unpaused and allow the returned private inbox in any sender filter.
+Optionally enable the hint feed with separate consent. Use the current
+`muse-v1` worker prompt from [the setup guide](../../docs/mcp/muse-polling.md).
+It opts in to private drafts with `private_drafts:true` on `get_event`; update
+older tasks and hooks before connecting so they can replay any held question.
+Connecting to this partner authorizes private drafts only; every answer still
+needs the customer's exact-text approval. It does not grant ordinary automatic
+reply consent or let the partner read the assistant's inbox.
 
 ## In your backend
 

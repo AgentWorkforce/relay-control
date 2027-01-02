@@ -77,7 +77,7 @@ function identifierRedactor(identifiers: ReadonlySet<string>, marker = "[other s
 const CREDENTIAL_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\\x1b\[[0-9;]{1,16}m)|(?<=\\u001b\[[0-9;]{1,16}m)|(?<=ESC\[[0-9;]{0,16}[mK])|(?<=%0[Aa])|(?<=%3[Dd])|(?<=\x1b\[[0-9;]{0,16}[mK]))`;
 const PREFIXED = new RegExp(`${CREDENTIAL_BOUNDARY}(?:(?:${[...SHARE_REDACT_TOKEN_PREFIXES,
   "gh[pousr]_", "github_pat_", "rk_live_", "sk_live_", "sk_test_", "rk_test_",
-  "npm_", "hf_", "whsec_"].join("|")})[A-Za-z0-9_-]{16,}|(?:sk-|xox[a-z]-|glpat-)[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])|AIza[A-Za-z0-9_-]{20,})`, "g");
+  "npm_", "hf_", "whsec_", "rcc1_"].join("|")})[A-Za-z0-9_-]{16,}|(?:sk-|xox[a-z]-|glpat-)[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])|AIza[A-Za-z0-9_-]{20,})`, "g");
 const B64 = /^[A-Za-z0-9_-]{8,}$/;
 const URLS = new RegExp(String.raw`${CREDENTIAL_BOUNDARY}[A-Za-z][A-Za-z0-9+.-]{0,20}://[^\s"'<>\\,]+`, "gi");
 const QUERY_SECRET_VALUE = /[?&](token|key|password|secret|auth|api[_-]?key|access[_-]?token|refresh[_-]?token|X-Amz-Signature|X-Amz-Security-Token)=([^&#]*)/gi;

@@ -403,6 +403,8 @@ test("the runtime role cannot read or write owner-only tables", async (t) => {
   await database.exec("SET ROLE import_test_runtime");
   try {
     await database.query("SELECT count(*) FROM users");
+    await database.query("SELECT count(*) FROM hosted_identity_restore_operations");
+    assert.equal((await database.query<{allowed:boolean}>("SELECT has_table_privilege(current_user, 'public.hosted_identity_restore_operations', 'SELECT,INSERT,UPDATE,DELETE') AS allowed")).rows[0]!.allowed,true);
     for (const name of OWNER_ONLY_TABLES) {
       await assert.rejects(database.query(`SELECT count(*) FROM public.${name}`), /permission denied/);
       await assert.rejects(

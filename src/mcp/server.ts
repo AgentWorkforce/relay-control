@@ -1,3 +1,4 @@
+import { registerMuseTools } from "./muse-tools.js";
 import { registerClaudeChatTools } from "./claude-chat.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerAmpTools } from "../amp/mcp-tools.js";
@@ -81,7 +82,7 @@ export function buildMcpServer(context: McpContext): McpServer {
   const server = new McpServer(
     { name: "agent-relay-selfhost", title: MCP_FACADE.name, version: SELFHOST_API_VERSION },
     { instructions: context.authMode === "staff_read_grant" ? STAFF_READ_GRANT_INSTRUCTIONS
-      : context.authMode === "agent_identity" ? AGENT_IDENTITY_INSTRUCTIONS : context.oauth ? oauthMcpInstructions(context.principal.scopes, Boolean(context.claudeChat)) + (context.grokRoutines
+      : context.authMode === "agent_identity" ? AGENT_IDENTITY_INSTRUCTIONS : context.oauth ? oauthMcpInstructions(context.principal.scopes, Boolean(context.claudeChat)) + (context.muse ? " Use connect_muse_polling after the owner agrees to scheduled inbox checks. Muse workers opt in to factual event responses with response_format=muse-v1." : context.grokRoutines
       ? " This self-hosted server supports Grok Bot webhook wake-ups: after the person chooses them, call connect_grok_bot_routine for a secure setup link and routine prompt. Check grok_bot_routine_status; confirm a real message appeared in Grok before reporting success." : "") + capyInstructions
       + (context.slashy ? ` ${SLASHY_SERVER_INSTRUCTIONS}` : "") : SELFHOST_MCP_INSTRUCTIONS,
       capabilities: context.oauth || context.authMode === "staff_read_grant" || context.authMode === "agent_identity" ? {} : { experimental: {
@@ -96,6 +97,12 @@ export function buildMcpServer(context: McpContext): McpServer {
     } } },
   );
   ensureToolTitles(server);
+  if (context.muse) {
+    registerMuseTools(server, context);
+    registerGrokEventTools(server, context);
+    if (context.principal.scopes.includes("relay:mcp")) registerRelayMessaging(server, context);
+    return server;
+  }
   // Which groups this connection gets is decided in the catalog; this server
   // only supplies how each group registers.
   const amp = context.amp;

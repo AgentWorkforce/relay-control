@@ -376,8 +376,17 @@ token, and `400` for a malformed body. Positive verdicts are never cached.
 The JWS header is `{"alg":"EdDSA","typ":"relay-delegation+jws","kid":…}`. The
 claims are exactly `v, ws, owner_id, owner_display, delegate_agent_id,
 grant_id, message_id, recipient_agent_id, approval_id, tier, actions (with
-conditions), standing, single_use, iat, exp, jti`. `exp` is `iat + 300`, or
-the approval's expiry when that comes sooner. `jti` is a UUID. `ws` is the
+conditions), standing, single_use, quote, iat, exp, approval_exp, jti`, plus
+`approver` when the sender is a granted approver (`{grant_id, agent_id, address,
+granted_by, granted_by_standing}`; shipped desktops ignore it). `quote` is the
+stored quote, or null once redacted or when none was given. `exp` is `iat + 300`, or
+the approval's expiry when that comes sooner: it bounds this attestation only.
+`approval_exp` is when the approval itself stops being redeemable (the earliest of
+the approval's, the grant's and its window's expiry, as redeem checks them), and
+the Desktop delegate line states it as "valid until". It is never more than
+`iat + 86400` (an approval's 24-hour maximum): a window that starts at a message
+send time ahead of Control's clock is clamped there. The Desktop core refuses an
+`approval_exp` before `exp` or after `iat + 86400 + 60`. `jti` is a UUID. `ws` is the
 Control workspace id. A tier D `approval_id` is `apv_` followed by base62 (alphabet
 `0-9A-Za-z`, big-endian, no padding) of `SHA-256(ws|message_id)[0..16]`.
 `owner_display` is the person's name on one line, at most 80 characters, or

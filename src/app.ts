@@ -1,3 +1,5 @@
+import { museHintResponse } from "./mcp/muse-hint-feed.js";
+import { MusePolling } from "./mcp/muse-service.js";
 import { audienceEngineServes, configForOrganization, sessionAccessForOrganization, teamlessAudience } from "./sessions/gated-organizations.js";
 import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, IOS_REVOCATION_TOKEN_PATTERN, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
@@ -1873,6 +1875,35 @@ export function createApp(input: {
     const method = request.method ?? "GET";
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
+    const museHint = /^\/api\/v1\/muse-hints\/([^/]+)$/.exec(path);
+    if (method === "GET" && museHint && grokRoutines) {
+      response.setHeader("cache-control", "private, no-store");
+      rateLimit(response, "muse-hint-global", { limit: 600, windowMs: 60_000 }, "rate_limited", "Too many hint requests");
+      rateLimit(response, `muse-hint-ip:${limiterKey(clientIp(request))}`, { limit: 120, windowMs: 60_000 }, "rate_limited", "Too many hint requests");
+      const abort = new AbortController();
+      const closed = () => abort.abort();
+      response.once("close", closed);
+      try {
+        const service = new MusePolling(grokRoutines);
+        const headers = new Headers();
+        if (typeof request.headers["if-none-match"] === "string") headers.set("if-none-match", request.headers["if-none-match"]);
+        const result = await museHintResponse(new Request(url, { headers, signal: abort.signal }), museHint[1]!,
+          feed => service.readHint(feed), feed => service.admitHint(feed));
+        if (!response.destroyed) {
+          const outgoing: Record<string, string> = {};
+          result.headers.forEach((value, key) => { outgoing[key] = value; });
+          response.writeHead(result.status, outgoing);
+          response.end(Buffer.from(await result.arrayBuffer()));
+        }
+      } catch {
+        if (!response.destroyed && !response.headersSent) {
+          response.setHeader("cache-control", "private, no-store");
+          json(response, 503, { error: "Feed unavailable" }, true);
+        }
+      } finally { response.off("close", closed); }
+      return;
+    }
+
 
     const taskRoute = /^\/api\/v1\/workspaces\/([^/]+)\/(spawn-targets|tasks(?:\/([^/]+)(\/(?:spawn|release))?)?)$/.exec(path);
     if (features.launch && taskRoute) {

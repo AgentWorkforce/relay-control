@@ -29,6 +29,10 @@ const pending = [
   "0182_mcp_chat_callback_timing.sql",
   "0183_support_status_grants.sql",
   "0184_ios_session_revocation_credentials.sql",
+  "0184_muse_polling.sql",
+  "0185_muse_assistant_provider.sql",
+  "0186_mcp_chat_grant_default.sql",
+  "0188_hosted_identity_restore_operations.sql",
 ];
 
 test("bounded migration batch: PostgreSQL 17 contention, rollback and exact staging upgrade", {skip:!url, timeout:90_000}, async t => {
@@ -97,11 +101,15 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
     assert.equal(await store.ready(), false);
     const r = await observer.query("SELECT count(*)::int AS n FROM control_schema_migrations");
     assert.equal(r.rows[0]!.n,stagingCount);
+    assert.deepEqual((await observer.query(`SELECT is_nullable, data_type FROM information_schema.columns
+      WHERE table_schema='public' AND table_name='mcp_oauth_grants' AND column_name IN ('chat_identity_default','chat_identity_tombstones') ORDER BY column_name`)).rows,
+      []);
     assert.deepEqual(await timingColumns(), []);
-    const relations = await observer.query("SELECT to_regclass('human_inbox_dedupe_replays') AS replay, to_regclass('relay_task_loop_state') AS loop, to_regclass('linear_plugin_installs') AS linear");
+    const relations = await observer.query("SELECT to_regclass('human_inbox_dedupe_replays') AS replay, to_regclass('relay_task_loop_state') AS loop, to_regclass('linear_plugin_installs') AS linear, to_regclass('hosted_identity_restore_operations') AS restore");
     assert.equal(relations.rows[0]!.replay,null);
     assert.equal(relations.rows[0]!.loop,null);
     assert.equal(relations.rows[0]!.linear,null);
+    assert.equal(relations.rows[0]!.restore,null);
   };
 
   await t.test("advisory lock wait times out and changes no schema or ledger", async () => {
@@ -188,6 +196,9 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
     assert.deepEqual(lines,[{migration_timeouts_ms:{lock_timeout:1000,statement_timeout:10000,transaction_timeout:30000}},{applied:pending}]);
     const result=await observer.query("SELECT count(*)::int AS n FROM control_schema_migrations");
     assert.equal(result.rows[0]!.n,stagingCount + pending.length);
+    assert.deepEqual((await observer.query(`SELECT is_nullable, data_type FROM information_schema.columns
+      WHERE table_schema='public' AND table_name='mcp_oauth_grants' AND column_name IN ('chat_identity_default','chat_identity_tombstones') ORDER BY column_name`)).rows,
+      [{is_nullable:"YES",data_type:"jsonb"},{is_nullable:"YES",data_type:"jsonb"}]);
     assert.deepEqual(await timingColumns(), [
       { column_name: "callback_accepted_at", is_nullable: "YES", data_type: "timestamp with time zone" },
       { column_name: "callback_started_at", is_nullable: "YES", data_type: "timestamp with time zone" },
@@ -198,6 +209,7 @@ test("bounded migration batch: PostgreSQL 17 contention, rollback and exact stag
     assert.equal(linear.rows[0]!.bindings,"linear_plugin_comment_bindings");
     const privileges=await observer.query("SELECT has_table_privilege($1,'human_inbox_dedupe_replays','SELECT,INSERT,UPDATE,DELETE') AS runtime_writes, has_table_privilege($1,'control_schema_migrations','SELECT') AS ledger_read",[runtimeRole]);
     assert.equal(privileges.rows[0]!.runtime_writes,true);
+    assert.equal((await observer.query("SELECT has_table_privilege($1,'hosted_identity_restore_operations','SELECT,INSERT,UPDATE,DELETE') AS allowed", [runtimeRole])).rows[0]!.allowed, true);
     assert.equal(privileges.rows[0]!.ledger_read,false);
     assert.deepEqual(await store.readiness(), {ready:true});
     await assert.rejects(runtime.query("SELECT name FROM control_schema_migrations"), {code:"42501"});

@@ -14,7 +14,10 @@ export const deadline = (ms = 60_000) => new Date(Date.now() + ms).toISOString()
 
 /** A partner workspace with opted-in assistants on a simulated Relaycast. */
 export async function assistantSetup(t: TestContext) {
-  const env = await copilotDesktopSetup(t, { features: testFeatures("assistants"), assistantEmail: true }, undefined, { assistantWebhookOrigins: [WEBHOOK_ORIGIN] });
+  const env = await copilotDesktopSetup(t, { features: testFeatures("assistants"), assistantEmail: true }, undefined, {
+    assistantWebhookOrigins: [WEBHOOK_ORIGIN],
+    mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: false, grokCloudCopy: false, oidc: null },
+  });
   const cookie = await env.browserSession();
   const origin = env.origin;
   type Options = { method?: string; body?: unknown; token?: string; cookie?: string; origin?: string };
@@ -33,13 +36,13 @@ export async function assistantSetup(t: TestContext) {
     returnOrigins: ["https://crm.partner.test"], ...extra } }, 201);
 
   /** An opted-in assistant of the owner, as its real OAuth connection leaves it. */
-  async function assistant(provider: "dot" | "grok-bot", name: string = provider, userId = env.ownerId) {
+  async function assistant(provider: "dot" | "grok-bot" | "muse", name: string = provider, userId = env.ownerId) {
     const peer = env.world.addAgent(name), db = env.database, dot = provider === "dot";
     const grantId = randomUUID(), bindingId = dot ? randomUUID() : grantId, family = randomUUID(), clientId = "mcpc_" + randomUUID();
-    const path = dot ? "/api/v1/mcp/relay-events" : MCP_PATH, scopes = dot ? ["relay:events", "relay:mcp"] : ["relay:mcp"];
+    const path = dot || provider === "muse" ? "/api/v1/mcp/relay-events" : MCP_PATH, scopes = dot || provider === "muse" ? ["relay:events", "relay:mcp"] : ["relay:mcp"];
     const protocol = createMcpOAuthProtocol({ publicOrigin: origin, enabledResources: [path] });
     await db.query("INSERT INTO mcp_oauth_clients(client_id,redirect_uris) VALUES ($1,$2)",
-      [clientId, [dot ? "https://chatgpt.com/connector_platform_oauth_redirect" : "https://x.ai/callback"]]);
+      [clientId, [dot ? "https://chatgpt.com/connector_platform_oauth_redirect" : provider === "muse" ? "https://muse.ai/callback" : "https://x.ai/callback"]]);
     await db.query(`INSERT INTO mcp_oauth_grants(id,client_id,user_id,organization_id,workspace_id,agent_name,scopes,resource,
       token_family_id,chatgpt_events,agent_remote_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
     [grantId, clientId, userId, env.orgId, env.workspaceId, name, scopes, protocol.mcpResourceUrl(path), family, dot, peer.id]);
@@ -52,10 +55,14 @@ export async function assistantSetup(t: TestContext) {
     if (dot) await db.query(`INSERT INTO mcp_chat_identities(id,grant_id,session_hash,participant_id,created_at,last_seen_at)
       VALUES ($1,$2,$3,$4,now(),now())`, [bindingId, grantId, "chat-" + name, participant]);
     else await db.query("INSERT INTO grok_bot_routines(grant_id,credentials_ciphertext,cloud_copy,reply_mode) VALUES ($1,'unused',true,'answer')", [grantId]);
+    if (provider === "muse") {
+      await db.query("UPDATE grok_bot_routines SET delivery_mode='polling',credentials_ciphertext=NULL,relay_workspace_id='rw_primary' WHERE grant_id=$1", [grantId]);
+      await db.query("INSERT INTO muse_polling(grant_id,feed_id,enabled,hint_enabled) VALUES ($1,$2,true,true)", [grantId, `sub_${randomUUID().replaceAll("-", "")}`]);
+    }
     return { provider, bindingId, peer, grantId };
   }
   const hosted = (webhook?: typeof fetch) => createHostedAssistants(new ControlPlaneStore(env.database, KEYRING, 0), env.config,
-    { ...(webhook ? { webhook } : {}) });
+    { relaycast: env.messagingFetch, ...(webhook ? { webhook } : {}) });
   const start = async (app: Record<string, any>, user = "maya", org = "acme") => {
     const made = await call(`/assistants/organizations/${org}/users/${user}/connect-sessions`, { token: app.apiKey, body: {} }, 201);
     return { ...made, secret: new URL(made.url).hash.slice(1) } as { id: string; url: string; secret: string };

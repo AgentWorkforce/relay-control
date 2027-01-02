@@ -4,6 +4,8 @@
 export const CONTROL_READ_ONLY_TABLES: readonly string[] = ["op_runtime_enrollments", "op_runtime_profile_grants"];
 export const CONTROL_TABLES: readonly string[] = [
   ...CONTROL_READ_ONLY_TABLES,
+  "muse_polling",
+  "muse_hint_limits",
   "admin_audit_events",
   "admin_email_grants",
   "agent_identities",
@@ -88,6 +90,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "flow_run_relayfile_credentials",
   "flows_workspace_deletions",
   "hosted_relay_participants",
+  "hosted_identity_restore_operations",
   "human_inbox_questions",
   "human_inbox_confirmations",
   "human_inbox_quota_locks",

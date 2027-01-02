@@ -1,0 +1,76 @@
+{
+  "source_commit": "d35a34bbd0c5d3e3b6acae3298d5f167a4737810",
+  "source_route": "POST /v1/agents/hosted-restore/plan",
+  "note": "Captured from the frozen Relaycast HTTP route using synthetic local data; no credentials. Only target identity fields are rebound in coordinator tests.",
+  "target": {
+    "agent_id": "265060028974870528",
+    "original_address": "original-0@cloud-265060028974870528",
+    "changes": {
+      "agents": {
+        "action": "update_existing",
+        "id": "265060028974870528",
+        "values": {
+          "name": "original-0",
+          "canonical_name": "original-0",
+          "handle": "@original-0",
+          "status": "active",
+          "token_hash": "fresh credential generation",
+          "location_type": "via_node",
+          "location_node_id": "node_direct_265060028974870528",
+          "origin_node_id": "node_direct_265060028974870528",
+          "status_updated_at": "database activation time"
+        },
+        "metadata": {
+          "action": "merge",
+          "chat_grant_id": "ac6415b6-b25b-4027-8f7e-3b82df19dbe3",
+          "other_fields": "preserved"
+        }
+      },
+      "nodes": {
+        "action": "insert_if_absent",
+        "id": "node_direct_265060028974870528",
+        "name": "direct-265060028974870528",
+        "machine_id": "cloud-265060028974870528",
+        "role": "direct",
+        "kind": "ws",
+        "delivery_adapter": "ws.node.v1",
+        "status": "offline",
+        "token_hash": "unheld random fence",
+        "max_agents": 1,
+        "active_agents": 1,
+        "handlers_live": false,
+        "other_fields": "schema defaults"
+      },
+      "agent_node_bindings": {
+        "action": "insert_if_absent",
+        "agent_id": "265060028974870528",
+        "node_id": "node_direct_265060028974870528",
+        "status": "active",
+        "priority": 0,
+        "session_ref": null
+      },
+      "dm_participants": {
+        "action": "insert_if_absent",
+        "conversation_ids": [
+          "dm_86e9d60879373aa14774d288"
+        ],
+        "agent_id": "265060028974870528",
+        "joined_at": "activation time",
+        "left_at": null,
+        "last_read_id": null
+      },
+      "agent_identity_audit": {
+        "action": "append"
+      },
+      "agent_recovery_credentials": {
+        "action": "delete old recovery verifiers for this actor"
+      },
+      "sender_incarnations": {
+        "action": "retire open incarnations and increment their fences"
+      },
+      "agent_device_tokens": {
+        "action": "delete remaining former-holder tokens"
+      }
+    }
+  }
+}
