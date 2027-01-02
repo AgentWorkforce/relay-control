@@ -79,13 +79,16 @@ export async function chatIdentityForMessaging(tx: SqlExecutor, grant: string, s
   if (!value) return null;
   const identity = (await tx.query<ChatIdentity>(`${IDENTITY_SELECT} AND i.id = $2 AND p.relaycast_workspace_id = $3`,
     [grant, value.identityId, relay])).rows[0];
-  if (identity && identity.agent_name === value.agentName && defaultKeyHash(keyring, grant, identity) === value.keyHash) {
+  if (identity && identity.agent_remote_id && identity.agent_name === value.agentName) {
+    // A process-local key mismatch cannot prove the shared selection is stale.
+    // Refuse it here without erasing another instance's valid default.
+    if (defaultKeyHash(keyring, grant, identity) !== value.keyHash) return null;
     await tx.query("UPDATE mcp_chat_identities SET last_seen_at = GREATEST(last_seen_at, $2) WHERE id = $1", [identity.id, now]);
     return identity;
   }
   // Compare the snapshot so a concurrent successful naming cannot be cleared.
   const cleared = await tx.query("UPDATE mcp_oauth_grants SET chat_identity_default = NULL WHERE id = $1 AND chat_identity_default = $2::jsonb RETURNING id", [grant, value]);
-  if (cleared.rows.length) logChatDefaultChange(grant, !identity ? "missing_identity" : identity.agent_name !== value.agentName ? "name_changed" : "key_rotated");
+  if (cleared.rows.length) logChatDefaultChange(grant, !identity ? "missing_identity" : identity.agent_name !== value.agentName ? "name_changed" : "missing_remote_identity");
   return null;
 }
 

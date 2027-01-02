@@ -728,6 +728,36 @@ test("refuses a named default without a remote identity and preserves the previo
   } finally { log.mock.restore(); }
 });
 
+test("preserves the stored default without writes when another instance has a mismatched key", async t => {
+  const f = await fixture(t);
+  await f.name("chosen", "chosen-default", true);
+  const snapshot = async () => (await f.database.query("SELECT chat_identity_default FROM mcp_oauth_grants WHERE id=$1", [f.owner.grantId])).rows[0]!.chat_identity_default;
+  const before = await snapshot();
+  await f.database.exec(`CREATE TABLE default_write_audit (grant_id uuid);
+    CREATE FUNCTION audit_default_write() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO default_write_audit VALUES (NEW.id); RETURN NEW; END $$;
+    CREATE TRIGGER audit_default_write AFTER UPDATE ON mcp_oauth_grants
+      FOR EACH ROW EXECUTE FUNCTION audit_default_write()`);
+  const changes: unknown[] = [];
+  const log = t.mock.method(console, "info", (...args: unknown[]) => {
+    if (args[0] === "[relay-events]" && String(args[1]).includes("grant_default_changed")) changes.push(args[1]);
+  });
+  try {
+    const mismatched = { active: { id: "other-instance", key: Buffer.alloc(32, 7) }, previous: KEYRING.active };
+    const connection = await f.connection();
+    const result = await f.database.transaction(async tx => {
+      await connection.lock(tx);
+      return chatIdentityForMessaging(tx, f.owner.grantId, "new-unbound-session", "fake-workspace", mismatched, f.clock());
+    });
+    assert.equal(result, null);
+    assert.deepEqual(await snapshot(), before);
+    assert.deepEqual((await f.database.query("SELECT * FROM default_write_audit")).rows, []);
+    assert.deepEqual(changes, []);
+    assert.equal((await f.tool("list_relay_channels", {}, "fresh-matching-instance")).you, "chosen-default");
+    assert.deepEqual(await snapshot(), before);
+  } finally { log.mock.restore(); }
+});
+
 test("logs default selection release rename and stale clears using only a grant fingerprint", async t => {
   const f = await fixture(t);
   const events: Array<{ step: string; grant: string; reason: string }> = [];
@@ -737,7 +767,7 @@ test("logs default selection release rename and stale clears using only a grant 
   try {
     await f.name("private-session", "private-actor", true);
     await f.name("private-session", "private-actor", true);
-    await f.database.query("UPDATE mcp_oauth_grants SET chat_identity_default=jsonb_set(chat_identity_default,'{keyHash}','\"stale\"') WHERE id=$1", [f.owner.grantId]);
+    await f.database.query("UPDATE mcp_oauth_grants SET chat_identity_default=jsonb_set(chat_identity_default,'{agentName}','\"stale\"') WHERE id=$1", [f.owner.grantId]);
     await f.tool("list_relay_channels", {}, "fresh");
     await f.name("private-session", "private-actor", true);
     await f.tool("release_relay_identity", { name: "private-actor" });
@@ -750,7 +780,7 @@ test("logs default selection release rename and stale clears using only a grant 
     await f.name("rename-session", "after-rename", true);
     await f.name("rename-session", DEFAULT_AGENT, true);
     const changes = events.filter(event => event.step === "grant_default_changed");
-    assert.deepEqual(changes.map(event => event.reason), ["selected", "key_rotated", "selected", "released", "selected", "renamed", "selected", "original_selected"]);
+    assert.deepEqual(changes.map(event => event.reason), ["selected", "name_changed", "selected", "released", "selected", "renamed", "selected", "original_selected"]);
     assert.ok(changes.every(event => /^[a-f0-9]{16}$/.test(event.grant) && event.grant !== f.owner.grantId));
     assert.doesNotMatch(JSON.stringify(changes), /private-actor|private-session|before-rename|after-rename|stale/);
   } finally { log.mock.restore(); }
@@ -864,7 +894,7 @@ test("automations alternating fast and reused names never move the explicitly se
   }
 });
 
-test("grant default survives chat A ending, routes a new chat without a key and clears on rename, release and rotation", async t => {
+test("grant default survives chat A ending, routes a new chat without a key, clears on rename or release and survives a mismatched reader", async t => {
   const f = await fixture(t);
   await f.tool("relay_events_status", {}, "chat-b");
   await f.name("chat-c", "explicit-c");
@@ -935,6 +965,7 @@ test("grant default survives chat A ending, routes a new chat without a key and 
   assert.equal(await list(), DEFAULT_AGENT);
   await f.name("chat-a", "default-after-release", true);
   assert.equal(await list(), "default-after-release");
+  const beforeRotation = await stored();
   const rotated = { active: { id: "rotated-default-key", key: Buffer.alloc(32, 7) }, previous: KEYRING.active };
   const connection = await f.connection();
   const invalidated = await f.database.transaction(async tx => {
@@ -942,8 +973,8 @@ test("grant default survives chat A ending, routes a new chat without a key and 
     return chatIdentityForMessaging(tx, f.owner.grantId, "new-unbound-session", "fake-workspace", rotated, f.clock());
   });
   assert.equal(invalidated, null);
-  assert.equal(await stored(), null);
-  assert.equal(await list(), DEFAULT_AGENT);
+  assert.deepEqual(await stored(), beforeRotation);
+  assert.equal(await list(), "default-after-release");
   assert.equal(await list("chat-a"), "default-after-release");
   await f.name("chat-a", "default-after-release", true);
   assert.equal(await list(), "default-after-release");
