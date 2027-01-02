@@ -4,7 +4,7 @@ import { memberRole } from "../delegation/service.js";
 import { InboxError, type InboxActor, type InboxOwner } from "../human-inbox/engine.js";
 import { openQuestion } from "../human-inbox/questions.js";
 import type { TaskLineage } from "../human-inbox/task-ledger.js";
-import { addressNamesAgent, RelaycastCallError, type RosterAgent } from "../messaging/relaycast.js";
+import { RelaycastCallError, type RosterAgent } from "../messaging/relaycast.js";
 import { readTaskPullRequest, TASK_PULL_REQUEST_TIMEOUT_MS, type TaskGithub } from "./relay-task-github.js";
 import { reserveTaskPullRequestRead } from "./relay-tasks.js";
 
@@ -95,7 +95,7 @@ export function taskLoopConfig(env: Record<string, string | undefined>): { enabl
   };
 }
 
-export type TaskLoopSendInput = { to: string; address?: string; text: string; idempotencyKey: string };
+export type TaskLoopSendInput = { to: string; recipientId?: string; address?: string; text: string; idempotencyKey: string };
 export type TaskLoopDeps = {
   database: Database;
   /** The workspace's Relaycast binding, or null when it has none. */
@@ -108,11 +108,12 @@ export type TaskLoopDeps = {
     authorized: (tx: SqlExecutor) => Promise<boolean>) => Promise<{ from: string } | null>;
   /**
    * The workspace roster entry for an agent name, or null when the workspace has no such agent. A task's
-   * owner and orchestrator addresses are fields any member can edit, so the loop DMs an address only when
-   * the roster confirms it names that agent, and otherwise the name alone. Without a roster it sends by name.
+   * owner and orchestrator names, ids and addresses are fields any member can edit, so every DM goes only to
+   * an agent on this workspace's own roster, pinned to its agent id, at the roster's own address. Without a
+   * roster nothing is sent.
    */
   roster?: (workspace: { id: string; relaycastApiKey: string }, name: string) =>
-    Promise<Pick<RosterAgent, "name" | "kind" | "address"> | null>;
+    Promise<Pick<RosterAgent, "id" | "name" | "address"> | null>;
   /** The owner inbox, to retire the loop's own stale card when its task recovers. Without it stale cards expire on their own. */
   inbox?: { cancel(owner: InboxOwner, id: string, actor: InboxActor): Promise<unknown> };
   /** The workspace GitHub reader. Without it there is no background pull request sync. */
@@ -130,6 +131,11 @@ export type TaskLoopSweep = {
 type ActionKind = "nudge" | "escalation" | "resume_notice" | "retire_card";
 type ActionDetail = {
   epoch_at?: string;
+  /**
+   * The Relaycast agent id the DM is pinned to: the task's recorded id for that agent when it has one,
+   * else the roster's id at the first send attempt (written back, so a retry reaches the same agent).
+   */
+  agent_id?: string | null;
   /** DM recipient address, when known; `recipient` is then its name. */
   address?: string | null;
   text?: string;
@@ -289,11 +295,11 @@ export function createTaskLoop(deps: TaskLoopDeps) {
       for (const event of events) {
         if (!event.task_id) continue;
         const [task] = (await tx.query<{ id: string; title: string; created_at: Date | string; last_update_at: Date | string | null;
-          owner_kind: string | null; owner_agent_name: string | null; owner_address: string | null;
-          orchestrator_agent_name: string | null; orchestrator_address: string | null }>(
-          `SELECT t.id::text AS id, t.title, t.created_at, t.last_update_at, t.owner_kind, t.owner_agent_name,
+          owner_kind: string | null; owner_agent_id: string | null; owner_agent_name: string | null; owner_address: string | null;
+          orchestrator_agent_id: string | null; orchestrator_agent_name: string | null; orchestrator_address: string | null }>(
+          `SELECT t.id::text AS id, t.title, t.created_at, t.last_update_at, t.owner_kind, t.owner_agent_id, t.owner_agent_name,
               COALESCE(t.owner_relay_address, s.worker_address) AS owner_address,
-              t.orchestrator_agent_name, t.orchestrator_relay_address AS orchestrator_address
+              t.orchestrator_agent_id, t.orchestrator_agent_name, t.orchestrator_relay_address AS orchestrator_address
             FROM relay_tasks t LEFT JOIN relay_spawns s ON s.id=t.spawn_id AND s.workspace_id=t.workspace_id
               AND t.owner_spawn_id=t.spawn_id
             WHERE t.id=$1 AND t.workspace_id=$2`, [event.task_id, event.workspace_id])).rows;
@@ -306,14 +312,16 @@ export function createTaskLoop(deps: TaskLoopDeps) {
           WHERE task_id=$1`, [task.id, event.occurred_at, at]);
         if (kind !== "escalation" || at.getTime() - new Date(event.occurred_at).getTime() > NOTICE_HORIZON_MS) continue;
         const text = await resumeText(tx, event.request_id, outcome!, task);
-        const recipients = new Map<string, string | null>();
-        if (task.owner_kind === "agent" && task.owner_agent_name) recipients.set(task.owner_agent_name, task.owner_address);
-        if (task.orchestrator_agent_name && !recipients.has(task.orchestrator_agent_name)) {
-          recipients.set(task.orchestrator_agent_name, task.orchestrator_address);
+        const recipients = new Map<string, { address: string | null; agentId: string | null }>();
+        if (task.owner_kind === "agent" && task.owner_agent_name) {
+          recipients.set(task.owner_agent_name, { address: task.owner_address, agentId: task.owner_agent_id });
         }
-        for (const [name, address] of recipients) {
+        if (task.orchestrator_agent_name && !recipients.has(task.orchestrator_agent_name)) {
+          recipients.set(task.orchestrator_agent_name, { address: task.orchestrator_address, agentId: task.orchestrator_agent_id });
+        }
+        for (const [name, { address, agentId }] of recipients) {
           await plan(tx, { id: taskLoopActionId(task.id, "resume", event.request_id, event.type, name), task_id: task.id,
-            workspace_id: event.workspace_id, kind: "resume_notice", recipient: name, detail: { address, text } }, at);
+            workspace_id: event.workspace_id, kind: "resume_notice", recipient: name, detail: { address, agent_id: agentId, text } }, at);
         }
       }
       const last = events.at(-1);
@@ -444,15 +452,13 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     const task0 = { ...candidate, ...task };
     if (!stalled) {
       if (lastActivity > at.getTime() - config.quietMs) return null;
+      if (!budget.take(candidate.workspace_id)) return null;
       // Mark only over the value just read (compare-and-set), and remember it so recovery can put it back.
       const before = task.reconcile_state ?? null;
       const marked = before !== "stalled" && (await tx.query(`UPDATE relay_tasks SET reconcile_state='stalled', revision=revision+1,
           updated_at=$2 WHERE id=$1 AND reconcile_state IS NOT DISTINCT FROM $3 RETURNING id`, [task.id, at, before])).rows.length > 0;
       await tx.query(`UPDATE relay_task_loop_state SET epoch_at=$2, stalled_at=$3, marked_stalled=$4, prior_reconcile_state=$5,
           nudge_count=0, next_action_at=$3, updated_at=$3 WHERE task_id=$1`, [task.id, task.last_activity, at, marked, marked ? before : null]);
-      // The mark never waits on the storm guard, so a quiet task never reads on track. Only its first action does:
-      // next_action_at is now, so a later sweep with budget acts on it.
-      if (!budget.take(candidate.workspace_id)) return "stalled";
       const next = await act(tx, { ...task0, epoch_at: task.last_activity, nudge_count: 0, escalated_at: null }, at);
       return next === "escalations" ? "escalations" : next === "nudges" ? "nudges" : "stalled";
     }
@@ -472,7 +478,8 @@ export function createTaskLoop(deps: TaskLoopDeps) {
         WHERE task_id=$1`, [task.id, nudge, at, new Date(at.getTime() + nudgeDelayMs(config, nudge))]);
       await plan(tx, { id: taskLoopActionId(task.id, epoch, "nudge", String(nudge)), task_id: task.id, workspace_id: task.workspace_id,
         kind: "nudge", recipient: task.owner_agent_name,
-        detail: { epoch_at: epoch, address: task.owner_address, text: nudgeText(task, nudge, config, quietMinutes) } }, at);
+        detail: { epoch_at: epoch, agent_id: task.owner_agent_id, address: task.owner_address,
+          text: nudgeText(task, nudge, config, quietMinutes) } }, at);
       return "nudges";
     }
     if (task.escalated_at !== null) {
@@ -497,7 +504,7 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     if (task.orchestrator_agent_name && task.orchestrator_agent_name !== task.owner_agent_name) {
       await plan(tx, { id: taskLoopActionId(task.id, epoch, "escalation", task.orchestrator_agent_name), task_id: task.id,
         workspace_id: task.workspace_id, kind: "escalation", recipient: task.orchestrator_agent_name,
-        detail: { epoch_at: epoch, address: task.orchestrator_address, text: `Relay task escalation: "${task.title}" (task ${task.id}) ` +
+        detail: { epoch_at: epoch, agent_id: task.orchestrator_agent_id, address: task.orchestrator_address, text: `Relay task escalation: "${task.title}" (task ${task.id}) ` +
           `has had no recorded activity since ${since}, and ${reason}. It was also filed to the owner's inbox. Check on it, ` +
           "reassign it, or update it with update_relay_task." } }, at);
     }
@@ -597,20 +604,25 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     if (!binding) { await settle(action.id, "no_binding", false, at); return "failed"; }
     const workspace = { id: action.workspace_id, relaycastApiKey: binding.relaycastApiKey };
     try {
-      let address: string | undefined;
-      if (deps.roster) {
-        const agent = await deps.roster(workspace, action.recipient);
-        // No such agent in this workspace: nobody can receive it (a nudge then escalates).
-        if (!agent) {
-          await settle(action.id, "undeliverable", false, at);
-          await escalateNow(action, at);
-          return "failed";
-        }
-        // An unconfirmed address is dropped, never sent: the DM goes to the roster agent by name.
-        if (action.detail.address && addressNamesAgent(agent, action.detail.address)) address = action.detail.address;
+      // Only an agent on this workspace's own roster, pinned to its agent id, and at the roster's own address:
+      // a task's stored owner and orchestrator addresses and ids are fields any member can edit.
+      if (!deps.roster) { await settle(action.id, "no_roster", false, at); return "failed"; }
+      const agent = await deps.roster(workspace, action.recipient);
+      const pinned = action.detail.agent_id ?? null;
+      // Not on the roster, or the name now belongs to a different agent: never sent (a nudge then escalates).
+      if (!agent || (pinned !== null && agent.id !== pinned)) {
+        await settle(action.id, agent ? "recipient_replaced" : "undeliverable", false, at);
+        await escalateNow(action, at);
+        return "failed";
       }
+      if (pinned === null) {
+        // Pin the first resolution, so a retry never reaches a different agent that later takes the name.
+        await deps.database.query(`UPDATE relay_task_loop_actions SET detail = detail || jsonb_build_object('agent_id', $2::text)
+          WHERE id=$1`, [action.id, agent.id]);
+      }
+      const address = agent.address ?? undefined;
       const sent = await deps.send(workspace,
-        { to: action.recipient, ...(address ? { address } : {}), text: action.detail.text!, idempotencyKey: action.id },
+        { to: agent.name, recipientId: agent.id, ...(address ? { address } : {}), text: action.detail.text!, idempotencyKey: action.id },
         tx => stillDue(tx, action));
       if (!sent) { await settle(action.id, "superseded", false, at); return null; }
       await settle(action.id, "sent", true, at);
