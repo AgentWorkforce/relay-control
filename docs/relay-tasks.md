@@ -174,6 +174,15 @@ phase fails alone. Defaults, with their environment overrides:
   support sender) at the stall and after each backoff, at most the cap per
   epoch. At most 10 actions are planned per workspace per sweep and 100 tasks
   per sweep, so a backlog never becomes a storm.
+- **Recipients.** A task's owner and orchestrator names, ids and addresses
+  are fields any member can edit, so every DM goes only to an agent on this
+  workspace's own Relaycast roster, pinned to its agent id and sent to the
+  roster's own address (a task address that disagrees is ignored). The id is
+  the task's recorded agent id when it has one, else the roster's id at the
+  first send attempt, kept for retries. A name not on the roster, or now held
+  by a different agent, is never sent to (`undeliverable` or
+  `recipient_replaced`), and a nudge that cannot be delivered escalates the
+  stall at once. Without a roster reader nothing is sent.
 - **Escalation.** Once the nudges are spent (or at once when the task has no
   agent owner, or its agent is unknown to Relaycast), the loop files one
   `stalled_task` escalation per epoch into the task creator's Owner Inbox

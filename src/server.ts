@@ -299,6 +299,7 @@ const taskLoop = features.launch && taskLoopSettings.enabled ? createTaskLoop({
   database: store.database,
   config: taskLoopSettings.config,
   binding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
+  roster: (workspace, name) => taskLoopRelaycast.getRosterAgent(workspace.relaycastApiKey, name),
   // Called only from sweeps, after `inbox` below is constructed.
   inbox: { cancel: (owner, id, actor) => inbox.cancel(owner, id, actor) },
   send: (workspace, input, authorized) => sendAsSystemSender({ database: store.database, relaycast: taskLoopRelaycast,

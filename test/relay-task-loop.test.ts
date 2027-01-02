@@ -12,8 +12,11 @@ const config = TASK_LOOP_DEFAULTS;
 
 type Sent = TaskLoopSendInput & { workspace: string };
 
+/** The default roster: every agent exists as id `agent-<name>` on machine `desk`. */
+const deskRoster: NonNullable<TaskLoopDeps["roster"]> = async (_workspace, name) => ({ id: `agent-${name}`, name, address: `${name}@desk` });
+
 async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSendInput) => Promise<void>; github?: TaskLoopDeps["github"];
-  binding?: boolean } = {}) {
+  binding?: boolean; roster?: TaskLoopDeps["roster"] | null } = {}) {
   const f = await taskLedgerFixture(t);
   const sent: Sent[] = [];
   const loop = createTaskLoop({
@@ -21,6 +24,7 @@ async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSend
     now: f.clock,
     binding: async () => (options.binding === false ? null : { relaycastApiKey: "rk_test" }),
     inbox: f.service,
+    ...(options.roster === null ? {} : { roster: options.roster ?? deskRoster }),
     send: async (workspace, input, authorized) => {
       if (!(await f.db.transaction(tx => authorized(tx)))) return null;
       await options.send?.(input);
@@ -35,8 +39,10 @@ async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSend
   const task = async (fields: Record<string, unknown> = {}, quietFor = 2 * config.quietMs) => {
     const id = randomUUID();
     const at = new Date(f.clock().getTime() - quietFor);
-    const row = { title: "Ship the widget", status: "in_progress", owner_kind: "agent", owner_agent_name: "worker-1",
+    const row: Record<string, unknown> = { title: "Ship the widget", status: "in_progress", owner_kind: "agent", owner_agent_name: "worker-1",
       owner_agent_id: "agent-worker-1", owner_relay_address: "worker-1@desk", ...fields };
+    // A renamed owner keeps a matching recorded id unless the test sets one.
+    if (typeof fields.owner_agent_name === "string" && !("owner_agent_id" in fields)) row.owner_agent_id = `agent-${fields.owner_agent_name}`;
     const columns = Object.keys(row);
     await f.db.query(`INSERT INTO relay_tasks (id, workspace_id, created_by_user_id, created_at, last_update_at, ${columns.join(",")})
       VALUES ($1,$2,$3,$4,$4,${columns.map((_, i) => `$${i + 5}`).join(",")})`, [id, ws, f.owner.ownerUserId, at, ...Object.values(row)]);
@@ -426,4 +432,52 @@ test("another filer's open stalled_task card is never adopted, retired or read a
   await loop.sweep();
   assert.equal((await card(foreign.request_id)).cancelled_at, null, "recovery never cancels someone else's card");
   assert.equal((await f.db.query("SELECT 1 FROM relay_task_loop_actions WHERE kind='retire_card'")).rows.length, 0);
+});
+
+test("DMs go only to roster agents, pinned to their id, at the roster's own address", async t => {
+  const roster: NonNullable<TaskLoopDeps["roster"]> = async (_workspace, name) =>
+    name === "ghost" ? null : { id: name === "usurped" ? "agent-someone-else" : `agent-${name}`, name, address: `${name}@desk` };
+  const { f, loop, sent, task, cards } = await setup(t, { roster });
+  // A member-edited address that disagrees with the roster is replaced by the roster's own address.
+  await task({ owner_agent_name: "worker-1", owner_relay_address: "worker-1@elsewhere" });
+  await loop.sweep();
+  assert.equal(sent.length, 1);
+  assert.deepEqual([sent[0]!.to, sent[0]!.address, sent[0]!.recipientId], ["worker-1", "worker-1@desk", "agent-worker-1"]);
+  // A name not on this workspace's roster, or now held by a different agent than the task records, is never sent,
+  // and the stall escalates without waiting out the remaining nudges.
+  await task({ owner_agent_name: "ghost" });
+  await task({ owner_agent_name: "usurped" });
+  await loop.sweep();
+  assert.ok(!sent.some(message => message.to === "ghost" || message.to === "usurped"));
+  const outcomes = (await f.db.query<{ recipient: string; outcome: string }>(
+    "SELECT recipient, outcome FROM relay_task_loop_actions WHERE recipient IN ('ghost','usurped') ORDER BY recipient")).rows;
+  assert.deepEqual(outcomes, [{ recipient: "ghost", outcome: "undeliverable" }, { recipient: "usurped", outcome: "recipient_replaced" }]);
+  await loop.sweep();
+  assert.equal((await cards()).length, 2);
+});
+
+test("a recipient with no recorded id is pinned at its first send attempt, so a retry never reaches a new holder of the name", async t => {
+  let holder = "agent-first";
+  let fail = true;
+  const roster: NonNullable<TaskLoopDeps["roster"]> = async (_workspace, name) => ({ id: holder, name, address: `${name}@desk` });
+  const { f, loop, sent, task } = await setup(t, { roster, send: async () => {
+    if (fail) { fail = false; throw new RelaycastCallError(503, "unavailable", true); }
+  } });
+  await task({ owner_agent_name: "worker-9", owner_agent_id: null });
+  await loop.sweep();
+  assert.equal(sent.length, 0);
+  assert.equal((await f.db.query<{ agent_id: string }>("SELECT detail->>'agent_id' AS agent_id FROM relay_task_loop_actions")).rows[0]!.agent_id,
+    "agent-first");
+  holder = "agent-second";
+  await loop.dispatch(Date.now() + 5_000);
+  assert.equal(sent.length, 0);
+  assert.equal((await f.db.query<{ outcome: string }>("SELECT outcome FROM relay_task_loop_actions")).rows[0]!.outcome, "recipient_replaced");
+});
+
+test("without a roster nothing is sent", async t => {
+  const { f, loop, sent, task } = await setup(t, { roster: null });
+  await task();
+  await loop.sweep();
+  assert.equal(sent.length, 0);
+  assert.equal((await f.db.query<{ outcome: string }>("SELECT outcome FROM relay_task_loop_actions")).rows[0]!.outcome, "no_roster");
 });
