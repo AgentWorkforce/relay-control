@@ -303,13 +303,16 @@ export class McpOAuthStore {
    * token whose successor pair was never used is a lost response: re-issue on the same grant, not reuse.
    */
   async refreshMcpOAuthToken(input:{ refreshToken:string; clientId:string; resource:string|undefined }):Promise<McpOAuthTokenResult> {
+    // Capture before acquiring a connection or waiting for tenant/grant locks.
+    // A concurrent retry must not become reuse just because our DB was slow.
+    const startedAt=this.now().getTime();
     if(!input.refreshToken.startsWith(MCP_OAUTH_REFRESH_PREFIX) || input.refreshToken.length>128) return invalidGrant();
-    const [result,entry]=await this.database.transaction(tx=>this.refreshInTransaction(tx,input));
+    const [result,entry]=await this.database.transaction(tx=>this.refreshInTransaction(tx,input,startedAt));
     (this.options.logRefresh??logRefresh)(entry);
     return result;
   }
 
-  private async refreshInTransaction(tx:SqlExecutor,input:{ refreshToken:string; clientId:string; resource:string|undefined }):Promise<RefreshOutcome> {
+  private async refreshInTransaction(tx:SqlExecutor,input:{ refreshToken:string; clientId:string; resource:string|undefined },startedAt:number):Promise<RefreshOutcome> {
     const session=await this.sessions.find(tx,"refresh",input.refreshToken);
     if(!session) {
       const tokenHash=hashSecret(input.refreshToken);
@@ -326,7 +329,7 @@ export class McpOAuthStore {
       const retiredFor=Math.max(0,Math.floor(retiredForMs/1000));
       // The race window restarts at the last re-issue; the recovery window and retiredFor do not.
       const graceFrom=Math.max(new Date(retired.retired_at).getTime(),retired.reissued_at===null?0:new Date(retired.reissued_at).getTime());
-      if(now.getTime()-graceFrom<MCP_OAUTH_REFRESH_RACE_MS) return refused("refresh_race",grant.id,retiredFor);
+      if(startedAt-graceFrom<MCP_OAUTH_REFRESH_RACE_MS) return refused("refresh_race",grant.id,retiredFor);
       // Undelivered response: re-issue the exact successor while it is unused, inside the token's own expiry and the
       // window from its first retirement. The locked re-read catches a concurrent retry that moved the successor.
       const recoverable=retired.successor_token_hash!==null && retired.refresh_token_expires_at!==null
@@ -338,7 +341,7 @@ export class McpOAuthStore {
         const successor=locked?.successor_token_hash??null;
         if(successor!==null && successor!==retired.successor_token_hash) return refused("reissue_lost_race",grant.id,retiredFor);
         if(successor!==null && locked?.reissued_at!=null
-          && now.getTime()-new Date(locked.reissued_at).getTime()<MCP_OAUTH_REFRESH_RACE_MS) return refused("reissue_lost_race",grant.id,retiredFor);
+          && startedAt-new Date(locked.reissued_at).getTime()<MCP_OAUTH_REFRESH_RACE_MS) return refused("reissue_lost_race",grant.id,retiredFor);
         const tokens=successor===null?null:await this.sessions.reissueUndelivered(tx,successor,ownerOf(grant),now);
         if(tokens) {
           const next=hashSecret(tokens.refreshToken);
