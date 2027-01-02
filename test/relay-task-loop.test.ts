@@ -12,8 +12,11 @@ const config = TASK_LOOP_DEFAULTS;
 
 type Sent = TaskLoopSendInput & { workspace: string };
 
+/** The default roster: every agent exists and is on machine `desk`. */
+const deskRoster: NonNullable<TaskLoopDeps["roster"]> = async (_workspace, name) => ({ name, kind: "agent", address: `${name}@desk` });
+
 async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSendInput) => Promise<void>; github?: TaskLoopDeps["github"];
-  binding?: boolean } = {}) {
+  binding?: boolean; roster?: TaskLoopDeps["roster"] | null } = {}) {
   const f = await taskLedgerFixture(t);
   const sent: Sent[] = [];
   const loop = createTaskLoop({
@@ -21,6 +24,7 @@ async function setup(t: test.TestContext, options: { send?: (input: TaskLoopSend
     now: f.clock,
     binding: async () => (options.binding === false ? null : { relaycastApiKey: "rk_test" }),
     inbox: f.service,
+    ...(options.roster === null ? {} : { roster: options.roster ?? deskRoster }),
     send: async (workspace, input, authorized) => {
       if (!(await f.db.transaction(tx => authorized(tx)))) return null;
       await options.send?.(input);
@@ -426,4 +430,44 @@ test("another filer's open stalled_task card is never adopted, retired or read a
   await loop.sweep();
   assert.equal((await card(foreign.request_id)).cancelled_at, null, "recovery never cancels someone else's card");
   assert.equal((await f.db.query("SELECT 1 FROM relay_task_loop_actions WHERE kind='retire_card'")).rows.length, 0);
+});
+
+test("a DM goes to an address only when the workspace roster confirms it names that agent", async t => {
+  const roster: NonNullable<TaskLoopDeps["roster"]> = async (_workspace, name) =>
+    name === "ghost" ? null : { name, kind: "agent", address: `${name}@desk` };
+  const { f, loop, sent, task, cards } = await setup(t, { roster });
+  // A member-edited address pointing somewhere else is dropped: the nudge goes to the roster agent by name.
+  await task({ owner_agent_name: "worker-1", owner_relay_address: "worker-1@elsewhere" });
+  await task({ owner_agent_name: "worker-2", owner_relay_address: "worker-2@desk" });
+  await loop.sweep();
+  const byName = new Map(sent.map(message => [message.to, message.address]));
+  assert.equal(byName.get("worker-1"), undefined, "an unconfirmed address is never used");
+  assert.equal(byName.get("worker-2"), "worker-2@desk");
+  // An agent the workspace does not have is undeliverable, and its stall escalates without the remaining nudges.
+  await task({ owner_agent_name: "ghost", owner_relay_address: "ghost@desk" });
+  await loop.sweep();
+  assert.ok(!sent.some(message => message.to === "ghost"));
+  await loop.sweep();
+  assert.equal((await cards()).length, 1);
+  void f;
+});
+
+test("without a roster the loop sends by name only, never a task's stored address", async t => {
+  const { loop, sent, task } = await setup(t, { roster: null });
+  await task({ owner_relay_address: "worker-1@desk" });
+  await loop.sweep();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.address, undefined);
+});
+
+test("the storm guard defers actions, never the stall mark: every quiet task reads stalled at once", async t => {
+  const { f, loop, sent, task, read } = await setup(t);
+  const ids: string[] = [];
+  for (let i = 0; i < 15; i++) ids.push(await task({ owner_agent_name: `worker-${i}`, owner_relay_address: `worker-${i}@desk` }));
+  await loop.sweep();
+  assert.equal(sent.length, config.workspaceActionLimit);
+  for (const id of ids) assert.equal((await read(id)).reconcile_state, "stalled");
+  await loop.sweep();
+  assert.equal(sent.length, 15);
+  void f;
 });

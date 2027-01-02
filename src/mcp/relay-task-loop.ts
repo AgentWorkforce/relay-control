@@ -4,7 +4,7 @@ import { memberRole } from "../delegation/service.js";
 import { InboxError, type InboxActor, type InboxOwner } from "../human-inbox/engine.js";
 import { openQuestion } from "../human-inbox/questions.js";
 import type { TaskLineage } from "../human-inbox/task-ledger.js";
-import { RelaycastCallError } from "../messaging/relaycast.js";
+import { addressNamesAgent, RelaycastCallError, type RosterAgent } from "../messaging/relaycast.js";
 import { readTaskPullRequest, TASK_PULL_REQUEST_TIMEOUT_MS, type TaskGithub } from "./relay-task-github.js";
 import { reserveTaskPullRequestRead } from "./relay-tasks.js";
 
@@ -106,6 +106,13 @@ export type TaskLoopDeps = {
    */
   send: (workspace: { id: string; relaycastApiKey: string }, input: TaskLoopSendInput,
     authorized: (tx: SqlExecutor) => Promise<boolean>) => Promise<{ from: string } | null>;
+  /**
+   * The workspace roster entry for an agent name, or null when the workspace has no such agent. A task's
+   * owner and orchestrator addresses are fields any member can edit, so the loop DMs an address only when
+   * the roster confirms it names that agent, and otherwise the name alone. Without a roster it sends by name.
+   */
+  roster?: (workspace: { id: string; relaycastApiKey: string }, name: string) =>
+    Promise<Pick<RosterAgent, "name" | "kind" | "address"> | null>;
   /** The owner inbox, to retire the loop's own stale card when its task recovers. Without it stale cards expire on their own. */
   inbox?: { cancel(owner: InboxOwner, id: string, actor: InboxActor): Promise<unknown> };
   /** The workspace GitHub reader. Without it there is no background pull request sync. */
@@ -437,13 +444,15 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     const task0 = { ...candidate, ...task };
     if (!stalled) {
       if (lastActivity > at.getTime() - config.quietMs) return null;
-      if (!budget.take(candidate.workspace_id)) return null;
       // Mark only over the value just read (compare-and-set), and remember it so recovery can put it back.
       const before = task.reconcile_state ?? null;
       const marked = before !== "stalled" && (await tx.query(`UPDATE relay_tasks SET reconcile_state='stalled', revision=revision+1,
           updated_at=$2 WHERE id=$1 AND reconcile_state IS NOT DISTINCT FROM $3 RETURNING id`, [task.id, at, before])).rows.length > 0;
       await tx.query(`UPDATE relay_task_loop_state SET epoch_at=$2, stalled_at=$3, marked_stalled=$4, prior_reconcile_state=$5,
           nudge_count=0, next_action_at=$3, updated_at=$3 WHERE task_id=$1`, [task.id, task.last_activity, at, marked, marked ? before : null]);
+      // The mark never waits on the storm guard, so a quiet task never reads on track. Only its first action does:
+      // next_action_at is now, so a later sweep with budget acts on it.
+      if (!budget.take(candidate.workspace_id)) return "stalled";
       const next = await act(tx, { ...task0, epoch_at: task.last_activity, nudge_count: 0, escalated_at: null }, at);
       return next === "escalations" ? "escalations" : next === "nudges" ? "nudges" : "stalled";
     }
@@ -586,10 +595,22 @@ export function createTaskLoop(deps: TaskLoopDeps) {
     }
     const binding = await deps.binding(action.workspace_id);
     if (!binding) { await settle(action.id, "no_binding", false, at); return "failed"; }
+    const workspace = { id: action.workspace_id, relaycastApiKey: binding.relaycastApiKey };
     try {
-      const sent = await deps.send({ id: action.workspace_id, relaycastApiKey: binding.relaycastApiKey },
-        { to: action.recipient, ...(action.detail.address ? { address: action.detail.address } : {}), text: action.detail.text!,
-          idempotencyKey: action.id },
+      let address: string | undefined;
+      if (deps.roster) {
+        const agent = await deps.roster(workspace, action.recipient);
+        // No such agent in this workspace: nobody can receive it (a nudge then escalates).
+        if (!agent) {
+          await settle(action.id, "undeliverable", false, at);
+          await escalateNow(action, at);
+          return "failed";
+        }
+        // An unconfirmed address is dropped, never sent: the DM goes to the roster agent by name.
+        if (action.detail.address && addressNamesAgent(agent, action.detail.address)) address = action.detail.address;
+      }
+      const sent = await deps.send(workspace,
+        { to: action.recipient, ...(address ? { address } : {}), text: action.detail.text!, idempotencyKey: action.id },
         tx => stillDue(tx, action));
       if (!sent) { await settle(action.id, "superseded", false, at); return null; }
       await settle(action.id, "sent", true, at);
