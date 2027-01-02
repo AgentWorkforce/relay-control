@@ -747,6 +747,21 @@ export function createRelaycastClient(input: {
       });
     },
 
+    personHistory(token: string, dm: string, before: string | null, after: string | null) {
+      const params = new URLSearchParams({ limit: "100" });
+      if (before) params.set("before", before);
+      if (after) params.set("after", after);
+      return call("GET", `/v1/dm/${encodeURIComponent(dm)}/messages?${params}`, token);
+    },
+    personReplies(token: string, id: string, limit: number, after?: string | null) {
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (after) params.set("after", after);
+      return call("GET", `/v1/messages/${id}/replies?${params}`, token, undefined, undefined, true);
+    },
+    personReply(token: string, parent: string, text: string, key: string) {
+      return call("POST", `/v1/messages/${parent}/replies`, token, { text }, "person-thread:" + key);
+    },
+
     async listMessages(
       token: string,
       conversationId: string,
